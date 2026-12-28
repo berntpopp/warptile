@@ -1,12 +1,16 @@
 //! The reference genome of an ingest: checks `REF` and moves indels in repeats to the left, like
 //! `bcftools norm -f`.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
 use noodles::core::{Position, Region};
-use noodles::fasta::io::indexed_reader::{Builder, IndexedReader};
-use noodles::fasta::{fai, io::BufReader};
+use noodles::fasta::fai;
+use noodles::fasta::io::indexed_reader::Builder;
 use warptile_catalog::frame::sha256_hex;
 use warptile_core::CoreError;
 
@@ -15,12 +19,196 @@ use crate::contig::canonical_human_contig_id;
 /// Most bases that an allele is moved. `bcftools norm` sorts its output over this distance too.
 pub(super) const MAX_SHIFT: usize = 1000;
 
+/// Maximum whole contigs retained simultaneously per FASTA file across all cursors.
+const MAX_CACHED_CONTIGS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    fai_digest: String,
+}
+
+type CacheRegistry = Mutex<HashMap<CacheKey, Weak<SharedContigCache>>>;
+
+static CONTIG_CACHE_REGISTRY: OnceLock<CacheRegistry> = OnceLock::new();
+
+#[derive(Default)]
+struct CacheState {
+    /// Bounded LRU of `(fai_record_name, Arc<Bases>)`; back is most recently used.
+    entries: VecDeque<(Vec<u8>, Arc<Bases>)>,
+    /// Per-contig single-flight locks so concurrent cursors load each contig once.
+    loaders: HashMap<Vec<u8>, Weak<Mutex<()>>>,
+}
+
+struct SharedContigCache {
+    path: PathBuf,
+    index: fai::Index,
+    state: Mutex<CacheState>,
+    contig_reads: AtomicUsize,
+}
+
+impl std::fmt::Debug for SharedContigCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedContigCache")
+            .field("path", &self.path)
+            .field("contig_reads", &self.contig_reads.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedContigCache {
+    fn new(path: PathBuf, index: fai::Index) -> Self {
+        Self {
+            path,
+            index,
+            state: Mutex::new(CacheState::default()),
+            contig_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn failed(&self, e: &dyn std::fmt::Display) -> CoreError {
+        CoreError::Storage(format!("read {}: {e}", self.path.display()))
+    }
+
+    fn resolve_record(&self, contig: &str) -> Result<(Vec<u8>, usize), CoreError> {
+        let records = self.index.as_ref();
+        let known = canonical_human_contig_id(contig);
+        let is_alias = |name: &[u8]| {
+            let name = std::str::from_utf8(name).ok();
+            known.is_some() && name.and_then(canonical_human_contig_id) == known
+        };
+        let named = records.iter().find(|r| r.name() == contig.as_bytes());
+        let record = named.or_else(|| records.iter().find(|r| is_alias(r.name())));
+        let record = record.ok_or_else(|| {
+            let path = self.path.display();
+            CoreError::Codec(format!("contig '{contig}' is not in {path}"))
+        })?;
+        let length = usize::try_from(record.length()).unwrap_or(usize::MAX);
+        Ok((record.name().to_vec(), length))
+    }
+
+    fn get_cached(state: &mut CacheState, name: &[u8]) -> Option<Arc<Bases>> {
+        let pos = state
+            .entries
+            .iter()
+            .position(|(k, _)| k.as_slice() == name)?;
+        if pos.saturating_add(1) < state.entries.len()
+            && let Some(entry) = state.entries.remove(pos)
+        {
+            state.entries.push_back(entry);
+        }
+        state.entries.back().map(|(_, bases)| Arc::clone(bases))
+    }
+
+    fn contig(&self, contig: &str) -> Result<Arc<Bases>, CoreError> {
+        let (record_name, length) = self.resolve_record(contig)?;
+        let loader = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
+            if let Some(hit) = Self::get_cached(&mut state, &record_name) {
+                return Ok(hit);
+            }
+            state.loaders.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = state.loaders.get(&record_name).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                state
+                    .loaders
+                    .insert(record_name.clone(), Arc::downgrade(&created));
+                created
+            }
+        };
+
+        let _load_guard = loader
+            .lock()
+            .map_err(|_| CoreError::Storage("reference contig loader poisoned".to_owned()))?;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
+            if let Some(hit) = Self::get_cached(&mut state, &record_name) {
+                return Ok(hit);
+            }
+        }
+
+        let bases = self.read_full_contig(&record_name, length)?;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
+            state.entries.retain(|(k, _)| k != &record_name);
+            state.entries.push_back((record_name, Arc::clone(&bases)));
+            while state.entries.len() > MAX_CACHED_CONTIGS {
+                let _ = state.entries.pop_front();
+            }
+        }
+        Ok(bases)
+    }
+
+    fn read_full_contig(&self, record_name: &[u8], length: usize) -> Result<Arc<Bases>, CoreError> {
+        let Some(last) = Position::new(length) else {
+            return Ok(Arc::new(Bases {
+                start: 0,
+                text: Vec::new(),
+                length,
+            }));
+        };
+        let Some(first) = Position::new(1) else {
+            return Ok(Arc::new(Bases {
+                start: 0,
+                text: Vec::new(),
+                length,
+            }));
+        };
+        let mut reader = Builder::default()
+            .set_index(self.index.clone())
+            .build_from_path(&self.path)
+            .map_err(|e| self.failed(&e))?;
+        let region = Region::new(record_name, first..=last);
+        let found = reader.query(&region).map_err(|e| self.failed(&e))?;
+        let bases = found.sequence().as_ref().to_ascii_uppercase();
+        if bases.len() != length || !bases.iter().all(u8::is_ascii_alphabetic) {
+            return Err(self.failed(&"the .fai index does not fit the file"));
+        }
+        self.contig_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Bases {
+            start: 0,
+            text: bases,
+            length,
+        }))
+    }
+}
+
+fn shared_cache_for(
+    key: CacheKey,
+    path: &Path,
+    index: &fai::Index,
+) -> Result<Arc<SharedContigCache>, CoreError> {
+    let registry = CONTIG_CACHE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .map_err(|_| CoreError::Storage("reference cache registry poisoned".to_owned()))?;
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let cache = Arc::new(SharedContigCache::new(path.to_owned(), index.clone()));
+    map.insert(key, Arc::downgrade(&cache));
+    Ok(cache)
+}
+
 /// A `FASTA` file with its `.fai` index.
 #[derive(Debug, Clone)]
 pub struct ReferenceGenome {
-    path: PathBuf,
-    index: fai::Index,
     digest: String,
+    cache: Arc<SharedContigCache>,
 }
 
 impl ReferenceGenome {
@@ -38,10 +226,14 @@ impl ReferenceGenome {
         let failed = |path: &Path, e: &dyn std::fmt::Display| {
             CoreError::Storage(format!("read {}: {e}", path.display()))
         };
-        File::open(path).map_err(|e| failed(path, &e))?;
-        let index = beside(".fai");
+        let file = File::open(path).map_err(|e| failed(path, &e))?;
+        let meta = file.metadata().map_err(|e| failed(path, &e))?;
+        let index_path = beside(".fai");
         let is_compressed = path.extension().is_some_and(|e| e == "gz" || e == "bgz");
-        for needed in [Some(&index), is_compressed.then(|| beside(".gzi")).as_ref()] {
+        for needed in [
+            Some(&index_path),
+            is_compressed.then(|| beside(".gzi")).as_ref(),
+        ] {
             if let Some(missing) = needed.filter(|path| !path.exists()) {
                 return Err(CoreError::Storage(format!(
                     "{} is missing; make it with `samtools faidx {}`",
@@ -50,14 +242,22 @@ impl ReferenceGenome {
                 )));
             }
         }
-        let bytes = std::fs::read(&index).map_err(|e| failed(&index, &e))?;
-        let genome = Self {
-            path: path.to_owned(),
-            index: fai::fs::read(&index).map_err(|e| failed(&index, &e))?,
-            digest: sha256_hex(&bytes),
+        let bytes = std::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
+        let index = fai::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
+        let digest = sha256_hex(&bytes);
+        let _ = Builder::default()
+            .set_index(index.clone())
+            .build_from_path(path)
+            .map_err(|e| failed(path, &e))?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let key = CacheKey {
+            path: canonical,
+            file_len: meta.len(),
+            modified: meta.modified().ok(),
+            fai_digest: digest.clone(),
         };
-        genome.reader()?;
-        Ok(genome)
+        let cache = shared_cache_for(key, path, &index)?;
+        Ok(Self { digest, cache })
     }
 
     /// SHA-256 of the `.fai` index, which tells genomes apart by the names and lengths of their
@@ -67,24 +267,30 @@ impl ReferenceGenome {
         &self.digest
     }
 
-    fn failed(&self, e: &dyn std::fmt::Display) -> CoreError {
-        CoreError::Storage(format!("read {}: {e}", self.path.display()))
+    #[allow(clippy::unnecessary_wraps)]
+    pub(super) fn reader(&self) -> Result<GenomeReader<'_>, CoreError> {
+        Ok(GenomeReader { genome: self })
     }
 
-    pub(super) fn reader(&self) -> Result<GenomeReader<'_>, CoreError> {
-        let builder = Builder::default().set_index(self.index.clone());
-        let reader = builder.build_from_path(&self.path);
-        Ok(GenomeReader {
-            genome: self,
-            reader: reader.map_err(|e| self.failed(&e))?,
-        })
+    #[cfg(test)]
+    pub(super) fn contig_reads(&self) -> usize {
+        self.cache.contig_reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_contig_count(&self) -> usize {
+        self.cache.state.lock().map_or(0, |s| s.entries.len())
+    }
+
+    #[cfg(test)]
+    fn cache_weak(&self) -> Weak<SharedContigCache> {
+        Arc::downgrade(&self.cache)
     }
 }
 
 /// Reads parts of a [`ReferenceGenome`].
 pub(super) struct GenomeReader<'g> {
     genome: &'g ReferenceGenome,
-    reader: IndexedReader<BufReader<File>>,
 }
 
 /// Bases of a contig in upper case, from the 0-based position `start` on.
@@ -97,50 +303,42 @@ pub(super) struct Bases {
 }
 
 impl GenomeReader<'_> {
+    /// Returns the shared full-contig uppercase bases, loading from disk at most once across all
+    /// readers sharing the same FASTA file.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] for an unknown contig, and [`CoreError::Storage`] if the file
+    /// cannot be read or does not fit its index.
+    pub(super) fn contig(&mut self, contig: &str) -> Result<Arc<Bases>, CoreError> {
+        self.genome.cache.contig(contig)
+    }
+
     /// Reads `contig`, which can have the other usual name (`1` or `chr1`), from `start` to `end` or
     /// to its end.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for an unknown contig, and [`CoreError::Storage`] if the file
     /// cannot be read or does not fit its index.
+    #[cfg(test)]
     pub(super) fn bases(
         &mut self,
         contig: &str,
         start: usize,
         end: usize,
     ) -> Result<Bases, CoreError> {
-        let genome = self.genome;
-        let records = genome.index.as_ref();
-        let known = canonical_human_contig_id(contig);
-        let is_alias = |name: &[u8]| {
-            let name = std::str::from_utf8(name).ok();
-            known.is_some() && name.and_then(canonical_human_contig_id) == known
-        };
-        let named = records.iter().find(|r| r.name() == contig.as_bytes());
-        let record = named.or_else(|| records.iter().find(|r| is_alias(r.name())));
-        let record = record.ok_or_else(|| {
-            let path = genome.path.display();
-            CoreError::Codec(format!("contig '{contig}' is not in {path}"))
-        })?;
-        let length = usize::try_from(record.length()).unwrap_or(usize::MAX);
+        let full = self.contig(contig)?;
+        let length = full.length;
         let end = end.min(length);
-        let first = Position::new(start.saturating_add(1));
-        let (Some(first), Some(last)) = (first, Position::new(end).filter(|_| start < end)) else {
+        if start >= end {
             return Ok(Bases {
                 length,
                 ..Bases::default()
             });
-        };
-        let region = Region::new(record.name(), first..=last);
-        let found = self.reader.query(&region);
-        let found = found.map_err(|e| genome.failed(&e))?;
-        let bases = found.sequence().as_ref().to_ascii_uppercase();
-        if bases.len() != end - start || !bases.iter().all(u8::is_ascii_alphabetic) {
-            return Err(genome.failed(&"the .fai index does not fit the file"));
         }
+        let text = full.text.get(start..end).unwrap_or_default().to_vec();
         Ok(Bases {
             start,
-            text: bases,
+            text,
             length,
         })
     }

@@ -32,6 +32,10 @@ const MAX_BYTES: usize = 64 << 20;
 pub(crate) struct CountedTile {
     /// Digest of what the counts depend on apart from the tile and the subjects.
     inputs: [u8; 32],
+    /// Bitmask of modalities present in the tile.
+    modalities: u8,
+    /// Alleles of the tile in window range, ordered by `(pos_0based, AlleleUid)`.
+    alleles: Vec<(u32, AlleleUid)>,
     counts: Vec<u8>,
 }
 
@@ -55,6 +59,27 @@ fn in_order(window: WindowId, alleles: &[(u32, TileAllele)]) -> Vec<(u32, Allele
 }
 
 impl CountedTile {
+    /// Whether `window` in `stripe` is eligible for in-memory handover counting.
+    pub(crate) fn can_count(
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        stripe: SubjectStripeId,
+    ) -> bool {
+        let kind = ctx.manifest.contig_kind(window.contig);
+        !matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY)
+            && ctx.policy.min_ref_band != CallabilityBand::Band0Uncallable
+            && ctx.partitions.tile_stripe_ref(window, stripe).is_none()
+            && !ctx.wal.has_entries(window, stripe)
+    }
+
+    fn byte_size(&self) -> usize {
+        self.counts.len().saturating_add(
+            self.alleles
+                .len()
+                .saturating_mul(std::mem::size_of::<(u32, AlleleUid)>()),
+        )
+    }
+
     /// Counts the subjects of `ctx` in `tile`, which is about to be the only data of `window` in
     /// `stripe`. `None` if the counts depend on more than that.
     ///
@@ -66,12 +91,7 @@ impl CountedTile {
         stripe: SubjectStripeId,
         tile: SuperTile,
     ) -> Result<Option<Self>, CoreError> {
-        let kind = ctx.manifest.contig_kind(window.contig);
-        if matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY)
-            || ctx.policy.min_ref_band == CallabilityBand::Band0Uncallable
-            || ctx.partitions.tile_stripe_ref(window, stripe).is_some()
-            || ctx.wal.has_entries(window, stripe)
-        {
+        if !Self::can_count(ctx, window, stripe) {
             return Ok(None);
         }
         let order = PrecedenceOrder::default_for_class(VariantClass::Snv);
@@ -88,11 +108,12 @@ impl CountedTile {
             return Ok(None);
         };
         let counts = count_scan(scan, &request, &alleles, modalities)?;
+        let ordered = in_order(window, &alleles);
         let mut w = WireWriter::new();
         w.write_u8(modalities);
         counts.track.write(&mut w)?;
         let mut carried = counts.alleles.iter().peekable();
-        for (pos, uid) in in_order(window, &alleles) {
+        for &(pos, uid) in &ordered {
             let own = carried.next_if(|(p, u, _)| (*p, *u) == (pos, uid));
             w.write_u8(u8::from(own.is_some()));
             if let Some((_, _, own)) = own {
@@ -103,21 +124,19 @@ impl CountedTile {
         }
         Ok(carried.next().is_none().then_some(Self {
             inputs: window_digest(ctx, window, order, u8::MAX)?,
+            modalities,
+            alleles: ordered,
             counts: w.into_bytes(),
         }))
     }
 
-    /// `alleles` are those that the tile has in the range of `window`.
-    fn read(
-        &self,
-        window: WindowId,
-        alleles: &[(u32, TileAllele)],
-    ) -> Result<StripeCounts, CoreError> {
+    /// Reads the in-memory counts without fetching the stored `.wtl` tile.
+    fn read(&self) -> Result<StripeCounts, CoreError> {
         let mut r = WireCursor::new(&self.counts);
         let modalities = r.read_u8()?;
         let track = CallableTrack::read(&mut r)?;
-        let (mut listed, mut own) = (Vec::new(), Vec::new());
-        for (pos, uid) in in_order(window, alleles) {
+        let (mut listed, mut own) = (Vec::with_capacity(self.alleles.len()), Vec::new());
+        for &(pos, uid) in &self.alleles {
             listed.push(uid);
             if r.read_u8()? != 0 {
                 let mut counts = track.levels_at(pos);
@@ -145,10 +164,10 @@ impl CountedTiles {
         tile: Option<CountedTile>,
     ) {
         if let Some((old, _)) = self.tiles.remove(&(window, stripe)) {
-            self.bytes = self.bytes.saturating_sub(old.counts.len());
+            self.bytes = self.bytes.saturating_sub(old.byte_size());
         }
         let Some(tile) = tile else { return };
-        let bytes = self.bytes.saturating_add(tile.counts.len());
+        let bytes = self.bytes.saturating_add(tile.byte_size());
         if bytes <= MAX_BYTES {
             self.bytes = bytes;
             self.tiles.insert((window, stripe), (tile, String::new()));
@@ -172,6 +191,19 @@ impl CountedTiles {
         self.vectors.insert(vector.stripe, vector.clone());
     }
 
+    /// Returns the modality bitmask of a handover-counted tile without reading `.wtl` from storage.
+    pub(crate) fn modalities_of(
+        &self,
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        stripe: SubjectStripeId,
+    ) -> Option<u8> {
+        let (counted, name) = self.tiles.get(&(window, stripe))?;
+        let tile = ctx.partitions.tile_stripe_ref(window, stripe)?;
+        (tile.data_key() == name.as_str() && self.vectors.get(&stripe) == ctx.vectors.get(&stripe))
+            .then_some(counted.modalities)
+    }
+
     fn get(
         &self,
         ctx: QueryContext<'_>,
@@ -183,9 +215,9 @@ impl CountedTiles {
             return Ok(None);
         };
         let tile = ctx.partitions.tile_stripe_ref(window, stripe);
-        let Some(tile) = tile.filter(|tile| tile.data_key() == name.as_str()) else {
+        if tile.is_none_or(|tile| tile.data_key() != name.as_str()) {
             return Ok(None);
-        };
+        }
         if self.vectors.get(&stripe) != ctx.vectors.get(&stripe)
             || ctx.call_filter.is_some()
             || order != PrecedenceOrder::default_for_class(VariantClass::Snv)
@@ -193,10 +225,7 @@ impl CountedTiles {
         {
             return Ok(None);
         }
-        let range = window_request(window, order).range;
-        let view = ctx.tile_cache.get_or_load_view(tile)?;
-        let alleles = view.alleles_in_range(range.start, range.end)?;
-        counted.read(window, &alleles).map(Some)
+        counted.read().map(Some)
     }
 }
 

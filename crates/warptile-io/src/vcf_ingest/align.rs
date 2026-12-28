@@ -10,9 +10,6 @@ use super::reference::{Aligned, Bases, GenomeReader, MAX_SHIFT, ReferenceGenome,
 use super::site::unsorted;
 use super::source::{LineBatch, NumberedLine, VariantSource, at_line, last_split};
 
-/// Maximum genomic gap within one reference fetch chunk so sparse inputs do not load whole contigs.
-const MAX_GAP_BP: usize = 1_000_000;
-
 /// A line and its place in the sorted file.
 struct PlacedLine {
     /// Number of the contig in the order of the file.
@@ -160,8 +157,8 @@ impl<'g> Aligner<'g> {
         unit: &str,
     ) -> Result<Vec<PlacedLine>, CoreError> {
         let mut out: Vec<PlacedLine> = Vec::with_capacity(lines.len());
-        // The lines of each contig, and the last base that they need.
-        let mut parts: Vec<(String, Range<usize>, usize)> = Vec::new();
+        // Contiguous ranges of lines belonging to each contig.
+        let mut parts: Vec<(String, Range<usize>)> = Vec::new();
         for line in lines {
             if let Some((contig, _, site, _)) = site_of(&line.text) {
                 if contig != self.contig {
@@ -175,19 +172,11 @@ impl<'g> Aligner<'g> {
                     return Err(at_line(error, unit, line.number));
                 }
                 self.last = site.pos;
-                let end = site.pos.saturating_add(site.reference.len());
-                match parts.last_mut().filter(|(name, _, last)| {
-                    name == contig && site.pos.saturating_sub(*last) <= MAX_GAP_BP
-                }) {
-                    Some((_, lines, last)) => {
+                match parts.last_mut().filter(|(name, _)| name == contig) {
+                    Some((_, lines)) => {
                         lines.end = out.len().saturating_add(1);
-                        *last = end.max(*last);
                     }
-                    None => parts.push((
-                        contig.to_owned(),
-                        out.len()..out.len().saturating_add(1),
-                        end,
-                    )),
+                    None => parts.push((contig.to_owned(), out.len()..out.len().saturating_add(1))),
                 }
             }
             out.push(PlacedLine {
@@ -196,12 +185,11 @@ impl<'g> Aligner<'g> {
                 line,
             });
         }
-        for (contig, range, end) in parts {
+        for (contig, range) in parts {
             let part = out.get_mut(range).unwrap_or_default();
             let Some(first) = part.first() else { continue };
             let number = first.line.number;
-            let start = first.pos.saturating_sub(MAX_SHIFT.saturating_add(1));
-            let genome = self.genome.bases(&contig, start, end);
+            let genome = self.genome.contig(&contig);
             let genome = genome.map_err(|e| match e {
                 CoreError::Codec(_) => at_line(e, unit, number),
                 other => other,

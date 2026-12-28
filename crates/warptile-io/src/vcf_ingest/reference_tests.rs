@@ -193,3 +193,150 @@ fn parts_of_a_genome_are_read_by_its_index() {
     let error = genome.reader().unwrap().bases("1", 0, 20).err().unwrap();
     assert!(error.to_string().contains("does not fit"), "{error}");
 }
+
+fn write_four_contig_fasta(dir: &std::path::Path) -> PathBuf {
+    use std::fmt::Write as _;
+
+    let path = dir.join("multi.fa");
+    let seqs = [
+        ("1", "GGCACACATTTTTTTGACGTACGT"),
+        ("chr2", "ACGTAAAAAACGTACGTACGTACG"),
+        ("chr3", "TTTTTTTTGGGGGGCCCCCCAAAA"),
+        ("chr4", "CGTACGTACGTACGTACGTACGTA"),
+    ];
+    let mut fa = String::new();
+    let mut fai = String::new();
+    for (name, seq) in seqs {
+        let _ = writeln!(fa, ">{name}");
+        let offset = fa.len();
+        fa.push_str(seq);
+        fa.push('\n');
+        let len = seq.len();
+        let _ = writeln!(fai, "{name}\t{len}\t{offset}\t{len}\t{}", len + 1);
+    }
+    fs::write(&path, fa).unwrap();
+    fs::write(dir.join("multi.fa.fai"), fai).unwrap();
+    path
+}
+
+#[test]
+fn concurrent_256_cursors_read_each_contig_once_and_share_arc() {
+    use rayon::prelude::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_four_contig_fasta(dir.path());
+    let genome = ReferenceGenome::open(&path).unwrap();
+    let second = ReferenceGenome::open(&path).unwrap();
+    assert!(Arc::ptr_eq(&genome.cache, &second.cache));
+
+    let results: Vec<Arc<Bases>> = (0..256_usize)
+        .into_par_iter()
+        .map(|idx| {
+            let g = if idx % 2 == 0 { &genome } else { &second };
+            let mut reader = g.reader().unwrap();
+            let name = if idx % 2 == 0 { "chr1" } else { "1" };
+            reader.contig(name).unwrap()
+        })
+        .collect();
+
+    assert_eq!(genome.contig_reads(), 1, "256 cursors must read chr1 once");
+    assert_eq!(genome.cached_contig_count(), 1);
+    let first = &results[0];
+    assert!(results.iter().all(|b| Arc::ptr_eq(first, b)));
+    assert_eq!(first.text, b"GGCACACATTTTTTTGACGTACGT");
+}
+
+#[test]
+fn shared_cache_evicts_past_cap_and_drops_when_cursors_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_four_contig_fasta(dir.path());
+    let weak = {
+        let genome = ReferenceGenome::open(&path).unwrap();
+        let weak = genome.cache_weak();
+        let mut reader = genome.reader().unwrap();
+
+        let c1 = reader.contig("1").unwrap();
+        let c2 = reader.contig("chr2").unwrap();
+        assert_eq!(genome.contig_reads(), 2);
+        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+
+        // Hitting chr1 promotes it to MRU, so loading chr3 evicts chr2 (LRU).
+        assert!(Arc::ptr_eq(&c1, &reader.contig("chr1").unwrap()));
+        assert_eq!(genome.contig_reads(), 2);
+
+        let _c3 = reader.contig("chr3").unwrap();
+        assert_eq!(genome.contig_reads(), 3);
+        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+
+        // chr1 is still cached; chr4 evicts chr1 (leaving chr3 and chr4).
+        assert!(Arc::ptr_eq(&c1, &reader.contig("1").unwrap()));
+        assert_eq!(genome.contig_reads(), 3);
+
+        let _c4 = reader.contig("chr4").unwrap();
+        assert_eq!(genome.contig_reads(), 4);
+        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+
+        // chr2 was evicted earlier, so reading it again reloads from disk.
+        let c2_reloaded = reader.contig("chr2").unwrap();
+        assert_eq!(c2_reloaded.text, c2.text);
+        assert_eq!(genome.contig_reads(), 5);
+        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+        weak
+    };
+
+    assert!(
+        weak.upgrade().is_none(),
+        "shared contig cache must drop 100% of cached memory when last ReferenceGenome drops"
+    );
+}
+
+#[test]
+fn aligner_256_cursors_sweep_same_contig_with_single_fasta_read() {
+    use crate::vcf_ingest::align::Aligner;
+    use crate::vcf_ingest::notes::IngestNotes;
+    use crate::vcf_ingest::source::{LineBatch, VariantSource};
+    use rayon::prelude::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_four_contig_fasta(dir.path());
+    let genome = ReferenceGenome::open(&path).unwrap();
+    let vcf = "\
+##fileformat=VCFv4.2
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t6\t.\tACA\tA\t.\t.\t.
+chr2\t9\t.\tAA\tA\t.\t.\t.
+";
+
+    let results: Vec<(Vec<usize>, u64)> = (0..256_usize)
+        .into_par_iter()
+        .map(|_| {
+            let mut source = VariantSource::from_vcf(vcf.as_bytes()).unwrap();
+            let notes = IngestNotes::default();
+            let mut aligner = Aligner::new(&genome, &notes).unwrap();
+            let mut batch = LineBatch::default();
+            let mut positions = Vec::new();
+            while aligner.next_batch(&mut source, &mut batch).unwrap() {
+                batch
+                    .with_lines(|lines| {
+                        for line in lines {
+                            let pos: usize = line.text.split('\t').nth(1).unwrap().parse().unwrap();
+                            positions.push(pos);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            (positions, notes.aligned_lines())
+        })
+        .collect();
+
+    assert_eq!(
+        genome.contig_reads(),
+        2,
+        "only 1 read per contig across 256 Aligners"
+    );
+    for (positions, aligned) in results {
+        assert_eq!(positions, [2, 4]);
+        assert_eq!(aligned, 2);
+    }
+}

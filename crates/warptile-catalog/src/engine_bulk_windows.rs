@@ -11,6 +11,7 @@ use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
+use super::parts::CompactedTile;
 use super::{BulkWindowIngestSession, CompactedWin};
 use crate::columns::{ColumnarWindow, sort_facts};
 use crate::compactor::compact_window_direct_facts;
@@ -23,16 +24,15 @@ use crate::memwal::WalEntry;
 use crate::query::QueryContext;
 use crate::tile_assembled::AssembledTile;
 use crate::tile_codec::{
-    EncodedStripeTile, TileBuildOptions, assemble_columnar_tile, assemble_tile,
-    extract_facts_from_tile_view,
+    TileBuildOptions, assemble_columnar_tile, assemble_tile, extract_facts_from_tile_view,
 };
 use crate::window_handover::CountedTile;
 use crate::window_summary_add::{AddedPeople, AddedWindow};
 
 /// Stored tiles of about this size are replaced before the new ones are uploaded.
-const GROUP_BYTES: u64 = 256 << 20;
+pub(super) const GROUP_BYTES: u64 = 256 << 20;
 /// Windows of a group at most, which bounds small tiles too.
-const GROUP_WINDOWS: usize = 4096;
+pub(super) const GROUP_WINDOWS: usize = 4096;
 /// Windows built again from single facts at the same time. These take hundreds of times the memory
 /// of their tile.
 const REBUILT_AT_ONCE: usize = 4;
@@ -44,7 +44,7 @@ pub(super) enum Added {
 }
 
 /// Validated data of one window, ready for compaction.
-enum Prepared {
+pub(super) enum Prepared {
     Facts(Vec<Fact>),
     Columns(ColumnarWindow),
 }
@@ -89,7 +89,7 @@ impl Newcomers {
 }
 
 /// What a session has to add to.
-enum Stored<'e> {
+pub(super) enum Stored<'e> {
     Nothing,
     Tile(&'e StripeStateRef),
     /// A tile without data of the people of the session, so they can get a part of their own.
@@ -98,13 +98,13 @@ enum Stored<'e> {
     Facts(Option<&'e StripeStateRef>, Vec<&'e WalEntry>),
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     /// The new tile, or `None` if nothing is left.
-    Replaced(Option<EncodedStripeTile>),
+    Replaced(Option<CompactedTile>),
     /// The first tile, with its counts if they are known.
-    New(EncodedStripeTile, Option<CountedTile>),
+    New(CompactedTile, Option<CountedTile>),
     /// A tile for the first so many of the stored tiles to be followed by.
-    Added(usize, EncodedStripeTile),
+    Added(usize, CompactedTile),
     /// Nobody was added, so the stored tile stays.
     Unchanged,
     /// The tile must be built again from facts.
@@ -112,7 +112,7 @@ enum Outcome {
 }
 
 impl BulkWindowIngestSession {
-    fn stored<'e>(
+    pub(super) fn stored<'e>(
         &'e self,
         engine: &'e WarptileEngine,
         stripe: SubjectStripeId,
@@ -160,19 +160,80 @@ impl BulkWindowIngestSession {
         }
     }
 
-    fn vector_of(&self, stripe: SubjectStripeId) -> Result<&StripeMvccVector, CoreError> {
+    pub(super) fn vector_of(
+        &self,
+        stripe: SubjectStripeId,
+    ) -> Result<&StripeMvccVector, CoreError> {
         self.working_vectors
             .get(&stripe)
             .ok_or_else(|| CoreError::Codec(format!("missing MVCC vector for stripe {}", stripe.0)))
     }
 
-    fn meta_of(&self, stripe: SubjectStripeId) -> Result<(u64, u64), CoreError> {
+    pub(super) fn meta_of(&self, stripe: SubjectStripeId) -> Result<(u64, u64), CoreError> {
         self.stripe_meta.get(&stripe).copied().ok_or_else(|| {
             CoreError::Codec(format!(
                 "window chunk references unregistered stripe {}",
                 stripe.0
             ))
         })
+    }
+
+    pub(super) fn count_new_tile(
+        &self,
+        engine: &WarptileEngine,
+        window: WindowId,
+        stripe: SubjectStripeId,
+        tile: warptile_stripe::SuperTile,
+    ) -> Result<Option<CountedTile>, CoreError> {
+        let ctx = QueryContext {
+            vectors: &self.working_vectors,
+            ..engine.query_context()
+        };
+        CountedTile::of(ctx, window, stripe, tile)
+    }
+
+    /// Unites `new` with an existing stored `tile`, returning `None` when a fact rebuild is needed.
+    pub(super) fn unite_with_stored(
+        engine: &WarptileEngine,
+        tile: &StripeStateRef,
+        newcomers: Option<Newcomers>,
+        mut new: AssembledTile,
+        vector: &StripeMvccVector,
+        opts: TileBuildOptions,
+        generation: u64,
+    ) -> Result<Option<Outcome>, CoreError> {
+        let mut tiles = tile.tiles().into_owned();
+        let kept = newcomers.map_or(0, |people| {
+            let limits = engine.config.tile_part_limits;
+            limits.kept(&tile.sizes(people.before), people.added)
+        });
+        let united = tiles.split_off(kept);
+        // What has parts already was looked at when it got the first one.
+        if united.is_empty()
+            && let [only] = tiles.as_slice()
+        {
+            let stored = engine.tile_cache.get_or_load_tile(only)?;
+            engine.tile_cache.invalidate_tile(only);
+            if !AssembledTile::can_have_parts(&stored, vector, !opts.skip_aux)? {
+                return Ok(None);
+            }
+        }
+        for part in united.iter().rev() {
+            let stored = engine.tile_cache.get_or_load_tile(part)?;
+            // It is about to be replaced.
+            engine.tile_cache.invalidate_tile(part);
+            let stored = AssembledTile::of_stored(stored, vector, !opts.skip_aux)?;
+            let Some(stored) = stored.filter(|stored| !stored.shares_subjects(&new)) else {
+                return Ok(None);
+            };
+            new = stored.unite(new)?;
+        }
+        let encoded = new.encode(generation)?;
+        Ok(Some(if kept == 0 {
+            Outcome::Replaced(Some(CompactedTile::Encoded(encoded)))
+        } else {
+            Outcome::Added(kept, CompactedTile::Encoded(encoded))
+        }))
     }
 
     /// Adds subjects to the planes of a window, or tells that its facts are needed.
@@ -188,26 +249,22 @@ impl BulkWindowIngestSession {
         let (generation, _) = self.meta_of(stripe)?;
         let (tile, newcomers) = match self.stored(engine, stripe, window) {
             Stored::Nothing => {
-                let encoded = match added {
+                let assembled = match added {
                     Prepared::Columns(columns) => {
-                        let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
-                        drop(columns);
-                        let (encoded, tile) = tile.encode_and_keep(generation)?;
-                        let ctx = QueryContext {
-                            vectors: &self.working_vectors,
-                            ..engine.query_context()
-                        };
-                        let counted = CountedTile::of(ctx, window, stripe, tile)?;
-                        return Ok(Outcome::New(encoded, counted));
+                        assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?
                     }
                     Prepared::Facts(facts) => {
-                        compact_window_direct_facts(
-                            stripe, window, generation, None, facts, vector, opts,
-                        )?
-                        .encoded
+                        let (tile, _) =
+                            assemble(stripe, window, Prepared::Facts(facts), vector, opts)?;
+                        if tile.tile.sections().next().is_none() && tile.tile.somatic().is_empty() {
+                            return Ok(Outcome::Replaced(None));
+                        }
+                        tile
                     }
                 };
-                return Ok(Outcome::Replaced(encoded));
+                let (encoded, tile) = assembled.encode_and_keep(generation)?;
+                let counted = self.count_new_tile(engine, window, stripe, tile)?;
+                return Ok(Outcome::New(CompactedTile::Encoded(encoded), counted));
             }
             Stored::Tile(tile) => (tile, None),
             Stored::TileOfOthers(tile, people) => (tile, Some(people)),
@@ -220,43 +277,12 @@ impl BulkWindowIngestSession {
         if new.tile.sections().next().is_none() && new.tile.somatic().is_empty() {
             return Ok(Outcome::Unchanged);
         }
-        let mut tiles = tile.tiles().into_owned();
-        let kept = newcomers.map_or(0, |people| {
-            let limits = engine.config.tile_part_limits;
-            limits.kept(&tile.sizes(people.before), people.added)
-        });
-        let united = tiles.split_off(kept);
-        // What has parts already was looked at when it got the first one.
-        if united.is_empty()
-            && let [only] = tiles.as_slice()
-        {
-            let stored = engine.tile_cache.get_or_load_tile(only)?;
-            engine.tile_cache.invalidate_tile(only);
-            if !AssembledTile::can_have_parts(&stored, vector, !opts.skip_aux)? {
-                return Ok(Outcome::Rebuild(added.into_facts(stripe)));
-            }
-        }
-        let mut new = new;
-        for tile in united.iter().rev() {
-            let stored = engine.tile_cache.get_or_load_tile(tile)?;
-            // It is about to be replaced.
-            engine.tile_cache.invalidate_tile(tile);
-            let stored = AssembledTile::of_stored(stored, vector, !opts.skip_aux)?;
-            let Some(stored) = stored.filter(|stored| !stored.shares_subjects(&new)) else {
-                return Ok(Outcome::Rebuild(added.into_facts(stripe)));
-            };
-            new = stored.unite(new)?;
-        }
-        drop(added);
-        let new = new.encode(generation)?;
-        Ok(if kept == 0 {
-            Outcome::Replaced(Some(new))
-        } else {
-            Outcome::Added(kept, new)
-        })
+        let outcome =
+            Self::unite_with_stored(engine, tile, newcomers, new, vector, opts, generation)?;
+        Ok(outcome.unwrap_or_else(|| Outcome::Rebuild(added.into_facts(stripe))))
     }
 
-    fn prepare_work(
+    pub(super) fn prepare_work(
         &self,
         stripe: SubjectStripeId,
         added: Added,
@@ -288,8 +314,21 @@ impl BulkWindowIngestSession {
             compute_planes: false,
             skip_aux: !engine.storage_profile().has_aux_column(),
         };
-        let mut count = 0_usize;
-        let mut work = work.into_iter().peekable();
+        let mut direct = Vec::new();
+        let mut spooled = Vec::new();
+        for item in work {
+            let use_spool = match &item.added {
+                Added::Facts(facts) => !facts.is_empty(),
+                Added::Columns(..) => self.spooled_parts.contains(item.stripe, item.window),
+            };
+            if use_spool {
+                spooled.push(item);
+            } else {
+                direct.push(item);
+            }
+        }
+        let mut count = self.spool_work_parts(spooled, opts)?;
+        let mut work = direct.into_iter().peekable();
         while work.peek().is_some() {
             let mut group = Vec::new();
             let mut bytes = 0_u64;
@@ -316,61 +355,71 @@ impl BulkWindowIngestSession {
                     Ok((stripe, window, events, outcome))
                 })
                 .collect::<Result<_, CoreError>>()?;
-            let mut done: Vec<CompactedWin> = Vec::with_capacity(outcomes.len());
-            let mut rebuilt = Vec::new();
-            let mut after = BTreeMap::new();
-            for (stripe, window, events, outcome) in outcomes {
-                if events > 0 {
-                    let events = len_u64(events, "streaming bulk fact count")?;
-                    self.report.total_added_events =
-                        self.report.total_added_events.saturating_add(events);
+            self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
+            count = count.saturating_add(self.apply_outcomes(engine, outcomes, opts).await?);
+        }
+        Ok(count)
+    }
+
+    pub(super) async fn apply_outcomes(
+        &mut self,
+        engine: &WarptileEngine,
+        outcomes: Vec<(SubjectStripeId, WindowId, usize, Outcome)>,
+        opts: TileBuildOptions,
+    ) -> Result<usize, CoreError> {
+        let mut done: Vec<CompactedWin> = Vec::with_capacity(outcomes.len());
+        let mut rebuilt = Vec::new();
+        let mut after = BTreeMap::new();
+        for (stripe, window, events, outcome) in outcomes {
+            if events > 0 {
+                let events = len_u64(events, "streaming bulk fact count")?;
+                self.report.total_added_events =
+                    self.report.total_added_events.saturating_add(events);
+            }
+            self.counted_tiles.set(window, stripe, None);
+            match outcome {
+                Outcome::New(tile, counted) => {
+                    self.counted_tiles.set(window, stripe, counted);
+                    done.push((stripe, window, Some(tile)));
                 }
-                self.counted_tiles.set(window, stripe, None);
-                match outcome {
-                    Outcome::New(tile, counted) => {
-                        self.counted_tiles.set(window, stripe, counted);
-                        done.push((stripe, window, Some(tile)));
-                    }
-                    Outcome::Replaced(tile) => {
-                        done.push((stripe, window, tile));
-                    }
-                    Outcome::Added(kept, tile) => {
-                        done.push((stripe, window, Some(tile)));
-                        after.insert((stripe, window), kept);
-                    }
-                    Outcome::Unchanged => {}
-                    Outcome::Rebuild(facts) => {
-                        self.rebuilt_windows.insert(window);
-                        rebuilt.push((stripe, window, facts));
-                    }
+                Outcome::Replaced(tile) => {
+                    done.push((stripe, window, tile));
+                }
+                Outcome::Added(kept, tile) => {
+                    done.push((stripe, window, Some(tile)));
+                    after.insert((stripe, window), kept);
+                }
+                Outcome::Unchanged => {}
+                Outcome::Rebuild(facts) => {
+                    self.rebuilt_windows.insert(window);
+                    rebuilt.push((stripe, window, facts));
                 }
             }
+        }
+        let mut count = self.upload_compacted(engine, done).await?;
+        for ((stripe, window), kept) in after {
+            self.keep_parts(engine, stripe, window, kept)?;
+        }
+
+        let mut rebuilt = rebuilt.into_iter().peekable();
+        while rebuilt.peek().is_some() {
+            let started = Instant::now();
+            let few: Vec<_> = rebuilt.by_ref().take(REBUILT_AT_ONCE).collect();
+            let session = &*self;
+            let done = few
+                .into_par_iter()
+                .map(|(stripe, window, added)| {
+                    let (generation, _) = session.meta_of(stripe)?;
+                    let base = session.stored_facts(engine, stripe, window)?;
+                    let vector = session.vector_of(stripe)?;
+                    let out = compact_window_direct_facts(
+                        stripe, window, generation, base, added, vector, opts,
+                    )?;
+                    Ok((stripe, window, out.encoded.map(CompactedTile::Encoded)))
+                })
+                .collect::<Result<Vec<CompactedWin>, CoreError>>()?;
             self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
             count = count.saturating_add(self.upload_compacted(engine, done).await?);
-            for ((stripe, window), kept) in after {
-                self.keep_parts(engine, stripe, window, kept)?;
-            }
-
-            let mut rebuilt = rebuilt.into_iter().peekable();
-            while rebuilt.peek().is_some() {
-                let started = Instant::now();
-                let few: Vec<_> = rebuilt.by_ref().take(REBUILT_AT_ONCE).collect();
-                let session = &*self;
-                let done = few
-                    .into_par_iter()
-                    .map(|(stripe, window, added)| {
-                        let (generation, _) = session.meta_of(stripe)?;
-                        let base = session.stored_facts(engine, stripe, window)?;
-                        let vector = session.vector_of(stripe)?;
-                        let out = compact_window_direct_facts(
-                            stripe, window, generation, base, added, vector, opts,
-                        )?;
-                        Ok((stripe, window, out.encoded))
-                    })
-                    .collect::<Result<Vec<CompactedWin>, CoreError>>()?;
-                self.report.fact_and_compact_ms += started.elapsed().as_secs_f64() * 1000.0;
-                count = count.saturating_add(self.upload_compacted(engine, done).await?);
-            }
         }
         Ok(count)
     }
@@ -437,7 +486,7 @@ impl BulkWindowIngestSession {
 }
 
 /// The tile of the new data alone, and this data again in case the tile cannot be used.
-fn assemble(
+pub(super) fn assemble(
     stripe: SubjectStripeId,
     window: WindowId,
     added: Prepared,
