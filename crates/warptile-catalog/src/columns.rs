@@ -7,15 +7,18 @@
 
 use std::collections::BTreeSet;
 
-use croaring::Bitmap;
+use croaring::{Bitmap, Portable};
+use rayon::prelude::*;
 use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, CoreError, GlobalSubjectId, LocalSubjectId,
+    ModalitySlot, SubjectStripeId,
 };
 
 use warptile_stripe::{SitePlane, quantize_gq};
 
 use crate::carriers::{CarrierSets, Carriers, LocalSet};
 use crate::facts::{BandFact, CallFact, Fact, PhaseFact, SlotKind};
+use crate::facts_star::{StarFact, is_explicit_star};
 use crate::tile_codec::TileAuxData;
 
 /// All carriers of one allele in one stripe, without genotype quality.
@@ -42,7 +45,7 @@ pub struct ColumnarWindow {
     pub facts: Vec<Fact>,
 }
 
-/// A [`Fact::Run`] or [`Fact::Phase`] of many subjects of a stripe.
+/// A [`Fact::Run`], a [`Fact::Phase`] or an inferred [`Fact::Star`] of many subjects of a stripe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedFact {
     /// The fact; its subject is any of the stripe.
@@ -52,13 +55,15 @@ pub struct SharedFact {
 }
 
 impl SharedFact {
-    fn facts(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
+    /// The same as single facts of `stripe`.
+    pub fn facts(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
         let ids = self.subjects.iter().filter_map(|id| id.try_into().ok());
         let subjects =
             ids.map(move |id| GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(id)));
         subjects.filter_map(|subject| match self.fact {
             Fact::Run(run) => Some(Fact::Run(BandFact { subject, ..run })),
             Fact::Phase(phase) => Some(Fact::Phase(PhaseFact { subject, ..phase })),
+            Fact::Star(star) => Some(Fact::Star(StarFact { subject, ..star })),
             _ => None,
         })
     }
@@ -80,7 +85,11 @@ impl ColumnarWindow {
                 "columnar window holds single calls".to_owned(),
             ));
         }
-        let is_shareable = |s: &SharedFact| matches!(s.fact, Fact::Run(_) | Fact::Phase(_));
+        let is_shareable = |s: &SharedFact| match &s.fact {
+            Fact::Run(_) | Fact::Phase(_) => true,
+            Fact::Star(star) => !is_explicit_star(star) && star.called_ploidy.is_none(),
+            _ => false,
+        };
         if !self.shared.iter().all(is_shareable) {
             return Err(CoreError::Codec(
                 "columnar window shares a fact of one subject".to_owned(),
@@ -97,7 +106,15 @@ impl ColumnarWindow {
         let columns = self.columns.capacity();
         let columns = columns.saturating_mul(size_of::<CallColumn>());
         let facts = self.facts.capacity().saturating_mul(size_of::<Fact>());
-        carriers.saturating_add(columns).saturating_add(facts)
+        let shared = self.shared.iter().map(|s| {
+            let set = s.subjects.get_serialized_size_in_bytes::<Portable>();
+            set.saturating_add(size_of::<SharedFact>())
+        });
+        let shared = shared.sum::<usize>();
+        carriers
+            .saturating_add(columns)
+            .saturating_add(facts)
+            .saturating_add(shared)
     }
 
     /// Number of calls and facts.
@@ -108,6 +125,15 @@ impl ColumnarWindow {
         let shared = shared.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let count = calls.chain(shared).fold(0, usize::saturating_add);
         count.saturating_add(self.facts.len())
+    }
+
+    /// The shared `*` as single facts of `stripe`.
+    pub(crate) fn shared_stars(&self, stripe: SubjectStripeId) -> impl Iterator<Item = Fact> {
+        let stars = self
+            .shared
+            .iter()
+            .filter(|s| matches!(s.fact, Fact::Star(_)));
+        stars.flat_map(move |shared| shared.facts(stripe))
     }
 
     /// The same window as single facts of `stripe`.
@@ -140,16 +166,25 @@ impl ColumnarWindow {
     }
 }
 
-/// `facts` of one stripe in their natural order.
+/// Puts `facts` of one stripe in their natural order.
 ///
 /// Facts are large, so small keys are sorted in their place; whole facts are compared only where
 /// the keys are equal.
-pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
+pub(crate) fn sort_facts(facts: &mut [Fact]) {
+    let calls = facts.iter().filter_map(|f| match f {
+        Fact::Call(call) => Some(call.allele_uid),
+        _ => None,
+    });
+    let alleles: AlleleUidHashSet = calls.collect();
+    let mut alleles: Vec<AlleleUid> = alleles.into_iter().collect();
+    alleles.sort_unstable();
+    let rank_of: AlleleUidHashMap<u64> = alleles.into_iter().zip(0..).collect();
     // Kind, subject, modality and start, in the order in which `Fact` compares them.
     let key = |fact: &Fact| {
+        let local = u64::from(fact.subject().local_id().0);
         let (kind, start) = match fact {
             // These two do not start with a subject.
-            Fact::Call(_) => return 0,
+            Fact::Call(c) => return rank_of.get(&c.allele_uid).unwrap_or(&0) << 16 | local,
             Fact::Cover(_) => return 6 << 60,
             Fact::Band(b) => (1_u64, b.start_0based),
             Fact::Star(s) => (2, s.start_0based),
@@ -159,13 +194,27 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
             Fact::Phase(p) => (7, p.start_0based),
             Fact::Own(_) => (8, 0),
         };
-        let local = u64::from(fact.subject().local_id().0);
         let modality = u64::from(fact.modality().as_u8());
         kind << 60 | local << 40 | modality << 32 | u64::from(start)
     };
-    let mut order: Vec<(u64, &Fact)> = facts.iter().map(|f| (key(f), f)).collect();
-    order.sort_unstable();
-    order.into_iter().map(|(_, f)| *f).collect()
+    let keyed = facts.par_iter().enumerate().map(|(at, f)| (key(f), at));
+    let mut order: Vec<(u64, usize)> = keyed.collect();
+    order.par_sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| facts.get(a.1).cmp(&facts.get(b.1)))
+    });
+    // Follows each cycle of the permutation once. A place that has its fact points to itself.
+    for first in 0..order.len() {
+        let mut to = first;
+        while let Some((_, from)) = order.get_mut(to) {
+            let from = std::mem::replace(from, to);
+            if from == first || from == to {
+                break;
+            }
+            facts.swap(to, from);
+            to = from;
+        }
+    }
 }
 
 /// Local ids of everybody who carries an allele of `columns`.
@@ -272,6 +321,25 @@ mod tests {
         assert_eq!(all, [uid(3), uid(5), uid(9)]);
     }
 
+    fn call(subject: GlobalSubjectId, modality: ModalitySlot, pos: u32, gq: u8) -> CallFact {
+        CallFact {
+            allele_uid: explicit_star_origin(ContigId(1), pos),
+            subject,
+            modality,
+            slot: SlotKind::Germline,
+            dosage: 1,
+            hom: false,
+            phased: true,
+            written_first: false,
+            pass: true,
+            gq,
+            zero_gq: false,
+            somatic: false,
+            somatic_vaf: None,
+            heteroplasmy: None,
+        }
+    }
+
     #[test]
     fn keys_sort_like_facts() {
         let mut facts = Vec::new();
@@ -295,7 +363,13 @@ mod tests {
                     _ => CallabilityBand::Band3HighPass,
                 },
             };
-            facts.push(match digit(19, 7) {
+            facts.push(match digit(19, 8) {
+                7 => Fact::Call(call(
+                    subject,
+                    modality,
+                    digit(11, 4),
+                    if digit(13, 2) == 0 { 0 } else { 40 },
+                )),
                 6 => Fact::Own(OwnFact {
                     subject,
                     modality,
@@ -350,7 +424,8 @@ mod tests {
                 }),
             });
         }
-        let keyed = in_fact_order(&facts);
+        let mut keyed = facts.clone();
+        sort_facts(&mut keyed);
         facts.sort_unstable();
         assert_eq!(keyed, facts);
     }

@@ -10,6 +10,7 @@ use crate::engine_repack::{SUMMARIES, SUMMARY_EXTENSION};
 use crate::frame::len_u64;
 use crate::manifest::{StripeStateRef, WindowSummaryRef};
 use crate::packed::Packer;
+use crate::window_handover::CountedTiles;
 use crate::window_summary::allele_list_digest;
 use crate::window_summary_change::ChangedPeople;
 
@@ -91,6 +92,7 @@ impl WarptileEngine {
             self.flush().await?;
         }
         self.deactivated.clear();
+        *self.counted_tiles = CountedTiles::default();
         Ok(written)
     }
 

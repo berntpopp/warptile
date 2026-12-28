@@ -88,7 +88,7 @@ pub use vcf_ingest::{
     stream_vcf_reader_bulk_collapsing, to_callset_submission,
 };
 pub use vcf_ingest::{
-    SymbolicSvInput, normalize_alt_bytes, open_text, symbolic_span, unusual_source,
+    SymbolicSvInput, normalize_alt_bytes, open_text, sample_count, symbolic_span, unusual_source,
 };
 pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,

@@ -11,8 +11,8 @@ use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, AssayScope, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, WindowId,
 };
-use warptile_stripe::SitePlane;
 use warptile_stripe::callability::SUBBLOCKS_PER_WINDOW;
+use warptile_stripe::{SitePlane, TileAllele};
 
 use crate::facts::allele_scan_locus;
 use crate::facts_runs::borders;
@@ -205,34 +205,58 @@ pub(crate) fn count_stripe(
     stripe: SubjectStripeId,
     order: PrecedenceOrder,
 ) -> Result<StripeCounts, CoreError> {
+    let request = window_request(window, order);
+    let Some(scan) = StripeScan::load(ctx, window, stripe, &request)? else {
+        return Ok(StripeCounts::default());
+    };
+    let (mut alleles, mut modalities) = (Vec::new(), 0);
+    if let Some(view) = &scan.view {
+        alleles = view.alleles_in_range(request.range.start, request.range.end)?;
+        for entry in view.section_directory()? {
+            modalities |= entry.modality.bit();
+        }
+    }
+    count_scan(scan, &request, &alleles, modalities)
+}
+
+/// Everything in `window`.
+pub(crate) fn window_request(window: WindowId, order: PrecedenceOrder) -> ScanRequest {
     let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    let request = ScanRequest {
+    ScanRequest {
         contig: window.contig,
         range: clamp(window.start_pos_0based())..clamp(window.end_pos_0based()),
         order,
         only: None,
         phase: false,
         positions: None,
-    };
-    let mut out = StripeCounts::default();
-    let Some(mut scan) = StripeScan::load(ctx, window, stripe, &request)? else {
-        return Ok(out);
+    }
+}
+
+/// Counts the subjects of `scan` for its tile, which has `alleles` with their index in the range of
+/// `request` and `modalities`.
+///
+/// # Errors
+/// Returns decoding errors.
+pub(crate) fn count_scan(
+    mut scan: StripeScan<'_>,
+    request: &ScanRequest,
+    alleles: &[(u32, TileAllele)],
+    modalities: u8,
+) -> Result<StripeCounts, CoreError> {
+    let mut out = StripeCounts {
+        modalities,
+        ..StripeCounts::default()
     };
     let (changes, supported) = changes_of(&scan);
+    let in_window = alleles.iter().filter(|(_, allele)| {
+        let locus = allele_scan_locus(&allele.uid);
+        locus.is_some_and(|(contig, _)| contig == request.contig)
+    });
     let mut alleles = Vec::new();
-    if let Some(view) = &scan.view {
-        for entry in view.section_directory()? {
-            out.modalities |= entry.modality.bit();
-        }
-        for (idx, allele) in view.alleles_in_range(request.range.start, request.range.end)? {
-            let locus = allele_scan_locus(&allele.uid);
-            if locus.is_none_or(|(contig, _)| contig != window.contig) {
-                continue;
-            }
-            out.listed.push(allele.uid);
-            if supported.contains(&idx) {
-                alleles.push((allele.pos_0based, allele.uid, idx));
-            }
+    for (idx, allele) in in_window {
+        out.listed.push(allele.uid);
+        if supported.contains(idx) {
+            alleles.push((allele.pos_0based, allele.uid, *idx));
         }
     }
     alleles.sort_unstable();
@@ -281,11 +305,11 @@ fn stored(level: &Level) -> Level {
 }
 
 /// Puts small negative differences next to small positive ones.
-const fn zigzag(value: u64) -> u64 {
+pub(crate) const fn zigzag(value: u64) -> u64 {
     (value << 1) ^ (value >> 63).wrapping_neg()
 }
 
-const fn unzigzag(value: u64) -> u64 {
+pub(crate) const fn unzigzag(value: u64) -> u64 {
     (value >> 1) ^ (value & 1).wrapping_neg()
 }
 

@@ -121,6 +121,14 @@ impl AssembledTile {
     /// # Errors
     /// Returns wire encoding errors.
     pub(crate) fn encode(self, generation: u64) -> Result<EncodedStripeTile, CoreError> {
+        Ok(self.encode_and_keep(generation)?.0)
+    }
+
+    /// As [`Self::encode`], and gives the tile back.
+    pub(crate) fn encode_and_keep(
+        self,
+        generation: u64,
+    ) -> Result<(EncodedStripeTile, SuperTile), CoreError> {
         let wtl_bytes = self.tile.encode_wire()?;
         let window = self.tile.id().window;
         let aux = self.aux.filter(|aux| !aux.is_empty());
@@ -128,12 +136,13 @@ impl AssembledTile {
         if let Some(aux) = &aux {
             aux_col_bytes = Some(aux.encode_as_detached_column(window, self.stripe, generation)?);
         }
-        Ok(EncodedStripeTile {
+        let encoded = EncodedStripeTile {
             wtl_bytes,
             aux_col_bytes,
             aux_data: aux,
             planes: self.planes,
-        })
+        };
+        Ok((encoded, self.tile))
     }
 }
 

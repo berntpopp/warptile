@@ -3,11 +3,13 @@
 use std::cell::LazyCell;
 
 use warptile_catalog::{
-    CallColumn, Carrier, CarrierPlanes, Carriers, Fact, StarFact, explicit_star_origin,
+    CallColumn, Carrier, CarrierPlanes, Carriers, Fact, SharedFact, StarFact, explicit_star_origin,
     split_by_window,
 };
 use warptile_core::bits::has_bit;
-use warptile_core::{AlleleFlags, CoreError, WindowId};
+use warptile_core::{
+    AlleleFlags, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
+};
 
 use super::bulk::ParsedLine;
 use super::columns::StripeBuilder;
@@ -88,22 +90,32 @@ pub(super) fn add_line(
         }
         let carriers = plain.planes(line, alt.alt_idx_1based);
         let carriers = carriers.unwrap_or_else(|| list_carriers(carrying(), line, slots));
-        for (b, carriers) in build.iter_mut().zip(carriers) {
-            added = added.saturating_add(carriers.len());
-            b.columns.push(CallColumn {
-                allele_uid: alt.allele_uid,
-                pass,
-                carriers,
-            });
-        }
         let star = match compute_spanning_deletion(&line.site, alt, false, 2) {
             Some(d) => split_by_window(d.contig, d.start_0based, d.end_0based_excl)?
                 .into_iter()
                 .find(|(w, _, _)| *w == window),
             None => None,
         };
-        if let Some((_, start, end)) = star {
-            add_inferred_stars(carrying(), (line, alt), (start, end), slots, build);
+        let star = star.map(|(_, start_0based, end_0based_excl)| StarFact {
+            subject: GlobalSubjectId(0),
+            modality: slots.modality,
+            start_0based,
+            end_0based_excl,
+            is_hom: false,
+            origin_allele: alt.allele_uid,
+            written_first: false,
+            called_ploidy: called_ploidy(&line.site, 2),
+        });
+        for ((b, carriers), stripe) in build.iter_mut().zip(carriers).zip(&slots.stripes) {
+            if let Some(star) = star {
+                add_inferred_stars(star, *stripe, &carriers, b);
+            }
+            added = added.saturating_add(carriers.len());
+            b.columns.push(CallColumn {
+                allele_uid: alt.allele_uid,
+                pass,
+                carriers,
+            });
         }
     }
     Ok(added)
@@ -165,28 +177,25 @@ pub(super) fn diploid_carrier(cell: GtCell, alt: u16) -> Option<DiploidCarrier> 
     })
 }
 
-/// Adds the `*` of the deletion `alt` in the interval from `start` to `end`.
+/// Adds the inferred `star` of a deletion for its `carriers` in `stripe`.
 fn add_inferred_stars(
-    calls: impl Iterator<Item = DiploidCarrier>,
-    (line, alt): (&ParsedLine<'_>, &PrecomputedAlt),
-    (start_0based, end_0based_excl): (u32, u32),
-    slots: &SampleSlots,
-    build: &mut [StripeBuilder],
+    star: StarFact,
+    stripe: SubjectStripeId,
+    carriers: &Carriers,
+    build: &mut StripeBuilder,
 ) {
-    let ploidy = called_ploidy(&line.site, 2);
-    for call in calls {
-        let builder = slots.get(call.sample).and_then(|(i, _)| build.get_mut(i));
-        if let (Some(builder), Some(subject)) = (builder, slots.subject(call.sample)) {
-            builder.facts.push(Fact::Star(StarFact {
-                subject,
-                modality: slots.modality,
-                start_0based,
-                end_0based_excl,
-                is_hom: call.two_copies,
-                origin_allele: alt.allele_uid,
-                written_first: false,
-                called_ploidy: ploidy,
-            }));
+    let subject = GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(0));
+    for (is_hom, subjects) in [false, true].into_iter().zip(carriers.by_copies()) {
+        let fact = Fact::Star(StarFact {
+            subject,
+            is_hom,
+            ..star
+        });
+        let shared = SharedFact { fact, subjects };
+        if star.called_ploidy.is_some() {
+            build.facts.extend(shared.facts(stripe));
+        } else if !shared.subjects.is_empty() {
+            build.shared.push(shared);
         }
     }
 }

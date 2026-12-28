@@ -34,6 +34,7 @@ use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
 use crate::tile_codec::EncodedStripeTile;
 use crate::tile_writer::TileWriter;
+use crate::window_handover::CountedTiles;
 use windows::{Added, Newcomers, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
@@ -64,6 +65,7 @@ pub struct BulkWindowIngestSession {
     /// Windows with a tile that was built again from facts, which tells nothing about what it has
     /// in common with the stored one.
     rebuilt_windows: BTreeSet<WindowId>,
+    counted_tiles: Box<CountedTiles>,
     capsule_locations: HashMap<CallsetId, CapsuleLocation>,
     sealed_packs: Vec<BlobPackDescriptor>,
     report: BulkIngestReport,
@@ -160,21 +162,15 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         .collect();
     let newcomers = newcomers(engine, &meta_list)?;
     let wal_snap_lsn = engine.wal.last_lsn();
-    let mut stripe_meta = BTreeMap::new();
-    for &stripe in working_vectors.keys() {
-        let next_gen = engine.partitions.generation(stripe).checked_add(1).ok_or(
-            CoreError::IntegerOverflow {
-                context: "compaction generation",
-            },
-        )?;
-        stripe_meta.insert(
-            stripe,
-            (
-                next_gen,
-                wal_snap_lsn.max(engine.partitions.folded_lsn(stripe)),
-            ),
-        );
-    }
+    let stripe_meta = working_vectors.keys().map(|&stripe| {
+        let next = engine.partitions.generation(stripe).checked_add(1);
+        let generation = next.ok_or(CoreError::IntegerOverflow {
+            context: "compaction generation",
+        })?;
+        let folded_lsn = wal_snap_lsn.max(engine.partitions.folded_lsn(stripe));
+        Ok((stripe, (generation, folded_lsn)))
+    });
+    let stripe_meta = stripe_meta.collect::<Result<_, CoreError>>()?;
 
     Ok(BulkWindowIngestSession {
         callsets_meta: meta_list,
@@ -191,6 +187,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         staged_windows: BTreeMap::new(),
         writers: BTreeMap::new(),
         rebuilt_windows: BTreeSet::new(),
+        counted_tiles: Box::default(),
         capsule_locations: HashMap::new(),
         sealed_packs: Vec::new(),
         report: BulkIngestReport::default(),
@@ -424,6 +421,9 @@ impl BulkWindowIngestSession {
         let compacted_stripes = self.working_vectors.len();
         let mut staged_batch = Vec::with_capacity(compacted_stripes);
         for (stripe, mut vector) in self.working_vectors {
+            if vector.tombstone_count() == 0 {
+                self.counted_tiles.counted_for(&vector);
+            }
             let _ = vector.purge_tombstones();
             let (generation, folded_lsn) = self
                 .stripe_meta
@@ -434,7 +434,10 @@ impl BulkWindowIngestSession {
             if let Some(wins) = self.staged_windows.remove(&stripe) {
                 for (w, outcome) in wins {
                     match outcome {
-                        Some(sref) => uploaded_tiles.push((w, sref)),
+                        Some(sref) => {
+                            self.counted_tiles.name(w, stripe, &sref);
+                            uploaded_tiles.push((w, sref));
+                        }
                         None => removed_windows.push(w),
                     }
                 }
@@ -459,6 +462,7 @@ impl BulkWindowIngestSession {
             .flush_with_compactions(&staged_batch, Some(&registration))
             .await?;
         engine.added_people = added_people;
+        engine.counted_tiles = self.counted_tiles;
         self.report.upload_and_commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
         self.report.committed_seq = snapshot.seq.0;
         self.report.callset_count = self.callsets_meta.len();
