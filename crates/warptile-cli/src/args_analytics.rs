@@ -165,7 +165,7 @@ pub struct GwasArgs {
     #[arg(long, requires = "case_control")]
     pub exact_firth: bool,
     /// Approximate Firth's test of case-control traits also where at most 10 % of the samples carry the
-    /// allele: the likelihood of the others is expanded to second order. This saves up to a quarter of
+    /// allele: the likelihood of the others is expanded to second order. This saves less than a fifth of
     /// the CPU time and changes `Z` by up to 0.3 %.
     #[arg(long, requires = "case_control", conflicts_with = "exact_firth")]
     pub fast_firth: bool,

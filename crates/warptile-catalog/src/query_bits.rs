@@ -4,10 +4,31 @@
 //! stripe evaluation shares the same word count, derived from the highest active subject.
 
 use croaring::Bitmap;
+use warptile_codec::SubjectSet;
 use warptile_core::LocalSubjectId;
 
 /// Cardinality up to which setting bits one by one beats a word-range transfer.
 const SPARSE_LIMIT: u64 = 64;
+
+/// Subjects of a stripe to read into [`Bits`].
+#[derive(Clone, Copy)]
+pub(crate) enum Locals<'a> {
+    Words(&'a [u64]),
+    Bitmap(&'a Bitmap),
+}
+
+impl<'a> From<&'a Bitmap> for Locals<'a> {
+    fn from(set: &'a Bitmap) -> Self {
+        Self::Bitmap(set)
+    }
+}
+
+impl<'a> From<&'a SubjectSet> for Locals<'a> {
+    fn from(set: &'a SubjectSet) -> Self {
+        let bitmap = || Self::Bitmap(set.bitmap());
+        set.words().map_or_else(bitmap, Self::Words)
+    }
+}
 
 /// Dense bitset over `0..64 * words` stripe-local subjects; out-of-range subjects are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,8 +150,12 @@ impl Bits {
         }
     }
 
-    /// Unions a Roaring bitmap.
-    pub(crate) fn or_bitmap(&mut self, bitmap: &Bitmap) {
+    /// Unions a set of subjects.
+    pub(crate) fn or_bitmap<'a>(&mut self, set: impl Into<Locals<'a>>) {
+        let bitmap = match set.into() {
+            Locals::Words(words) => return self.or_words(words),
+            Locals::Bitmap(bitmap) => bitmap,
+        };
         let card = bitmap.cardinality();
         if card == 0 {
             return;
@@ -159,9 +184,9 @@ impl Bits {
         }
     }
 
-    pub(crate) fn load_bitmap(&mut self, bitmap: &Bitmap) {
+    pub(crate) fn load_bitmap<'a>(&mut self, set: impl Into<Locals<'a>>) {
         self.clear_all();
-        self.or_bitmap(bitmap);
+        self.or_bitmap(set);
     }
 
     /// Set subjects in ascending order.
