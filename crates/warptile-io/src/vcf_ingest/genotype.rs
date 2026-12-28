@@ -117,6 +117,11 @@ impl Gt {
         matches!(self.form, Form::Long)
     }
 
+    /// `true` for one allele, which may be missing.
+    pub(super) const fn is_haploid(self) -> bool {
+        matches!(self.form, Form::Haploid)
+    }
+
     /// `true` if no allele is called.
     pub(super) const fn is_no_call(self) -> bool {
         !self.is_long() && self.first == 0 && self.second == 0

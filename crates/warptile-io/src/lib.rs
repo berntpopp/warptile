@@ -74,6 +74,9 @@ pub use vcf_export::{
     site_batches,
 };
 pub use vcf_ingest::{
+    AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
+};
+pub use vcf_ingest::{
     HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES, ReferenceGenome,
     SpooledCallsets, StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig,
     StreamingBulkOutput, VcfIngestOptions, WindowFactChunk, capsule_to_delete_deltas,

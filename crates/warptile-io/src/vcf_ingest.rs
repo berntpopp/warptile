@@ -19,6 +19,7 @@ mod columns;
 mod columns_calls;
 mod columns_coverage;
 mod columns_phase;
+mod dosages;
 mod fields;
 mod format_fields;
 mod genotype;
@@ -46,6 +47,9 @@ pub use self::bulk_stream::{
     stream_vcf_reader_bulk_collapsing,
 };
 pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::dosages::{
+    AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
+};
 pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;
 pub use self::reference::ReferenceGenome;

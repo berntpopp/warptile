@@ -180,6 +180,21 @@ impl BcfColumns {
         }
     }
 
+    /// Genotype of a sample in the column `field`; `None` behind the last sample.
+    pub(super) fn gt(&self, sample: usize, field: usize) -> Option<Gt> {
+        self.cell(sample, field).map(|(_, cell)| genotype(cell))
+    }
+
+    /// Replaces `out` by the floats of a cell. Missing ones are no numbers.
+    pub(super) fn floats(&self, sample: usize, field: usize, out: &mut Vec<f64>) {
+        out.clear();
+        if let Some((Kind::Float, cell)) = self.cell(sample, field) {
+            let bits = cell.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
+            let bits = bits.take_while(|bits| *bits != FLOAT_END);
+            out.extend(bits.map(|bits| f64::from(f32::from_bits(bits))));
+        }
+    }
+
     pub(super) fn fields(
         &self,
         sample: usize,
