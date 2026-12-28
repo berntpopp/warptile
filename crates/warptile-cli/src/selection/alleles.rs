@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use tracing::warn;
-use warptile_catalog::{GwasRegion, WarptileEngine};
+use warptile_catalog::{GwasRegion, WarptileEngine, allele_window};
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
-use super::window::{WindowSelection, own_window};
+use super::window::WindowSelection;
 use super::{Scope, Selection, Tested, WindowInput};
 use crate::annotation_layer::{AnnotationLayer, LayerWindow};
 use crate::args_filter::FilterArgs;
@@ -129,7 +129,7 @@ impl SelectedAlleles {
 
     pub fn contains(&self, uid: &AlleleUid) -> bool {
         let find = |window| self.windows.get(&window)?.get(uid);
-        own_window(uid).map_or_else(
+        allele_window(uid).map_or_else(
             || self.windows.values().any(|alleles| alleles.contains(uid)),
             |window| find(window).is_some(),
         )
@@ -228,7 +228,7 @@ impl Part {
             };
             let uid = materialize_site(label)?.allele_uid;
             // Alleles without a position on a chromosome are kept where they are listed.
-            let window = own_window(&uid).unwrap_or(listed_in);
+            let window = allele_window(&uid).unwrap_or(listed_in);
             let genes = genes_of(found.site, &found.entries).unwrap_or_default();
             self.selected.push((window, uid, genes));
         }

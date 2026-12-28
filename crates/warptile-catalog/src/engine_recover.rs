@@ -247,6 +247,7 @@ impl WarptileEngine {
             redactions: None,
             added_people: Box::default(),
             deactivated: Box::default(),
+            counted_tiles: Box::default(),
             guard: None,
             held: None,
         }

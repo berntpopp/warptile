@@ -5,6 +5,7 @@
     reason = "these functions must become a part of the vectorised caller"
 )]
 
+use std::panic::resume_unwind;
 use std::sync::{Arc, OnceLock};
 
 use crate::analytics_blocks::{Block, LANES, Squares, with_vectors};
@@ -55,6 +56,16 @@ pub(crate) struct Orders {
     bends: OnceLock<Vec<Packed>>,
     /// By coefficient, third derivatives of the penalty, made when first needed.
     slopes: OnceLock<Vec<Packed>>,
+    /// How the part of the curvature that comes from the penalty changes, after [`Orders::complete`].
+    pub(crate) penalties: Option<Penalties>,
+}
+
+/// Changes of the sum of the squared weights times the leverages and the squares of the predictors.
+pub(crate) struct Penalties {
+    /// By pair of coefficients, with the inverse information.
+    pub(crate) by_pair: Vec<Packed>,
+    /// By coefficient.
+    pub(crate) by_step: Vec<Packed>,
 }
 
 /// First to third derivative of a weight by the linear predictor.
@@ -138,30 +149,68 @@ impl Faster {
 
 impl Orders {
     fn new(null: &Null, rows: &[f64], views: &Views) -> Self {
+        let probabilities = probabilities(null);
         let changes = (0..null.coefficients.len()).map(|nth| {
-            weighted_squares(null, rows, &views.blocks, |weight, mu, row| {
-                derivatives(weight, mu).0 * row.get(nth).copied().unwrap_or(0.0)
-            })
+            weighted_squares(
+                null,
+                &probabilities,
+                rows,
+                &views.blocks,
+                |weight, mu, row| derivatives(weight, mu).0 * row.get(nth).copied().unwrap_or(0.0),
+            )
         });
         Self {
             changes: changes.collect(),
             bends: OnceLock::new(),
             slopes: OnceLock::new(),
+            penalties: None,
         }
     }
 
     /// The same with all orders, after which `null` is no longer needed.
     pub(crate) fn complete(null: &Null, rows: &[f64], views: &Views) -> Self {
-        let out = Self::new(null, rows, views);
-        out.bends(null, rows, views);
-        out.slopes(null, rows, views);
-        out
+        let width = null.coefficients.len();
+        let inverse = inverse_from_factor(&null.lower);
+        let probabilities = probabilities(null);
+        let pairs: Vec<(usize, usize)> = pairs(width).collect();
+        let sum = |value: &dyn Fn(f64, f64, &[f64]) -> f64| {
+            weighted_squares(null, &probabilities, rows, &views.blocks, value)
+        };
+        let of = |row: &[f64], nth: usize| row.get(nth).copied().unwrap_or(0.0);
+        // Other tests wait for these sums, so that every thread can help.
+        let mut by_step = on_threads(width, |nth| {
+            [
+                sum(&|weight, mu, row| derivatives(weight, mu).0 * of(row, nth)),
+                sum(&|weight, mu, row| {
+                    derivatives(weight, mu).2 * quadratic_form(&inverse, row) * of(row, nth)
+                }),
+                sum(&|weight, mu, row| {
+                    let slope = 2.0 * weight * derivatives(weight, mu).0;
+                    slope * quadratic_form(&inverse, row) * of(row, nth)
+                }),
+            ]
+        });
+        let mut by_pair = on_threads(pairs.len(), |nth| {
+            let (a, b) = pairs.get(nth).copied().unwrap_or_default();
+            [
+                sum(&|weight, mu, row| derivatives(weight, mu).1 * (of(row, a) * of(row, b))),
+                sum(&|weight, _, row| weight * weight * of(row, a) * of(row, b)),
+            ]
+        });
+        Self {
+            changes: take(&mut by_step, 0),
+            bends: OnceLock::from(take(&mut by_pair, 0)),
+            slopes: OnceLock::from(take(&mut by_step, 1)),
+            penalties: Some(Penalties {
+                by_pair: take(&mut by_pair, 1),
+                by_step: take(&mut by_step, 2),
+            }),
+        }
     }
 
     /// Adds the change of the information of everybody after a small `step`, to the highest known order.
     pub(crate) fn add_drift(&self, step: &[f64], information: &mut [Vec<f64>]) {
-        let bends = self.bends.get().map_or(&[][..], Vec::as_slice);
-        let (linear, square) = self.along(bends, step);
+        let (linear, square) = self.along(self.known_bends(), step);
         for (to, from) in information.iter_mut().zip(lines(&linear, step.len())) {
             add(to, 1.0, from);
         }
@@ -176,6 +225,16 @@ impl Orders {
         let cubes = self.slopes.get()?.iter().zip(step);
         let cubes = cubes.map(|(slopes, own)| own * dot(step, &times(slopes, step)));
         Some(cubes.sum::<f64>() / 12.0)
+    }
+
+    /// Second-order sums after [`Orders::complete`].
+    pub(crate) fn known_bends(&self) -> &[Packed] {
+        self.bends.get().map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Third derivatives after [`Orders::complete`].
+    pub(crate) fn known_slopes(&self) -> &[Packed] {
+        self.slopes.get().map_or(&[][..], Vec::as_slice)
     }
 
     /// First and, from `bends`, second order of a change of the information.
@@ -203,11 +262,18 @@ impl Orders {
     pub(crate) fn slopes(&self, null: &Null, rows: &[f64], views: &Views) -> &[Packed] {
         self.slopes.get_or_init(|| {
             let inverse = inverse_from_factor(&null.lower);
+            let probabilities = probabilities(null);
             let sums = (0..null.coefficients.len()).map(|nth| {
-                weighted_squares(null, rows, &views.blocks, |weight, mu, row| {
-                    let x = row.get(nth).copied().unwrap_or(0.0);
-                    derivatives(weight, mu).2 * quadratic_form(&inverse, row) * x
-                })
+                weighted_squares(
+                    null,
+                    &probabilities,
+                    rows,
+                    &views.blocks,
+                    |weight, mu, row| {
+                        let x = row.get(nth).copied().unwrap_or(0.0);
+                        derivatives(weight, mu).2 * quadratic_form(&inverse, row) * x
+                    },
+                )
             });
             sums.collect()
         })
@@ -216,35 +282,88 @@ impl Orders {
     pub(crate) fn bends(&self, null: &Null, rows: &[f64], views: &Views) -> &[Packed] {
         self.bends.get_or_init(|| {
             let width = null.coefficients.len();
-            let pairs = (0..width).flat_map(|a| (0..=a).map(move |b| (a, b)));
-            let sums = pairs.map(|(a, b)| {
-                weighted_squares(null, rows, &views.blocks, |weight, mu, row| {
-                    let product = row.get(a).zip(row.get(b)).map_or(0.0, |(a, b)| a * b);
-                    derivatives(weight, mu).1 * product
-                })
+            let probabilities = probabilities(null);
+            let sums = pairs(width).map(|(a, b)| {
+                weighted_squares(
+                    null,
+                    &probabilities,
+                    rows,
+                    &views.blocks,
+                    |weight, mu, row| {
+                        let product = row.get(a).zip(row.get(b)).map_or(0.0, |(a, b)| a * b);
+                        derivatives(weight, mu).1 * product
+                    },
+                )
             });
             sums.collect()
         })
     }
 }
 
+/// The results for `0..count` in order. The threads are not those of the pool: a waiting thread of the pool could
+/// begin a test that needs the very sums that it is making.
+fn on_threads<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = rayon::current_num_threads().clamp(1, count.max(1));
+    if threads == 1 {
+        return (0..count).map(make).collect();
+    }
+    let make = &make;
+    std::thread::scope(|scope| {
+        let share = |first: usize| move || (first..count).step_by(threads).map(make).collect();
+        let shares: Vec<_> = (0..threads)
+            .map(|first| scope.spawn(share(first)))
+            .collect();
+        let mut shares: Vec<std::vec::IntoIter<T>> = shares
+            .into_iter()
+            .map(|share| share.join().unwrap_or_else(|panic| resume_unwind(panic)))
+            .map(Vec::into_iter)
+            .collect();
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let before = out.len();
+            out.extend(shares.iter_mut().filter_map(Iterator::next));
+            if out.len() == before {
+                break;
+            }
+        }
+        out
+    })
+}
+
+/// Takes one kind of sums out of all.
+fn take<const N: usize>(sums: &mut [[Packed; N]], kind: usize) -> Vec<Packed> {
+    let sums = sums.iter_mut().filter_map(|sums| sums.get_mut(kind));
+    sums.map(std::mem::take).collect()
+}
+
+/// Lower half of a symmetric matrix, row by row.
+fn pairs(width: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..width).flat_map(|a| (0..=a).map(move |b| (a, b)))
+}
+
+/// Probabilities of being a case, `NaN` for subjects left out.
+fn probabilities(null: &Null) -> Vec<f64> {
+    null.eta.iter().map(|eta| logistic(*eta)).collect()
+}
+
 /// Sums the squares of the predictors, each times a value from the weight, `mu` and the predictors.
 fn weighted_squares(
     null: &Null,
+    probabilities: &[f64],
     rows: &[f64],
     blocks: &[Block],
     value: impl Fn(f64, f64, &[f64]) -> f64,
 ) -> Packed {
     let width = null.coefficients.len();
     let mut squares = Squares::new(width);
-    let subjects = null.eta.chunks(LANES).zip(null.weight.chunks(LANES));
+    let subjects = probabilities.chunks(LANES).zip(null.weight.chunks(LANES));
     let rows = rows.chunks(width.saturating_mul(LANES).max(1));
-    for (block, ((eta, weight), rows)) in blocks.iter().zip(subjects.zip(rows)) {
+    for (block, ((mu, weight), rows)) in blocks.iter().zip(subjects.zip(rows)) {
         let mut values = [0.0; LANES];
-        let subjects = eta.iter().zip(weight).zip(rows.chunks_exact(width.max(1)));
-        for (to, ((eta, weight), row)) in values.iter_mut().zip(subjects) {
-            if !eta.is_nan() {
-                *to = value(*weight, logistic(*eta), row);
+        let subjects = mu.iter().zip(weight).zip(rows.chunks_exact(width.max(1)));
+        for (to, ((mu, weight), row)) in values.iter_mut().zip(subjects) {
+            if !mu.is_nan() {
+                *to = value(*weight, *mu, row);
             }
         }
         with_vectors!(simd => block.add_squares(simd, &values, &mut squares));
@@ -252,4 +371,17 @@ fn weighted_squares(
     let mut out: Vec<Vec<f64>> = (1..=width).map(|len| vec![0.0; len]).collect();
     squares.add_to(&mut out);
     out.concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_threads;
+
+    #[test]
+    fn threads_keep_the_order_of_the_results() {
+        for count in [0, 1, 2, 7, 100] {
+            let expected: Vec<usize> = (0..count).map(|nth| nth * nth).collect();
+            assert_eq!(on_threads(count, |nth| nth * nth), expected);
+        }
+    }
 }

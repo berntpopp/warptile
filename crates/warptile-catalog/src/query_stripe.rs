@@ -17,14 +17,14 @@ use warptile_stripe::{
 use crate::analytics_group_reads::Witnesses;
 use crate::call_filter::RejectedHere;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{CallFact, Fact, fold_facts, is_fact_live};
+use crate::facts::{Fact, fold_facts, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
 use crate::query_overlay::{
-    HotOverlay, IntervalSweep, ploidy_kind, star_ploidy_kind, wal_subjects,
+    HotOverlay, IntervalSweep, add_hot_calls, ploidy_kind, star_ploidy_kind, wal_subjects,
 };
 use crate::query_own::SharedLocus;
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
@@ -138,7 +138,7 @@ impl ColdSection {
         self.cursor.fill_words(floor, ev.ref_pass.words_mut());
         for &idx in alleles {
             if let Some(site) = self.site(idx) {
-                ev.carriers.or_bitmap(site.carriers());
+                ev.carriers.or_bitmap(site.sets()[0]);
             }
         }
         if !self.section.spanning_deletions.is_empty()
@@ -212,14 +212,18 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) only_at: Option<Vec<u32>>,
 }
 
-/// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
+/// Decodes a section, or takes it from `ready`. The facts of subjects with uncompacted deltas are taken from `whole` ones.
 fn load_section(
+    ready: &mut Option<Vec<ModalitySection>>,
     view: Option<&TileView>,
     stripe: SubjectStripeId,
     modality: ModalitySlot,
     request: &ScanRequest,
     whole: bool,
 ) -> Result<Option<ModalitySection>, CoreError> {
+    if let Some(ready) = ready {
+        return Ok(ready.extract_if(.., |s| s.modality == modality).next());
+    }
     let Some(view) = view else {
         return Ok(None);
     };
@@ -269,6 +273,17 @@ impl<'a> StripeScan<'a> {
         stripe: SubjectStripeId,
         request: &ScanRequest,
     ) -> Result<Option<Self>, CoreError> {
+        Self::load_with(ctx, window, stripe, request, None)
+    }
+
+    /// As [`Self::load`]. `ready` are the sections of a tile that is not in the store yet.
+    pub(crate) fn load_with(
+        ctx: QueryContext<'a>,
+        window: WindowId,
+        stripe: SubjectStripeId,
+        request: &ScanRequest,
+        mut ready: Option<Vec<ModalitySection>>,
+    ) -> Result<Option<Self>, CoreError> {
         let vector = ctx.vectors.get(&stripe);
         let Some(vector) = vector.filter(|_| ctx.scanned.has_stripe(stripe)) else {
             return Ok(None);
@@ -290,7 +305,7 @@ impl<'a> StripeScan<'a> {
         let whole = !hot_subjects.is_empty();
         let sections = modalities
             .iter()
-            .map(|(m, _)| load_section(view.as_ref(), stripe, *m, request, whole))
+            .map(|(m, _)| load_section(&mut ready, view.as_ref(), stripe, *m, request, whole))
             .collect::<Result<Vec<_>, _>>()?;
         let aux = aux.flatten();
         let mut hot = None;
@@ -507,13 +522,14 @@ impl<'a> StripeScan<'a> {
         if let Some(idx) = tile_idx {
             for (entry, cold) in self.cold.iter().enumerate() {
                 if let Some(site) = cold.as_ref().and_then(|c| c.site(idx)) {
+                    let [carriers, hom_alt] = site.sets();
                     self.dose.add_carriers(
                         &self.state,
                         entry,
                         self.cold_mask.as_ref(),
-                        site.carriers(),
-                        site.hom_alt(),
-                        site.pass(),
+                        carriers,
+                        hom_alt,
+                        site.pass_if_partial(),
                     );
                 }
             }
@@ -588,21 +604,6 @@ impl<'a> StripeScan<'a> {
             }));
         }
         Ok(())
-    }
-}
-
-/// Adds uncompacted calls to `dose`, attributing each to the evidence entry of its modality.
-pub(crate) fn add_hot_calls(
-    calls: &[(u32, CallFact)],
-    evidence: &[ModEvidence],
-    state: &LocusState,
-    dose: &mut AlleleDose,
-) {
-    for (_, call) in calls {
-        if let Some(entry) = evidence.iter().position(|ev| ev.modality == call.modality) {
-            let local = call.subject.local_id().0;
-            dose.add_call(state, entry, local, call.dosage, call.pass);
-        }
     }
 }
 

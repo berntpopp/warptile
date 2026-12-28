@@ -22,7 +22,11 @@ use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
 use crate::ordered::map_in_order;
+use crate::query::QueryContext;
 use crate::query_window::{RegionRequest, windows_in_range};
+
+/// Alleles that are tested together if few of their dosages are not whole copies, which need much memory.
+const SITES_AT_ONCE: usize = 32;
 
 /// Per-site multi-trait `X^T · Y` vector returned by [`WarptileEngine::gwas_xty`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,10 +167,31 @@ impl GwasPlan {
     ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
         match &self.model {
             Model::Simple(traits) => (traits.iter().map(|t| t.regress(site)).collect(), Vec::new()),
-            Model::Adjusted(model) => (model.regress(site), Vec::new()),
+            Model::Adjusted(model) => {
+                let results = model.regress(std::slice::from_ref(site)).pop();
+                (results.unwrap_or_default(), Vec::new())
+            }
             Model::CaseControl(model) => model.regress(site, copies, cache),
             Model::Related(model) => (model.regress(site, copies, cache).0, Vec::new()),
         }
+    }
+
+    /// [`Self::test`] for each of `sites`. Alleles that are tested alike read the subjects only once.
+    fn test_all(
+        &self,
+        ctx: QueryContext<'_>,
+        window: WindowId,
+        sites: &[SiteGenotypes],
+        cache: &mut NullCache,
+    ) -> Vec<(Vec<GwasTraitResult>, Vec<CaseControlCounts>)> {
+        if let Model::Adjusted(model) = &self.model
+            && self.genetic_model == GeneticModel::Additive
+        {
+            let results = model.regress(sites).into_iter();
+            return results.map(|traits| (traits, Vec::new())).collect();
+        }
+        let test = |site| self.test(ctx, window, site, cache);
+        sites.iter().map(test).collect()
     }
 
     /// What is known of the allele itself per trait, without its effect, and the counts of its groups.
@@ -399,20 +424,35 @@ impl WarptileEngine {
         };
         let ctx = self.query_context();
         self.leaving_tile_cache(window, || {
-            for_each_site(ctx, &plan.index, window, &request, |site| {
-                // An allele that is asked for can be one that a scan of all does not have.
-                if let Some(allele_uid) = site.uid.filter(|_| site.known) {
-                    let (traits, case_control) = plan.test(ctx, window, site, &mut cache);
-                    out.push(GwasSite {
+            let mut test = |sites: &mut Vec<SiteGenotypes>| {
+                let results = plan.test_all(ctx, window, sites, &mut cache);
+                for (site, (traits, case_control)) in sites.iter().zip(results) {
+                    out.extend(site.uid.map(|allele_uid| GwasSite {
                         contig: window.contig,
                         pos_0based: site.pos,
                         allele_uid,
                         traits,
                         case_control,
-                    });
+                    }));
+                }
+                sites.clear();
+            };
+            let mut sites = Vec::new();
+            let mut dosages = 0_usize;
+            for_each_site(ctx, &plan.index, window, &request, |site| {
+                // An allele that is asked for can be one that a scan of all does not have.
+                if site.known && site.uid.is_some() {
+                    dosages = dosages.saturating_add(site.differences.len());
+                    sites.push(std::mem::take(site));
+                    if sites.len() >= SITES_AT_ONCE || dosages > plan.index.subjects.len() {
+                        test(&mut sites);
+                        dosages = 0;
+                    }
                 }
                 Ok(())
-            })
+            })?;
+            test(&mut sites);
+            Ok::<_, CoreError>(())
         })?;
         Ok(out)
     }

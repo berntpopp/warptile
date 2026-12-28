@@ -70,6 +70,7 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
         min_kinship: args.min_kinship,
     };
     let mut plan = engine.kinship_plan(options, args.modality.map(ModalitySlot::from))?;
+    plan.restrict(region);
     if let Some(depth) = args.min_depth {
         let subjects = plan.subjects().iter().copied();
         let filter = depth_filter(&meta, depth, subjects)?;
@@ -87,7 +88,7 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     if let Some(pedigree) = &pedigree {
         plan.always_return(pedigree.keys().copied().collect());
     }
-    let kinship = engine.kinship(&plan, region)?;
+    let kinship = engine.kinship(&plan)?;
     if kinship.sites == 0 {
         return Err(CoreError::Codec(
             "no position on an autosome passes --min-maf and --min-call-rate".to_owned(),

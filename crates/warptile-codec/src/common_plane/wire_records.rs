@@ -167,7 +167,8 @@ fn decode_site_carriers(
 ) -> Result<(CommonCarriersWire, Option<HomAltWire>, usize), CoreError> {
     match encoding {
         PostingEncoding::Haplotypes => {
-            let site = decode_site(payload, universe, records.len(), pbwt)?;
+            let place = (records.len(), usize::MAX);
+            let site = decode_site(payload, universe, place, pbwt)?;
             let carriers = bitmap_from_words(&site.carriers);
             ensure_subject_bound(&carriers, universe)?;
             let k = usize::try_from(carriers.cardinality()).unwrap_or(0);

@@ -32,18 +32,18 @@ const PERSONS_PER_TASK: usize = 128;
 /// Parameters of the hidden Markov model and of the segments to report.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RohParams {
-    /// Recombinations per base pair (default: `1e-8`, ~1 cM/Mb).
-    pub rec_rate_per_bp: f64,
-    /// Part of the genome in runs of homozygosity that is expected before looking (default: `0.01`).
-    pub autozygous_prior: f64,
-    /// Probability of a wrong genotype (default: `1e-3`).
+    /// Runs that begin per base pair outside of runs (default: `5e-9`).
+    pub begin_per_bp: f64,
+    /// Runs that end per base pair in a run, one by their mean length (default: `1e-7`).
+    pub end_per_bp: f64,
+    /// Probability of a wrong genotype (default: `2e-3`).
     pub default_error_rate: f64,
     /// Lowest number of sites of a segment (default: `10`).
     pub min_sites: usize,
     /// Lowest length of a segment in base pairs (default: `100_000`).
     pub min_length_bp: u32,
     /// Segments end where a person has no genotype for more base pairs, as at centromeres
-    /// (default: `1_000_000`).
+    /// (default: `3_000_000`).
     pub max_gap_bp: u32,
     /// Positions where all alleles but the most frequent one are rarer are left out (default: `0.01`).
     pub min_af: f64,
@@ -55,12 +55,12 @@ pub struct RohParams {
 impl Default for RohParams {
     fn default() -> Self {
         Self {
-            rec_rate_per_bp: 1e-8,
-            autozygous_prior: 0.01,
-            default_error_rate: 1e-3,
+            begin_per_bp: 5e-9,
+            end_per_bp: 1e-7,
+            default_error_rate: 2e-3,
             min_sites: 10,
             min_length_bp: 100_000,
-            max_gap_bp: 1_000_000,
+            max_gap_bp: 3_000_000,
             min_af: 0.01,
             fixed_af: None,
         }
@@ -105,11 +105,8 @@ pub struct RohRequest<'a> {
 fn validate_roh_params(params: &RohParams) -> Result<(), CoreError> {
     let error = |what: &str| Err(CoreError::Codec(format!("invalid ROH {what}")));
     let is_inside = |value: f64, end: f64| value > 0.0 && value < end;
-    if !params.rec_rate_per_bp.is_finite() || params.rec_rate_per_bp < 0.0 {
-        return error("rec_rate_per_bp: must not be negative");
-    }
-    if !is_inside(params.autozygous_prior, 1.0) {
-        return error("autozygous_prior: must lie in (0, 1)");
+    if !is_inside(params.begin_per_bp, 1.0) || !is_inside(params.end_per_bp, 1.0) {
+        return error("begin_per_bp and end_per_bp: must lie in (0, 1)");
     }
     if !is_inside(params.default_error_rate, 0.5) {
         return error("default_error_rate: must lie in (0, 0.5)");
@@ -142,12 +139,17 @@ struct Position {
 struct Collector<'a> {
     params: &'a RohParams,
     persons: usize,
+    /// Copies of a locus in all persons of the store.
+    copies_in_store: u64,
     /// Persons who have one copy of X as far as is known, for positions outside the pseudoautosomal
     /// regions.
     without_two_x: &'a [u32],
     pos: u32,
     /// Frequency of each alternate allele.
     frequencies: Vec<f64>,
+    /// Whether persons without the only alternate allele have no genotype, as in a store of files that
+    /// list only the variants of a person.
+    has_carriers_only: bool,
     classes: Vec<Class>,
     out: Vec<Position>,
 }
@@ -187,6 +189,10 @@ impl Collector<'_> {
         } else {
             u64_to_f64(site.ac) / u64_to_f64(called)
         };
+        self.has_carriers_only = self.frequencies.is_empty()
+            && !has_one_x
+            && called < self.copies_in_store
+            && called <= site.with_copies.saturating_mul(2);
         self.frequencies.push(frequency);
         for list in [&site.missing, &site.absent, &site.haploid, &site.star] {
             self.set(list, UNUSABLE);
@@ -206,6 +212,12 @@ impl Collector<'_> {
     /// Adds the position, if it says anything.
     fn finish(&mut self) {
         let mut frequencies = std::mem::take(&mut self.frequencies);
+        if self.has_carriers_only && self.params.fixed_af.is_none() {
+            // Among persons with `p^2` or `2p (1 - p)`, the share of the allele is `1 / (2 - p)`.
+            for p in &mut frequencies {
+                *p = (2.0 - p.recip()).max(0.0);
+            }
+        }
         let sum: f64 = frequencies.iter().sum();
         let largest = frequencies.iter().fold(1.0 - sum, |a, b| a.max(*b));
         let is_rare = self.params.fixed_af.is_none() && 1.0 - largest < self.params.min_af;
@@ -225,8 +237,20 @@ impl Collector<'_> {
         let probabilities = [same(reference), [1.0 - all, 0.0]].into_iter();
         let probabilities = probabilities.chain(frequencies.iter().map(|p| same(*p)));
         let error = self.params.default_error_rate;
-        let logs = probabilities
-            .map(|both| both.map(|p| (1.0 - error).mul_add(p, error / 2.0 * (1.0 - p)).ln()));
+        let with_errors = |p: f64| (1.0 - error).mul_add(p, error / 2.0 * (1.0 - p));
+        // Where only carriers have a genotype, how probable it is to be one says nothing of a person.
+        let is_seen = if self.has_carriers_only {
+            same(reference).map(|p| 1.0 - with_errors(p))
+        } else {
+            [1.0; 2]
+        };
+        let logs = probabilities.map(|[outside, inside]| {
+            let [seen_outside, seen_inside] = is_seen;
+            [
+                (with_errors(outside) / seen_outside).ln(),
+                (with_errors(inside) / seen_inside).ln(),
+            ]
+        });
         self.out.push(Position {
             pos: self.pos,
             logs: logs.collect(),
@@ -243,6 +267,7 @@ fn read_window(
     request: &RohRequest<'_>,
     params: &RohParams,
     without_two_x: &[u32],
+    copies_in_store: u64,
 ) -> Result<Vec<Position>, CoreError> {
     let alleles = request.alleles.map(|all| all.get(&window));
     if alleles == Some(None) {
@@ -258,9 +283,11 @@ fn read_window(
     let mut collector = Collector {
         params,
         persons: index.subjects.len(),
+        copies_in_store,
         without_two_x,
         pos: 0,
         frequencies: Vec::new(),
+        has_carriers_only: false,
         classes: Vec::new(),
         out: Vec::new(),
     };
@@ -348,6 +375,8 @@ impl WarptileEngine {
                 without_two_x.push(nth);
             }
         }
+        let live = u64::try_from(self.live_subjects(None)?.len()).unwrap_or(u64::MAX);
+        let copies_in_store = live.saturating_mul(2);
         let ctx = self.query_context();
         let mut out = vec![Vec::new(); subjects.len()];
         let windows = self.gwas_windows(request.region);
@@ -364,7 +393,16 @@ impl WarptileEngine {
                 windows,
                 |&window| {
                     self.leaving_tile_cache(window, || {
-                        read_window(ctx, &index, window, request, params, &without_two_x)
+                        let without_two_x = &without_two_x;
+                        read_window(
+                            ctx,
+                            &index,
+                            window,
+                            request,
+                            params,
+                            without_two_x,
+                            copies_in_store,
+                        )
                     })
                 },
                 |positions| {
@@ -390,10 +428,9 @@ fn extend(
     contig: ContigId,
     params: &RohParams,
 ) {
-    let inside = params.autozygous_prior;
-    let start = [(1.0 - inside).ln(), inside.ln()];
-    let rate = 2.0 * params.rec_rate_per_bp;
-    let rates = [[0.0, rate * inside], [rate * (1.0 - inside), 0.0]];
+    let (begin, end) = (params.begin_per_bp, params.end_per_bp);
+    let start = [end, begin].map(|rate| (rate / (begin + end)).ln());
+    let rates = [[0.0, begin], [end, 0.0]];
     let tasks = chains.par_chunks_mut(PERSONS_PER_TASK);
     let tasks = tasks.zip(out.par_chunks_mut(PERSONS_PER_TASK)).enumerate();
     tasks.for_each(|(task, (chains, out))| {

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use croaring::Bitmap;
-use warptile_core::bits::count_bits;
+use warptile_core::bits::{count_bits, has_bit};
 
 use crate::bitmap_from_words;
 
@@ -36,6 +36,16 @@ impl SubjectSet {
         let words = self.words.unwrap_or_default();
         let bitmap = self.bitmap.into_inner();
         bitmap.unwrap_or_else(|| bitmap_from_words(&words))
+    }
+
+    /// Whether a subject is a member.
+    #[must_use]
+    pub fn contains(&self, local: u32) -> bool {
+        let words = self.words.as_deref();
+        words.map_or_else(
+            || self.bitmap().contains(local),
+            |words| has_bit(words, local),
+        )
     }
 
     /// Number of subjects.
@@ -87,6 +97,9 @@ mod tests {
         ];
         assert_eq!(sets[0], sets[1]);
         assert_eq!(sets.each_ref().map(SubjectSet::count), [4, 4]);
+        for (subject, is_member) in [(0, true), (1, false), (150, true), (999, false)] {
+            assert!(sets.iter().all(|s| s.contains(subject) == is_member));
+        }
         assert_eq!(sets[0].words(), Some(&*words));
         assert_eq!(sets[1].words(), None);
         assert_eq!(sets.map(SubjectSet::into_bitmap), [bitmap.clone(), bitmap]);

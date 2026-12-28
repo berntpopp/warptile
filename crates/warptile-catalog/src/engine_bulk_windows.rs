@@ -12,18 +12,20 @@ use rayon::prelude::*;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use super::{BulkWindowIngestSession, CompactedWin};
-use crate::columns::ColumnarWindow;
+use crate::columns::{ColumnarWindow, sort_facts};
 use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::facts::{Fact, apply_wal, is_fact_live};
 use crate::manifest::StripeStateRef;
 use crate::memwal::WalEntry;
+use crate::query::QueryContext;
 use crate::tile_assembled::AssembledTile;
 use crate::tile_codec::{
     EncodedStripeTile, TileBuildOptions, assemble_columnar_tile, assemble_tile,
     extract_facts_from_tile_view,
 };
+use crate::window_handover::CountedTile;
 use crate::window_summary_add::{AddedPeople, AddedWindow};
 
 /// Stored tiles of about this size are replaced before the new ones are uploaded.
@@ -92,6 +94,8 @@ enum Stored<'e> {
 enum Outcome {
     /// The new tile, or `None` if nothing is left.
     Replaced(Option<EncodedStripeTile>),
+    /// The first tile, with its counts if they are known.
+    New(EncodedStripeTile, Option<CountedTile>),
     /// A tile for the first so many of the stored tiles to be followed by.
     Added(usize, EncodedStripeTile),
     /// Nobody was added, so the stored tile stays.
@@ -183,7 +187,14 @@ impl BulkWindowIngestSession {
                 let encoded = match added {
                     Added::Columns(columns) => {
                         let tile = assemble_columnar_tile(window, stripe, &columns, opts.skip_aux)?;
-                        Some(tile.encode(generation)?)
+                        drop(columns);
+                        let (encoded, tile) = tile.encode_and_keep(generation)?;
+                        let ctx = QueryContext {
+                            vectors: &self.working_vectors,
+                            ..engine.query_context()
+                        };
+                        let counted = CountedTile::of(ctx, window, stripe, tile)?;
+                        return Ok(Outcome::New(encoded, counted));
                     }
                     Added::Facts(facts) => {
                         compact_window_direct_facts(
@@ -281,7 +292,12 @@ impl BulkWindowIngestSession {
             let mut rebuilt = Vec::new();
             let mut after = BTreeMap::new();
             for (stripe, window, outcome) in outcomes {
+                self.counted_tiles.set(window, stripe, None);
                 match outcome {
+                    Outcome::New(tile, counted) => {
+                        self.counted_tiles.set(window, stripe, counted);
+                        done.push((stripe, window, Some(tile)));
+                    }
                     Outcome::Replaced(tile) => {
                         done.push((stripe, window, tile));
                     }
@@ -410,7 +426,7 @@ fn assemble(
                     stripe.0
                 )));
             }
-            facts.sort_unstable();
+            sort_facts(&mut facts);
             facts.dedup();
             facts.retain(|fact| is_fact_live(fact, Some(vector)));
             let tile = assemble_tile(window, stripe, None, &facts, opts)?;
