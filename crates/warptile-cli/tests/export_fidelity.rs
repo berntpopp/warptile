@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use common::{HEADER, Store};
 use warptile_io::{decode_pgen_variant_dosages, parse_pgen_header, read_vcz_store};
@@ -363,4 +364,27 @@ fn a_sample_is_found_by_its_name_in_the_export_of_everybody() {
         let error = store.fail("export", &args);
         assert!(error.contains("no active sample named"), "{error}");
     }
+}
+
+#[test]
+fn compressed_exports_get_an_index() {
+    let store = store_with_records(&[]);
+    for (format, name, extension) in [("vcf", "o.vcf.gz", "tbi"), ("bcf", "o.bcf", "csi")] {
+        let output = store.path(name);
+        let index = format!("{output}.{extension}");
+        for scope in [&[][..], &["--callset-id", "1"]] {
+            let args = [&["--format", format, "--output", &output], scope].concat();
+            let status = store.run("export", &args);
+            assert_eq!(status["index"], index.as_str(), "{status}");
+            assert!(fs::read(&index).unwrap().starts_with(&[0x1f, 0x8b]));
+            let status = store.run("export", &[&args[..], &["--no-index"]].concat());
+            assert!(status.get("index").is_none());
+            assert!(!Path::new(&index).exists(), "an old index stays");
+        }
+    }
+    let status = store.run(
+        "export",
+        &["--format", "vcf", "--output", &store.path("o.vcf")],
+    );
+    assert!(status.get("index").is_none());
 }

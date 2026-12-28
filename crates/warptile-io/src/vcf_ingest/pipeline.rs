@@ -8,26 +8,37 @@ use std::thread;
 
 use warptile_core::CoreError;
 
+use super::VcfIngestOptions;
+use super::align::Aligner;
 use super::source::{LineBatch, NumberedLine, VariantSource};
 
 /// Batches of lines read ahead of the parser.
 const LINES_AHEAD: usize = 4;
 
-/// Passes all line batches of `source` to `parse`, reading the next ones meanwhile.
+/// Passes all line batches of `source` to `parse`, reading the next ones meanwhile. With a reference
+/// genome in the `options`, indels are aligned before.
 ///
 /// # Errors
 /// Returns the first error of the source or of `parse`, in input order.
 pub(super) fn for_each_batch(
     mut source: VariantSource<'_>,
+    options: &VcfIngestOptions,
     mut parse: impl FnMut(&[NumberedLine<'_>]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
+    let genome = options.reference.as_deref();
+    let aligner = genome.map(|genome| Aligner::new(genome, &options.notes));
+    let mut aligner = aligner.transpose()?;
     thread::scope(|scope| {
         let (full_tx, full_rx) = sync_channel(LINES_AHEAD);
         let (used_tx, used_rx) = channel::<LineBatch>();
         scope.spawn(move || {
             loop {
                 let mut batch = used_rx.try_recv().unwrap_or_default();
-                let item = match source.next_batch(&mut batch) {
+                let next = match &mut aligner {
+                    Some(aligner) => aligner.next_batch(&mut source, &mut batch),
+                    None => source.next_batch(&mut batch),
+                };
+                let item = match next {
                     Ok(true) => Ok(batch),
                     Ok(false) => return,
                     Err(e) => Err(e),
@@ -184,7 +195,8 @@ mod tests {
     #[test]
     fn batches_arrive_in_order_and_errors_stop_the_reader() {
         let mut next = 4;
-        for_each_batch(source(500_000), |lines| {
+        let options = VcfIngestOptions::default();
+        for_each_batch(source(500_000), &options, |lines| {
             for line in lines {
                 assert_eq!(line.number, next);
                 assert!(line.text.starts_with(&format!("chr1\t{}\t", next - 3)));
@@ -195,7 +207,7 @@ mod tests {
         .unwrap();
         assert_eq!(next, 500_004);
         let mut seen = 0;
-        let err = for_each_batch(source(500_000), |_| {
+        let err = for_each_batch(source(500_000), &options, |_| {
             seen += 1;
             Err(CoreError::Codec("stop".to_owned()))
         });

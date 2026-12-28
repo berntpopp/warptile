@@ -68,9 +68,10 @@ impl<W: Write> CohortVcfWriter<W> {
             }
         }
         // The other sites of a joint record stay empty.
-        for (bytes, n) in encoded.into_iter().flatten() {
-            self.sink.write(&bytes)?;
-            self.records = self.records.saturating_add(n);
+        for (site, records) in sites.iter().zip(encoded) {
+            if let Some(records) = records {
+                self.put(Some(site), &records)?;
+            }
         }
         Ok(())
     }

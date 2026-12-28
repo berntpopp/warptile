@@ -82,7 +82,7 @@ impl IngestStreamState {
     }
 }
 
-fn unsorted(what: &str) -> CoreError {
+pub(super) fn unsorted(what: &str) -> CoreError {
     CoreError::Codec(format!(
         "file is not coordinate-sorted ({what}); sort it with `bcftools sort`"
     ))

@@ -9,6 +9,7 @@ use tracing::warn;
 use warptile_catalog::{CallsetStatus, WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, CallsetId, ContigId, CoordSystemDigest, CoreError};
 
+use crate::import_log::ImportRecord;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 use crate::versions::{CapsuleSource, CarriedSites};
@@ -28,7 +29,7 @@ fn one_per_file(
     let mut by_file: BTreeMap<String, CallsetId> = BTreeMap::new();
     let mut out = Vec::new();
     for id in callsets {
-        match imports.get(&id).and_then(|i| i.sha256.clone()) {
+        match imports.get(&id).and_then(ImportRecord::source) {
             Some(file) => {
                 by_file.entry(file).or_insert(id);
             }

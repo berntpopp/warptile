@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use tempfile::{NamedTempFile, TempDir};
 use warptile_core::CoreError;
-use warptile_io::ParallelBgzf;
+use warptile_io::{FileIndex, ParallelBgzf};
 
 const BUFFER_BYTES: usize = 1 << 20;
 /// Bytes after which the disk starts to store them. A kernel can otherwise keep gigabytes in memory
@@ -69,11 +69,16 @@ impl TempOutput {
         Ok(written)
     }
 
-    fn persist(self, path: &Path) -> Result<(), CoreError> {
-        let stored = self.sync.map_or(Ok(()), EarlySync::finish);
+    /// Waits until the disk has the content.
+    fn store(&mut self, path: &Path) -> Result<(), CoreError> {
+        let stored = self.sync.take().map_or(Ok(()), EarlySync::finish);
         stored
             .and_then(|()| self.file.as_file().sync_all())
-            .map_err(|e| fail("sync", path, &e))?;
+            .map_err(|e| fail("sync", path, &e))
+    }
+
+    fn persist(mut self, path: &Path) -> Result<(), CoreError> {
+        self.store(path)?;
         let persisted = self.file.persist(path);
         persisted.map_err(|e| fail("replace", path, &e.error))?;
         Ok(())
@@ -118,6 +123,14 @@ pub fn is_stdout(path: &Path) -> bool {
 
 fn fail(action: &str, path: &Path, e: &dyn std::fmt::Display) -> CoreError {
     CoreError::Storage(format!("{action} {}: {e}", path.display()))
+}
+
+/// `path` with `suffix` after its last character.
+#[must_use]
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn parent_of(path: &Path) -> &Path {
@@ -199,6 +212,53 @@ impl OutputFile {
             Target::InPlace(mut w) => w.flush().map_err(|e| fail("write", &path, &e)),
             Target::Temp(temp) => temp.persist(&path),
         }
+    }
+
+    /// Whether the output is a file that can have an index beside it.
+    #[must_use]
+    pub fn is_regular(&self) -> bool {
+        matches!(self.writer.get_ref(), Target::Temp(_))
+    }
+
+    /// As [`Self::commit`] for a `VCF` or `BCF` that was created as `path`, and writes `index`
+    /// beside it. Indexes of the file that it replaces are removed, since a reader would trust them.
+    ///
+    /// # Errors
+    /// As [`Self::commit`].
+    pub fn commit_indexed(
+        mut self,
+        path: &Path,
+        index: Option<&FileIndex>,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        self.flush()
+            .map_err(|e| CoreError::Storage(format!("write {e}")))?;
+        let Target::Temp(temp) = self.writer.get_mut() else {
+            return self.commit().map(|()| None);
+        };
+        temp.store(&self.path)?;
+        let index = match index {
+            Some(index) => {
+                let path = with_suffix(path, &format!(".{}", index.extension));
+                let mut file = Self::create(&path)?;
+                file.write_all(&index.bytes)
+                    .and_then(|()| file.flush())
+                    .map_err(|e| CoreError::Storage(format!("write {e}")))?;
+                Some((path, file))
+            }
+            None => None,
+        };
+        for suffix in [".tbi", ".csi"] {
+            let old = with_suffix(path, suffix);
+            match fs::remove_file(&old) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(fail("remove the old index", &old, &e));
+                }
+                _ => {}
+            }
+        }
+        self.commit()?;
+        let written = index.map(|(path, file)| file.commit().map(|()| path));
+        written.transpose()
     }
 }
 
@@ -349,6 +409,29 @@ mod tests {
         out.write_all(b"new").unwrap();
         out.commit().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn an_index_never_belongs_to_an_older_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.vcf.gz");
+        let (tbi, csi) = (with_suffix(&path, ".tbi"), with_suffix(&path, ".csi"));
+        let index = FileIndex {
+            extension: "tbi",
+            bytes: b"new".to_vec(),
+        };
+        fs::write(&csi, "old").unwrap();
+        let written = |index: Option<&FileIndex>| {
+            let mut out = OutputFile::create(&path).unwrap();
+            out.write_all(b"data").unwrap();
+            out.commit_indexed(&path, index).unwrap()
+        };
+        assert_eq!(written(Some(&index)).as_ref(), Some(&tbi));
+        assert_eq!(fs::read(&tbi).unwrap(), b"new");
+        assert!(!csi.exists());
+        assert_eq!(written(None), None);
+        assert!(!tbi.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

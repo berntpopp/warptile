@@ -114,7 +114,8 @@ pub async fn ingest(
         sync_contig_ploidy_kinds(engine, meta);
         let is_known = has_callset_of(engine, new.iter().map(|p| p.subject));
         let (erasure, mut tiles) = if engine.storage_profile().is_locus_only() {
-            let file = import.sha256.as_deref();
+            let source = import.source();
+            let file = source.as_deref();
             let (erasure, tiles) =
                 plan_tiles(engine, meta, &mut callsets, (&new, file), &steps).await?;
             (erasure, Some(tiles))
@@ -243,9 +244,10 @@ fn steps(
     let mut stored: Vec<CallsetId> = stored.collect();
     stored.sort_unstable();
     let imports = meta.import_log().of(&stored)?;
+    let source = import.source();
     let same_file = |id: &CallsetId, c: &CallsetDescriptor| {
-        import.sha256.is_some()
-            && imports.get(id).is_some_and(|i| i.sha256 == import.sha256)
+        source.is_some()
+            && imports.get(id).is_some_and(|i| i.source() == source)
             && c.ingest_rules == INGEST_RULES_VERSION
     };
     let mut current = BTreeMap::new();

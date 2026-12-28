@@ -149,7 +149,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | Subcommand | Purpose |
 | --- | --- |
 | `init` | Bootstrap a local Warptile MVCC store directory and `0600` `keyring.wkey`; an existing store keeps its profile and epoch |
-| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; all ids are checked before anything is stored |
+| `ingest` | Ingest `VCF`/`GVCF`/`BCF` or streaming `rGFA`/`GAF` (with optional `--assay-scope` BED & QC flags); `--samples map.tsv` assigns subjects and sex per sample; `--reference genome.fa` checks `REF` and left-aligns indels like `bcftools norm -f`, so that files of different callers have the same alleles (use it for all files of a store, and for `replace`); all ids are checked before anything is stored |
 | `replace` | Atomically replace callset `v1 -> v2` (`--old-callset-id` / `--new-callset-id`) via `CapsuleDiffer`; the input must have exactly one sample. For more samples see [versions](#several-callsets-of-a-person---keep-current-callsets---use) |
 | `delete` | Retract the current callset, or erase one that is stored beside it (`--callset-id`), or irreversibly GDPR crypto-shred & scrub a subject (`--shred-subject`) |
 | `query` | Query `carriers`, sub-threshold `0/0` `witnesses`, `consequence`-filtered alleles, or a region `summary` (`--min-gq` as in `an`) |
@@ -211,8 +211,7 @@ warptile bench --stripes 15259 --modalities 4
   detected. `hg38` is stored as `GRCh38`, and `hg19` and `b37` as `GRCh37`; the `chrM` of UCSC
   `hg19` differs from the others. `GRCh38`, `GRCh37` and `T2T-CHM13` set the pseudoautosomal regions
   of `chrX` and `chrY`; other names have none.
-- A modality has one assay scope for all its callsets. `--assay-scope` is refused when active
-  callsets of that modality use a different scope or none.
+- A modality has one assay scope; `--assay-scope` is refused if its active callsets have another or none.
 - Capsules default to `--mode quantized` in a `biobank-dual` store and to `lossless` otherwise.
 - Cohort `vcf`/`bcf` contain one column per active germline sample with `GT` (and `GQ` of carriers).
   `--sites-only` writes only the counts. `--regions chr:start-end[,...]` (1-based, inclusive,
@@ -228,7 +227,8 @@ warptile bench --stripes 15259 --modalities 4
 - Uncalled genotypes are missing in every format. A half-call such as `./1` keeps its called allele
   in `vcf`, `bcf` and `vcz`; a `pgen` hardcall cannot express it and is written as missing.
 - Output files are replaced only after the export succeeded. `--output -` streams `vcf`, `bcf` and
-  `arrow-json` to standard output and prints the JSON status to standard error.
+  `arrow-json` to standard output, and the JSON status goes to standard error. A `.vcf.gz` file gets a
+  `.tbi` index (`.csi` for positions beyond 512 Mb) and a `bcf` file a `.csi`, unless `--no-index`.
 
 ### Several callsets of a person (`--keep-current`, `callsets --use`)
 
@@ -258,7 +258,7 @@ warptile delete --store "$STORE" --callset-id 1                 # erases the ver
 - `--set-aside ID` leaves a technology of a person without a current callset. After `delete` of the
   current one, no other becomes current by itself.
 - `--compare` counts alleles that only one callset has, that both have with different genotypes, and
-  equal ones, for SNVs and indels. Alleles are trimmed but not left-aligned, and phase is ignored.
+  equal ones, for SNVs and indels. Indels are left-aligned only with `--reference`. Phase is ignored.
 - With these options capsules default to `--mode lossless`. A quantized callset can become current,
   but with rounded `GQ` and `DP`; somatic and mitochondrial ones cannot, as they lack fractions.
 - Sites without a carrier are listed if a file of a current callset has them. If more than 64 files

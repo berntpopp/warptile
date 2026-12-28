@@ -158,6 +158,12 @@ pub struct IngestArgs {
     /// rejected.
     #[arg(long)]
     pub coord_system: Option<String>,
+    /// Genome of the input as `FASTA`, plain or compressed with `bgzip`, with its `samtools faidx`
+    /// index. Indels in repeats are moved to the left and trimmed as by `bcftools norm -f`, so that
+    /// files of different callers agree, also for each `ALT` of a line with several. A `REF` that
+    /// differs from the genome is an error. Without this option alleles are only trimmed.
+    #[arg(long, value_name = "FASTA")]
+    pub reference: Option<PathBuf>,
     /// Text to tell this import from others in `warptile callsets`, such as `deepvariant-1.8`.
     #[arg(long, value_parser = crate::import_log::parse_label)]
     pub label: Option<String>,
