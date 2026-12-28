@@ -5,5 +5,6 @@ SKAT leaves out alleles with more than 15% missing genotypes and replaces the ot
 its default for quantitative traits.
 
 `skato_reference.csv`: SKAT-O of the same cohorts, after `added_burden` times the sum of the dosages was added to the
-trait. `p_value` was calculated for this repository by importance sampling of the scores (20 million, seeded) with
-quantiles from Ruben's series; `r_package` is `SKAT(method = "SKATO")` of SKAT 2.2.5, which approximates.
+trait. `p_value` was calculated for this repository by importance sampling of the scores (seeded; 20 million, and 60
+million from 22 distributions for `n300`, where a first run with 4 missed part of the far tail) with quantiles from
+Ruben's series; `r_package` is `SKAT(method = "SKATO")` of SKAT 2.2.5, which approximates.
