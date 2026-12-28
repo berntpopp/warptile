@@ -163,6 +163,11 @@ fn ln_inverse_beta(a: f64, b: f64) -> f64 {
     ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b)
 }
 
+/// Regularized incomplete beta function `I_x(a, b)`; `y` must equal `1 - x`.
+pub(crate) fn regularized_beta(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    incomplete_beta(a, b, x, y, ln_inverse_beta(a, b))
+}
+
 /// Regularized incomplete beta function `I_x(a, b)`; `y` must equal `1 - x`, and `scale`
 /// [`ln_inverse_beta`].
 fn incomplete_beta(a: f64, b: f64, x: f64, y: f64, scale: f64) -> f64 {
@@ -212,7 +217,7 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
 }
 
 /// Natural logarithm of the gamma function for `x > 0` (Stirling series after recurrence).
-fn ln_gamma(x: f64) -> f64 {
+pub(crate) fn ln_gamma(x: f64) -> f64 {
     let mut shift = 0.0;
     let mut z = x;
     while z < 15.0 {

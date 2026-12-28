@@ -143,6 +143,11 @@ pub struct PcaArgs {
     /// Also write what each allele adds to the components, for `--project` with another store.
     #[arg(long, value_name = "FILE", conflicts_with = "project")]
     pub loadings: Option<PathBuf>,
+    /// Table with one or more labels of the samples, such as `sample`, `ancestry` and `population`, the
+    /// widest group first. The places and labels of the samples that have all of them are written to
+    /// `--loadings`, which is then a reference for `warptile ancestry`.
+    #[arg(long, value_name = "FILE", requires = "loadings")]
+    pub labels: Option<PathBuf>,
     /// Calculate no components. Place the samples, of `--keep` if it is there, among the components of
     /// these `--loadings`.
     #[arg(long, value_name = "FILE")]

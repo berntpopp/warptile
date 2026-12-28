@@ -32,6 +32,11 @@ pub struct Projection {
     pub scores: Vec<f64>,
     /// The part of the alleles for which each person has a genotype.
     pub called: Vec<f64>,
+    /// The mean scaled genotype of each person. It is close to 0 for everybody, unless genotypes are
+    /// missing where a person has two copies of `REF`, as in a VCF file of one person.
+    pub means: Vec<f64>,
+    /// Like the scores, the squared error that missing genotypes lead to.
+    pub variances: Vec<f64>,
     /// Alleles of the loadings with a genotype of anybody.
     pub alleles: usize,
     /// Mean factor of the correction of each component.
@@ -58,8 +63,8 @@ impl WarptileEngine {
         let width = loadings.eigenvalues.len();
         let people = plan.subjects().len();
         // Projections, then the sum of the squared loadings of the genotypes that a person has, then
-        // the square of these genotypes and their number.
-        let columns = width.saturating_mul(2).saturating_add(2);
+        // the square of these genotypes, their number and their sum.
+        let columns = width.saturating_mul(2).saturating_add(3);
         let blocks = columns.div_ceil(COLUMNS);
         let bytes = as_u64(columns.next_multiple_of(COLUMNS)).saturating_mul(8);
         let ahead = plan.check_memory(as_u64(people).saturating_mul(bytes))?;
@@ -86,7 +91,8 @@ impl WarptileEngine {
                             Some(square) => match row.get(square) {
                                 Some(loading) => loading * loading,
                                 None if square == width => value * value,
-                                None => 1.0,
+                                None if square == width.saturating_add(1) => 1.0,
+                                None => value,
                             },
                         };
                         std::array::from_fn(|c| of(first.saturating_add(c)))
@@ -115,16 +121,17 @@ impl WarptileEngine {
                 .collect();
             let (along, rest) = row.split_at_checked(width).unwrap_or_default();
             let (weights, rest) = rest.split_at_checked(width).unwrap_or_default();
-            let [square, called, ..] = *rest else {
+            let [square, called, sum, ..] = *rest else {
                 continue;
             };
             out.called.push(called / all);
+            out.means.push(sum / called);
             // As if the person had all genotypes.
             let along: Vec<f64> = along.iter().zip(weights).map(|(x, w)| x / w).collect();
             let explained: f64 = along.iter().map(|x| x * x).sum();
             let left = (square / called - explained / all).max(0.0);
             // The mean over fewer alleles has a larger variance.
-            let more = left * (1.0 / called - 1.0 / all).max(0.0) * usize_to_f64(loadings.people);
+            let more = left * (1.0 / called - 1.0 / all).max(0.0);
             placed = placed.saturating_add(usize::from(called > 0.0));
             for ((x, value), (sum, error)) in along
                 .iter()
@@ -140,10 +147,12 @@ impl WarptileEngine {
                     out.limited = out.limited.saturating_add(usize::from(called > 0.0));
                     MOST_PULL
                 };
+                let variance = factor * factor * more / value;
                 if called > 0.0 {
                     *sum += factor;
-                    *error += factor * factor * more / value;
+                    *error += variance * usize_to_f64(loadings.people);
                 }
+                out.variances.push(variance);
                 out.scores.push(factor * x / (value * all).sqrt());
             }
         }

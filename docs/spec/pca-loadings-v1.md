@@ -54,6 +54,9 @@ Text with tabs. The first line is `##warptile-pca-loadings=1`; a reader refuses 
 | `##sum-of-all-eigenvalues=` | Trace of `A` |
 | `##eigenvalues=` | Of each component, with commas |
 
+Further `##` lines are allowed and ignored. Those of `pca --labels` have the places and labels of the reference
+people for [`ancestry`](ancestry.md).
+
 The table has the columns `CHROM`, `POS`, `REF`, `ALT`, `COUNTED` (the allele that `c` counts, `ALT` or `REF`),
 `FREQUENCY` (`p` of the counted allele, for the mean and the scale) and a loading `w = X' u / sqrt(M v)` for each
 component (`PC1`, ...), of which the squares add up to 1. The file needs nothing else from its store.

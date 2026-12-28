@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, SexKaryotype};
 
+use crate::args::StoreAccessArgs;
 use crate::args_samples::SamplesArgs;
 use crate::cmd_analytics::set;
 use crate::filter::{nearest, parse_definition};
@@ -156,6 +157,42 @@ fn with_everybody<T>(
         &attributes,
         saved,
     )?)
+}
+
+/// Checks the name of a new column.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] for a name that a column cannot have, and read errors.
+pub fn check_column(meta: &StoreMeta, name: &str) -> Result<(), CoreError> {
+    let saved = meta.saved_groups().read()?;
+    KnownNames::of(meta, &saved).add(Kind::Attribute, name)
+}
+
+/// Stores the values of one column for some samples.
+///
+/// # Errors
+/// Returns those of [`check_column`], [`CoreError::Codec`] if a saved group could not be evaluated any
+/// more, and read and write errors.
+pub async fn save_column(
+    access: &StoreAccessArgs,
+    name: &str,
+    values: &[(GlobalSubjectId, String)],
+) -> Result<(), CoreError> {
+    let work = async {
+        finish_pending_erasure(access).await?;
+        let (engine, mut meta, _keyring) = open_store_for_read(access).await?;
+        meta.ensure_samples_loaded()?;
+        check_column(&meta, name)?;
+        let saved = meta.saved_groups().read()?;
+        let usable = with_everybody(&engine, &meta, &saved, |groups| Ok(groups.saved()))?;
+        for (subject, value) in values {
+            meta.samples.set_attribute(subject.0, name, Some(value))?;
+        }
+        let after = with_everybody(&engine, &meta, &saved, |groups| Ok(groups.saved()))?;
+        refuse_broken(&usable, &after)?;
+        meta.samples.save()
+    };
+    changing(access, Box::pin(work)).await
 }
 
 /// The sample table and the saved groups while a command changes them.

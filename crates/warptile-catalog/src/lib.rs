@@ -6,6 +6,7 @@
 
 pub mod analytics;
 mod analytics_allele_test;
+mod analytics_ancestry;
 mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
@@ -186,6 +187,7 @@ mod window_track;
 pub use analytics::{
     PrsCohortReport, PrsWeightEntry, RohParams, RohRequest, RohSegment, SubjectPrsScore,
 };
+pub use analytics_ancestry::{AncestryModel, AncestryPlace, AncestryReference};
 pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };

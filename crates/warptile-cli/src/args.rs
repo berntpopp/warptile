@@ -79,6 +79,8 @@ pub enum Command {
     Ld(crate::args_pca::LdArgs),
     /// Calculate the principal components of ancestry, or place further people among them.
     Pca(crate::args_pca::PcaArgs),
+    /// Say to which reference groups the genome of each sample is most similar.
+    Ancestry(crate::args_ancestry::AncestryArgs),
     /// Estimate the sex and sex chromosomes of samples from genotypes, `DP` and coverage files.
     SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
