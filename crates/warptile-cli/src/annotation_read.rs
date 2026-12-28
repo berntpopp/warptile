@@ -4,10 +4,12 @@ use std::io::{BufRead, Read as _};
 use std::path::Path;
 
 use rayon::prelude::*;
+use tracing::warn;
 use warptile_core::CoreError;
 use warptile_io::{ContigRegistry, open_text};
 
-use crate::annotation_input::{AnnotationInput, InputOptions, Source};
+use crate::annotation_formats::Source;
+use crate::annotation_input::{AnnotationInput, InputOptions};
 use crate::annotation_terms::Definitions;
 
 /// Bytes of text that a thread parses at a time, and a line more.
@@ -18,6 +20,8 @@ struct Lines<'a> {
     path: &'a Path,
     reader: Box<dyn BufRead + Send>,
     number: u64,
+    /// The first line of a file without column names, which is still to be parsed.
+    pending: Vec<u8>,
 }
 
 /// What a block says, and its number of lines.
@@ -52,7 +56,11 @@ impl Lines<'_> {
             if !text.starts_with("##") {
                 let source = Source::new(text, &definitions, options);
                 let source = source.map_err(|e| mistake(self.path, self.number, 1, &e))?;
-                self.number = self.number.saturating_add(1);
+                if matches!(source, Source::VepJson(_)) {
+                    self.pending = std::mem::take(&mut line).into_bytes();
+                } else {
+                    self.number = self.number.saturating_add(1);
+                }
                 return Ok(Some(source));
             }
             definitions.read(text, versions);
@@ -64,7 +72,7 @@ impl Lines<'_> {
     fn blocks(&mut self) -> Result<Vec<Vec<u8>>, CoreError> {
         let mut out = Vec::new();
         for _ in 0..rayon::current_num_threads() {
-            let mut block = Vec::new();
+            let mut block = std::mem::take(&mut self.pending);
             let mut start = self.reader.by_ref().take(BLOCK_BYTES);
             let read = start.read_to_end(&mut block);
             let read = read.and_then(|_| self.reader.read_until(b'\n', &mut block));
@@ -92,7 +100,7 @@ fn parse(block: &[u8], source: &Source, contigs: &ContigRegistry, n_fields: usiz
     Ok((out, number))
 }
 
-/// Adds the content of `path` to `input` and returns its format: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
+/// Adds the content of `path` to `input` and returns its format, [`Source::format`].
 /// Calls `take`, which empties [`AnnotationInput::windows`], after every few blocks. The result does
 /// not depend on the number of threads.
 ///
@@ -110,6 +118,7 @@ pub fn read_annotations(
         path,
         reader: open_text(path)?,
         number: 0,
+        pending: Vec::new(),
     };
     let source = lines.header(options, &mut input.versions)?;
     let source = source.ok_or_else(|| CoreError::Codec(format!("{} is empty", path.display())))?;
@@ -136,6 +145,12 @@ pub fn read_annotations(
         merged?;
         parsed = now;
         blocks = next?;
+    }
+    if let Source::VepJson(json) = &source
+        && let missing = json.missing()
+        && !missing.is_empty()
+    {
+        warn!("{} has no value of {}", path.display(), missing.join(", "));
     }
     Ok(source.format())
 }

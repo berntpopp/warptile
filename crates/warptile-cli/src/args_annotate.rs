@@ -13,8 +13,8 @@ pub struct AnnotateArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Import genes, effects and scores for all alleles from `VCF` files of VEP (`--vcf`, field
-    /// `CSQ`) or `SnpEff` (`ANN`), or from tables with the columns `CHROM POS REF ALT` and any of
+    /// Import genes, effects and scores for all alleles from the output of VEP (`--vcf`, `--json` or
+    /// `--tab --uploaded_allele`), from `VCF` files of `SnpEff` (`ANN`), or from tables with the columns `CHROM POS REF ALT` and any of
     /// `GENE GENE_ID IMPACT CONSEQUENCE LOF`. Plain or bgzipped. Genotypes in the files are ignored
     /// and those of the store are not rewritten.
     #[arg(long, num_args = 1.., value_name = "FILE", conflicts_with_all = ["allele", "contig", "consequence"])]

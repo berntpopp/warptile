@@ -4,6 +4,7 @@
 mod analytics_input;
 mod annotation_effects;
 mod annotation_event;
+mod annotation_formats;
 mod annotation_input;
 mod annotation_interner;
 mod annotation_layer;
@@ -13,6 +14,7 @@ mod annotation_rules;
 mod annotation_source;
 mod annotation_terms;
 mod annotation_text;
+mod annotation_vep;
 mod args;
 mod args_analytics;
 mod args_annotate;

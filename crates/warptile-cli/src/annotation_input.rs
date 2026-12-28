@@ -1,21 +1,18 @@
-//! Reads annotated alleles: `VCF` with VEP's `CSQ` (`vep` in gnomAD) or `SnpEff`'s `ANN`, or a table.
+//! Annotated alleles, and what several transcripts say about one.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use tracing::warn;
 use warptile_core::{ContigId, CoreError, WindowId, normalize_linear_allele};
-use warptile_io::{ContigRegistry, normalize_alt_bytes};
+use warptile_io::normalize_alt_bytes;
 
 use crate::annotation_event::Event;
 pub use crate::annotation_interner::Interner;
 use crate::annotation_layer::{Effect, Gene, GeneEffect, Impact, LofConfidence};
 use crate::annotation_rules::NumberRule;
-use crate::annotation_terms::{
-    Definitions, Origin, TermRule, entries, info_text, vep_numbers, vep_spelling,
-};
+use crate::annotation_terms::{Origin, TermRule};
 
 /// What to read besides genes and effects.
 #[derive(Debug, Clone, Copy)]
@@ -76,22 +73,22 @@ pub struct AnnotationInput {
 /// Fields of one transcript entry, as positions in it.
 #[derive(Debug, Clone, Default)]
 pub struct Columns {
-    allele: Option<usize>,
-    allele_number: Option<usize>,
+    pub allele: Option<usize>,
+    pub allele_number: Option<usize>,
     terms: Option<usize>,
     impact: Option<usize>,
     symbol: Option<usize>,
     gene_id: Option<usize>,
     lof: Option<usize>,
-    flag: Option<usize>,
+    pub flag: Option<usize>,
     /// Per requested field, its position in an entry; `None` for a field of `INFO`.
-    values: Vec<(Option<usize>, NumberRule)>,
+    pub values: Vec<(Option<usize>, NumberRule)>,
     /// The same for the text fields, and how to divide them.
-    texts: Vec<(Option<usize>, TermRule)>,
+    pub texts: Vec<(Option<usize>, TermRule)>,
 }
 
 impl Columns {
-    fn new(names: &[&str], options: InputOptions, spelling: [&str; 7], is_vcf: bool) -> Self {
+    pub fn new(names: &[&str], options: InputOptions, spelling: [&str; 7], is_vcf: bool) -> Self {
         let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
         let [allele, allele_number, terms, impact, symbol, gene_id, lof] = spelling.map(find);
         Self {
@@ -151,17 +148,17 @@ type Interned = (Vec<GeneEffect>, Vec<f32>, Vec<AlleleText>);
 
 /// What is said about one allele, collected over transcripts.
 #[derive(Default)]
-struct Collected<'a> {
+pub struct Collected<'a> {
     /// By symbol and stable identifier.
     genes: BTreeMap<(&'a str, &'a str), OfGene<'a>>,
     /// Numbers that are not about one gene.
-    values: Vec<f32>,
+    pub values: Vec<f32>,
     /// The same for texts.
-    texts: Texts<'a>,
+    pub texts: Texts<'a>,
 }
 
 impl<'a> Collected<'a> {
-    fn new(fields: usize) -> Self {
+    pub fn new(fields: usize) -> Self {
         Self {
             values: vec![f32::NAN; fields],
             ..Self::default()
@@ -169,7 +166,7 @@ impl<'a> Collected<'a> {
     }
 
     /// Adds one transcript, or one row of a table.
-    fn add(&mut self, entry: &[&'a str], columns: &Columns) -> Result<(), String> {
+    pub fn add(&mut self, entry: &[&'a str], columns: &Columns) -> Result<(), String> {
         let get = |column: Option<usize>| {
             let text = column.and_then(|c| entry.get(c)).copied().unwrap_or("");
             if text == "." || text == "-" { "" } else { text }
@@ -256,258 +253,6 @@ impl<'a> Collected<'a> {
     }
 }
 
-/// The part of `text`, the value of `field` in `INFO`, for alternate allele `nth` of `alts`: its own or
-/// the one of all.
-fn value_of_alt<'a>(
-    field: &str,
-    text: &'a str,
-    [nth, alts]: [usize; 2],
-) -> Result<&'a str, String> {
-    let values: Vec<&str> = text.split(',').collect();
-    let own = match values.len() {
-        n if n == alts => nth,
-        1 => 0,
-        n => {
-            return Err(format!(
-                "{field} has {n} values for {alts} alternate alleles"
-            ));
-        }
-    };
-    Ok(values.get(own).copied().unwrap_or(""))
-}
-
-/// How the lines of a file are read.
-pub(crate) enum Source {
-    Vcf {
-        /// `INFO` key of the transcripts, or `INFO` without any.
-        key: &'static str,
-        /// Number of fields of each of its entries.
-        entry_fields: usize,
-        columns: Columns,
-        fields: Vec<String>,
-        /// Name and `Number` of each text field.
-        text_fields: Vec<(String, String)>,
-    },
-    Table {
-        columns: Columns,
-        /// Contig, position, `REF`, `ALT`.
-        site: [usize; 4],
-    },
-}
-
-impl Source {
-    /// Reads the line with the column names.
-    pub fn new(
-        line: &str,
-        definitions: &Definitions,
-        options: InputOptions,
-    ) -> Result<Self, String> {
-        let names: Vec<&str> = line.trim_start_matches('#').split('\t').collect();
-        let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
-        let site = [find("CHROM"), find("POS"), find("REF"), find("ALT")];
-        let [Some(chrom), Some(pos), Some(reference), Some(alt)] = site else {
-            return Err(
-                if line.starts_with("#Uploaded_variation") || line.starts_with('{') {
-                    "this output of `vep` does not state REF and ALT; run it with --vcf"
-                } else {
-                    "the columns CHROM, POS, REF and ALT are needed"
-                }
-                .to_owned(),
-            );
-        };
-        let is_vcf = line.starts_with("#CHROM") && find("INFO").is_some();
-        let in_info = |name: &String| is_vcf && definitions.info.contains_key(name);
-        let (key, columns) = match &definitions.transcripts {
-            _ if !is_vcf => {
-                let spelling = ["", "", "CONSEQUENCE", "IMPACT", "GENE", "GENE_ID", "LOF"];
-                (None, Columns::new(&names, options, spelling, is_vcf))
-            }
-            Some((key, names)) => {
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                let spelling = if *key == "ANN" {
-                    [
-                        "Allele",
-                        "",
-                        "Annotation",
-                        "Annotation_Impact",
-                        "Gene_Name",
-                        "Gene_ID",
-                        "",
-                    ]
-                } else {
-                    [
-                        "Allele",
-                        "ALLELE_NUM",
-                        "Consequence",
-                        "IMPACT",
-                        "SYMBOL",
-                        "Gene",
-                        "LoF",
-                    ]
-                };
-                (Some(*key), Columns::new(&names, options, spelling, is_vcf))
-            }
-            // Such as the file of ClinVar.
-            None if !options.text_fields.is_empty() && options.text_fields.iter().all(in_info) => {
-                warn!("no CSQ or ANN field is defined, so no genes and effects are imported");
-                (Some("INFO"), Columns::new(&[], options, [""; 7], is_vcf))
-            }
-            None => {
-                return Err(
-                    "no CSQ (VEP) or ANN (SnpEff) field is defined in the header, so the file holds \
-                     no annotation; `vep` needs the option --vcf"
-                        .to_owned(),
-                );
-            }
-        };
-        let numbers = columns.values.iter().map(|(column, _)| *column);
-        let numbers = options.fields.iter().zip(numbers);
-        let texts = columns.texts.iter().map(|(column, _)| *column);
-        for (field, column) in numbers.chain(options.text_fields.iter().zip(texts)) {
-            if column.is_none() && !in_info(field) {
-                return Err(format!("the file has no field {field:?}"));
-            }
-        }
-        let mut text_fields = Vec::with_capacity(options.text_fields.len());
-        for (field, (column, _)) in options.text_fields.iter().zip(&columns.texts) {
-            let number = definitions.info.get(field).cloned().unwrap_or_default();
-            if column.is_none() && number == "0" {
-                return Err(format!("{field:?} is a flag of INFO and has no text"));
-            }
-            text_fields.push((field.clone(), number));
-        }
-        if let (Some(flag), None) = (options.transcript_flag, columns.flag) {
-            return Err(format!("the file has no transcript field {flag:?}"));
-        }
-        Ok(match key {
-            Some(key) => Self::Vcf {
-                key,
-                entry_fields: definitions.transcripts.as_ref().map_or(0, |(_, n)| n.len()),
-                columns,
-                fields: options.fields.to_vec(),
-                text_fields,
-            },
-            None => Self::Table {
-                columns,
-                site: [chrom, pos, reference, alt],
-            },
-        })
-    }
-
-    /// What the file is made of: `CSQ`, `vep`, `ANN`, `INFO` or `table`.
-    pub const fn format(&self) -> &'static str {
-        match self {
-            Self::Vcf { key, .. } => key,
-            Self::Table { .. } => "table",
-        }
-    }
-
-    /// Adds the alleles of a line to `input`.
-    pub fn parse(
-        &self,
-        line: &str,
-        contigs: &ContigRegistry,
-        n_fields: usize,
-        input: &mut AnnotationInput,
-    ) -> Result<(), String> {
-        if line.is_empty() {
-            return Ok(());
-        }
-        match self {
-            Self::Table { columns, site } => {
-                let cells: Vec<&str> = line.split('\t').collect();
-                let [Some(chrom), Some(pos), Some(reference), Some(alt)] =
-                    site.map(|c| cells.get(c).copied())
-                else {
-                    return Err("too few columns".to_owned());
-                };
-                let mut collected = Collected::new(n_fields);
-                collected.add(&cells, columns)?;
-                input.push(contigs.id_of(chrom), [pos, reference, alt], None, collected)
-            }
-            Self::Vcf {
-                key,
-                entry_fields,
-                columns,
-                fields,
-                text_fields,
-            } => {
-                // Genotypes after INFO are not looked at.
-                let mut cells = line.splitn(9, '\t');
-                let mut next = || cells.next().ok_or("fewer than eight columns");
-                let (chrom, pos, _, reference) = (next()?, next()?, next()?, next()?);
-                let (alts, _, _, info) = (next()?, next()?, next()?, next()?);
-                let contig = contigs.id_of(chrom);
-                let info: Vec<(&str, &str)> = info
-                    .split(';')
-                    .filter_map(|item| item.split_once('='))
-                    .collect();
-                let value_of = |name: &str| info.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
-                let transcripts = entries(value_of(key).unwrap_or(""), *entry_fields);
-                let alts: Vec<&str> = alts.split(',').collect();
-                let spelled = vep_spelling(reference, &alts);
-                let number = |t: &Vec<&str>| t.get(columns.allele_number?)?.parse::<usize>().ok();
-                let largest = transcripts.iter().filter_map(number).max();
-                let ordinals = vep_numbers(&alts, largest);
-                for (i, alt) in alts.iter().enumerate() {
-                    if matches!(*alt, "*" | "." | "<*>" | "<NON_REF>") {
-                        continue;
-                    }
-                    let mut is_named = transcripts.is_empty();
-                    let mut collected = Collected::new(n_fields);
-                    let ordinal = ordinals.get(i).map(ToString::to_string);
-                    for entry in &transcripts {
-                        let get = |c: Option<usize>| c.and_then(|c| entry.get(c)).copied();
-                        let applies = alts.len() == 1
-                            || match get(columns.allele_number) {
-                                Some(number) if !number.is_empty() => {
-                                    ordinal.as_deref() == Some(number)
-                                }
-                                _ => get(columns.allele)
-                                    .is_some_and(|a| a == *alt || Some(&a) == spelled.get(i)),
-                            };
-                        if applies {
-                            is_named = true;
-                            collected.add(entry, columns)?;
-                        }
-                    }
-                    for ((value, field), (column, rule)) in
-                        collected.values.iter_mut().zip(fields).zip(&columns.values)
-                    {
-                        if column.is_none() {
-                            let text = value_of(field).unwrap_or("");
-                            *value = rule.read(value_of_alt(field, text, [i, alts.len()])?);
-                        }
-                    }
-                    for (field, ((name, number), (column, rule))) in
-                        text_fields.iter().zip(&columns.texts).enumerate()
-                    {
-                        if column.is_none()
-                            && let Some(text) = value_of(name)
-                        {
-                            let text = info_text(name, number, text, [i, alts.len()])?;
-                            let terms = rule.terms(text).into_iter();
-                            collected.texts.extend(terms.map(|term| (field, term)));
-                        }
-                    }
-                    if alt.starts_with('<') && !is_named {
-                        // VEP writes `deletion` for `<DEL>`, which can stand for two alleles.
-                        input.symbolic = input.symbolic.saturating_add(1);
-                        continue;
-                    }
-                    input.push(
-                        contig,
-                        [pos, reference, alt],
-                        Some(Event::of(&value_of, i)),
-                        collected,
-                    )?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 impl AnnotationInput {
     /// Adds what was read from the parts of the text that follows, as if it had been read into
     /// `self`.
@@ -554,7 +299,8 @@ impl AnnotationInput {
         }
     }
 
-    fn push(
+    /// Adds an allele, whose position is as in a `VCF`.
+    pub fn push(
         &mut self,
         contig: Option<ContigId>,
         [pos, reference, alt]: [&str; 3],

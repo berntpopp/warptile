@@ -332,10 +332,10 @@ warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,
 warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
 ```
 
-- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`.
-  The other output formats do not state `REF` and `ALT` and are refused. Files can be compressed with
-  `gzip` or `bgzip`. Imports of the test output of vep-rs equal its `JSON` in effects, impact and LOFTEE
-  confidence for all alleles compared.
+- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`, `--json` or
+  `--tab --uploaded_allele`, plain or compressed. All three outputs of vep-rs give the same annotation in the tests. For
+  records with several alleles add `--allele_number`. Use `--vcf` for frequencies of known variants, which `JSON` nests
+  in another place, and for `INFO`.
 - Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never
