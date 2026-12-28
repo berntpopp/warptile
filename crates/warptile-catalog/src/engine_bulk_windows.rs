@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use super::{BulkWindowIngestSession, CompactedWin};
-use crate::columns::ColumnarWindow;
+use crate::columns::{ColumnarWindow, sort_facts};
 use crate::compactor::compact_window_direct_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
@@ -426,7 +426,7 @@ fn assemble(
                     stripe.0
                 )));
             }
-            facts.sort_unstable();
+            sort_facts(&mut facts);
             facts.dedup();
             facts.retain(|fact| is_fact_live(fact, Some(vector)));
             let tile = assemble_tile(window, stripe, None, &facts, opts)?;

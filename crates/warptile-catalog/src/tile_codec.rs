@@ -21,8 +21,7 @@ use warptile_stripe::{
 };
 
 use crate::columns::{
-    ColumnarWindow, SharedFact, add_column_attrs, alleles_with_own_calls, column_plane,
-    in_fact_order,
+    ColumnarWindow, SharedFact, add_column_attrs, alleles_with_own_calls, column_plane, sort_facts,
 };
 use crate::compactor::aux_needed_for_an;
 use crate::facts::{
@@ -191,7 +190,8 @@ pub(crate) fn assemble_columnar_tile(
     input: &ColumnarWindow,
     skip_aux: bool,
 ) -> Result<AssembledTile, CoreError> {
-    let mut facts = in_fact_order(&input.facts);
+    let mut facts = input.facts.clone();
+    sort_facts(&mut facts);
     facts.dedup();
     let opts = TileBuildOptions {
         compute_planes: false,

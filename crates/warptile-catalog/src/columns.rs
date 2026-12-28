@@ -8,8 +8,10 @@
 use std::collections::BTreeSet;
 
 use croaring::Bitmap;
+use rayon::prelude::*;
 use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId,
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, CoreError, GlobalSubjectId, LocalSubjectId,
+    ModalitySlot, SubjectStripeId,
 };
 
 use warptile_stripe::{SitePlane, quantize_gq};
@@ -140,16 +142,25 @@ impl ColumnarWindow {
     }
 }
 
-/// `facts` of one stripe in their natural order.
+/// Puts `facts` of one stripe in their natural order.
 ///
 /// Facts are large, so small keys are sorted in their place; whole facts are compared only where
 /// the keys are equal.
-pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
+pub(crate) fn sort_facts(facts: &mut [Fact]) {
+    let calls = facts.iter().filter_map(|f| match f {
+        Fact::Call(call) => Some(call.allele_uid),
+        _ => None,
+    });
+    let alleles: AlleleUidHashSet = calls.collect();
+    let mut alleles: Vec<AlleleUid> = alleles.into_iter().collect();
+    alleles.sort_unstable();
+    let rank_of: AlleleUidHashMap<u64> = alleles.into_iter().zip(0..).collect();
     // Kind, subject, modality and start, in the order in which `Fact` compares them.
     let key = |fact: &Fact| {
+        let local = u64::from(fact.subject().local_id().0);
         let (kind, start) = match fact {
             // These two do not start with a subject.
-            Fact::Call(_) => return 0,
+            Fact::Call(c) => return rank_of.get(&c.allele_uid).unwrap_or(&0) << 16 | local,
             Fact::Cover(_) => return 6 << 60,
             Fact::Band(b) => (1_u64, b.start_0based),
             Fact::Star(s) => (2, s.start_0based),
@@ -159,13 +170,24 @@ pub(crate) fn in_fact_order(facts: &[Fact]) -> Vec<Fact> {
             Fact::Phase(p) => (7, p.start_0based),
             Fact::Own(_) => (8, 0),
         };
-        let local = u64::from(fact.subject().local_id().0);
         let modality = u64::from(fact.modality().as_u8());
         kind << 60 | local << 40 | modality << 32 | u64::from(start)
     };
-    let mut order: Vec<(u64, &Fact)> = facts.iter().map(|f| (key(f), f)).collect();
-    order.sort_unstable();
-    order.into_iter().map(|(_, f)| *f).collect()
+    let keyed = facts.par_iter().enumerate().map(|(at, f)| (key(f), at));
+    let mut order: Vec<(u64, usize)> = keyed.collect();
+    order.par_sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| facts.get(a.1).cmp(&facts.get(b.1)))
+    });
+    // Where the fact that belongs here was moved to by the swaps before.
+    for to in 0..facts.len() {
+        let next = |at: usize| order.get(at).map_or(to, |(_, from)| *from);
+        let mut from = next(to);
+        while from < to {
+            from = next(from);
+        }
+        facts.swap(to, from);
+    }
 }
 
 /// Local ids of everybody who carries an allele of `columns`.
@@ -272,6 +294,25 @@ mod tests {
         assert_eq!(all, [uid(3), uid(5), uid(9)]);
     }
 
+    fn call(subject: GlobalSubjectId, modality: ModalitySlot, pos: u32, gq: u32) -> CallFact {
+        CallFact {
+            allele_uid: explicit_star_origin(ContigId(1), pos),
+            subject,
+            modality,
+            slot: SlotKind::Germline,
+            dosage: 1,
+            hom: false,
+            phased: true,
+            written_first: false,
+            pass: true,
+            gq: u8::try_from(gq).unwrap(),
+            zero_gq: false,
+            somatic: false,
+            somatic_vaf: None,
+            heteroplasmy: None,
+        }
+    }
+
     #[test]
     fn keys_sort_like_facts() {
         let mut facts = Vec::new();
@@ -295,7 +336,8 @@ mod tests {
                     _ => CallabilityBand::Band3HighPass,
                 },
             };
-            facts.push(match digit(19, 7) {
+            facts.push(match digit(19, 8) {
+                7 => Fact::Call(call(subject, modality, digit(11, 4), digit(13, 3))),
                 6 => Fact::Own(OwnFact {
                     subject,
                     modality,
@@ -350,7 +392,8 @@ mod tests {
                 }),
             });
         }
-        let keyed = in_fact_order(&facts);
+        let mut keyed = facts.clone();
+        sort_facts(&mut keyed);
         facts.sort_unstable();
         assert_eq!(keyed, facts);
     }

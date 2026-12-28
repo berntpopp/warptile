@@ -21,6 +21,7 @@ use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
 };
 
+use crate::columns::sort_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, is_fact_live};
 use crate::facts_fold::apply_wal;
@@ -263,7 +264,7 @@ pub(crate) fn compact_window_direct_facts(
         return Err(foreign_stripe_err(stripe));
     }
     // A dense window of a large cohort has millions. Equal facts are the same in every respect.
-    added_facts.par_sort_unstable();
+    sort_facts(&mut added_facts);
     added_facts.dedup();
     let is_live = |fact: &Fact| is_fact_live(fact, Some(vector));
     if !added_facts.par_iter().all(is_live) {

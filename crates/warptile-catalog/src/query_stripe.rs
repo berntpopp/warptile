@@ -212,14 +212,18 @@ pub(crate) struct StripeScan<'a> {
     pub(crate) only_at: Option<Vec<u32>>,
 }
 
-/// Decodes a section. The facts of subjects with uncompacted deltas are taken from `whole` ones.
+/// Decodes a section, or takes it from `ready`. The facts of subjects with uncompacted deltas are taken from `whole` ones.
 fn load_section(
+    ready: &mut Option<Vec<ModalitySection>>,
     view: Option<&TileView>,
     stripe: SubjectStripeId,
     modality: ModalitySlot,
     request: &ScanRequest,
     whole: bool,
 ) -> Result<Option<ModalitySection>, CoreError> {
+    if let Some(ready) = ready {
+        return Ok(ready.extract_if(.., |s| s.modality == modality).next());
+    }
     let Some(view) = view else {
         return Ok(None);
     };
@@ -301,10 +305,7 @@ impl<'a> StripeScan<'a> {
         let whole = !hot_subjects.is_empty();
         let sections = modalities
             .iter()
-            .map(|(m, _)| match &mut ready {
-                Some(ready) => Ok(ready.extract_if(.., |s| s.modality == *m).next()),
-                None => load_section(view.as_ref(), stripe, *m, request, whole),
-            })
+            .map(|(m, _)| load_section(&mut ready, view.as_ref(), stripe, *m, request, whole))
             .collect::<Result<Vec<_>, _>>()?;
         let aux = aux.flatten();
         let mut hot = None;

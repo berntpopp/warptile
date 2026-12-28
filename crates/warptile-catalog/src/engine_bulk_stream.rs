@@ -162,21 +162,15 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         .collect();
     let newcomers = newcomers(engine, &meta_list)?;
     let wal_snap_lsn = engine.wal.last_lsn();
-    let mut stripe_meta = BTreeMap::new();
-    for &stripe in working_vectors.keys() {
-        let next_gen = engine.partitions.generation(stripe).checked_add(1).ok_or(
-            CoreError::IntegerOverflow {
-                context: "compaction generation",
-            },
-        )?;
-        stripe_meta.insert(
-            stripe,
-            (
-                next_gen,
-                wal_snap_lsn.max(engine.partitions.folded_lsn(stripe)),
-            ),
-        );
-    }
+    let stripe_meta = working_vectors.keys().map(|&stripe| {
+        let next = engine.partitions.generation(stripe).checked_add(1);
+        let generation = next.ok_or(CoreError::IntegerOverflow {
+            context: "compaction generation",
+        })?;
+        let folded_lsn = wal_snap_lsn.max(engine.partitions.folded_lsn(stripe));
+        Ok((stripe, (generation, folded_lsn)))
+    });
+    let stripe_meta = stripe_meta.collect::<Result<_, CoreError>>()?;
 
     Ok(BulkWindowIngestSession {
         callsets_meta: meta_list,
