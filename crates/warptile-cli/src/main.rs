@@ -52,6 +52,7 @@ mod cmd_gene_test;
 mod cmd_heteroplasmy;
 mod cmd_ingest;
 mod cmd_ld;
+mod cmd_pca;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
@@ -155,6 +156,7 @@ async fn main() -> ExitCode {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
         Command::Ld(args) => output::is_stdout(&args.out),
+        Command::Pca(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
@@ -228,6 +230,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Regions(args) => cmd_regions::run_regions(&args).await,
         Command::Relatedness(args) => cmd_relatedness::run_relatedness(&args).await,
         Command::Ld(args) => cmd_ld::run_ld(&args).await,
+        Command::Pca(args) => cmd_pca::run_pca(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,

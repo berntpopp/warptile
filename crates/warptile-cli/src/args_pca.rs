@@ -92,3 +92,51 @@ pub struct LdArgs {
     #[arg(long)]
     pub contig: Option<String>,
 }
+
+/// Arguments for `warptile pca` (principal components of ancestry).
+#[derive(Debug, Args)]
+pub struct PcaArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// Table with a line for each sample and a column for each component (`PC1`, ...), for
+    /// `--covariates` of `gwas` and `gene-test`.
+    ///
+    /// The components are calculated from the samples of `--keep`, or else from all. All other samples of
+    /// the store are placed among them (projected).
+    #[arg(long, visible_alias = "output")]
+    pub out: PathBuf,
+    /// Number of components.
+    #[arg(long, default_value_t = 10, conflicts_with = "project")]
+    pub components: usize,
+    /// People, and which alleles are used if there is no `--alleles`.
+    #[command(flatten)]
+    pub sites: CommonSiteArgs,
+    /// Use the alleles in this file, as `warptile ld` writes it, whatever their frequency is.
+    #[arg(long, value_name = "FILE", conflicts_with = "project")]
+    pub alleles: Option<PathBuf>,
+    /// Largest accepted error of a component: how far its product with the relationship matrix is
+    /// from a multiple of itself, relative to its eigenvalue.
+    #[arg(long, default_value_t = 1e-4, conflicts_with = "project")]
+    pub tolerance: f64,
+    /// Keep genotypes in up to this many MiB of memory instead of reading them again in each pass.
+    ///
+    /// Each takes 3 bits for a sample and an allele. The result is the same.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = 0,
+        conflicts_with = "project"
+    )]
+    pub keep_genotypes: u32,
+    /// Also write what each allele adds to the components, for `--project` with another store.
+    #[arg(long, value_name = "FILE", conflicts_with = "project")]
+    pub loadings: Option<PathBuf>,
+    /// Calculate no components. Place the samples, of `--keep` if it is there, among the components of
+    /// these `--loadings`.
+    #[arg(long, value_name = "FILE")]
+    pub project: Option<PathBuf>,
+    /// Do not correct projected samples, which then lie too close to 0.
+    #[arg(long)]
+    pub uncorrected: bool,
+}

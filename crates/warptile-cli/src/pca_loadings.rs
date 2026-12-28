@@ -1,10 +1,30 @@
-//! Files of alleles.
+//! Files of alleles and of what they add to principal components, see `docs/spec/pca-loadings-v1.md`.
 
-use warptile_catalog::{AllelesByWindow, allele_window};
-use warptile_core::AlleleUid;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
 
+use warptile_catalog::{AllelesByWindow, PcaLoadings, WarptileEngine, allele_window};
+use warptile_core::{AlleleUid, CoreError};
+
+use crate::analytics_input::{Found, find_named};
+use crate::cmd_ld::for_each_name;
+use crate::cmd_relatedness::{read, write_file};
+use crate::store_meta::StoreMeta;
+use crate::store_open::coord_system_of;
+
+const VERSION: &str = "##warptile-pca-loadings=1";
+const COORDINATES: &str = "##coordinates=";
+const PEOPLE: &str = "##people=";
+const ALLELES: &str = "##alleles=";
+const TOTAL: &str = "##sum-of-all-eigenvalues=";
+const EIGENVALUES: &str = "##eigenvalues=";
 /// How the alleles were chosen, in the files of `ld` and in loadings.
 pub const CHOICE: &str = "##alleles-chosen-by=";
+
+fn bad(path: &Path, what: &str) -> CoreError {
+    CoreError::Codec(format!("{}: {what}", path.display()))
+}
 
 /// Alleles by the window that has their genotypes.
 pub fn by_window<'a>(alleles: impl IntoIterator<Item = &'a AlleleUid>) -> AllelesByWindow {
@@ -15,4 +35,232 @@ pub fn by_window<'a>(alleles: impl IntoIterator<Item = &'a AlleleUid>) -> Allele
         }
     }
     out
+}
+
+/// The columns of the lines of a table, without comments and the line with the names of the columns.
+fn rows(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
+    let lines = text.lines().enumerate();
+    let lines = lines.filter(|(_, line)| !line.starts_with('#') && !line.trim().is_empty());
+    let lines = lines.map(|(nth, line)| (nth.saturating_add(1), line.split('\t').collect()));
+    lines.filter(|(_, columns): &(usize, Vec<&str>)| columns.first() != Some(&"CHROM"))
+}
+
+/// The alleles of a table whose first columns are `CHROM`, `POS`, `REF` and `ALT`.
+///
+/// # Errors
+/// Returns read errors, [`CoreError::Codec`] on a malformed file, and [`CoreError::NotFound`] if the store
+/// does not have an allele.
+pub fn read_alleles(path: &Path, meta: &mut StoreMeta) -> Result<AllelesByWindow, CoreError> {
+    let text = read(path)?;
+    let mut named: Vec<[&str; 4]> = Vec::new();
+    for (line, columns) in rows(&text) {
+        let columns = columns.first_chunk::<4>();
+        let what = || format!("line {line} does not have CHROM, POS, REF and ALT");
+        named.push(*columns.ok_or_else(|| bad(path, &what()))?);
+    }
+    let found = find_named(&named, meta)?;
+    let mut alleles = Vec::with_capacity(found.len());
+    for (name, (uid, is_known)) in named.iter().zip(found) {
+        let uid = uid.filter(|_| is_known);
+        let what = || CoreError::NotFound(format!("allele {}", name.join(":")));
+        alleles.push(uid.ok_or_else(what)?);
+    }
+    if alleles.is_empty() {
+        return Err(bad(path, "no alleles"));
+    }
+    Ok(by_window(&alleles))
+}
+
+/// The value of a line of the header.
+fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let mut lines = text.lines().take_while(|line| line.starts_with('#'));
+    lines.find_map(|line| line.strip_prefix(name))
+}
+
+/// How the alleles in a file were chosen, as far as it says so.
+///
+/// # Errors
+/// Returns read errors.
+pub fn choice_of(path: &Path) -> Result<String, CoreError> {
+    let text = read(path)?;
+    Ok(header(&text, CHOICE)
+        .unwrap_or("a list of the user")
+        .to_owned())
+}
+
+/// Writes loadings. `choice` says how the alleles were chosen.
+///
+/// # Errors
+/// Returns write errors and those of the site index.
+pub fn write(
+    path: &Path,
+    loadings: &PcaLoadings,
+    choice: &str,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<(), CoreError> {
+    let width = loadings.eigenvalues.len();
+    let eigenvalues: Vec<String> = loadings.eigenvalues.iter().map(f64::to_string).collect();
+    let mut text = format!(
+        "{VERSION}\n{COORDINATES}{}\n{PEOPLE}{}\n{ALLELES}{}\n{CHOICE}{choice}\n{TOTAL}{}\n{EIGENVALUES}{}\n\
+         CHROM\tPOS\tREF\tALT\tCOUNTED\tFREQUENCY",
+        coord_system_of(engine),
+        loadings.people,
+        loadings.count,
+        loadings.total,
+        eigenvalues.join(",")
+    );
+    for nth in 1..=width {
+        // Formatting into a `String` cannot fail.
+        let _ = write!(text, "\tPC{nth}");
+    }
+    text.push('\n');
+    let rows = loadings.frequencies.iter();
+    let rows = rows.zip(loadings.values.chunks_exact(width.max(1)));
+    let rows: HashMap<&AlleleUid, _> = loadings.alleles.iter().zip(rows).collect();
+    for_each_name(&by_window(&loadings.alleles), meta, |uid, name| {
+        let Some((frequency, values)) = rows.get(uid) else {
+            return;
+        };
+        let alt = name.rsplit('\t').next().unwrap_or_default();
+        let _ = write!(text, "{name}\t{alt}\t{frequency}");
+        for value in *values {
+            let _ = write!(text, "\t{value:.7e}");
+        }
+        text.push('\n');
+    })?;
+    write_file(path, &text)
+}
+
+/// Loadings for the alleles of a store.
+pub struct Fitted {
+    /// Those of the file that the store can have.
+    pub loadings: PcaLoadings,
+    /// Alleles that the store lists.
+    pub listed: usize,
+    /// Those among them that it has with `REF` and `ALT` the other way round.
+    pub swapped: usize,
+}
+
+/// A line of the table of loadings.
+struct Line<'a> {
+    allele: [&'a str; 4],
+    frequency: f64,
+    values: Vec<f64>,
+}
+
+impl Line<'_> {
+    /// Counts the other allele from now on.
+    fn turn(&mut self) {
+        self.frequency = 1.0 - self.frequency;
+        self.values.iter_mut().for_each(|value| *value = -*value);
+    }
+}
+
+/// Reads loadings and finds their alleles in a store, which does not have to list all.
+///
+/// # Errors
+/// Returns read errors, and [`CoreError::Codec`] on a malformed file or one for other coordinates.
+pub fn read_loadings(
+    path: &Path,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Fitted, CoreError> {
+    let text = read(path)?;
+    if text.lines().next() != Some(VERSION) {
+        return Err(bad(
+            path,
+            "no loadings of `warptile pca --loadings`, or of a newer version",
+        ));
+    }
+    let header =
+        |name: &str| header(&text, name).ok_or_else(|| bad(path, &format!("no line {name}")));
+    let (theirs, ours) = (header(COORDINATES)?, coord_system_of(engine));
+    if theirs != ours {
+        return Err(bad(
+            path,
+            &format!("the positions are those of {theirs}, and the store has {ours}"),
+        ));
+    }
+    let number = |text: &str| {
+        let value = text.parse::<f64>().ok().filter(|v| v.is_finite());
+        value.ok_or_else(|| bad(path, &format!("{text:?} is no number")))
+    };
+    let count = |name: &str| {
+        let value = header(name)?.parse::<usize>();
+        value.map_err(|_| bad(path, &format!("no number after {name}")))
+    };
+    let eigenvalues = header(EIGENVALUES)?.split(',').map(number);
+    let eigenvalues = eigenvalues.collect::<Result<Vec<f64>, _>>()?;
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    for (nth, columns) in rows(&text) {
+        let wrong = || bad(path, &format!("line {nth} is malformed"));
+        let (allele, values) = columns.split_first_chunk::<4>().ok_or_else(wrong)?;
+        let (&[counted, frequency], values) = values.split_first_chunk().ok_or_else(wrong)?;
+        let mut line = Line {
+            allele: *allele,
+            frequency: number(frequency)?,
+            values: values
+                .iter()
+                .map(|value| number(value))
+                .collect::<Result<_, _>>()?,
+        };
+        let [_, _, reference, alt] = *allele;
+        let is_known = counted == alt || counted == reference;
+        let varies = line.frequency > 0.0 && line.frequency < 1.0;
+        if !is_known || !varies || reference == alt || values.len() != eigenvalues.len() {
+            return Err(wrong());
+        }
+        if counted == reference {
+            line.turn();
+        }
+        lines.push(line);
+    }
+    // A file that was cut off must not pass for one with fewer alleles.
+    if lines.is_empty() || lines.len() != count(ALLELES)? || eigenvalues.iter().any(|v| *v <= 0.0) {
+        return Err(bad(
+            path,
+            "not as many alleles as its header says, or eigenvalues that are not above 0",
+        ));
+    }
+    let mut out = Fitted {
+        loadings: PcaLoadings {
+            count: lines.len(),
+            people: count(PEOPLE)?,
+            total: number(header(TOTAL)?)?,
+            eigenvalues,
+            ..PcaLoadings::default()
+        },
+        listed: 0,
+        swapped: 0,
+    };
+    let as_named: Vec<[&str; 4]> = lines.iter().map(|line| line.allele).collect();
+    let turned: Vec<[&str; 4]> = as_named
+        .iter()
+        .map(|[c, p, r, a]| [*c, *p, *a, *r])
+        .collect();
+    let found = find_named(&as_named, meta)?;
+    let found: Vec<_> = found.into_iter().zip(find_named(&turned, meta)?).collect();
+    let is_swapped = |(here, turned): &(Found, Found)| !here.1 && turned.1;
+    out.swapped = found.iter().filter(|found| is_swapped(found)).count();
+    for (mut line, found) in lines.into_iter().zip(found) {
+        let ((uid, is_listed), (other, _)) = found;
+        out.listed = out
+            .listed
+            .saturating_add(usize::from(is_listed || is_swapped(&found)));
+        let uid = if is_swapped(&found) {
+            line.turn();
+            other
+        } else {
+            // People who were looked at there have two copies of `REF`, also if the store does not list
+            // the allele. This needs a `REF` that can be relied on.
+            uid.filter(|_| is_listed || out.swapped == 0)
+        };
+        if let Some(uid) = uid {
+            out.loadings.alleles.push(uid);
+            out.loadings.frequencies.push(line.frequency);
+            out.loadings.values.extend(line.values);
+        }
+    }
+    Ok(out)
 }
