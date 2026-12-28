@@ -22,7 +22,7 @@ use warptile_core::{
 };
 
 use crate::query::QueryContext;
-use crate::query_bits::Bits;
+use crate::query_bits::{Bits, Locals};
 use crate::query_overlay::PlaneKind;
 
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
@@ -566,15 +566,16 @@ impl AlleleDose {
         }
     }
 
-    /// Adds the carriers of evidence entry `entry`; `mask` limits which subjects may contribute.
-    pub(crate) fn add_carriers(
+    /// Adds the carriers of evidence entry `entry`; `mask` limits which subjects may contribute. `pass`
+    /// are those that pass, `None` if all do.
+    pub(crate) fn add_carriers<'a>(
         &mut self,
         state: &LocusState,
         entry: usize,
         mask: Option<&Bits>,
-        carriers: &Bitmap,
-        hom_alt: &Bitmap,
-        pass: &Bitmap,
+        carriers: impl Into<Locals<'a>>,
+        hom_alt: impl Into<Locals<'a>>,
+        pass: Option<&Bitmap>,
     ) {
         let Some(claimed) = state.claimed.get(entry) else {
             return;
@@ -597,11 +598,11 @@ impl AlleleDose {
         self.one.or(&self.raw);
         self.two.or(&self.hom);
         self.raw.or(&self.hom);
-        if pass == carriers {
-            self.pass.or(&self.raw);
-        } else {
+        if let Some(pass) = pass {
             self.hom.load_bitmap(pass);
             self.pass.or_and(&self.raw, &self.hom);
+        } else {
+            self.pass.or(&self.raw);
         }
     }
 

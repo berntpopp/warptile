@@ -90,7 +90,8 @@ impl StripeLocus<'_> {
         let mut dose = AlleleDose::new(self.words);
         for (slot, entry) in entries.clone().enumerate() {
             if let Some(Some(p)) = self.planes.get(entry) {
-                dose.add_carriers(state, slot, self.cold_mask, p.carriers, p.hom_alt, p.pass);
+                let pass = (p.pass != p.carriers).then_some(p.pass);
+                dose.add_carriers(state, slot, self.cold_mask, p.carriers, p.hom_alt, pass);
             }
         }
         if let Some(evidence) = self.evidence.get(entries) {

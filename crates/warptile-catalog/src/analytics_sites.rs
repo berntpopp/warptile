@@ -268,7 +268,7 @@ impl SiteGenotypes {
         let Some(plane) = plane else {
             return;
         };
-        let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
+        let left_out = rejected.clone().filter(|l| plane.sets()[0].contains(*l));
         let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
         self.with_copies = self.with_copies.saturating_add(carriers);
@@ -424,7 +424,7 @@ pub(crate) fn expected_copies(
     }
 }
 
-/// Calls `visit` with the genotypes of every requested site of `window`, ascending.
+/// Calls `visit` with the genotypes of every requested site of `window`, ascending. It may take them.
 ///
 /// # Errors
 /// Returns `.wtl` storage or decoding errors, or the first error of `visit`.
@@ -433,7 +433,7 @@ pub(crate) fn for_each_site(
     index: &SubjectIndex,
     window: WindowId,
     request: &RegionRequest<'_>,
-    mut visit: impl FnMut(&SiteGenotypes) -> Result<(), CoreError>,
+    mut visit: impl FnMut(&mut SiteGenotypes) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut scan = WindowScan::load(ctx, window, request)?;
     scan.expect_called(|stripe| index.by_stripe.get(&stripe).map(|m| m.words.as_slice()));

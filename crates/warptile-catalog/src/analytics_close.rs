@@ -23,6 +23,7 @@ use crate::analytics_null::{Null, taking_part};
 use crate::analytics_orders::{Faster, Orders, Packed, add, derivatives, lines, times};
 use crate::analytics_planes::Coded;
 use crate::analytics_projection::Projection;
+use crate::analytics_screen::Screen;
 use crate::analytics_singles::{CHUNK, Singles, put};
 
 /// Limit for the first term left out, in standard errors of the coefficients and for a typical subject.
@@ -354,6 +355,23 @@ impl Trait {
         Close::new(&self.null, &self.y, &self.rows, faster, gone)
     }
 
+    /// Sums at the fit of `screen`.
+    fn orders_at(&self, screen: &Screen) -> Option<Orders> {
+        let coefficients = self.null.coefficients.iter().zip(&screen.step);
+        let coefficients = coefficients.map(|(all, step)| all + step).collect();
+        let everyone = taking_part(&self.y, &[]);
+        let mut fit = Null::at(coefficients, &self.y, &self.rows, None, &everyone);
+        // With relatives, the linear predictor has more than the covariates.
+        let subjects = screen.subjects.iter().flat_map(|s| s.eta.iter().zip(&s.mu));
+        let values = fit.eta.iter_mut().zip(&mut fit.weight);
+        for ((eta, weight), (now, mu)) in values.zip(subjects).filter(|((eta, _), _)| !eta.is_nan())
+        {
+            (*eta, *weight) = (*now, mu * (1.0 - mu));
+        }
+        fit.lower = cholesky(&screen.information, f64::MIN_POSITIVE)?;
+        Some(Orders::complete(&fit, &self.rows, &self.faster().views))
+    }
+
     /// Firth's test from the fit of the covariates, without the subjects of `gone`. `None` if only
     /// [`Penalised`] can tell.
     pub(crate) fn near(
@@ -364,20 +382,19 @@ impl Trait {
     ) -> Option<Estimate> {
         let usable = self.null.fitted && self.y.len() >= MIN_TO_START_NEAR;
         let screen = self.screen().filter(|_| usable)?;
+        let orders = || {
+            let orders = || self.orders_at(screen);
+            self.orders.get_or_init(orders).as_ref()
+        };
+        let largest = &self.faster().views.largest;
+        if self.width <= MOST_PREDICTORS
+            && let Some(estimate) = screen.exact_rare(orders, largest, &self.rows, dosage, gone)
+        {
+            return Some(estimate);
+        }
         let allele = screen.allele(&self.faster().views.blocks, &self.rows, dosage, gone)?;
         let other = &self.null.penalty(&self.rows).step;
         let close = close.filter(|close| close.is_tiny());
-        let orders = || {
-            self.orders.get_or_init(|| {
-                let steps = self.null.coefficients.iter().zip(&screen.step);
-                let fit = steps
-                    .map(|(coefficient, step)| coefficient + step)
-                    .collect();
-                let everyone = taking_part(&self.y, &[]);
-                let fit = Null::at(fit, &self.y, &self.rows, None, &everyone);
-                Orders::complete(&fit, &self.rows, &self.faster().views)
-            })
-        };
         screen.exact(
             &self.faster().views,
             &allele,
@@ -385,7 +402,7 @@ impl Trait {
             gone,
             other,
             close.and_then(|close| {
-                let orders = orders();
+                let orders = orders()?;
                 let is_exact = orders.left_out(&close.step)?.abs() < TINY;
                 is_exact.then_some((&*close.step, orders))
             }),
@@ -479,5 +496,20 @@ mod tests {
         let many = |s: &u32| case(*s) && s.is_multiple_of(2) && *s != 5;
         let many: Vec<u32> = (0..subjects).filter(many).collect();
         assert!(Close::new(&all, &y, &rows, &faster, &many).is_none());
+    }
+
+    /// 300 cases of 1,201 people give 300.5 / 1,202 = 1/4 with the penalty. The weight is then w = 3/16 and
+    /// its third derivative w (1 - 2/4) (1 - 12 w) = -0.625 w. A step of 0.1 leaves out half of
+    /// -0.625 * 0.1^3 / 6 of the logarithm.
+    #[test]
+    fn what_the_penalty_leaves_out_is_known() {
+        let y: Vec<Option<f64>> = (0..1_201)
+            .map(|s| Some(f64::from(u8::from(s < 300))))
+            .collect();
+        let kind = crate::analytics_case_control::TraitKind::CaseControl;
+        let model = Trait::new(kind, &y, &[], &[]).unwrap();
+        let orders = model.orders_at(model.screen().unwrap()).unwrap();
+        let left_out = orders.left_out(&[0.1]).unwrap();
+        assert!((left_out + 0.625e-3 / 12.0).abs() < 1e-12, "{left_out}");
     }
 }

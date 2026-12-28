@@ -6,7 +6,7 @@ use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
 use super::Words;
-use crate::wire_ext::{codec_err, read_varint_u32, read_varint_usize, write_len};
+use crate::wire_ext::{codec_err, read_varint_usize, write_len};
 
 pub(super) const STRIPE_WORDS: usize = 1024;
 /// Words with a bit for both haplotypes of every subject of a stripe.
@@ -135,21 +135,26 @@ fn is_one(bits: &[u64; HAPLOTYPE_WORDS], col: u32) -> bool {
         .is_some_and(|word| (word >> (col % 64)) & 1 == 1)
 }
 
-/// Copies the first `len` values. Most runs are short, and a copy of fixed size is faster than one of
-/// their length: what it writes too much is overwritten by the next run. `None` if a slice is too
-/// short.
+/// Copies the first `len` values and returns what follows in both slices, `None` if one is too short.
+/// Steps of fixed size are faster than a copy of the length of a run: what they write too much is
+/// overwritten by the next run.
 #[inline]
-fn copy_run(from: &[u32], len: usize, to: Option<&mut [u32]>) -> Option<()> {
+fn copy_run<'f, 't>(
+    from: &'f [u32],
+    to: &'t mut [u32],
+    len: usize,
+) -> Option<(&'f [u32], &'t mut [u32])> {
     const STEP: usize = 16;
-    let to = to?;
-    if len <= STEP
-        && let (Some(from), Some(to)) = (from.first_chunk::<STEP>(), to.first_chunk_mut::<STEP>())
-    {
-        *to = *from;
+    let steps = len.checked_next_multiple_of(STEP)?;
+    if let (Some(from), Some(to)) = (from.get(..steps), to.get_mut(..steps)) {
+        let to = to.as_chunks_mut::<STEP>().0;
+        for (from, to) in from.as_chunks::<STEP>().0.iter().zip(to) {
+            *to = *from;
+        }
     } else {
         to.get_mut(..len)?.copy_from_slice(from.get(..len)?);
     }
-    Some(())
+    Some((from.get(len..)?, to.get_mut(len..)?))
 }
 
 /// The bits of `all` that belong to first haplotypes, moved together, and their number. The values
@@ -360,7 +365,7 @@ impl PbwtState {
         &mut self,
         runs: &[u32],
     ) -> Result<(Words, Words), CoreError> {
-        let (carriers, hom_alt) = self.decode_planes_and_advance(runs)?;
+        let (carriers, hom_alt) = self.decode_planes_and_advance(runs, false)?;
         if hom_alt.iter().zip(&carriers).any(|(&h, &c)| (h & !c) != 0) {
             return Err(codec_err(
                 "HOM_ALT haplotype plane in 2W PBWT is not a subset of carriers",
@@ -370,14 +375,12 @@ impl PbwtState {
     }
 
     /// Decodes the subjects whose first and whose second haplotypes are in the runs, and advances the
-    /// permutation past the site.
+    /// permutation past the site, unless `is_last` tells that no other follows.
     pub(super) fn decode_planes_and_advance(
         &mut self,
         runs: &[u32],
+        is_last: bool,
     ) -> Result<(Words, Words), CoreError> {
-        let (first, second) = self.planes_mut();
-        first.fill(0);
-        second.fill(0);
         let exceeded = || codec_err("2W PBWT runs exceed haplotype universe");
         // Those without the allele come first, so their number tells where the others go.
         let without = runs.iter().step_by(2).try_fold(0_usize, |sum, &len| {
@@ -385,25 +388,32 @@ impl PbwtState {
         });
         let without = without.ok_or_else(exceeded)?;
         let next = self.ones_scratch.split_at_mut_checked(without);
-        let (zeros, ones) = next.ok_or_else(exceeded)?;
-        let (mut n_zeros, mut n_ones, mut start) = (0_usize, 0_usize, 0_usize);
-        for (&len, bit) in runs.iter().zip([false, true].into_iter().cycle()) {
-            let len = usize::try_from(len).map_err(|_| exceeded())?;
-            let left = self.perm.get(start..).ok_or_else(exceeded)?;
-            start += len;
-            if bit {
-                for &col in left.get(..len).ok_or_else(exceeded)? {
-                    set_word_bit(&mut self.bits, col);
-                }
-                copy_run(left, len, ones.get_mut(n_ones..)).ok_or_else(exceeded)?;
-                n_ones += len;
+        let (mut zeros, mut ones) = next.ok_or_else(exceeded)?;
+        let mut left = self.perm.as_slice();
+        for pair in runs.chunks(2) {
+            let mut lens = pair.iter().map(|len| usize::try_from(*len).ok());
+            let zero = lens.next().flatten().ok_or_else(exceeded)?;
+            if is_last {
+                left = left.get(zero..).ok_or_else(exceeded)?;
             } else {
-                copy_run(left, len, zeros.get_mut(n_zeros..)).ok_or_else(exceeded)?;
-                n_zeros += len;
+                (left, zeros) = copy_run(left, zeros, zero).ok_or_else(exceeded)?;
+            }
+            if let Some(one) = lens.next() {
+                let one = one.ok_or_else(exceeded)?;
+                (left, ones) = copy_run(left, ones, one).ok_or_else(exceeded)?;
             }
         }
-        if start != self.perm.len() {
+        if !left.is_empty() {
             return Err(codec_err("2W PBWT runs do not cover haplotype universe"));
+        }
+        self.bits.fill(0);
+        if let Some(bits) = self.bits.first_chunk_mut::<HAPLOTYPE_WORDS>() {
+            for &col in self.ones_scratch.get(without..).unwrap_or_default() {
+                let word = usize::try_from(col / 64).unwrap_or(0) % HAPLOTYPE_WORDS;
+                if let Some(word) = bits.get_mut(word) {
+                    *word |= 1 << (col % 64);
+                }
+            }
         }
         std::mem::swap(&mut self.perm, &mut self.ones_scratch);
         let (first, second) = self.planes_mut();
@@ -489,26 +499,36 @@ pub(super) fn decode_pbwt_runs(
         return Err(codec_err("PBWT run count exceeds payload"));
     }
     let mut runs = Vec::with_capacity(count);
-    let mut total: u32 = 0;
-    for idx in 0..explicit {
-        let len = read_varint_u32(&mut cur, "PBWT run length")?;
-        if idx > 0 && len == 0 {
+    let (mut total, mut len, mut shift) = (0_u32, 0_u32, 0_u32);
+    for &byte in cur.read_slice(cur.remaining())? {
+        let bits = u32::from(byte & 0x7f);
+        // A length has at most 18 bits.
+        if shift > 14 {
+            return Err(codec_err("PBWT run length exceeds span"));
+        }
+        len |= bits << shift;
+        if byte >= 0x80 {
+            shift += 7;
+            continue;
+        }
+        if len == 0 && !runs.is_empty() {
             return Err(codec_err("non-canonical empty PBWT run"));
         }
-        total = total
-            .checked_add(len)
-            .filter(|&t| t <= span)
-            .ok_or_else(|| codec_err("PBWT runs exceed span"))?;
+        total += len;
+        if total > span {
+            return Err(codec_err("PBWT runs exceed span"));
+        }
         runs.push(len);
+        (len, shift) = (0, 0);
+    }
+    if runs.len() != explicit || shift > 0 {
+        return Err(codec_err("PBWT payload does not have the stated runs"));
     }
     let last = span - total;
     if count > 1 && last == 0 {
         return Err(codec_err("non-canonical empty trailing PBWT run"));
     }
     runs.push(last);
-    if !cur.is_eof() {
-        return Err(codec_err("trailing bytes in PBWT payload"));
-    }
     Ok((inline_hom_alt, runs))
 }
 

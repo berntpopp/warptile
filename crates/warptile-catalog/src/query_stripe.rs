@@ -138,7 +138,7 @@ impl ColdSection {
         self.cursor.fill_words(floor, ev.ref_pass.words_mut());
         for &idx in alleles {
             if let Some(site) = self.site(idx) {
-                ev.carriers.or_bitmap(site.carriers());
+                ev.carriers.or_bitmap(site.sets()[0]);
             }
         }
         if !self.section.spanning_deletions.is_empty()
@@ -507,13 +507,14 @@ impl<'a> StripeScan<'a> {
         if let Some(idx) = tile_idx {
             for (entry, cold) in self.cold.iter().enumerate() {
                 if let Some(site) = cold.as_ref().and_then(|c| c.site(idx)) {
+                    let [carriers, hom_alt] = site.sets();
                     self.dose.add_carriers(
                         &self.state,
                         entry,
                         self.cold_mask.as_ref(),
-                        site.carriers(),
-                        site.hom_alt(),
-                        site.pass(),
+                        carriers,
+                        hom_alt,
+                        site.pass_if_partial(),
                     );
                 }
             }
