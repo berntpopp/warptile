@@ -20,41 +20,69 @@ warptile roh --store "$STORE" --samples CHILD --where 'gnomADe_AF >= 0.05' --fix
 
 ## Model
 
-A hidden Markov model with two states, and the most likely path (Viterbi). With allele frequencies `p` and an
-error rate `e` (`--error-rate`), a genotype of probability `P` without errors has `(1 - e) P + e / 2 (1 - P)`:
+A hidden Markov model with two states, and the most likely path (Viterbi), as described for `bcftools roh` by
+[Narasimhan et al. 2016](https://doi.org/10.1093/bioinformatics/btw044). With allele frequencies `p` and an
+error rate `e` (`--error-rate`, 0.002), a genotype of probability `P` without errors has
+`O(P) = (1 - e) P + e / 2 (1 - P)`:
 
 | Genotype | `P` outside a run | `P` in a run |
 |---|---|---|
 | homozygous for allele `k` | `p_k^2` | `p_k` |
 | heterozygous | `1 - sum of all p_k^2` | 0 |
 
-Over `d` base pairs, a run begins with probability `0.01 (1 - exp(-2e-8 d))` and ends with
-`0.99 (1 - exp(-2e-8 d))`. After `--max-gap` base pairs without a genotype of the person, such as at a
-centromere, the model starts again, so that no run spans the gap.
+Outside, `5e-9` runs begin per base pair, and in a run `1e-7` end, one in 10 Mb. Over `d` base pairs, a run
+begins with probability `c / 21` and ends with `20 c / 21`, where `c = 1 - exp(-1.05e-7 d)`. After `--max-gap`
+(3 Mb) without a genotype of the person, such as at a centromere, the model starts again, so that no run spans
+the gap.
 
 A run goes from its first to its last site. Runs shorter than `--min-length` (1 Mb) or with fewer sites than
-`--min-sites` (50) are not reported. Neighbouring alleles are inherited together, and the model does not know
+`--min-sites` (10) are not reported. Neighbouring alleles are inherited together, and the model does not know
 it, so short runs are common in everybody; runs from 1 Mb on are mostly due to common ancestors.
 `QUALITY` is `10 log10` of how much more likely the genotypes are in a run than outside.
 
+### Stores without homozygous-reference records
+
+Files that list only the variants of a person leave everybody else without a genotype, and `warptile` does not
+take that for homozygous-reference. A position counts as such if
+
+- it has one alternate allele, and is not on `chrX` outside the pseudoautosomal regions,
+- some person has no genotype, and
+- `AN <= 2 x` the persons with a copy, both of the whole store and without `*`.
+
+Then `AC / AN` is `1 / (2 - p)` and not `p`, so `p = 2 - AN / AC` (0 if negative) is used for `--min-af` and the
+model. The genotypes that are there belong to carriers, so each `O(P)` is divided by `1 - O(P of 0/0)` of its
+state.
+
 ## What to know
 
+- The share of the genome in runs (F_ROH) is `AUTOSOMAL_LENGTH` in `--totals`, divided by the length of the
+  autosomes that the data cover (about 2.8 Gb for a whole genome).
 - With few persons, the frequencies of the store are poor. The command warns below 50. Then choose common
   alleles by the frequency of an annotation and give `--fixed-af 0.4`.
 - A deletion of one copy looks like a run of homozygosity if the caller writes `1/1`.
-- In exomes, sites are rare between genes. Use a larger `--max-gap` and a smaller `--min-sites`.
+- In exomes, sites are rare between genes. Runs often reach too far there, see below. With
+  `--min-sites 50`, about 1 % more of the length is correct, and 0.4 % less is found.
 
 ## Comparison with `bcftools roh`
 
-Simulated genotypes of 200 persons on 100 Mb with planted runs of 0.7 to 12 Mb and errors, runs from 1 Mb on.
-`bcftools` 1.25 ran with `-G30 -e GT,-`. "Found" and "correct" are parts of the total length.
+Simulated genotypes of 200 persons on 100 Mb, with a random genealogy of 40 to 200 ancestors in each 50 kb
+(linkage disequilibrium), 0.5 % missing genotypes, and planted runs of 0.5 to 15 Mb. Each value is the mean of 8
+simulations that were not used to choose the parameters. `bcftools` 1.25 ran with `-G30 -e GT,-`. "Found" and
+"correct" are parts of the length of the planted runs from 1 Mb on and of the reported ones. The last column is
+F_ROH as reported / as planted.
 
-| Sites, errors | `warptile` found / correct | `bcftools` found / correct |
-|---|---|---|
-| 20,000, 0.1 % | 99.3 % / 99.7 % | 99.8 % / 99.2 % |
-| 20,000 from 40 founders, 0.1 % | 99.3 % / 99.5 % | 99.8 % / 98.9 % |
-| 4,000, 0.5 % | 95.1 % / 98.0 % | 98.5 % / 97.5 % |
+| Sites, errors | `warptile` found / correct | `bcftools` found / correct | F_ROH, `warptile`, `bcftools` |
+|---|---|---|---|
+| 20,000, 0.1 % | 99.6 % / 98.9 % | 99.6 % / 98.9 % | 1.01, 1.01 |
+| 20,000, 1 % | 99.0 % / 99.0 % | 99.0 % / 99.0 % | 1.00, 1.00 |
+| 4,000, 0.1 % | 97.6 % / 97.4 % | 97.7 % / 97.4 % | 1.01, 1.01 |
+| 4,000, 0.5 % | 97.3 % / 97.8 % | 97.3 % / 97.8 % | 1.00, 1.00 |
+| 4,000, 1 % | 96.2 % / 97.9 % | 96.2 % / 97.9 % | 0.98, 0.99 |
+| 4,000, 0.5 %, 20 persons | 97.1 % / 98.1 % | 97.0 % / 98.1 % | 0.99, 0.99 |
+| 6,000 in genes, 0.5 % | 89.2 % / 92.4 % | 89.4 % / 92.2 % | 0.97, 0.98 |
+| 20,000, 0.1 %, without `0/0` | 98.8 % / 99.3 % | 97.2 % / 99.6 % | 1.00, 0.98 |
+| 4,000, 0.5 %, without `0/0` | 92.0 % / 98.9 % | 68.6 % / 99.7 % | 0.93, 0.69 |
+| 6,000 in genes, 0.5 %, without `0/0` | 84.6 % / 95.5 % | 59.2 % / 99.4 % | 0.89, 0.60 |
 
-More than 99.9 % of what `warptile` reports is also in the runs of `bcftools`, whose runs reach a little
-further: by default it goes into runs more easily (`6.7e-8` per base pair) and leaves them less easily
-(`5e-9`).
+With 4,000 sites, runs of 1 to 1.5 Mb are the hard ones: about 80 % of their length is found. Runs reach a little
+too far, up to the next heterozygous site.
