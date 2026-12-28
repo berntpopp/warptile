@@ -403,3 +403,48 @@ fn a_run_of_1_mb_with_few_sites_is_found() {
     let [first, last] = [runs[0][2], runs[0][3]].map(|pos| pos.parse::<u32>().unwrap());
     assert!(first <= 10_000_000 && last >= 11_075_000, "{text}");
 }
+
+#[test]
+fn an_impossible_sum_of_frequencies_does_not_hide_runs() {
+    // Files without `0/0`, and two alleles of a position on lines of their own: persons 0 to 9 have one copy
+    // of both, the others two of `G`. AC / AN is 110 / 120 for `G` and 10 / 20 for `C`, and the sum of the
+    // squares is above 1. Person 0 has a run from 1 to 4 Mb.
+    let mut random = Random::new(5);
+    let mut lines = Vec::new();
+    for n in 1..=600_u32 {
+        if n == 50 {
+            let line = |alt: &str, call: &dyn Fn(usize) -> &'static str| {
+                let calls: Vec<&str> = (0..PERSONS).map(call).collect();
+                format!("chr1 500000 A {alt} GT {}", calls.join(" "))
+            };
+            lines.push(line("C", &|p| if p < 10 { "0/1" } else { "./." }));
+            lines.push(line("G", &|p| if p < 10 { "0/1" } else { "1/1" }));
+            continue;
+        }
+        let calls = (0..PERSONS).map(|person| {
+            let one = random.happens(0.4);
+            let is_same = person == 0 && (100..=400).contains(&n);
+            match (one, if is_same { one } else { random.happens(0.4) }) {
+                (true, true) => "1/1",
+                (false, false) => "./.",
+                _ => "0/1",
+            }
+        });
+        let calls: Vec<&str> = calls.collect();
+        lines.push(format!("chr1 {} A G GT {}", n * 10_000, calls.join(" ")));
+    }
+    let names: Vec<String> = (0..PERSONS).map(|n| format!("P{n}")).collect();
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("c.vcf", &cohort(&names.join(" "), &lines));
+    let map = store.write("map.tsv", &sexes(&(names.join(":F ") + ":F")));
+    store.run("ingest", &["--input", &input, "--samples", &map]);
+    let out = store.path("o");
+    store.run("roh", &["--out", &out]);
+    let text = fs::read_to_string(&out).unwrap();
+    let run: Vec<&str> = text.lines().find(|l| l.starts_with("P0\t")).map_or_else(
+        || panic!("no run of P0: {text}"),
+        |line| line.split('\t').collect(),
+    );
+    let [first, last] = [run[2], run[3]].map(|pos| pos.parse::<u32>().unwrap());
+    assert!(first <= 1_100_000 && last >= 3_900_000, "{text}");
+}
