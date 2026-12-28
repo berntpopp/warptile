@@ -49,6 +49,7 @@ mod cmd_replace;
 mod cmd_roh;
 mod cmd_samples;
 mod cmd_sex;
+mod cmd_upd;
 mod cmd_versions;
 mod cmd_write;
 mod cohort_names;
@@ -144,6 +145,7 @@ async fn main() -> ExitCode {
         Command::CompoundHet(args) => output::is_stdout(&args.out),
         Command::DeNovo(args) => output::is_stdout(&args.out),
         Command::Roh(args) => output::is_stdout(&args.out),
+        Command::Upd(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -214,6 +216,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
         Command::Roh(args) => cmd_roh::run_roh(&args).await,
+        Command::Upd(args) => cmd_upd::run_upd(&args).await,
     }
 }
 

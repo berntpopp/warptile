@@ -84,6 +84,8 @@ pub enum Command {
     DeNovo(crate::args_trios::DeNovoArgs),
     /// Find runs of homozygosity of all persons.
     Roh(crate::args_roh::RohArgs),
+    /// Find uniparental disomy: chromosomes or parts of them that a child has from one parent only.
+    Upd(crate::args_trios::UpdArgs),
 }
 
 /// Arguments for `warptile init`.

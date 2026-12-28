@@ -46,6 +46,7 @@ mod analytics_singles;
 mod analytics_sites;
 mod analytics_stats;
 mod analytics_trios;
+mod analytics_upd;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
@@ -184,6 +185,7 @@ pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
+pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,

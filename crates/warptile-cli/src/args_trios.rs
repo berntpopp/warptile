@@ -71,3 +71,46 @@ pub struct DeNovoArgs {
     #[arg(long, value_name = "FILE")]
     pub counts: Option<PathBuf>,
 }
+
+/// Arguments for `warptile upd` (uniparental disomy).
+#[derive(Debug, Args)]
+pub struct UpdArgs {
+    /// Store location and keyring options.
+    #[command(flatten)]
+    pub access: StoreAccessArgs,
+    /// The trios.
+    #[command(flatten)]
+    pub trios: TrioArgs,
+    /// Which alleles to look at, by default all. Single bases in regions that are easy to sequence are
+    /// best.
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// Annotation for `--where`, see `warptile annotate`.
+    #[arg(long, value_name = "NAME")]
+    pub annotation: Option<String>,
+    /// Lowest length in base pairs.
+    #[arg(long, value_name = "BP", default_value_t = 5_000_000)]
+    pub min_length: u32,
+    /// Lowest number of sites that only one parent explains, such as `1/1` in the child and the mother
+    /// and `0/0` in the father.
+    #[arg(long, value_name = "SITES", default_value_t = 10)]
+    pub min_evidence: u32,
+    /// Probability that a genotype of the three persons at a site is wrong.
+    #[arg(long, value_name = "PROBABILITY", default_value_t = 0.01)]
+    pub error_rate: f64,
+    /// Treat homozygous-reference calls with a genotype quality below `20` or `30` as missing. Defaults
+    /// to the store's policy.
+    #[arg(long, value_parser = ["0", "20", "30"])]
+    pub min_gq: Option<String>,
+    /// Treat genotypes at positions with fewer reads as missing. It must be one of the `--levels` of
+    /// `warptile coverage`, which adds the depth of samples.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
+    /// TSV output file with one line per segment of a chromosome.
+    #[arg(long, visible_alias = "output")]
+    pub out: PathBuf,
+    /// TSV output file with one line per trio: sites outside of the segments, how many of them have a
+    /// genotype that the child cannot have from both parents, and whether the parents are doubtful.
+    #[arg(long, value_name = "FILE")]
+    pub counts: Option<PathBuf>,
+}

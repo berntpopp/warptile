@@ -56,6 +56,8 @@ impl<const K: usize> Steps<K> {
 /// Neighbouring sites in one state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Run<const C: usize> {
+    /// Number of the first site among those of the chain, from 0 on.
+    pub(crate) nth: u32,
     /// Position of the first site.
     pub(crate) first: u32,
     /// Position of the last site.
@@ -86,6 +88,8 @@ struct Path<const C: usize> {
 pub(crate) struct Chain<const K: usize, const C: usize> {
     paths: Option<[Path<C>; K]>,
     last: u32,
+    /// Number of sites.
+    sites: u32,
 }
 
 /// What a site says of the states.
@@ -102,6 +106,7 @@ impl<const K: usize, const C: usize> Chain<K, C> {
         Self {
             paths: None,
             last: 0,
+            sites: 0,
         }
     }
 
@@ -118,16 +123,18 @@ impl<const K: usize, const C: usize> Chain<K, C> {
         steps: &mut Steps<K>,
         start: &[f64; K],
     ) {
+        let nth = self.sites;
+        self.sites = nth.saturating_add(1);
         let usual = site.logs.first().copied().unwrap_or(0.0);
         let Some(paths) = &mut self.paths else {
             let pairs = start.iter().zip(site.logs);
             let mut paths = pairs.map(|(start, log)| Path {
                 score: start + log,
-                run: Run::of(site, log - usual),
+                run: Run::of(nth, site, log - usual),
                 before: None,
             });
             self.paths = Some(std::array::from_fn(|_| {
-                paths.next().unwrap_or_else(|| Path::impossible(site))
+                paths.next().unwrap_or_else(|| Path::impossible(nth, site))
             }));
             self.last = site.pos;
             return;
@@ -157,7 +164,7 @@ impl<const K: usize, const C: usize> Chain<K, C> {
             for ((to, path), from) in paths.iter_mut().enumerate().zip(from) {
                 if let Some(old) = old.get(from).filter(|_| to != from) {
                     path.before = old.finished(from);
-                    path.run = Run::empty(site.pos);
+                    path.run = Run::empty(nth, site.pos);
                 }
             }
         }
@@ -192,10 +199,10 @@ impl<const K: usize, const C: usize> Chain<K, C> {
 }
 
 impl<const C: usize> Path<C> {
-    const fn impossible<const K: usize>(site: &Evidence<'_, K, C>) -> Self {
+    const fn impossible<const K: usize>(nth: u32, site: &Evidence<'_, K, C>) -> Self {
         Self {
             score: f64::NEG_INFINITY,
-            run: Run::empty(site.pos),
+            run: Run::empty(nth, site.pos),
             before: None,
         }
     }
@@ -214,8 +221,9 @@ impl<const C: usize> Path<C> {
 }
 
 impl<const C: usize> Run<C> {
-    const fn empty(pos: u32) -> Self {
+    const fn empty(nth: u32, pos: u32) -> Self {
         Self {
+            nth,
             first: pos,
             last: pos,
             counts: [0; C],
@@ -223,8 +231,8 @@ impl<const C: usize> Run<C> {
         }
     }
 
-    fn of<const K: usize>(site: &Evidence<'_, K, C>, gain: f64) -> Self {
-        let mut out = Self::empty(site.pos);
+    fn of<const K: usize>(nth: u32, site: &Evidence<'_, K, C>, gain: f64) -> Self {
+        let mut out = Self::empty(nth, site.pos);
         out.extend(site, gain);
         out
     }
