@@ -14,7 +14,7 @@ use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_codec::{
     CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, DecodedCommonSite, RareMiniBlock,
-    RarePlaneCodec, RareSiteEntry, compress_plane_block, is_compressed_plane_block,
+    RarePlaneCodec, RareSiteEntry, SubjectSet, compress_plane_block, is_compressed_plane_block,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
@@ -32,7 +32,7 @@ use crate::wirefmt::{len_u32, to_usize};
 /// with haplotypes.
 pub(crate) type Haplotypes<'a> = BTreeMap<u32, &'a Bitmap>;
 /// [`Haplotypes`] of the decoded blocks.
-pub(crate) type DecodedHaplotypes = BTreeMap<u32, Bitmap>;
+pub(crate) type DecodedHaplotypes = BTreeMap<u32, SubjectSet>;
 
 /// Blocks of rare alleles that a thread encodes at least.
 const MIN_BLOCKS_PER_TASK: usize = 16;

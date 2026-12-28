@@ -191,6 +191,8 @@ pub(crate) struct SiteGenotypes {
     pub(crate) ac: u64,
     pub(crate) an: u64,
     pub(crate) star_ac: u64,
+    /// Subjects with a copy of the allele, also over the whole cohort.
+    pub(crate) with_copies: u64,
     /// Subjects with one or two copies, without those in `planes`.
     pub(crate) carriers: Vec<(u32, u8)>,
     /// More subjects with one and with two copies, as one bit per subject. Empty unless
@@ -232,7 +234,7 @@ impl SiteGenotypes {
     /// Forgets the site but keeps the memory of its lists.
     fn reset(&mut self) {
         (self.pos, self.uid, self.known) = (0, None, false);
-        (self.ac, self.an, self.star_ac) = (0, 0, 0);
+        (self.ac, self.an, self.star_ac, self.with_copies) = (0, 0, 0, 0);
         self.carriers.clear();
         self.differences.clear();
         self.planes.iter_mut().for_each(Vec::clear);
@@ -266,9 +268,10 @@ impl SiteGenotypes {
         let Some(plane) = plane else {
             return;
         };
-        let left_out = rejected.clone().filter(|l| plane.carriers().contains(*l));
+        let left_out = rejected.clone().filter(|l| plane.sets()[0].contains(*l));
         let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
+        self.with_copies = self.with_copies.saturating_add(carriers);
         if let Some(subjects) = planes
             && !members.runs.is_empty()
             && !is_rare(carriers, members.count)
@@ -349,14 +352,17 @@ impl SiteGenotypes {
         self.known |= known;
         self.an = self.an.saturating_add(state.an_total);
         self.star_ac = self.star_ac.saturating_add(state.star_ac);
-        self.ac = self.ac.saturating_add(scan.dose.ac());
+        let doses = [&scan.dose.one, &scan.dose.two];
+        let [one, two] = doses.map(Bits::popcnt);
+        let carriers = one.saturating_add(two);
+        self.with_copies = self.with_copies.saturating_add(carriers);
+        self.ac = self.ac.saturating_add(carriers).saturating_add(two);
         let Some(members) = members else {
             return;
         };
-        let doses = [&scan.dose.one, &scan.dose.two];
         if let Some(subjects) = planes
             && !members.runs.is_empty()
-            && !is_rare(doses.iter().map(|bits| bits.popcnt()).sum(), members.count)
+            && !is_rare(carriers, members.count)
         {
             self.add_planes(members, subjects, doses.map(Bits::as_words));
         } else {
@@ -418,7 +424,7 @@ pub(crate) fn expected_copies(
     }
 }
 
-/// Calls `visit` with the genotypes of every requested site of `window`, ascending.
+/// Calls `visit` with the genotypes of every requested site of `window`, ascending. It may take them.
 ///
 /// # Errors
 /// Returns `.wtl` storage or decoding errors, or the first error of `visit`.
@@ -427,7 +433,7 @@ pub(crate) fn for_each_site(
     index: &SubjectIndex,
     window: WindowId,
     request: &RegionRequest<'_>,
-    mut visit: impl FnMut(&SiteGenotypes) -> Result<(), CoreError>,
+    mut visit: impl FnMut(&mut SiteGenotypes) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut scan = WindowScan::load(ctx, window, request)?;
     scan.expect_called(|stripe| index.by_stripe.get(&stripe).map(|m| m.words.as_slice()));

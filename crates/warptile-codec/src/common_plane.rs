@@ -168,12 +168,12 @@ pub struct DecodedCommonSite {
     hom_alt: SubjectSet,
     phased: Option<Bitmap>,
     pass: Option<Bitmap>,
-    first: Option<Bitmap>,
+    first: Option<SubjectSet>,
 }
 
 impl DecodedCommonSite {
     /// Carriers of one copy who have it on the first haplotype, if the block stores haplotypes.
-    pub const fn take_first(&mut self) -> Option<Bitmap> {
+    pub const fn take_first(&mut self) -> Option<SubjectSet> {
         self.first.take()
     }
 
@@ -504,8 +504,9 @@ impl CommonPlaneBlock {
             }
             let mut first = None;
             let (carriers, inline_hom) = if encoding == PostingEncoding::Haplotypes {
-                let site = haplotypes::decode_site(payload, universe, sites.len(), &mut pbwt)?;
-                first = Some(site.first());
+                let site =
+                    haplotypes::decode_site(payload, universe, (sites.len(), count), &mut pbwt)?;
+                first = Some(site.first.into());
                 (site.carriers, Some(site.hom_alt))
             } else {
                 decode_carriers_and_hom(universe, &sites, encoding, payload, &mut pbwt, &encodings)?

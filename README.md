@@ -168,8 +168,8 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
 | `de-novo` | Finds alleles that children have and their parents do not, for all trios of a pedigree in one pass. The class tells whether a parent has reads of the allele (`possible_mosaic`). [Definitions](docs/spec/de-novo.md) |
-| `roh` | Finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`). [Method](docs/spec/roh.md) |
-| `upd` | Finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains. [Method](docs/spec/upd.md) |
+| `roh`, `upd` | `roh` finds runs of homozygosity of all persons in one pass (`--out`), with their total length for each person (`--totals`, [method](docs/spec/roh.md)). `upd` finds uniparental disomy in trios: isodisomy and heterodisomy with the sites that only one parent explains ([method](docs/spec/upd.md)) |
+| `ld`, `pca` | Lists nearly independent alleles (`--indep-pairwise`) or groups those of a `gwas` table (`--clump`) as `plink2` does, and calculates principal components of ancestry or places further people among them |
 | `heteroplasmy` | Shows the fraction of each mitochondrial allele in children beside that in their mothers. [Definitions](docs/spec/heteroplasmy.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
@@ -422,7 +422,7 @@ With `--case-control`, traits are 1 for cases and 0 for controls (or 2 and 1, as
 - `FIRTH_APPROX` keeps the covariate effects fixed, for traits with fewer than 10 cases or controls per
   predictor and p-values of at least 0.1 in 1,000 or more samples. `Z` is then usually within 0.05 of the exact test,
   up to 0.8 with few cases and very rare alleles. `--exact-firth` turns it off (6 times the CPU time). `FIRTH` is always
-  exact, unless `--fast-firth` saves up to a quarter of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
+  exact, unless `--fast-firth` saves less than a fifth of the time for alleles with few carriers (`Z` 9.03 for 9.00 at worst).
 - `BETA` and `SE` of `FIRTH` rows equal `plink2 --glm firth`. `P` is not the same: it comes from the
   penalised likelihood ratio (`Z` is its signed root), where `plink2` uses `BETA / SE`.
 - For cases and controls the table has the subjects with and without a genotype, `AC` and `AN`. A small `P_MISSING`
@@ -454,7 +454,7 @@ warptile gwas --store "$STORE" --traits status --case-control --samples 'sex == 
 ```bash
 warptile relatedness --store "$STORE" --out related.tsv --unrelated keep.txt --pedigree family.ped
 warptile gwas --store "$STORE" --phenotypes traits.tsv --related related.tsv --out gwas.tsv   # keeps everybody
-warptile gwas --store "$STORE" --phenotypes traits.tsv --keep keep.txt --out gwas.tsv         # one per family
+warptile pca --store "$STORE" --keep keep.txt --out pcs.tsv     # ancestry, for --covariates; relatives are projected
 ```
 
 `relatedness` calculates the kinship of all pairs with the robust KING estimator. The counts and the
@@ -463,8 +463,7 @@ alternative allele, `--min-maf` 0.01 and `--min-call-rate` 0.95, thinned evenly 
 
 - `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or `third_degree`.
   A warning says if there are too few data to tell distant relatives from unrelated people.
-- `--unrelated` writes a large set of samples of which no two are related.
-- `--pedigree` lists the pairs whose stated relationship differs. This finds swapped samples.
+- `--unrelated` writes many samples of which no two are related. `--pedigree` lists pairs that differ from it (swaps).
 
 With `--related`, `gwas` and `gene-test` fit a mixed model per trait: relatives share a polygenic effect
 in proportion to their kinship. The status has its share of the variance (`polygenic_share`).
@@ -474,7 +473,8 @@ in proportion to their kinship. The status has its share of the variance (`polyg
   regression as without relatives. The model is known to underestimate `polygenic_share` for such traits,
   which are often better served by `--keep` if a family has several cases.
 - Missing genotypes count as the mean dosage.
-- Only the listed pairs are related, best those with a kinship above 0.0442. Add principal components for ancestry.
+- Only the listed pairs are related, best those with a kinship above 0.0442. Add ancestry with `--covariates pcs.tsv`
+  from `pca`: ten components of the common alleles that `ld` would list ([method](docs/spec/pca-loadings-v1.md)).
 
 `gwas --loco` also accounts for a prediction of the trait from common alleles of all other autosomes, by ridge
 regression as in REGENIE. Many small effects then inflate the test less and hide fewer alleles. It needs data of the
@@ -644,6 +644,6 @@ shred must take effect immediately.
 ## Binary Format Specifications
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md) and [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
-- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
+- [Independent Alleles and Clumping](docs/spec/ld-pruning.md), [PCA Loadings](docs/spec/pca-loadings-v1.md), [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md), [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), [Packed Objects](docs/spec/packed-objects-v1.md), and the [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)
