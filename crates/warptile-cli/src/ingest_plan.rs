@@ -281,6 +281,18 @@ pub fn register_samples(
     Ok(())
 }
 
+/// `report` with the list of callsets that an import of one person after the other gives.
+pub(crate) fn with_callsets(
+    mut report: serde_json::Value,
+    planned: &[PlannedCallset],
+) -> serde_json::Value {
+    let callset = |p: &PlannedCallset| serde_json::json!({"callset_id": p.callset.0, "subject_id": p.subject.0, "sample_name": p.sample});
+    if let Some(report) = report.as_object_mut() {
+        report.insert("callsets".to_owned(), planned.iter().map(callset).collect());
+    }
+    report
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

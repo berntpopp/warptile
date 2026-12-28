@@ -9,6 +9,7 @@ use super::*;
 use crate::carriers::{Carrier, CarrierPlanes, Carriers};
 use crate::columns::{CallColumn, ColumnarWindow, SharedFact};
 use crate::facts::{CoverFact, Fact, PhaseFact, PhaseKind};
+use crate::facts_star::StarFact;
 use crate::tile_codec::{TileBuildOptions, assemble_columnar_tile, assemble_tile};
 
 const STRIPE: SubjectStripeId = SubjectStripeId(0);
@@ -64,6 +65,24 @@ fn phase(local: u16, start_0based: u32, end_0based_excl: u32) -> Fact {
         start_0based,
         end_0based_excl,
         kind: PhaseKind::Phased,
+    })
+}
+
+fn star(
+    local: u16,
+    (start_0based, end_0based_excl): (u32, u32),
+    is_hom: bool,
+    origin: u32,
+) -> Fact {
+    Fact::Star(StarFact {
+        subject: GlobalSubjectId::from_stripe_and_local(STRIPE, LocalSubjectId(local)),
+        modality: MODALITY,
+        start_0based,
+        end_0based_excl,
+        is_hom,
+        origin_allele: uid(origin),
+        written_first: false,
+        called_ploidy: None,
     })
 }
 
@@ -130,6 +149,32 @@ fn shared_facts_and_planes_give_the_tile_of_single_facts() {
         }
         if common && !subjects.is_empty() {
             shared.push((phase(0, 65_536, 131_072), subjects.clone()));
+        }
+        // Deletions that overlap, touch or leave the window, and some of one person alone.
+        for nth in 0..rng.below(7) {
+            let from = 65_536 + rng.below(30) * 100;
+            let origin = if rng.below(4) == 0 {
+                65_000 + nth
+            } else {
+                from - 1
+            };
+            let end = if rng.below(5) == 0 {
+                131_072
+            } else {
+                from + (1 + rng.below(9)) * 100
+            };
+            let of = 1 + rng.below(4);
+            let (one, two): (Vec<u32>, Vec<u32>) = (0..people)
+                .filter(|_| rng.below(6) < of)
+                .partition(|id| id % 5 != of);
+            for (is_hom, ids) in [(false, one), (true, two)] {
+                if !ids.is_empty() {
+                    shared.push((star(0, (from, end), is_hom, origin), Bitmap::of(&ids)));
+                }
+            }
+            let single = u16::try_from(rng.below(people)).unwrap();
+            let own = star(single, (from + 50, end), rng.below(2) == 0, 64_000 + nth);
+            facts.push(own);
         }
         for id in (0..people).filter(|id| !subjects.contains(*id)) {
             let from = 65_536 + rng.below(60_000);

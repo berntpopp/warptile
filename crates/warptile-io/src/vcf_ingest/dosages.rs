@@ -187,16 +187,12 @@ struct Differences {
 impl Differences {
     fn push(&mut self, sample: u32, dosage: f64, copies: i32, alleles: u8) {
         self.has_copies |= copies > 0;
-        let in_units = |units: i32| {
-            // At most two copies, so that this fits.
-            #[allow(clippy::cast_possible_truncation)]
-            let rounded = (dosage * f64::from(units)).round() as i32;
-            rounded - copies * units
-        };
+        let in_units = |units: i32| rounded(dosage * f64::from(units)) - copies * units;
         if self.is_thousandths {
             let exact = dosage * 1000.0;
-            self.is_thousandths = (exact - exact.round()).abs() <= ROUNDING;
-            let difference = in_units(1000);
+            let whole = rounded(exact);
+            self.is_thousandths = (exact - f64::from(whole)).abs() <= ROUNDING;
+            let difference = whole - copies * 1000;
             if difference != 0 {
                 self.thousandths.push((sample, difference));
             }
@@ -207,6 +203,15 @@ impl Differences {
             self.parts.push((sample, difference));
         }
     }
+}
+
+/// The whole number nearest to `value`, which is between 0 and two copies in some unit. Same as
+/// [`f64::round`], which is a call of a function on many processors.
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+fn rounded(value: f64) -> i32 {
+    let below = value as i32;
+    below + i32::from(value - f64::from(below) >= 0.5)
 }
 
 impl Context<'_> {
@@ -399,6 +404,45 @@ fn called_alleles(gt: Gt) -> Result<Option<(u8, [u8; 2])>, CoreError> {
     }
 }
 
+/// A number without sign and exponent, exact to the last bit of [`str::parse`]: 15 digits and the
+/// powers of ten up to 22 have exact floats, whose quotient is rounded once. `None` for all others.
+#[inline]
+fn plain_number(text: &[u8]) -> Option<f64> {
+    const TENS: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let mut digits = 0_u64;
+    let mut point = None;
+    for (at, byte) in text.iter().enumerate() {
+        match byte {
+            b'0'..=b'9' => digits = digits.wrapping_mul(10) + u64::from(byte - b'0'),
+            b'.' if point.is_none() => point = Some(at),
+            _ => return None,
+        }
+    }
+    let count = text.len() - usize::from(point.is_some());
+    if !(1..=15).contains(&count) {
+        return None;
+    }
+    // Below 10^15.
+    #[allow(clippy::cast_precision_loss)]
+    let whole = digits as f64;
+    let decimals = point.map_or(0, |at| text.len() - 1 - at);
+    TENS.get(decimals).map(|ten| whole / ten)
+}
+
+fn number_of_text(text: &[u8]) -> Result<f64, CoreError> {
+    if let Some(value) = plain_number(text) {
+        return Ok(value);
+    }
+    if text == b"." {
+        return Ok(f64::NAN);
+    }
+    let text = String::from_utf8_lossy(text);
+    let value = text.parse::<f64>().ok().filter(|v| v.is_finite());
+    value.ok_or_else(|| refused(format!("dosage '{text}' is not a number")))
+}
+
 /// Passes genotype and values of each cell to `add`. A missing value is no number.
 fn read_text(
     tail: &str,
@@ -407,24 +451,19 @@ fn read_text(
     mut add: impl FnMut(u32, Gt, &[f64]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut values = Vec::new();
-    for (cell, sample) in tail.split('\t').zip(0_u32..) {
-        let place = |at: usize| cell.split(':').nth(at);
+    for (cell, sample) in tail.as_bytes().split(|b| *b == b'\t').zip(0_u32..) {
         values.clear();
-        for value in place(field).into_iter().flat_map(|v| v.split(',')) {
-            values.push(match value {
-                "." => f64::NAN,
-                _ => value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| refused(format!("dosage '{value}' is not a number")))?,
-            });
+        let mut genotype: &[u8] = b".";
+        for (at, text) in cell.split(|b| *b == b':').enumerate() {
+            if at == gt {
+                genotype = text;
+            } else if at == field {
+                for value in text.split(|b| *b == b',') {
+                    values.push(number_of_text(value)?);
+                }
+            }
         }
-        add(
-            sample,
-            Gt::of_text(place(gt).unwrap_or(".").as_bytes()),
-            &values,
-        )?;
+        add(sample, Gt::of_text(genotype), &values)?;
     }
     Ok(())
 }

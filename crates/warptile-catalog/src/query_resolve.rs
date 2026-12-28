@@ -22,8 +22,8 @@ use crate::model::{LocusQueryResult, SomaticHit};
 use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
-use crate::query_overlay::ploidy_kind;
-use crate::query_stripe::{ScanRequest, StripeScan, add_hot_calls};
+use crate::query_overlay::{add_hot_calls, ploidy_kind};
+use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::tile_codec::TileAuxData;
 
 /// Carrier bitplanes of the queried allele in one modality.
