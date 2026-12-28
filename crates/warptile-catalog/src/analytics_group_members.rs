@@ -42,6 +42,10 @@ pub struct AlleleTally {
     pub an: u32,
     /// Subjects without, with one, and with two copies, as [`crate::SiteCounts::hwe`].
     pub hwe: [u32; 3],
+    /// Copies of `*`.
+    pub star: u32,
+    /// Subjects with two copies of the allele.
+    pub two: u32,
 }
 
 impl AlleleTally {
@@ -51,6 +55,8 @@ impl AlleleTally {
         for (n, more) in self.hwe.iter_mut().zip(more.hwe) {
             *n = n.saturating_add(more);
         }
+        self.star = self.star.saturating_add(more.star);
+        self.two = self.two.saturating_add(more.two);
     }
 
     /// Where all subjects have two copies and a genotype.
@@ -61,6 +67,8 @@ impl AlleleTally {
             ac: het.saturating_add(hom.saturating_mul(2)),
             an: all.saturating_mul(2),
             hwe: [counts.noncarrier, het, hom],
+            star: 0,
+            two: hom,
         }
     }
 }
@@ -247,6 +255,14 @@ impl Members {
         } else {
             &[]
         };
+        let stars = [&state.star_one, &state.star_two].map(|plane| {
+            let plane = if state.has_star {
+                plane.as_words()
+            } else {
+                &[]
+            };
+            self.part(plane)
+        });
         let planes = [
             dose.one.as_words(),
             dose.two.as_words(),
@@ -260,11 +276,14 @@ impl Members {
         for (nth, group) in self.words.iter().enumerate() {
             let group = group & among.map_or(u64::MAX, |mask| word(mask, nth));
             let [one, two, dip, hwe, hap] = planes.map(|plane| group & word(plane, nth));
+            let [star_one, star_two] = stars.map(|plane| group & word(plane, nth));
             let [het, hom] = [one, two].map(|dose| (hwe & dose).count_ones());
             out.add(AlleleTally {
                 ac: one.count_ones() + 2 * two.count_ones(),
                 an: hap.count_ones() + 2 * dip.count_ones(),
                 hwe: [hwe.count_ones() - het - hom, het, hom],
+                star: star_one.count_ones() + 2 * star_two.count_ones(),
+                two: two.count_ones(),
             });
         }
         out

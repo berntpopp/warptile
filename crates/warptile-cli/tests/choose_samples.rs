@@ -102,8 +102,42 @@ fn all_commands_choose_persons_alike() {
     };
     assert_eq!(carriers(&[]), [1, 2]);
     assert_eq!(carriers(&who), [1]);
-    let error = store.fail("query", &[&["--mode", "summary"][..], &who].concat());
-    assert!(error.contains("--sites-only"), "{error}");
+    // Without P1, who has two of the three copies at 100.
+    let counts = |filter: &[&str]| {
+        let args = [
+            &["--mode", "summary", "--out", out.as_str()],
+            &who[..],
+            filter,
+        ]
+        .concat();
+        assert_eq!(store.run("query", &args)["samples"], 5);
+        let row = |line: &str| {
+            line.split('\t')
+                .skip(1)
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        rows().lines().skip(1).map(row).collect::<Vec<_>>()
+    };
+    let expected = [
+        "100 A G 1 10 0.100000 1 0",
+        "200 A G 1 10 0.100000 1 0",
+        "300 A G 1 10 0.100000 1 0",
+    ];
+    assert_eq!(counts(&[]), expected);
+    // The filter still asks about all: 3 of 12.
+    assert_eq!(counts(&["--where", "af == 0.25"]), expected[..1]);
+    let args = [
+        "--mode",
+        "consequence",
+        "--consequence",
+        "structural",
+        "--contig",
+        "chr1",
+    ];
+    let error = store.fail("query", &[&args, &who[..]].concat());
+    assert!(error.contains("--samples has no meaning"), "{error}");
 
     assert_eq!(exported(&store, &who), ["P0", "P2", "P3", "P4", "P5"]);
 
@@ -201,4 +235,47 @@ fn a_run_record_has_the_persons_that_were_used() {
     });
     assert_eq!(persons, expected);
     assert_eq!(value("--samples"), "@list.txt");
+}
+
+/// The sample table has a file for each 65,536 subjects, and an export of a few only reads theirs.
+#[test]
+fn an_export_of_a_few_knows_the_names_of_all() {
+    let store = Store::init(&["--plaintext"]);
+    let add = |file: &str, names: [&str; 2], first: &str, tag: &[&str]| {
+        let input = store.write(file, &vcf(&names, &[(100, &["0/1", "1/1"])]));
+        let args = [
+            "--input",
+            &input,
+            "--subject-id",
+            first,
+            "--callset-id",
+            first,
+        ];
+        store.run("ingest", &[&args[..], tag].concat());
+    };
+    add("a.vcf", ["ANNA", "BERT"], "1", &[]);
+    add("b.vcf", ["CARL", "ANNA"], "70000", &[]);
+    add("c.vcf", ["EMMA", "FRITZ"], "140000", &["--tag", "BERT"]);
+    let out = store.path("few.vcf");
+    let export = |samples: &str| {
+        store.run(
+            "export",
+            &["--format", "vcf", "--samples", samples, "--output", &out],
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        let header = text.lines().find(|l| l.starts_with("#CHROM")).unwrap();
+        header.split('\t').skip(9).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(export("CARL"), "CARL");
+    assert_eq!(export("EMMA,CARL"), "EMMA CARL");
+    // Another file has the same name.
+    assert_eq!(export("id:1"), "ANNA.S1");
+    assert_eq!(export("ANNA.S70001,CARL"), "ANNA.S70001 CARL");
+    assert_eq!(export("(BERT)"), "EMMA FRITZ");
+    // The tag is in a file that has no sample of this name.
+    let args = ["--format", "vcf", "--output", &out, "--samples"];
+    let error = store.fail("export", &[&args[..], &["BERT"]].concat());
+    assert!(error.contains("also a tag or saved group"), "{error}");
+    let error = store.fail("export", &[&args[..], &["CARLA"]].concat());
+    assert!(error.contains("did you mean \"CARL\""), "{error}");
 }

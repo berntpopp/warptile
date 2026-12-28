@@ -239,8 +239,9 @@ an error.
 
 ## Choosing persons: `--samples`
 
-`export`, `query` (`carriers` and `witnesses`), `gwas`, `gene-test`, `relatedness`, `compound-het`, `de-novo`, `upd`,
-`roh`, `heteroplasmy` and `samples` (for `--add-tag`, `--remove-tag` and `--set`) take the same `--samples`:
+`export`, `query` (but not `consequence`), `gwas`, `gene-test`, `pca`, `ld`, `prs`, `sex-check`, `relatedness`,
+`compound-het`, `de-novo`, `upd`, `roh`, `heteroplasmy` and `samples` (for `--add-tag`, `--remove-tag` and `--set`)
+take the same `--samples`:
 
 1. `@FILE` is a file with one sample per line. Every line is a name, whatever it looks like.
 2. Otherwise the text is divided at its commas. If every part is the name of a sample, `id:SUBJECT`, or the name of a
@@ -254,6 +255,19 @@ A sample called `ukb and x` is thus found by its name, and parentheses always fo
 that asks for `id:SUBJECT` or `(NAME)`. A name of `--group` and the fixed groups come before a sample of the same
 name. `--samples` can be repeated. Nobody left is an error. `ingest --samples` is something else: a table that
 assigns subjects.
+
+`gwas`, `gene-test`, `pca` and `ld` also have `--keep`, a file with samples. A person then needs both. In `pca` only
+the persons of both make the components; the others of `--samples` are placed among them, and persons outside of
+`--samples` are not in the result. To place everybody among the components of a group, use
+`pca --samples ukb --loadings l` and then `pca --project l`.
+
+What a command calculates from the chosen persons, and what from the whole store:
+
+- The counts of `query`, the results of `gwas`, the components, correlations, and the frequencies of `ld`, `pca`,
+  `relatedness` and `sex-check` are those of the chosen persons.
+- `--where` always asks about the whole store, also `af` and `ac`. `af(ukb)` asks about a group.
+- `gene-test --max-af`, the frequencies in `roh` and `upd`, `AC` and `AN` of `de-novo`, and the mean that `prs` takes
+  for a missing genotype come from the whole store. What these commands say of a person thus does not depend on who else is chosen.
 
 ## Association tests
 

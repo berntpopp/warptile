@@ -252,8 +252,9 @@ pub struct QueryArgs {
     /// Which alleles `--mode summary` lists.
     #[command(flatten)]
     pub filter: FilterArgs,
-    /// List only these persons as `carriers` or `witnesses`: samples or groups between commas, `@FILE`
-    /// with a sample per line, or a condition on the sample table such as 'ukb and age >= 60'.
+    /// List or count only these samples: samples or groups between commas, `@FILE` with a sample per
+    /// line, or a condition on the sample table such as 'ukb and age >= 60'. Counts in --where, such
+    /// as `af`, stay those of all.
     #[arg(long, value_name = "LIST|EXPR|@FILE", group = USES_GROUPS)]
     pub samples: Vec<String>,
     /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to

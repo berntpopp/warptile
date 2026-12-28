@@ -248,6 +248,7 @@ impl Counts {
 impl WarptileEngine {
     /// Counts the genotypes on the sex chromosomes outside the pseudoautosomal regions, at positions
     /// with one alternative allele. The registered karyotypes have no influence.
+    /// Only `people`, ascending, are looked at if they are given.
     ///
     /// # Errors
     /// Returns errors of the subject registry, and `.wtl` storage or decoding errors.
@@ -255,8 +256,9 @@ impl WarptileEngine {
         &self,
         modality: Option<ModalitySlot>,
         depth: Option<DepthFilter>,
+        people: Option<&[GlobalSubjectId]>,
     ) -> Result<SexEvidence, CoreError> {
-        let mut index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live_among(self, modality, people)?;
         if let Some(depth) = depth {
             index.require_depth(depth);
         }

@@ -20,6 +20,15 @@ pub struct PrsArgs {
     /// `TRAIT\tALLELE_UID_HEX\tWEIGHT`).
     #[arg(long)]
     pub weights: PathBuf,
+    /// Write only the scores of these samples: samples or groups between commas, `@FILE` with a sample
+    /// per line, or a condition on the sample table such as 'ukb and not withdrawn'. A missing genotype
+    /// still counts as the mean of all, so that a score does not depend on who else is chosen.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", allow_hyphen_values = true)]
+    pub samples: Vec<String>,
+    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
+    pub group: Vec<String>,
     /// Optional sequencing/assay modality filter (omit to use, at each locus, the highest-precedence modality
     /// that called it).
     #[arg(long, value_enum)]

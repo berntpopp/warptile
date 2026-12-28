@@ -22,7 +22,7 @@ use crate::carriers_json;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
-use crate::selection::{Selection, chosen_samples};
+use crate::selection::{ChosenCounts, Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_region;
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
@@ -43,12 +43,10 @@ pub fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
             return Err(CoreError::Codec(format!("{option} needs --mode summary")));
         }
     }
-    let lists_persons = matches!(mode, QueryModeArg::Carriers | QueryModeArg::Witnesses);
-    if !args.samples.is_empty() && !lists_persons {
+    if !args.samples.is_empty() && mode == QueryModeArg::Consequence {
         return Err(CoreError::Codec(
-            "query --samples lists carriers and witnesses among these persons. For their counts and \
-             frequencies use `warptile export --sites-only --samples`, or af(GROUP) and similar in \
-             --where"
+            "--samples has no meaning in --mode consequence, which lists alleles without looking at \
+             samples"
                 .to_owned(),
         ));
     }
@@ -422,6 +420,11 @@ fn run_region_summary(
         let layer = name.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
         (None, layer.transpose()?)
     };
+    let chosen = chosen_samples(&args.samples, &args.filter.group, engine, meta)?;
+    let counts = chosen
+        .as_ref()
+        .map(|chosen| ChosenCounts::new(engine, chosen));
+    let counts = counts.transpose()?;
     let totals = summarize_regions(
         engine,
         meta,
@@ -429,6 +432,7 @@ fn run_region_summary(
         args.out.as_deref(),
         layer,
         selection.as_ref(),
+        counts.as_ref(),
     )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let mut out = json!({
@@ -447,6 +451,9 @@ fn run_region_summary(
         "alleles_without_ref_alt": totals.unresolved,
         "carried_alleles_without_ref_alt": totals.unresolved_carried,
     });
+    if let (Some(chosen), Some(out)) = (&chosen, out.as_object_mut()) {
+        out.insert("samples".to_owned(), json!(chosen.len()));
+    }
     if let Some(selection) = &selection {
         selection.describe(&mut out, totals.sites, totals.unknown);
     }
