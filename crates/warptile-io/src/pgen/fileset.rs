@@ -1,21 +1,24 @@
 //! PLINK 2 `.pvar`/`.bim` and `.psam`/`.fam` companion parsers, sparse-residual `WDSG`
 //! [`DosageColumn`] builder, and end-to-end `.pgen` (`0x02`/`0x03`/`0x10`) Warptile ingestion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData};
 use warptile_core::{
     AllelePayload, AlleleUid, CoreError, EnvelopeCryptor, FieldId, GenotypeCall, LocalSubjectId,
-    LocusAnchor, SexKaryotype, SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
+    LocusAnchor, ParIntervals, SexKaryotype, SubjectStripeId, VariantClass, WindowId,
+    expected_ploidy, normalize_linear_allele,
 };
 use warptile_stripe::{DosageColumn, DosageEntry, encode_ds};
 
-use super::fixed::{decode_pgen_variant_imputed_dosages, dosage_to_hardcall};
+use super::dosage::dosage_to_hardcall;
+use super::fixed::decode_pgen_variant_with_state;
 use super::{PgenGenotype, PgenSample, PgenSiteMeta, parse_pgen_header};
 use crate::bgen_ingest::{
-    DEFAULT_RESIDUAL_THRESHOLD, ImputedAllele, ImputedIngestOutput, VariantInfoSummary,
-    init_capsules, mach_info_r2, make_imputed_record, parse_sample_sex, rounded_i32, seal_capsules,
+    DEFAULT_RESIDUAL_THRESHOLD, ImputedAllele, ImputedIngestOutput, MAX_IMPUTED_CALLS,
+    VariantInfoSummary, init_capsules, mach_info_r2, make_imputed_record, normalize_imputed_chrom,
+    parse_sample_sex, rounded_i32, seal_capsules,
 };
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
@@ -59,12 +62,15 @@ pub fn parse_pvar_or_bim(text: &str) -> Result<Vec<PgenSiteMeta>, CoreError> {
             let pos: u32 = get(c_pos)?
                 .parse()
                 .map_err(|_| CoreError::Codec(format!(".pvar row {} invalid POS", idx + 2)))?;
+            let ref_a = get(c_ref)?;
+            let alt_a = get(c_alt)?;
+            validate_biallelic_alleles(".pvar", idx + 2, ref_a, alt_a)?;
             out.push(PgenSiteMeta::new(
                 get(c_chr)?,
                 pos,
                 get(c_id)?,
-                get(c_ref)?,
-                get(c_alt)?,
+                ref_a,
+                alt_a,
             ));
         }
         return Ok(out);
@@ -86,15 +92,38 @@ pub fn parse_pvar_or_bim(text: &str) -> Result<Vec<PgenSiteMeta>, CoreError> {
             .unwrap_or("")
             .parse()
             .map_err(|_| CoreError::Codec(format!(".bim row {} invalid POS", idx + 1)))?;
+        let ref_a = f.get(5).copied().unwrap_or("");
+        let alt_a = f.get(4).copied().unwrap_or("");
+        validate_biallelic_alleles(".bim", idx + 1, ref_a, alt_a)?;
         out.push(PgenSiteMeta::new(
             f.first().copied().unwrap_or(""),
             pos,
             f.get(1).copied().unwrap_or("."),
-            f.get(5).copied().unwrap_or("N"),
-            f.get(4).copied().unwrap_or("."),
+            ref_a,
+            alt_a,
         ));
     }
     Ok(out)
+}
+
+fn validate_biallelic_alleles(
+    kind: &str,
+    row: usize,
+    ref_a: &str,
+    alt_a: &str,
+) -> Result<(), CoreError> {
+    if ref_a.is_empty() || ref_a == "." || alt_a.is_empty() || alt_a == "." {
+        return Err(CoreError::Codec(format!(
+            "{kind} row {row} has missing REF/ALT allele ({ref_a:?}/{alt_a:?})"
+        )));
+    }
+    if alt_a.contains(',') {
+        return Err(CoreError::Codec(format!(
+            "{kind} row {row} has multiallelic ALT {alt_a:?}; split with `bcftools norm -m -` \
+             or `plink2 --max-alleles 2` before PGEN ingest"
+        )));
+    }
+    Ok(())
 }
 
 /// Parses a PLINK 2 `.psam` (`#IID`/`#FID IID` headered) or PLINK 1 `.fam` (headerless 6-column)
@@ -207,6 +236,7 @@ pub fn pgen_to_dosage_column(
 pub fn ingest_pgen_fileset(
     pgen_path: &Path,
     options: &VcfIngestOptions,
+    sex_overrides: Option<&BTreeMap<String, SexKaryotype>>,
     header_store: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
@@ -214,6 +244,14 @@ pub fn ingest_pgen_fileset(
     let bytes = std::fs::read(pgen_path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", pgen_path.display())))?;
     let header = parse_pgen_header(&bytes)?;
+    let total_calls = u64::from(header.variant_ct).saturating_mul(u64::from(header.sample_ct));
+    if total_calls > MAX_IMPUTED_CALLS {
+        return Err(CoreError::Codec(format!(
+            "PGEN dataset declares {total_calls} calls ({} variants x {} samples), exceeding the \
+             in-memory cap of {MAX_IMPUTED_CALLS}; split by chromosome or region",
+            header.variant_ct, header.sample_ct
+        )));
+    }
 
     let pvar_path = find_companion(pgen_path, &[".pvar", ".bim"])?;
     let psam_path = find_companion(pgen_path, &[".psam", ".fam"])?;
@@ -246,7 +284,14 @@ pub fn ingest_pgen_fileset(
     }
 
     let sample_names: Vec<String> = samples.iter().map(|s| s.iid.clone()).collect();
-    let sample_karyotypes: Vec<SexKaryotype> = samples.iter().map(|s| s.karyotype).collect();
+    let sample_karyotypes: Vec<SexKaryotype> = samples
+        .iter()
+        .map(|s| {
+            sex_overrides
+                .and_then(|m| m.get(&s.iid).copied())
+                .unwrap_or(s.karyotype)
+        })
+        .collect();
     let header_text = synthetic_pgen_vcf_header(&metas);
     let (header_sha, _) = header_store.ingest_vcf_header(&header_text)?;
 
@@ -254,11 +299,26 @@ pub fn ingest_pgen_fileset(
     let mut sites = Vec::with_capacity(v_ct);
     let mut allele_dosages = Vec::with_capacity(v_ct);
     let mut variant_info = Vec::with_capacity(v_ct);
+    let par = ParIntervals::grch38();
+    let mut prev_non_ld: Option<Vec<PgenGenotype>> = None;
 
     for (v_idx, meta) in metas.iter().enumerate() {
-        let dosages = decode_pgen_variant_imputed_dosages(&bytes, &header, v_idx)?;
-        let (site, dosage, info) =
-            ingest_pgen_variant(meta, &dosages, options, contigs, &mut capsules)?;
+        let base_vt = header.variant_types.get(v_idx).copied().unwrap_or(0) & 0x07;
+        let (hardcalls, dosages) =
+            decode_pgen_variant_with_state(&bytes, &header, v_idx, prev_non_ld.as_deref())?;
+        if base_vt != 2 && base_vt != 3 {
+            prev_non_ld = Some(hardcalls.clone());
+        }
+        let (site, dosage, info) = ingest_pgen_variant(
+            meta,
+            &hardcalls,
+            &dosages,
+            &sample_karyotypes,
+            &par,
+            options,
+            contigs,
+            &mut capsules,
+        )?;
         sites.push(site);
         allele_dosages.push(dosage);
         variant_info.push(info);
@@ -274,14 +334,103 @@ pub fn ingest_pgen_fileset(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_pgen_variant(
     meta: &PgenSiteMeta,
+    hardcalls: &[PgenGenotype],
     dosages: &[Option<f64>],
+    karyotypes: &[SexKaryotype],
+    par: &ParIntervals,
     options: &VcfIngestOptions,
     contigs: &mut ContigRegistry,
     capsules: &mut [(String, WarpCapsuleData)],
 ) -> Result<(CohortVariantSite, AlleleDosages, VariantInfoSummary), CoreError> {
-    let contig = contigs.register(&meta.contig)?;
+    let (site, imputed_allele, contig_kind) = build_pgen_site(meta, options, contigs)?;
+    let (contig, norm_pos, uid) = (site.contig, site.pos_0based, site.allele_uid);
+    let (window, _) = WindowId::from_linear_pos(contig, norm_pos);
+
+    let mut eff_dosages = Vec::with_capacity(dosages.len());
+    let mut ploidies = Vec::with_capacity(dosages.len());
+    let mut diffs = Vec::new();
+    let mut residual_count = 0_u64;
+
+    for (s_idx, &ds_opt) in dosages.iter().enumerate() {
+        let Some((_, cap)) = capsules.get_mut(s_idx) else {
+            break;
+        };
+        let karyo = karyotypes
+            .get(s_idx)
+            .copied()
+            .unwrap_or(SexKaryotype::Unknown);
+        let exp_ploidy = expected_ploidy(karyo, contig_kind, norm_pos, par);
+        if exp_ploidy == 0 {
+            eff_dosages.push(None);
+            ploidies.push(0);
+            continue;
+        }
+        let raw_hc = hardcalls
+            .get(s_idx)
+            .copied()
+            .unwrap_or(PgenGenotype::Missing);
+        let called = ds_opt.is_some();
+        let (eff_ds, gt, hard_i) = resolve_pgen_sample_call(exp_ploidy, raw_hc, ds_opt);
+        eff_dosages.push(eff_ds);
+        ploidies.push(if called { exp_ploidy } else { 0 });
+        let ploidy_override = if called {
+            ploidy_exception(contig_kind, exp_ploidy)?
+        } else {
+            None
+        };
+        cap.records.push(make_imputed_record(
+            &imputed_allele,
+            options.partition,
+            gt,
+            ploidy_override,
+        ));
+        if let Some(ds) = eff_ds {
+            record_pgen_residual(
+                ds,
+                hard_i,
+                exp_ploidy,
+                s_idx,
+                &mut residual_count,
+                &mut diffs,
+            );
+        }
+    }
+
+    let (alt_freq, mach_r2) = mach_info_r2(&eff_dosages, &ploidies);
+    let dosage = AlleleDosages {
+        window,
+        pos: norm_pos,
+        allele: uid,
+        is_thousandths: false,
+        differences: diffs,
+    };
+    let info = VariantInfoSummary {
+        contig,
+        pos_0based: norm_pos,
+        allele_uid: uid,
+        alt_freq,
+        mach_r2,
+        residual_count,
+    };
+    Ok((site, dosage, info))
+}
+
+fn build_pgen_site(
+    meta: &PgenSiteMeta,
+    options: &VcfIngestOptions,
+    contigs: &mut ContigRegistry,
+) -> Result<
+    (
+        CohortVariantSite,
+        ImputedAllele,
+        warptile_core::ContigPloidyKind,
+    ),
+    CoreError,
+> {
+    let contig = contigs.register(normalize_imputed_chrom(&meta.contig))?;
     let contig_kind = contigs.ploidy_kind(contig);
     let raw_pos = meta.pos_1based.saturating_sub(1);
     let (norm_pos, norm_ref, norm_alt) = normalize_linear_allele(
@@ -301,58 +450,12 @@ fn ingest_pgen_variant(
         alt_bases: norm_alt.clone(),
     };
     let record_id = (!meta.id.is_empty() && meta.id != ".").then(|| meta.id.clone());
-    let imputed_allele = ImputedAllele {
+    let allele = ImputedAllele {
         uid,
         anchor,
         payload,
         record_id: record_id.clone(),
     };
-    let (window, _) = WindowId::from_linear_pos(contig, norm_pos);
-
-    let mut ploidies = Vec::with_capacity(dosages.len());
-    let mut diffs = Vec::new();
-    let mut residual_count = 0_u64;
-
-    for (s_idx, &ds_opt) in dosages.iter().enumerate() {
-        let Some((_, cap)) = capsules.get_mut(s_idx) else {
-            break;
-        };
-        let hc = dosage_to_hardcall(ds_opt);
-        let called = ds_opt.is_some();
-        ploidies.push(if called { 2 } else { 0 });
-        let gt = match hc {
-            PgenGenotype::HomRef => GenotypeCall::hom_ref(false),
-            PgenGenotype::Het => GenotypeCall::diploid(Some(0), Some(1), false),
-            PgenGenotype::HomAlt => GenotypeCall::diploid(Some(1), Some(1), false),
-            PgenGenotype::Missing => GenotypeCall::diploid(None, None, false),
-        };
-        let ploidy_override = if called {
-            ploidy_exception(contig_kind, 2)?
-        } else {
-            None
-        };
-        cap.records.push(make_imputed_record(
-            &imputed_allele,
-            options.partition,
-            gt,
-            ploidy_override,
-            called,
-        ));
-        if let Some(ds) = ds_opt {
-            let hard_i = i32::from(hc.dosage().unwrap_or(0));
-            if (ds - f64::from(hard_i)).abs() >= DEFAULT_RESIDUAL_THRESHOLD {
-                residual_count = residual_count.saturating_add(1);
-            }
-            let unit_div = DOSAGE_UNITS / 2;
-            let diff = (rounded_i32(ds * f64::from(unit_div)) - hard_i * unit_div) * 2;
-            if diff != 0 {
-                let col = u32::try_from(s_idx).unwrap_or(u32::MAX);
-                diffs.push((col, diff));
-            }
-        }
-    }
-
-    let (alt_freq, mach_r2) = mach_info_r2(dosages, &ploidies);
     let site = CohortVariantSite {
         contig,
         pos_0based: norm_pos,
@@ -362,22 +465,52 @@ fn ingest_pgen_variant(
         allele_uid: uid,
         variant_class: VariantClass::Snv,
     };
-    let dosage = AlleleDosages {
-        window,
-        pos: norm_pos,
-        allele: uid,
-        is_thousandths: false,
-        differences: diffs,
+    Ok((site, allele, contig_kind))
+}
+
+fn record_pgen_residual(
+    ds: f64,
+    hard_i: i32,
+    exp_ploidy: u8,
+    s_idx: usize,
+    residual_count: &mut u64,
+    diffs: &mut Vec<(u32, i32)>,
+) {
+    if (ds - f64::from(hard_i)).abs() >= DEFAULT_RESIDUAL_THRESHOLD {
+        *residual_count = residual_count.saturating_add(1);
+    }
+    let step = i32::from(exp_ploidy);
+    let unit_div = DOSAGE_UNITS / step;
+    let diff = (rounded_i32(ds * f64::from(unit_div)) - hard_i * unit_div) * step;
+    if diff != 0 {
+        diffs.push((u32::try_from(s_idx).unwrap_or(u32::MAX), diff));
+    }
+}
+
+fn resolve_pgen_sample_call(
+    exp_ploidy: u8,
+    raw_hc: PgenGenotype,
+    ds_opt: Option<f64>,
+) -> (Option<f64>, GenotypeCall, i32) {
+    if exp_ploidy == 1 {
+        // PLINK 2 encodes haploid dosages on the 0..2 scale; halve to 0..1.
+        let ds_hap = ds_opt.map(|d| (d * 0.5).clamp(0.0, 1.0));
+        let h = ds_hap.map(|d| u8::from(d >= 0.5));
+        let gt = GenotypeCall::haploid(h.map(u16::from));
+        return (ds_hap, gt, i32::from(h.unwrap_or(0)));
+    }
+    let hc = if raw_hc == PgenGenotype::Missing && ds_opt.is_none() {
+        PgenGenotype::Missing
+    } else {
+        dosage_to_hardcall(ds_opt)
     };
-    let info = VariantInfoSummary {
-        contig,
-        pos_0based: norm_pos,
-        allele_uid: uid,
-        alt_freq,
-        mach_r2,
-        residual_count,
+    let gt = match hc {
+        PgenGenotype::HomRef => GenotypeCall::hom_ref(false),
+        PgenGenotype::Het => GenotypeCall::diploid(Some(0), Some(1), false),
+        PgenGenotype::HomAlt => GenotypeCall::diploid(Some(1), Some(1), false),
+        PgenGenotype::Missing => GenotypeCall::diploid(None, None, false),
     };
-    Ok((site, dosage, info))
+    (ds_opt, gt, i32::from(hc.dosage().unwrap_or(0)))
 }
 
 fn find_companion(pgen_path: &Path, suffixes: &[&str]) -> Result<PathBuf, CoreError> {
@@ -405,7 +538,7 @@ fn find_companion(pgen_path: &Path, suffixes: &[&str]) -> Result<PathBuf, CoreEr
 fn synthetic_pgen_vcf_header(metas: &[PgenSiteMeta]) -> String {
     let mut contigs: BTreeSet<&str> = BTreeSet::new();
     for m in metas {
-        contigs.insert(m.contig.as_str());
+        contigs.insert(normalize_imputed_chrom(m.contig.as_str()));
     }
     let mut out = String::from("##fileformat=VCFv4.2\n");
     for c in contigs {

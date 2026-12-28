@@ -11,8 +11,8 @@ use noodles::bgzf;
 use warptile_core::CoreError;
 
 use super::pieces::Pieces;
-use super::region::{IndexedBgzfBody, IngestRegion};
-use super::source::{GZIP, VariantSource, is_bgzf, names_bgzf, read_probe};
+use super::region::{IndexedBgzfBody, IngestRegion, validate_regions_against_header};
+use super::source::{BGZF_EOF, GZIP, VariantSource, is_bgzf, names_bgzf, read_probe};
 
 /// Returns `true` when `path` denotes standard input (`-`).
 #[must_use]
@@ -32,16 +32,22 @@ pub(super) fn open_path_with_regions(
     regions: &[IngestRegion],
 ) -> Result<VariantSource<'static>, CoreError> {
     if is_stdin_path(path) {
-        return open_stdin();
+        let src = open_stdin()?;
+        let header_contigs = header_contig_names(&src.header);
+        validate_regions_against_header(regions, &header_contigs)?;
+        return Ok(src);
     }
     let io_err = |e: io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
     let mut file = File::open(path)
         .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
     if !is_bgzf(path, &mut file)? {
-        return VariantSource::vcf_of(Pieces::plain_hashed(BufReader::with_capacity(
+        let src = VariantSource::vcf_of(Pieces::plain_hashed(BufReader::with_capacity(
             256 * 1024,
             file,
-        )));
+        )))?;
+        let header_contigs = header_contig_names(&src.header);
+        validate_regions_against_header(regions, &header_contigs)?;
+        return Ok(src);
     }
     let mut magic = Vec::with_capacity(3);
     bgzf::io::Reader::new(&mut file)
@@ -51,14 +57,18 @@ pub(super) fn open_path_with_regions(
     file.rewind().map_err(io_err)?;
     let is_bcf = magic == b"BCF";
 
-    if let Some(indexed_body) = IndexedBgzfBody::try_open(path, regions)? {
-        // Read header from the start of the BGZF stream, then swap body to indexed chunks.
+    if !regions.is_empty() {
         let mut header_src = if is_bcf {
             VariantSource::bcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
         } else {
             VariantSource::vcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
         };
-        header_src.replace_body(Pieces::plain(indexed_body));
+        let header_contigs = header_contig_names(&header_src.header);
+        validate_regions_against_header(regions, &header_contigs)?;
+        if let Some(indexed_body) = IndexedBgzfBody::try_open(path, regions, &header_contigs)? {
+            header_src.replace_body(Pieces::plain(indexed_body));
+            return Ok(header_src);
+        }
         return Ok(header_src);
     }
 
@@ -67,6 +77,69 @@ pub(super) fn open_path_with_regions(
         VariantSource::bcf_of(pieces)
     } else {
         VariantSource::vcf_of(pieces)
+    }
+}
+
+fn header_contig_names(header: &noodles::vcf::Header) -> Vec<String> {
+    header.contigs().keys().cloned().collect()
+}
+
+/// Raw stream wrapper verifying the trailing 28-byte `BGZF_EOF` block on piped stdin BGZF streams
+/// so truncated stdin BGZF inputs fail closed instead of returning silent EOF (#40).
+struct BgzfEofCheckedReader<R> {
+    inner: R,
+    tail: [u8; 28],
+    filled: usize,
+    checked: bool,
+}
+
+impl<R: Read> BgzfEofCheckedReader<R> {
+    const fn new(inner: R) -> Self {
+        Self {
+            inner,
+            tail: [0_u8; 28],
+            filled: 0,
+            checked: false,
+        }
+    }
+
+    fn record_tail(&mut self, data: &[u8]) {
+        if data.len() >= 28 {
+            if let Some(last28) = data.get(data.len() - 28..) {
+                self.tail.copy_from_slice(last28);
+            }
+            self.filled = 28;
+        } else {
+            let keep = self.filled.min(28 - data.len());
+            let shift = self.filled.saturating_sub(keep);
+            self.tail.copy_within(shift..self.filled, 0);
+            if let Some(dst) = self.tail.get_mut(keep..keep + data.len()) {
+                dst.copy_from_slice(data);
+            }
+            self.filled = keep + data.len();
+        }
+    }
+}
+
+impl<R: Read> Read for BgzfEofCheckedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(chunk) = buf.get(..n) {
+                self.record_tail(chunk);
+            }
+            return Ok(n);
+        }
+        if !self.checked {
+            self.checked = true;
+            if self.filled < 28 || self.tail != BGZF_EOF {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "stdin BGZF stream is truncated: the 28-byte BGZF end-of-file block is missing",
+                ));
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -88,7 +161,12 @@ fn open_stdin() -> Result<VariantSource<'static>, CoreError> {
     if !probe.starts_with(&GZIP) {
         return VariantSource::vcf_of(Pieces::plain(BufReader::with_capacity(256 * 1024, chained)));
     }
-    let mut gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained));
+    let raw: Box<dyn Read + Send> = if names_bgzf(&probe) {
+        Box::new(BgzfEofCheckedReader::new(chained))
+    } else {
+        Box::new(chained)
+    };
+    let mut gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, raw));
     let mut inner_magic = Vec::with_capacity(3);
     gz.by_ref()
         .take(3)

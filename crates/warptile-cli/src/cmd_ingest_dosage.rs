@@ -39,9 +39,22 @@ pub(crate) async fn ingest_imputed_file(
     format: IngestFormatArg,
 ) -> Result<Value, CoreError> {
     let input_path = args.input_path()?;
+    for (flag, given) in [
+        ("--region", !args.regions.is_empty()),
+        ("--reference", args.reference.is_some()),
+        ("--keep-current", args.keep_current),
+        ("--make-current", args.make_current),
+    ] {
+        if given {
+            return Err(CoreError::Codec(format!(
+                "{flag} is not supported with --format bgen or --format pgen"
+            )));
+        }
+    }
     let input = ImportedFile::new(input_path, args.label.as_deref());
     let values = ImportValues::read(&args.values, meta)?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
+    let sex_overrides = sample_map.as_ref().map(SampleMap::karyotypes);
     let options = build_vcf_options(engine, args, params, sample_map.as_ref(), None)?;
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
 
@@ -62,6 +75,7 @@ pub(crate) async fn ingest_imputed_file(
             ingest_pgen_fileset(
                 input_path,
                 &options,
+                sex_overrides.as_ref(),
                 &mut meta.headers,
                 &mut meta.contigs,
                 cap_cryptor,

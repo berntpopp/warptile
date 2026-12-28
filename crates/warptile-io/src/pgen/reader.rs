@@ -418,6 +418,16 @@ pub(super) fn decode_difflist_body(
     exc_len: usize,
     allow_trailing: bool,
 ) -> Result<Vec<(u32, PgenGenotype)>, CoreError> {
+    decode_difflist_entries(cur, sample_ct, exc_len, Some(majority), allow_trailing)
+}
+
+pub(super) fn decode_difflist_entries(
+    cur: &mut WireCursor<'_>,
+    sample_ct: u32,
+    exc_len: usize,
+    reject_majority: Option<PgenGenotype>,
+    allow_trailing: bool,
+) -> Result<Vec<(u32, PgenGenotype)>, CoreError> {
     let (group_first_ids, group_byte_lens, packed_genos) =
         read_difflist_prefix_tables(cur, sample_ct, exc_len)?;
 
@@ -460,7 +470,9 @@ pub(super) fn decode_difflist_body(
             let geno_byte = packed_genos.get(global_idx / 4).copied().unwrap_or(0);
             let shift = u32::try_from((global_idx % 4).saturating_mul(2)).unwrap_or(0);
             let geno = PgenGenotype::from_code((geno_byte >> shift) & 0x03);
-            if geno == majority {
+            if let Some(majority) = reject_majority
+                && geno == majority
+            {
                 return Err(CoreError::Codec(format!(
                     "PGEN difflist entry at sample {current_id} equals background majority {majority:?}"
                 )));
@@ -555,7 +567,7 @@ fn verify_zero_trailing_2bit_slots(
     Ok(())
 }
 
-fn read_le_u32_n(cur: &mut WireCursor<'_>, byte_ct: u8) -> Result<u32, CoreError> {
+pub(super) fn read_le_u32_n(cur: &mut WireCursor<'_>, byte_ct: u8) -> Result<u32, CoreError> {
     let take = usize::from(byte_ct.clamp(1, 4));
     let slice = cur.read_slice(take)?;
     let mut buf = [0_u8; 4];

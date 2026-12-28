@@ -1,62 +1,36 @@
 //! PLINK 2 `.pgen` fixed-width modes (`0x02` hardcalls, `0x03` hardcalls + 16-bit dosages) and
-//! variable-width (`0x10`) dosage track (`vrtype` bits `0x20`/`0x40`/`0x60`) encoders and decoders.
+//! variable-width (`0x10`) main tracks (`vrtype & 0x07` in `{0, 1, 2, 3, 4, 6, 7}`), phase tracks
+//! (`0x10`), and dosage tracks (`0x20` sparse difflist, `0x40` dense, `0x60` present bitarray)
+//! matching upstream `chrchang/plink-ng` `pgen_spec.tex`.
 
 use std::io::Write;
 
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 
+pub use super::dosage::{
+    PGEN_DOSAGE_MAX_U16, PGEN_DOSAGE_MISSING_U16, PGEN_DOSAGE_SCALE, PGEN_VRTYPE_DOSAGE_DENSE,
+    PGEN_VRTYPE_DOSAGE_PRESENT, PGEN_VRTYPE_DOSAGE_SPARSE, decode_pgen_dosage_u16,
+    encode_pgen_dosage_u16,
+};
+use super::dosage::{
+    decode_dense_dosages, decode_present_dosages, decode_sparse_dosages, dosage_to_hardcall,
+    encode_difflist_sample_ids, skip_phase_track,
+};
+use super::encode::encode_pgen_genotypes;
+use super::reader::{
+    decode_dense_genovec_sparse, decode_difflist_body, decode_difflist_entries,
+    slice_variant_record,
+};
 use super::{
-    PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT, PgenGenotype, PgenHeader, PgenIndex,
-    encode::encode_pgen_genotypes,
-    reader::{decode_dense_genovec_sparse, decode_difflist_body, slice_variant_record},
+    PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT, PGEN_VARIANTS_PER_BLOCK, PgenGenotype,
+    PgenHeader, PgenIndex,
 };
 
 /// PLINK 2 fixed-width variant-major hardcall storage mode (`0x02`).
 pub const PGEN_MODE_FIXED_HARDCALL: u8 = 0x02;
 /// PLINK 2 fixed-width variant-major hardcall + 16-bit dosage storage mode (`0x03`).
 pub const PGEN_MODE_FIXED_DOSAGE: u8 = 0x03;
-/// Fixed-point dosage scale used by PLINK 2 (`1 / 16,384` per unit, `0..=32,768` -> `0.0..=2.0`).
-pub const PGEN_DOSAGE_SCALE: f64 = 16_384.0;
-/// Sentinel `u16` encoding a missing dosage in PLINK 2 `.pgen`.
-pub const PGEN_DOSAGE_MISSING_U16: u16 = u16::MAX;
-/// Maximum valid quantized dosage (`32,768` = `2.0`).
-pub const PGEN_DOSAGE_MAX_U16: u16 = 32_768;
-
-/// `vrtype` dosage mode bits (`bits 5..=6`): dense 16-bit dosages for all samples.
-pub const PGEN_VRTYPE_DOSAGE_DENSE: u8 = 0x20;
-/// `vrtype` dosage mode bits (`bits 5..=6`): sparse `(sample_id, u16)` dosage deltas.
-pub const PGEN_VRTYPE_DOSAGE_SPARSE: u8 = 0x40;
-/// `vrtype` dosage mode bits (`bits 5..=6`): present-bitmask + 16-bit dosages.
-pub const PGEN_VRTYPE_DOSAGE_PRESENT: u8 = 0x60;
-
-/// Quantizes a dosage in `[0.0, 2.0]` to PLINK 2 `u16` (`0..=32768`, `u16::MAX` for missing).
-#[must_use]
-pub fn encode_pgen_dosage_u16(dosage: Option<f64>) -> u16 {
-    let Some(d) = dosage.filter(|v| v.is_finite()) else {
-        return PGEN_DOSAGE_MISSING_U16;
-    };
-    let clamped = d.clamp(0.0, 2.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let raw = (clamped * PGEN_DOSAGE_SCALE).round() as u32;
-    u16::try_from(raw.min(u32::from(PGEN_DOSAGE_MAX_U16))).unwrap_or(PGEN_DOSAGE_MAX_U16)
-}
-
-/// Decodes a PLINK 2 `u16` dosage (`0..=32768` -> `Some(0.0..=2.0)`, `u16::MAX` -> `None`).
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for values in `32769..65535`.
-pub fn decode_pgen_dosage_u16(raw: u16) -> Result<Option<f64>, CoreError> {
-    if raw == PGEN_DOSAGE_MISSING_U16 {
-        return Ok(None);
-    }
-    if raw > PGEN_DOSAGE_MAX_U16 {
-        return Err(CoreError::Codec(format!(
-            "invalid PGEN 16-bit dosage value {raw} (expected 0..={PGEN_DOSAGE_MAX_U16} or {PGEN_DOSAGE_MISSING_U16})"
-        )));
-    }
-    Ok(Some(f64::from(raw) / PGEN_DOSAGE_SCALE))
-}
 
 /// Parses a fixed-width PLINK 2 `.pgen` header (mode `0x02` or `0x03`).
 pub(super) fn parse_fixed_pgen_header(
@@ -73,7 +47,6 @@ pub(super) fn parse_fixed_pgen_header(
     let n_usize = usize::try_from(sample_ct).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN fixed sample_ct",
     })?;
-    // Mode 0x02/0x03 may carry an explicit nonref bitarray when bits 6..7 == 3 (0xC0).
     if (header_flags >> 6) == 3 {
         let _ = cur.read_slice(v_usize.div_ceil(8))?;
     }
@@ -180,7 +153,7 @@ pub fn write_pgen_fixed_0x02<W: Write>(
     header.write_u8(PGEN_MODE_FIXED_HARDCALL);
     header.write_u32(variant_ct);
     header.write_u32(sample_ct);
-    header.write_u8(0x40); // REF known
+    header.write_u8(0x40);
     write_all(&mut writer, header.as_slice())?;
     for row in variants {
         let packed = pack_2bit_genotypes(row, sample_ct)?;
@@ -222,8 +195,8 @@ pub fn write_pgen_dosage_0x03<W: Write>(
     Ok(())
 }
 
-/// Writes a PLINK 2 mode `0x10` variable-width `.pgen` stream with sparse (`0x40`) or dense
-/// (`0x20`) 16-bit dosage tracks appended to each variant record.
+/// Writes a PLINK 2 mode `0x10` variable-width `.pgen` stream with spec-exact sparse difflist
+/// (`0x20`) or unconditional dense (`0x40`) 16-bit dosage tracks appended to each variant record.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`], [`CoreError::IntegerOverflow`], or [`CoreError::Storage`].
@@ -265,13 +238,9 @@ pub fn write_pgen_dosage_0x10<W: Write>(
         let vrtype = if sparse_deltas.is_empty() {
             base_vrtype
         } else if sparse_deltas.len().saturating_mul(4) < n_usize {
+            let ids: Vec<u32> = sparse_deltas.iter().map(|&(id, _)| id).collect();
             let mut dw = WireWriter::new();
-            dw.write_varint_u64(u64::try_from(sparse_deltas.len()).unwrap_or(u64::MAX));
-            let mut prev = 0_u32;
-            for &(sid, _) in &sparse_deltas {
-                dw.write_varint_u64(u64::from(sid.saturating_sub(prev)));
-                prev = sid.saturating_add(1);
-            }
+            encode_difflist_sample_ids(&mut dw, sample_ct, &ids)?;
             for &(_, q) in &sparse_deltas {
                 dw.write_u16(q);
             }
@@ -293,23 +262,45 @@ pub fn write_pgen_dosage_0x10<W: Write>(
     write_all(&mut writer, &body)
 }
 
-/// Decodes continuous imputed dosages (`Some(0.0..=2.0)` or `None` for missing) for one variant
-/// across PLINK 2 `.pgen` modes `0x02`, `0x03`, and `0x10` (hardcall-only and dosage tracks
-/// `0x20`/`0x40`/`0x60`).
+/// Decodes hardcalls and continuous imputed dosages (`Some(0.0..=2.0)` or `None` for missing) for
+/// one variant across PLINK 2 `.pgen` modes `0x02`, `0x03`, and `0x10` (main tracks `0`, `1`,
+/// LD `2`/`3`, sparse `4`/`6`/`7`; phase track `0x10`; dosage tracks `0x20`/`0x40`/`0x60`).
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`], [`CoreError::WireEof`], or [`CoreError::NotFound`] on invalid
-/// indices or malformed records.
+/// indices, unsupported `0x08`/`0x80` aux tracks, or malformed records.
 pub fn decode_pgen_variant_imputed_dosages(
     bytes: &[u8],
     header: &PgenHeader,
     variant_idx: usize,
 ) -> Result<Vec<Option<f64>>, CoreError> {
+    let (_hc, dosages) = decode_pgen_variant_with_state(bytes, header, variant_idx, None)?;
+    Ok(dosages)
+}
+
+/// Decodes `(hardcalls, dosages)` for `variant_idx`, reusing `prev_non_ld` when scanning
+/// sequentially so LD-compressed (`vrtype 2`/`3`) variants decode in O(difflist) time.
+pub(super) fn decode_pgen_variant_with_state(
+    bytes: &[u8],
+    header: &PgenHeader,
+    variant_idx: usize,
+    prev_non_ld: Option<&[PgenGenotype]>,
+) -> Result<(Vec<PgenGenotype>, Vec<Option<f64>>), CoreError> {
     let vrtype = header
         .variant_types
         .get(variant_idx)
         .copied()
         .ok_or_else(|| CoreError::NotFound(format!("PGEN variant {variant_idx}")))?;
+    if (vrtype & 0x08) != 0 {
+        return Err(CoreError::Codec(format!(
+            "PGEN variant {variant_idx} has unsupported multiallelic patch track (vrtype {vrtype:#04x})"
+        )));
+    }
+    if (vrtype & 0x80) != 0 {
+        return Err(CoreError::Codec(format!(
+            "PGEN variant {variant_idx} has unsupported phased dosage track (vrtype {vrtype:#04x})"
+        )));
+    }
     let rec = slice_variant_record(bytes, header, variant_idx)?;
     let n = usize::try_from(header.sample_ct).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample_ct",
@@ -317,18 +308,21 @@ pub fn decode_pgen_variant_imputed_dosages(
     let base_vrtype = vrtype & 0x07;
     let dosage_mode = vrtype & 0x60;
 
-    // 1. Decode base hardcalls and locate the byte offset where optional dosage track starts.
-    let (hardcalls, mut cur) = decode_hardcall_prefix(rec, header.sample_ct, base_vrtype)?;
-    // Skip optional unphased/phased het bitvector (vrtype & 0x10) if present before dosage track.
-    if (vrtype & 0x10) != 0 {
-        let het_ct = hardcalls
-            .iter()
-            .filter(|&&g| g == PgenGenotype::Het)
-            .count();
-        let _ = cur.read_slice(het_ct.div_ceil(8))?;
-        if (vrtype & 0x08) != 0 {
-            let _ = cur.read_slice(het_ct.div_ceil(8))?;
+    let owned_ref;
+    let ld_ref: Option<&[PgenGenotype]> = if base_vrtype == 2 || base_vrtype == 3 {
+        if let Some(prev) = prev_non_ld {
+            Some(prev)
+        } else {
+            owned_ref = resolve_prev_non_ld_hardcalls(bytes, header, variant_idx)?;
+            Some(owned_ref.as_slice())
         }
+    } else {
+        None
+    };
+
+    let (hardcalls, mut cur) = decode_hardcall_prefix(rec, header.sample_ct, base_vrtype, ld_ref)?;
+    if (vrtype & 0x10) != 0 {
+        skip_phase_track(&mut cur, &hardcalls)?;
     }
 
     let mut out: Vec<Option<f64>> = hardcalls
@@ -344,144 +338,125 @@ pub fn decode_pgen_variant_imputed_dosages(
                     cur.remaining()
                 )));
             }
-            Ok(out)
+            Ok((hardcalls, out))
         }
-        PGEN_VRTYPE_DOSAGE_DENSE => decode_dense_dosages(&mut cur, &mut out, n),
-        PGEN_VRTYPE_DOSAGE_SPARSE => decode_sparse_dosages(&mut cur, &mut out, n),
-        PGEN_VRTYPE_DOSAGE_PRESENT => decode_present_dosages(&mut cur, &mut out, n),
+        PGEN_VRTYPE_DOSAGE_DENSE => {
+            decode_dense_dosages(&mut cur, &mut out, n)?;
+            Ok((hardcalls, out))
+        }
+        PGEN_VRTYPE_DOSAGE_SPARSE => {
+            decode_sparse_dosages(&mut cur, header.sample_ct, &mut out, n)?;
+            Ok((hardcalls, out))
+        }
+        PGEN_VRTYPE_DOSAGE_PRESENT => {
+            decode_present_dosages(&mut cur, &mut out, n)?;
+            Ok((hardcalls, out))
+        }
         _ => Err(CoreError::Codec(format!(
             "unsupported PGEN dosage mode {dosage_mode:#04x}"
         ))),
     }
 }
 
-fn decode_dense_dosages(
-    cur: &mut WireCursor<'_>,
-    out: &mut [Option<f64>],
-    n: usize,
-) -> Result<Vec<Option<f64>>, CoreError> {
-    for slot in out.iter_mut().take(n) {
-        *slot = decode_pgen_dosage_u16(cur.read_u16()?)?;
-    }
-    if !cur.is_eof() {
-        return Err(CoreError::Codec(
-            "trailing bytes after PGEN dense dosage track".to_owned(),
-        ));
-    }
-    Ok(out.to_vec())
-}
-
-fn decode_sparse_dosages(
-    cur: &mut WireCursor<'_>,
-    out: &mut [Option<f64>],
-    n: usize,
-) -> Result<Vec<Option<f64>>, CoreError> {
-    let count =
-        usize::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
-            context: "PGEN sparse dosage count",
-        })?;
-    if count > n {
-        return Err(CoreError::Codec(format!(
-            "PGEN sparse dosage count {count} exceeds sample_ct {n}"
-        )));
-    }
-    let mut ids = Vec::with_capacity(count);
-    let mut next = 0_u32;
-    for _ in 0..count {
-        let delta =
-            u32::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
-                context: "PGEN sparse dosage delta",
-            })?;
-        let sid = next.checked_add(delta).ok_or(CoreError::IntegerOverflow {
-            context: "PGEN sparse dosage sample_id",
-        })?;
-        ids.push(sid);
-        next = sid.saturating_add(1);
-    }
-    for sid in ids {
-        let val = decode_pgen_dosage_u16(cur.read_u16()?)?;
-        let idx = usize::try_from(sid).map_err(|_| CoreError::IntegerOverflow {
-            context: "PGEN sparse dosage idx",
-        })?;
-        let slot = out.get_mut(idx).ok_or_else(|| {
-            CoreError::Codec(format!("PGEN dosage sample_id {sid} out of bounds"))
-        })?;
-        *slot = val;
-    }
-    if !cur.is_eof() {
-        return Err(CoreError::Codec(
-            "trailing bytes after PGEN sparse dosage track".to_owned(),
-        ));
-    }
-    Ok(out.to_vec())
-}
-
-fn decode_present_dosages(
-    cur: &mut WireCursor<'_>,
-    out: &mut [Option<f64>],
-    n: usize,
-) -> Result<Vec<Option<f64>>, CoreError> {
-    let mask = cur.read_slice(n.div_ceil(8))?;
-    for (idx, slot) in out.iter_mut().enumerate().take(n) {
-        let present = mask
-            .get(idx / 8)
-            .is_some_and(|&b| ((b >> (idx % 8)) & 1) != 0);
-        if present {
-            *slot = decode_pgen_dosage_u16(cur.read_u16()?)?;
+fn resolve_prev_non_ld_hardcalls(
+    bytes: &[u8],
+    header: &PgenHeader,
+    variant_idx: usize,
+) -> Result<Vec<PgenGenotype>, CoreError> {
+    let block_start = (variant_idx / PGEN_VARIANTS_PER_BLOCK) * PGEN_VARIANTS_PER_BLOCK;
+    let mut scan = variant_idx;
+    while scan > block_start {
+        scan -= 1;
+        let vt = header.variant_types.get(scan).copied().unwrap_or(0) & 0x07;
+        if vt != 2 && vt != 3 {
+            let rec = slice_variant_record(bytes, header, scan)?;
+            let (hc, _) = decode_hardcall_prefix(rec, header.sample_ct, vt, None)?;
+            return Ok(hc);
         }
     }
-    if !cur.is_eof() {
-        return Err(CoreError::Codec(
-            "trailing bytes after PGEN present-mask dosage track".to_owned(),
-        ));
-    }
-    Ok(out.to_vec())
+    Err(CoreError::Codec(format!(
+        "PGEN LD-compressed variant {variant_idx} has no preceding non-LD reference variant in block"
+    )))
 }
 
-fn decode_hardcall_prefix(
-    rec: &[u8],
+fn decode_hardcall_prefix<'a>(
+    rec: &'a [u8],
     sample_ct: u32,
     base_vrtype: u8,
-) -> Result<(Vec<PgenGenotype>, WireCursor<'_>), CoreError> {
+    prev_non_ld: Option<&[PgenGenotype]>,
+) -> Result<(Vec<PgenGenotype>, WireCursor<'a>), CoreError> {
     let n = usize::try_from(sample_ct).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample_ct",
     })?;
+    let mut cur = WireCursor::new(rec);
     match base_vrtype {
         0 => {
-            let hc_bytes = n.div_ceil(4);
-            let mut cur = WireCursor::new(rec);
-            let slice = cur.read_slice(hc_bytes)?;
+            let slice = cur.read_slice(n.div_ceil(4))?;
             let (maj, excs) = decode_dense_genovec_sparse(slice, sample_ct)?;
             let mut out = vec![maj; n];
-            for (sid, g) in excs {
-                if let Ok(i) = usize::try_from(sid)
-                    && let Some(slot) = out.get_mut(i)
-                {
-                    *slot = g;
+            apply_geno_exceptions(&mut out, &excs, sample_ct)?;
+            Ok((out, cur))
+        }
+        1 => {
+            let bits = cur.read_slice(n.div_ceil(8))?;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let b = bits.get(i / 8).copied().unwrap_or(0);
+                let g = if ((b >> (i % 8)) & 1) == 0 {
+                    PgenGenotype::HomRef
+                } else {
+                    PgenGenotype::HomAlt
+                };
+                out.push(g);
+            }
+            let exc_len = usize::try_from(cur.read_varint_u64()?).map_err(|_| {
+                CoreError::IntegerOverflow {
+                    context: "PGEN vrtype 1 difflist length",
                 }
+            })?;
+            if exc_len > 0 {
+                let excs = decode_difflist_entries(&mut cur, sample_ct, exc_len, None, true)?;
+                apply_geno_exceptions(&mut out, &excs, sample_ct)?;
             }
             Ok((out, cur))
         }
-        5 => Ok((vec![PgenGenotype::HomRef; n], WireCursor::new(rec))),
-        4 | 6 | 7 => {
-            let majority = PgenGenotype::from_code(base_vrtype.saturating_sub(4));
-            let mut cur = WireCursor::new(rec);
-            let raw_len = cur.read_varint_u64()?;
-            let exc_len = usize::try_from(raw_len).map_err(|_| CoreError::IntegerOverflow {
-                context: "PGEN difflist len",
+        2 | 3 => {
+            let prev = prev_non_ld.ok_or_else(|| {
+                CoreError::Codec("PGEN LD-compressed record missing reference genotypes".to_owned())
             })?;
-            let excs = if exc_len == 0 {
-                Vec::new()
+            let mut out: Vec<PgenGenotype> = if base_vrtype == 3 {
+                prev.iter()
+                    .map(|&g| match g {
+                        PgenGenotype::HomRef => PgenGenotype::HomAlt,
+                        PgenGenotype::HomAlt => PgenGenotype::HomRef,
+                        other => other,
+                    })
+                    .collect()
             } else {
-                decode_difflist_body(&mut cur, sample_ct, majority, exc_len, true)?
+                prev.to_vec()
             };
-            let mut out = vec![majority; n];
-            for (sid, g) in excs {
-                if let Ok(i) = usize::try_from(sid)
-                    && let Some(slot) = out.get_mut(i)
-                {
-                    *slot = g;
+            let exc_len = usize::try_from(cur.read_varint_u64()?).map_err(|_| {
+                CoreError::IntegerOverflow {
+                    context: "PGEN LD difflist length",
                 }
+            })?;
+            if exc_len > 0 {
+                let excs = decode_difflist_entries(&mut cur, sample_ct, exc_len, None, true)?;
+                apply_geno_exceptions(&mut out, &excs, sample_ct)?;
+            }
+            Ok((out, cur))
+        }
+        4 | 6 | 7 => {
+            let maj = PgenGenotype::from_code(base_vrtype.saturating_sub(4));
+            let exc_len = usize::try_from(cur.read_varint_u64()?).map_err(|_| {
+                CoreError::IntegerOverflow {
+                    context: "PGEN difflist length",
+                }
+            })?;
+            let mut out = vec![maj; n];
+            if exc_len > 0 {
+                let excs = decode_difflist_body(&mut cur, sample_ct, maj, exc_len, true)?;
+                apply_geno_exceptions(&mut out, &excs, sample_ct)?;
             }
             Ok((out, cur))
         }
@@ -491,33 +466,23 @@ fn decode_hardcall_prefix(
     }
 }
 
-pub(crate) fn dosage_to_hardcall(dosage: Option<f64>) -> PgenGenotype {
-    match dosage.filter(|v| v.is_finite()) {
-        None => PgenGenotype::Missing,
-        Some(d) if d < 0.5 => PgenGenotype::HomRef,
-        Some(d) if d < 1.5 => PgenGenotype::Het,
-        Some(_) => PgenGenotype::HomAlt,
+fn apply_geno_exceptions(
+    out: &mut [PgenGenotype],
+    excs: &[(u32, PgenGenotype)],
+    sample_ct: u32,
+) -> Result<(), CoreError> {
+    for &(sid, g) in excs {
+        let idx = usize::try_from(sid).map_err(|_| CoreError::IntegerOverflow {
+            context: "PGEN sample_id",
+        })?;
+        let slot = out.get_mut(idx).ok_or_else(|| {
+            CoreError::Codec(format!(
+                "PGEN sample_id {sid} out of bounds for sample_ct {sample_ct}"
+            ))
+        })?;
+        *slot = g;
     }
-}
-
-fn pack_2bit_genotypes(row: &[PgenGenotype], sample_ct: u32) -> Result<Vec<u8>, CoreError> {
-    let n = usize::try_from(sample_ct).map_err(|_| CoreError::IntegerOverflow {
-        context: "PGEN sample_ct",
-    })?;
-    if row.len() != n {
-        return Err(CoreError::Codec(format!(
-            "PGEN hardcall row length {} mismatches sample_ct {sample_ct}",
-            row.len()
-        )));
-    }
-    Ok(row
-        .chunks(4)
-        .map(|quad| {
-            quad.iter()
-                .rev()
-                .fold(0_u8, |byte, &g| (byte << 2) | (g as u8))
-        })
-        .collect())
+    Ok(())
 }
 
 fn validate_counts(variant_ct: usize, sample_ct: u32) -> Result<(), CoreError> {
@@ -537,8 +502,32 @@ fn validate_counts(variant_ct: usize, sample_ct: u32) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn pack_2bit_genotypes(genos: &[PgenGenotype], sample_ct: u32) -> Result<Vec<u8>, CoreError> {
+    let n = usize::try_from(sample_ct).map_err(|_| CoreError::IntegerOverflow {
+        context: "PGEN sample_ct",
+    })?;
+    if genos.len() != n {
+        return Err(CoreError::Codec(format!(
+            "PGEN row length {} mismatches sample_ct {sample_ct}",
+            genos.len()
+        )));
+    }
+    let mut buf = vec![0_u8; n.div_ceil(4)];
+    for (idx, &g) in genos.iter().enumerate() {
+        if let Some(slot) = buf.get_mut(idx / 4) {
+            let shift = u32::try_from((idx % 4).saturating_mul(2)).unwrap_or(0);
+            *slot |= ((g as u8) & 0x03) << shift;
+        }
+    }
+    Ok(buf)
+}
+
 fn write_all<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
     writer
         .write_all(bytes)
         .map_err(|e| CoreError::Storage(format!("write PGEN: {e}")))
 }
+
+#[cfg(test)]
+#[path = "fixed_tests.rs"]
+mod tests;

@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::Cursor;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{UInt32Type, UInt64Type};
+use arrow_array::types::{Float64Type, UInt32Type, UInt64Type};
 use arrow_ipc::reader::FileReader as IpcFileReader;
 use common::{HEADER, Store};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -95,7 +95,7 @@ fn cohort_parquet_and_arrow_ipc_match_arrow_json() {
     let json_rows = json_doc.as_array().unwrap();
     assert_eq!(json_rows.len(), 4);
 
-    // Compare pos_0based and ac columns across Parquet, Arrow IPC, and arrow-json.
+    // Compare pos_0based, ref, alt, ac, and af columns across Parquet, Arrow IPC, and arrow-json.
     let pq_batch = &pq_batches[0];
     let ipc_batch = &ipc_batches[0];
     assert_eq!(
@@ -110,6 +110,8 @@ fn cohort_parquet_and_arrow_ipc_match_arrow_json() {
         .column_by_name("pos_0based")
         .unwrap()
         .as_primitive::<UInt32Type>();
+    let pq_ref = pq_batch.column_by_name("ref").unwrap().as_string::<i32>();
+    let pq_alt = pq_batch.column_by_name("alt").unwrap().as_string::<i32>();
     let pq_ac = pq_batch
         .column_by_name("ac")
         .unwrap()
@@ -118,13 +120,31 @@ fn cohort_parquet_and_arrow_ipc_match_arrow_json() {
         .column_by_name("ac")
         .unwrap()
         .as_primitive::<UInt64Type>();
+    let pq_denom = pq_batch
+        .column_by_name("an_non_star")
+        .unwrap()
+        .as_primitive::<UInt64Type>();
+    let pq_freq = pq_batch
+        .column_by_name("af")
+        .unwrap()
+        .as_primitive::<Float64Type>();
+    let ipc_freq = ipc_batch
+        .column_by_name("af")
+        .unwrap()
+        .as_primitive::<Float64Type>();
     for (idx, row) in json_rows.iter().enumerate() {
         let want_pos = u32::try_from(row["pos_0based"].as_u64().unwrap()).unwrap();
         let want_ac = row["ac"].as_u64().unwrap();
         assert_eq!(pq_pos.value(idx), want_pos);
         assert_eq!(ipc_pos.value(idx), want_pos);
+        assert_eq!(pq_ref.value(idx), row["ref"].as_str().unwrap());
+        assert_eq!(pq_alt.value(idx), row["alt"].as_str().unwrap());
         assert_eq!(pq_ac.value(idx), want_ac);
         assert_eq!(ipc_ac.value(idx), want_ac);
+        let expected_freq = f64::from(u32::try_from(want_ac).unwrap())
+            / f64::from(u32::try_from(pq_denom.value(idx)).unwrap());
+        assert!((pq_freq.value(idx) - expected_freq).abs() < 1e-12);
+        assert!((ipc_freq.value(idx) - expected_freq).abs() < 1e-12);
     }
 }
 

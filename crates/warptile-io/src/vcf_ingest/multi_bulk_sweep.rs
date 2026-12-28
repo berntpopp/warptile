@@ -26,7 +26,7 @@ use super::own_calls::collect_own_facts;
 use super::reference::ReferenceGenome;
 use super::region::filter_and_clip_line;
 use super::site::IngestStreamState;
-use super::site_index::{SiteIndex, merge_site_indices_parallel};
+use super::site_index::{SiteIndex, dedup_sites, merge_site_indices_parallel};
 use super::source::{LineBatch, NumberedLine, VariantSource};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
@@ -34,6 +34,9 @@ use crate::vcf_export::CohortVariantSite;
 pub(super) const MIN_MULTI_CHUNK_WINDOWS: u32 = 1;
 pub(super) const MAX_MULTI_CHUNK_WINDOWS: u32 = 256;
 pub(super) const MIN_MULTI_OPEN_RECORDS: usize = 64_000;
+/// Cap on total un-deduplicated sites retained across wave cursors before an incremental parallel
+/// merge flushes & deduplicates them (#65.2 / B-H4).
+const MAX_RETAINED_SITES: usize = 2_000_000;
 
 /// Per-wave execution parameters shared across every sweep step.
 #[derive(Clone, Copy)]
@@ -157,11 +160,18 @@ impl<'g> FileCursor<'g> {
                 self.lookahead.extend(lines);
             } else {
                 for line in lines {
-                    if let Some(clipped) = filter_and_clip_line(&line.text, &self.options.regions) {
+                    let mut cols = line.columns;
+                    let number = line.number;
+                    let emitted: Vec<(bool, String)> =
+                        filter_and_clip_line(&line.text, &self.options.regions)
+                            .into_iter()
+                            .map(|c| (matches!(c, std::borrow::Cow::Borrowed(_)), c.into_owned()))
+                            .collect();
+                    for (unmodified, text) in emitted {
                         self.lookahead.push_back(NumberedLine {
-                            number: line.number,
-                            text: std::borrow::Cow::Owned(clipped.into_owned()),
-                            columns: line.columns,
+                            number,
+                            text: std::borrow::Cow::Owned(text),
+                            columns: if unmodified { cols.take() } else { None },
                         });
                     }
                 }
@@ -332,9 +342,10 @@ fn adjust_chunk_windows(
         .saturating_mul(usize::try_from(chunk_windows).unwrap_or(1))
         .max(1);
     let avg_per_win = step_lines / denom;
-    if open_records > cfg.max_open_records || avg_per_win > 512 {
+    let load = open_records.max(step_lines);
+    if load > cfg.max_open_records || avg_per_win > 512 {
         (chunk_windows / 2).max(MIN_MULTI_CHUNK_WINDOWS)
-    } else if avg_per_win < 32 && open_records.saturating_mul(2) <= cfg.max_open_records {
+    } else if avg_per_win < 32 && load.saturating_mul(2) <= cfg.max_open_records {
         chunk_windows.saturating_mul(2).min(MAX_MULTI_CHUNK_WINDOWS)
     } else {
         chunk_windows
@@ -368,11 +379,7 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             };
             emit_open(open, (0, 0), &mut chunks, on_chunk)?;
             // #65.2: Flush & parallel-merge per-cursor SiteIndex once per finished contig.
-            let indices: Vec<SiteIndex> = cursors
-                .iter_mut()
-                .map(|c| std::mem::take(&mut c.sites))
-                .collect();
-            wave_sites.extend(merge_site_indices_parallel(indices));
+            flush_cursor_sites(cursors, &mut wave_sites);
         }
         prev_ctg = Some(min_ctg);
         let cutoff = min_win.saturating_add(chunk_windows);
@@ -425,25 +432,33 @@ pub(super) fn sweep_wave<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
             })
             .collect();
         emit_open(open, (r_ct, b_ct), &mut chunks, on_chunk)?;
+        let retained: usize = cursors.iter().map(|c| c.sites.len()).sum();
+        if retained >= MAX_RETAINED_SITES {
+            flush_cursor_sites(cursors, &mut wave_sites);
+            wave_sites = dedup_sites(wave_sites);
+        }
     }
     let open = OpenFacts {
         earlier: spill,
         ..OpenFacts::default()
     };
     emit_open(open, (0, 0), &mut chunks, on_chunk)?;
-    let final_indices: Vec<SiteIndex> = cursors
-        .iter_mut()
-        .map(|c| std::mem::take(&mut c.sites))
-        .collect();
-    wave_sites.extend(merge_site_indices_parallel(final_indices));
-    wave_sites.sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
-    wave_sites.dedup_by_key(|s| s.allele_uid);
+    flush_cursor_sites(cursors, &mut wave_sites);
+    wave_sites = dedup_sites(wave_sites);
     Ok(SweepTotals {
         chunks_emitted: chunks,
         total_records: records,
         total_ref_blocks: blocks,
         unique_sites: wave_sites,
     })
+}
+
+fn flush_cursor_sites(cursors: &mut [FileCursor<'_>], wave_sites: &mut Vec<CohortVariantSite>) {
+    let indices: Vec<SiteIndex> = cursors
+        .iter_mut()
+        .map(|c| std::mem::take(&mut c.sites))
+        .collect();
+    wave_sites.extend(merge_site_indices_parallel(indices));
 }
 
 fn emit_open<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(

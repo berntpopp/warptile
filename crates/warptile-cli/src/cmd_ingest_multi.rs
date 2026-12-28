@@ -303,7 +303,7 @@ async fn run_waves(
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
     genome: Option<&ReferenceGenome>,
 ) -> Result<MultiWaveTotals, CoreError> {
-    let spool_dir = held_capsules_spool_dir();
+    let spool_dir = held_capsules_spool_dir(&args.access);
     let handle = tokio::runtime::Handle::current();
     let cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
@@ -406,13 +406,23 @@ async fn run_waves(
     Ok(totals)
 }
 
-/// Directory used for temporary `HeldCapsules` spill files (`$TMPDIR` / OS temp dir so network
-/// filesystems like CephFS/NFS hosting `<store>` are never hit by spill I/O).
-pub(crate) fn held_capsules_spool_dir() -> PathBuf {
-    std::env::temp_dir()
+/// Directory used for temporary `HeldCapsules` spill files: honors explicit `--local-state-dir`
+/// when provided, otherwise uses `$TMPDIR` / OS temp dir so network filesystems hosting `<store>`
+/// are never hit by spill I/O (#63).
+pub(crate) fn held_capsules_spool_dir(access: &crate::args::StoreAccessArgs) -> PathBuf {
+    access
+        .local_state_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 fn validate_multi_input_flags(args: &IngestArgs) -> Result<(), CoreError> {
+    if args.input.iter().any(|p| warptile_io::is_stdin_path(p)) {
+        return Err(CoreError::Codec(
+            "stdin (`-`) cannot be used with multi-file ingest; pass a single `--input -`"
+                .to_owned(),
+        ));
+    }
     if args.keep_current || args.make_current {
         return Err(CoreError::Codec(
             "multi-file ingest cannot be combined with --keep-current or --make-current".to_owned(),
@@ -456,6 +466,12 @@ fn parse_list_input(args: &IngestArgs) -> Result<Vec<PathBuf>, CoreError> {
             list_path.display()
         )));
     }
+    if paths.iter().any(|p| warptile_io::is_stdin_path(p)) {
+        return Err(CoreError::Codec(format!(
+            "input list {} cannot contain stdin (`-`)",
+            list_path.display()
+        )));
+    }
     Ok(paths)
 }
 
@@ -464,7 +480,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_capsules_spool_dir_uses_os_temp_dir_not_store() {
-        assert_eq!(held_capsules_spool_dir(), std::env::temp_dir());
+    fn held_capsules_spool_dir_uses_local_state_dir_or_os_temp_dir() {
+        let mut access = crate::args::StoreAccessArgs {
+            store: "/mnt/cephfs/store".to_owned(),
+            local_state_dir: None,
+            keyring: None,
+            plaintext: true,
+            wait_for_writer: 600,
+            shared: std::sync::Arc::default(),
+        };
+        assert_eq!(held_capsules_spool_dir(&access), std::env::temp_dir());
+        access.local_state_dir = Some(PathBuf::from("/nvme/local_state"));
+        assert_eq!(
+            held_capsules_spool_dir(&access),
+            PathBuf::from("/nvme/local_state")
+        );
     }
 }

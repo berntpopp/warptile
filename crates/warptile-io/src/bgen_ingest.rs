@@ -15,6 +15,7 @@ use warptile_stripe::{DosageColumn, DosageEntry, encode_ds, encode_gp};
 
 use crate::bgen::{BgenGenotypeProb, BgenVariantRecord, read_bgen_v12};
 pub use crate::bgen_write::{BgenCompression, write_bgen_v12_with_compression};
+pub(crate) use crate::bgen_write::{normalize_imputed_chrom, parse_sample_sex, rounded_i32};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 use crate::vcf_ingest::{
@@ -23,6 +24,9 @@ use crate::vcf_ingest::{
 
 /// Default sparse-residual threshold (`|dosage - hardcall| < 0.01` takes 0 bytes in `WDSG`).
 pub const DEFAULT_RESIDUAL_THRESHOLD: f64 = 0.01;
+
+/// Maximum `variants * samples` calls accepted by single-shot imputed ingestion (`64M`).
+pub(crate) const MAX_IMPUTED_CALLS: u64 = 64_000_000;
 
 /// One sample parsed from an Oxford `.sample` file accompanying a BGEN v1.2 dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,7 +270,6 @@ pub(crate) fn make_imputed_record(
     partition: warptile_core::PartitionKind,
     gt: GenotypeCall,
     ploidy_override: Option<warptile_core::PloidyException>,
-    called: bool,
 ) -> CapsuleVariantRecord {
     CapsuleVariantRecord {
         allele_uid: allele.uid,
@@ -276,9 +279,9 @@ pub(crate) fn make_imputed_record(
         partition,
         gt,
         ploidy_override,
-        gq: if called { 99 } else { 0 },
-        dp: if called { 30 } else { 0 },
-        missing: warptile_core::MissingQuality::default(),
+        gq: 0,
+        dp: 0,
+        missing: warptile_core::MissingQuality::of(None, None),
         qual: None,
         filter: Vec::new(),
         record_id: allele.record_id.clone(),
@@ -348,7 +351,6 @@ fn ingest_bgen_variant(
                 options.partition,
                 gt,
                 ploidy_override,
-                ds_opt.is_some(),
             ));
         }
         if let Some(ds) = ds_opt {
@@ -410,7 +412,7 @@ fn normalize_imputed_site(
     alt_s: &str,
     rsid: &str,
 ) -> Result<NormalizedSite, CoreError> {
-    let contig = contigs.register(chrom)?;
+    let contig = contigs.register(normalize_imputed_chrom(chrom))?;
     let contig_kind = contigs.ploidy_kind(contig);
     let (norm_pos, norm_ref, norm_alt) = normalize_linear_allele(
         pos_1based.saturating_sub(1),
@@ -478,20 +480,13 @@ fn record_dosage_diff(
 
 pub(crate) fn best_guess_hardcall(call: BgenGenotypeProb) -> (u8, u8) {
     match call {
-        BgenGenotypeProb::Diploid {
-            p_hom_ref,
-            p_het,
-            p_hom_alt,
-        } => {
-            if p_hom_alt >= p_het && p_hom_alt >= p_hom_ref {
-                (2, 2)
-            } else if p_het >= p_hom_ref {
-                (1, 2)
-            } else {
-                (0, 2)
-            }
-        }
-        BgenGenotypeProb::Haploid { p_ref, p_alt } => (u8::from(p_alt > p_ref), 1),
+        BgenGenotypeProb::Diploid { .. } => match call.expected_dosage() {
+            Some(ds) if ds < 0.5 => (0, 2),
+            Some(ds) if ds < 1.5 => (1, 2),
+            Some(_) => (2, 2),
+            None => (0, 2),
+        },
+        BgenGenotypeProb::Haploid { p_alt, .. } => (u8::from(p_alt >= 0.5), 1),
         BgenGenotypeProb::Missing { ploidy } => (0, ploidy),
     }
 }
@@ -518,7 +513,13 @@ fn resolve_bgen_samples(
                 parsed.len()
             )));
         }
-        let names = parsed.iter().map(|s| s.id.clone()).collect();
+        let names: Vec<String> = parsed.iter().map(|s| s.id.clone()).collect();
+        if !bgen.samples.is_empty() && bgen.samples != names {
+            return Err(CoreError::Codec(format!(
+                "Oxford .sample {} sample IDs do not match embedded BGEN sample identifiers",
+                sample_file.display()
+            )));
+        }
         let sexes = parsed.iter().map(|s| s.karyotype).collect();
         return Ok((names, sexes));
     }
@@ -572,7 +573,8 @@ pub(crate) fn seal_capsules(
 ) -> Result<Vec<IngestedCallset>, CoreError> {
     let skip_caps = options.storage_profile.is_locus_only();
     let mut out = Vec::with_capacity(capsules.len());
-    for (sample_name, data) in capsules {
+    for (sample_name, mut data) in capsules {
+        let _ = crate::vcf_ingest::collapse_hom_ref_blocks(&mut data, 0);
         let header_template_sha256 = data.header_template_sha256;
         let provenance = data.provenance.clone();
         let capsule_bytes = if skip_caps {
@@ -594,7 +596,7 @@ pub(crate) fn seal_capsules(
 fn synthetic_imputed_vcf_header(variants: &[BgenVariantRecord]) -> String {
     let mut contigs: BTreeSet<&str> = BTreeSet::new();
     for v in variants {
-        contigs.insert(v.chrom.as_str());
+        contigs.insert(normalize_imputed_chrom(v.chrom.as_str()));
     }
     let mut out = String::from("##fileformat=VCFv4.2\n");
     for c in contigs {
@@ -604,29 +606,6 @@ fn synthetic_imputed_vcf_header(variants: &[BgenVariantRecord]) -> String {
     }
     out.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
     out.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n");
-    out
-}
-
-pub(crate) fn parse_sample_sex(raw: &str) -> SexKaryotype {
-    match raw.trim() {
-        "1" | "M" | "m" | "male" | "MALE" => SexKaryotype::XY,
-        "2" | "F" | "f" | "female" | "FEMALE" => SexKaryotype::XX,
-        _ => SexKaryotype::Unknown,
-    }
-}
-
-/// Rounds a finite dosage-unit value in `0.0..=2000.0` to `i32` without truncating `as` casts.
-pub(crate) fn rounded_i32(value: f64) -> i32 {
-    let mut rem = value.round().clamp(0.0, 32_767.0);
-    let mut out = 0_i32;
-    for shift in (0_u32..15).rev() {
-        let bit = 1_i32 << shift;
-        let step = f64::from(bit);
-        if rem >= step {
-            out |= bit;
-            rem -= step;
-        }
-    }
     out
 }
 

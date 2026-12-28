@@ -11,7 +11,7 @@ use warptile_catalog::{LocusQueryResult, WarptileEngine};
 use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor};
 use warptile_io::{
     ArrowColumn, ArrowProjectionConfig, CohortVariantSite, DEFAULT_ARROW_BATCH_ROWS,
-    ParquetExportOptions, export_arrow_batches, export_locus_arrow_batches,
+    ParquetExportOptions, build_projection_schema, export_arrow_batches,
     project_capsule_to_record_batch, project_locus_results_to_record_batch,
     record_batch_to_json_string, write_arrow_ipc_batches, write_parquet_batches,
 };
@@ -47,14 +47,13 @@ pub async fn export_arrow(
             .await;
     }
 
-    let entries: Vec<(CohortVariantSite, LocusQueryResult)> =
-        select_sites(meta, &args.regions, selected)?
-            .par_iter()
-            .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
-            .collect::<Result<_, CoreError>>()?;
-
+    let sites = select_sites(meta, &args.regions, selected)?;
     let (rows, columns) = match args.format {
         ExportFormatArg::ArrowJson => {
+            let entries: Vec<(CohortVariantSite, LocusQueryResult)> = sites
+                .par_iter()
+                .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
+                .collect::<Result<_, CoreError>>()?;
             let batch =
                 project_locus_results_to_record_batch(&entries, &meta.contigs, ann_opt, &config)?;
             write_json_output(&args.output, &batch)?;
@@ -64,30 +63,32 @@ pub async fn export_arrow(
             )
         }
         ExportFormatArg::Parquet => {
-            let iter = export_locus_arrow_batches(
-                &entries,
+            let schema = build_projection_schema(&config.columns);
+            let cols = schema.fields().len();
+            let iter = stream_cohort_batches(
+                &sites,
+                engine,
                 &meta.contigs,
                 ann_opt,
                 &config,
                 DEFAULT_ARROW_BATCH_ROWS,
             );
-            let schema = iter.schema();
-            let cols = schema.fields().len();
             let mut out = OutputFile::create(&args.output)?;
             let n = write_parquet_batches(&mut out, schema, iter, ParquetExportOptions::default())?;
             out.commit()?;
             (n, cols)
         }
         ExportFormatArg::ArrowIpc => {
-            let iter = export_locus_arrow_batches(
-                &entries,
+            let schema = build_projection_schema(&config.columns);
+            let cols = schema.fields().len();
+            let iter = stream_cohort_batches(
+                &sites,
+                engine,
                 &meta.contigs,
                 ann_opt,
                 &config,
                 DEFAULT_ARROW_BATCH_ROWS,
             );
-            let schema = iter.schema();
-            let cols = schema.fields().len();
             let mut out = OutputFile::create(&args.output)?;
             let n = write_arrow_ipc_batches(&mut out, &schema, iter)?;
             out.commit()?;
@@ -97,6 +98,26 @@ pub async fn export_arrow(
     };
 
     Ok(export_report(label, rows, columns, &args.output))
+}
+
+/// Streams `batch_size`-site cohort Arrow [`arrow_array::RecordBatch`]es without materializing the whole cohort
+/// `Vec<(CohortVariantSite, LocusQueryResult)>` in RAM at once (#31 / A-M1).
+fn stream_cohort_batches<'a>(
+    sites: &'a [CohortVariantSite],
+    engine: &'a WarptileEngine,
+    contigs: &'a warptile_io::ContigRegistry,
+    ann_opt: Option<&'a warptile_stripe::AlleleAnnotationTable>,
+    config: &'a ArrowProjectionConfig,
+    batch_size: usize,
+) -> impl Iterator<Item = Result<arrow_array::RecordBatch, CoreError>> + 'a {
+    let chunk = batch_size.max(1);
+    sites.chunks(chunk).map(move |slice| {
+        let entries: Vec<(CohortVariantSite, LocusQueryResult)> = slice
+            .par_iter()
+            .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
+            .collect::<Result<_, CoreError>>()?;
+        project_locus_results_to_record_batch(&entries, contigs, ann_opt, config)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,8 +262,11 @@ fn parse_arrow_columns(fields: &[String]) -> Result<Vec<ArrowColumn>, CoreError>
             "ps" => ArrowColumn::PhaseSet,
             "m5mc" => ArrowColumn::M5mc,
             "m5hmc" => ArrowColumn::M5hmc,
+            "ref" => ArrowColumn::Ref,
+            "alt" => ArrowColumn::Alt,
             "ac" => ArrowColumn::Ac,
             "an_non_star" => ArrowColumn::AnNonStar,
+            "af" => ArrowColumn::Af,
             "star_ac" => ArrowColumn::StarAc,
             "hom_alt" => ArrowColumn::HomAlt,
             "consequence" => ArrowColumn::Consequence,

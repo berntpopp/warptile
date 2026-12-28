@@ -1,6 +1,6 @@
 //! Zero-copy `PyO3` Python bindings exposing the Arrow `PyCapsule` Interface (`__arrow_c_stream__`
 //! and `__arrow_c_schema__`) plus `pyarrow.RecordBatchReader` interoperability, with
-//! `#![forbid(unsafe_code)]`.
+//! `#![forbid(unsafe_code)]` and full GIL release (`py.detach`) during Rust I/O and query scans.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -118,11 +118,14 @@ impl PyWarptileStore {
         Ok(dict)
     }
 
-    /// Scans cohort locus summaries (`contig`, `pos_0based`, `allele_uid`, `ac`, `an_non_star`,
-    /// `star_ac`, `hom_alt`, `consequence`) as a zero-copy Arrow C Stream (`ArrowScan`).
+    /// Scans cohort locus summaries (`contig`, `pos_0based`, `ref`, `alt`, `allele_uid`, `ac`,
+    /// `an_non_star`, `af`, `star_ac`, `hom_alt`, `consequence`) lazily in `batch_size`-row
+    /// chunks as a zero-copy Arrow C Stream (`ArrowScan`). Releases the Python GIL during scan
+    /// setup.
     #[pyo3(signature = (region=None, *, fields=None, consequences=None, batch_size=8192))]
     fn scan(
         &self,
+        py: Python<'_>,
         region: Option<String>,
         fields: Option<Vec<String>>,
         consequences: Option<Vec<String>>,
@@ -134,14 +137,16 @@ impl PyWarptileStore {
             consequences: consequences.unwrap_or_default(),
             batch_size,
         };
-        let stream = self.handle.scan(&req).map_err(to_py_err)?;
+        let stream = py.detach(|| self.handle.scan(&req)).map_err(to_py_err)?;
         Ok(PyArrowScan::new(stream))
     }
 
-    /// Scans a single `.warp` callset capsule into a zero-copy Arrow C Stream (`ArrowScan`).
+    /// Scans a single `.warp` callset capsule lazily in `batch_size`-row chunks as a zero-copy
+    /// Arrow C Stream (`ArrowScan`). Releases the Python GIL during capsule open and decode.
     #[pyo3(signature = (callset_id, *, fields=None, consequences=None, batch_size=8192))]
     fn scan_callset(
         &self,
+        py: Python<'_>,
         callset_id: u64,
         fields: Option<Vec<String>>,
         consequences: Option<Vec<String>>,
@@ -153,34 +158,40 @@ impl PyWarptileStore {
             consequences: consequences.unwrap_or_default(),
             batch_size,
         };
-        let stream = self
-            .handle
-            .scan_callset(callset_id, &req)
+        let stream = py
+            .detach(|| self.handle.scan_callset(callset_id, &req))
             .map_err(to_py_err)?;
         Ok(PyArrowScan::new(stream))
     }
 }
 
-/// Opens a local Warptile store directory for zero-copy Arrow scanning.
+/// Opens an existing local Warptile store directory for zero-copy Arrow scanning.
+///
+/// Defaults to `plaintext=False` (auto-loading `warptile_meta/keyring.wkey` when present); fails
+/// if `path` is not an existing store or if an explicit `keyring` file does not exist.
 #[pyfunction]
-#[pyo3(signature = (path, *, local_state_dir=None, keyring=None, plaintext=true))]
+#[pyo3(signature = (path, *, local_state_dir=None, keyring=None, plaintext=false))]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "PyO3 extracts owned PathBuf from Python str/os.PathLike"
 )]
 fn open(
+    py: Python<'_>,
     path: PathBuf,
     local_state_dir: Option<PathBuf>,
     keyring: Option<PathBuf>,
     plaintext: bool,
 ) -> PyResult<PyWarptileStore> {
-    let handle = WarptileStoreHandle::open(
-        &path,
-        local_state_dir.as_deref(),
-        keyring.as_deref(),
-        plaintext,
-    )
-    .map_err(to_py_err)?;
+    let handle = py
+        .detach(|| {
+            WarptileStoreHandle::open(
+                &path,
+                local_state_dir.as_deref(),
+                keyring.as_deref(),
+                plaintext,
+            )
+        })
+        .map_err(to_py_err)?;
     Ok(PyWarptileStore { handle })
 }
 

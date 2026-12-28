@@ -36,7 +36,7 @@ fn max_batch_bytes() -> usize {
 pub(super) const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The empty `BGZF` block that marks a complete file.
-const BGZF_EOF: [u8; 28] = [
+pub(super) const BGZF_EOF: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, 0x42, 0x43, 0x02, 0, 0x1b, 0, 0x03, 0, 0,
     0, 0, 0, 0, 0, 0, 0,
 ];
@@ -109,29 +109,36 @@ impl LineBatch {
             return self.with_lines(parse);
         }
         if self.places.is_empty() {
-            let kept: Vec<NumberedLine<'_>> = std::mem::take(&mut self.records)
-                .into_iter()
-                .filter_map(|line| {
-                    let text = filter_and_clip_line(&line.text, regions)?.into_owned();
-                    Some(NumberedLine {
-                        number: line.number,
+            let mut kept = Vec::new();
+            for line in std::mem::take(&mut self.records) {
+                let mut cols = line.columns;
+                let number = line.number;
+                let emitted: Vec<(bool, String)> = filter_and_clip_line(&line.text, regions)
+                    .into_iter()
+                    .map(|c| (matches!(c, Cow::Borrowed(_)), c.into_owned()))
+                    .collect();
+                for (unmodified, text) in emitted {
+                    kept.push(NumberedLine {
+                        number,
                         text: Cow::Owned(text),
-                        columns: line.columns,
-                    })
-                })
-                .collect();
+                        columns: if unmodified { cols.take() } else { None },
+                    });
+                }
+            }
             return parse(&kept);
         }
         self.with_lines(|lines| {
             let kept: Vec<NumberedLine<'_>> = lines
                 .iter()
-                .filter_map(|line| {
-                    let text = filter_and_clip_line(&line.text, regions)?;
-                    Some(NumberedLine {
-                        number: line.number,
-                        text,
-                        columns: None,
-                    })
+                .flat_map(|line| {
+                    let number = line.number;
+                    filter_and_clip_line(&line.text, regions)
+                        .into_iter()
+                        .map(move |text| NumberedLine {
+                            number,
+                            text,
+                            columns: None,
+                        })
                 })
                 .collect();
             parse(&kept)

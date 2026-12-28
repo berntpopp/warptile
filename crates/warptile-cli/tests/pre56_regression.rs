@@ -30,7 +30,9 @@ use warptile_core::{
     ModalitySlot, PartitionKind, PhaseInfo, RefBlockAttrs, ReferenceBlockInterval,
     SpanningDeletionInterval, VariantClass,
 };
-use warptile_io::{ContigRegistry, VcfIngestOptions, ingest_vcf_str, into_callset_submission};
+use warptile_io::{
+    ContigRegistry, VcfIngestOptions, ingest_vcf_str_collapsing, into_callset_submission,
+};
 
 const GVCF_HEADER: &str = "\
 ##fileformat=VCFv4.2
@@ -355,25 +357,6 @@ fn assert_engine_parity(
     b.set_query_override(None);
 }
 
-fn coalesce_same_band_blocks(cap: &mut WarpCapsuleData) {
-    let mut out: Vec<ReferenceBlockInterval> = Vec::with_capacity(cap.ref_blocks.len());
-    for blk in cap.ref_blocks.drain(..) {
-        if let Some(last) = out.last_mut()
-            && last.contig == blk.contig
-            && last.end_0based_excl == blk.start_0based
-            && last.band == blk.band
-            && last.attrs == blk.attrs
-        {
-            last.end_0based_excl = blk.end_0based_excl;
-            last.min_gq = last.min_gq.min(blk.min_gq);
-            last.min_dp = last.min_dp.min(blk.min_dp);
-        } else {
-            out.push(blk);
-        }
-    }
-    cap.ref_blocks = out;
-}
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn pre56_uncoalesced_capsule_replace_delete_shred_has_exact_parity() {
@@ -401,7 +384,8 @@ async fn pre56_uncoalesced_capsule_replace_delete_shred_has_exact_parity() {
         .unwrap();
     pre56_engine.flush().await.unwrap();
 
-    // 2. Replace uncoalesced alice (1) with content-equivalent post-#56 coalesced alice (10).
+    // 2. Replace uncoalesced alice (1) with content-equivalent post-#56 coalesced alice (10)
+    // produced by production `ingest_vcf_str_collapsing(..., true, ...)`.
     let v2_same_text = build_post56_gvcf("ALICE", false);
     let mut opts = VcfIngestOptions {
         base_callset_id: CallsetId(10),
@@ -410,14 +394,11 @@ async fn pre56_uncoalesced_capsule_replace_delete_shred_has_exact_parity() {
         ..VcfIngestOptions::default()
     };
     let mut v2_same_ing =
-        ingest_vcf_str(&v2_same_text, &opts, &mut headers, &mut contigs, None).unwrap();
-    let mut v2_same = v2_same_ing.pop().unwrap();
-    // Apply PR #56 adjacent same-band coalescing and re-seal the capsule.
-    coalesce_same_band_blocks(&mut v2_same.data);
-    v2_same.capsule_bytes = WarpCapsuleWriter::write(&v2_same.data, None).unwrap();
+        ingest_vcf_str_collapsing(&v2_same_text, &opts, &mut headers, &mut contigs, None).unwrap();
+    let v2_same = v2_same_ing.pop().unwrap();
     assert!(
         v2_same.data.ref_blocks.len() < 15,
-        "expected post-#56 coalescing, got {} ref blocks",
+        "expected production post-#56 coalescing, got {} ref blocks",
         v2_same.data.ref_blocks.len()
     );
     let diff = CapsuleDiffer::diff_replace(&alice_pre56, &v2_same.data).unwrap();
@@ -479,10 +460,14 @@ async fn pre56_uncoalesced_capsule_replace_delete_shred_has_exact_parity() {
     // 3. Replace alice (10) with modified coalesced v3 (20), then delete uncoalesced bob (2).
     let v3_mod_text = build_post56_gvcf("ALICE", true);
     opts.base_callset_id = CallsetId(20);
-    let mut v3_ing = ingest_vcf_str(&v3_mod_text, &opts, &mut headers, &mut contigs, None).unwrap();
-    let mut v3_mod = v3_ing.pop().unwrap();
-    coalesce_same_band_blocks(&mut v3_mod.data);
-    v3_mod.capsule_bytes = WarpCapsuleWriter::write(&v3_mod.data, None).unwrap();
+    let mut v3_ing =
+        ingest_vcf_str_collapsing(&v3_mod_text, &opts, &mut headers, &mut contigs, None).unwrap();
+    let v3_mod = v3_ing.pop().unwrap();
+    assert!(
+        v3_mod.data.ref_blocks.len() < 15,
+        "expected production post-#56 coalescing for v3, got {} ref blocks",
+        v3_mod.data.ref_blocks.len()
+    );
     let change_mod = pre56_engine
         .plan_replacement(CallsetId(10), into_callset_submission(v3_mod.clone()), None)
         .unwrap();

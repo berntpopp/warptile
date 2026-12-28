@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use warptile_capsule::CapsuleMode;
 use warptile_core::{
-    ConsequenceClass, CoreError, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
-    VariantClass,
+    CoreError, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass,
 };
 
 use crate::args_annotate::AnnotateArgs;
 use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
+pub use crate::args_export::ConsequenceArg;
 use crate::args_filter::{FilterArgs, USES_GROUPS};
 pub use crate::args_store::StoreAccessArgs;
 use crate::sample_values::ValueArgs;
@@ -48,7 +48,7 @@ pub enum Command {
     Query(QueryArgs),
     /// Compute Three-Factor `AN`/`AC`/`*` summary and cross-technology concordance at a locus.
     An(AnArgs),
-    /// Attach or update [`ConsequenceClass`] annotations on `AlleleUid`s.
+    /// Attach or update [`warptile_core::ConsequenceClass`] annotations on `AlleleUid`s.
     Annotate(AnnotateArgs),
     /// Export `vcf`, `bcf`, `arrow-json`, `pgen` (`.pgen`/`.pvar`/`.psam`), or `vcz` (VCF Zarr v2).
     Export(crate::args_export::ExportArgs),
@@ -598,52 +598,5 @@ impl From<VariantClassArg> for VariantClass {
             VariantClassArg::GraphSnarl => Self::GraphSnarlAllele,
             VariantClassArg::Cnv => Self::CnvPloidy,
         }
-    }
-}
-
-/// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ConsequenceArg {
-    /// Missense substitution.
-    Missense,
-    /// Loss-of-function (stop-gained / frameshift / canonical splice).
-    LossOfFunction,
-    /// Synonymous substitution.
-    Synonymous,
-    /// Splice-region variant.
-    Splice,
-    /// Intronic variant.
-    Intronic,
-    /// Intergenic variant.
-    Intergenic,
-    /// Regulatory variant.
-    Regulatory,
-    /// Structural variant consequence.
-    Structural,
-    /// Tandem-repeat expansion.
-    RepeatExpansion,
-}
-
-impl ConsequenceArg {
-    /// Converts 1:1 to canonical [`ConsequenceClass`].
-    #[must_use]
-    pub const fn to_class(self) -> ConsequenceClass {
-        match self {
-            Self::Missense => ConsequenceClass::Missense,
-            Self::LossOfFunction => ConsequenceClass::LossOfFunction,
-            Self::Synonymous => ConsequenceClass::Synonymous,
-            Self::Splice => ConsequenceClass::Splice,
-            Self::Intronic => ConsequenceClass::Intronic,
-            Self::Intergenic => ConsequenceClass::Intergenic,
-            Self::Regulatory => ConsequenceClass::Regulatory,
-            Self::Structural => ConsequenceClass::Structural,
-            Self::RepeatExpansion => ConsequenceClass::RepeatExpansion,
-        }
-    }
-}
-
-impl From<ConsequenceArg> for ConsequenceClass {
-    fn from(value: ConsequenceArg) -> Self {
-        value.to_class()
     }
 }

@@ -30,6 +30,7 @@ const CHROM_HEADER: &str = "\
 ##contig=<ID=chrX,length=156040895>
 ##ALT=<ID=NON_REF,Description=\"Non-ref\">
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">
+##INFO=<ID=CUSTOM_TAG,Number=1,Type=String,Description=\"Custom info tag\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
@@ -39,12 +40,12 @@ const CHROM_HEADER: &str = "\
 const CHROM_RECORDS: &[(&str, &str)] = &[
     (
         "chr1",
-        "chr1\t100\trs1\tA\tG\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30\t0/0:45:28\t1/1:60:32\n\
+        "chr1\t100\trs1\tA\tG\t50\tPASS\tCUSTOM_TAG=keep_chr1\tGT:GQ:DP\t0/1:50:30\t0/0:45:28\t1/1:60:32\n\
          chr1\t70000\trs1b\tC\tT\t55\tPASS\t.\tGT:GQ:DP\t0/0:40:25\t0/1:50:30\t./.:.:.\n",
     ),
     (
         "chr2",
-        "chr2\t200\trs2\tG\tA\t50\tPASS\t.\tGT:GQ:DP\t1/1:55:29\t0/1:45:24\t0/0:40:21\n",
+        "chr2\t200\trs2\tG\tA\t50\tPASS\tCUSTOM_TAG=keep_chr2\tGT:GQ:DP\t1/1:55:29\t0/1:45:24\t0/0:40:21\n",
     ),
     (
         "chr3",
@@ -90,6 +91,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn per_chromosome_ingest_matches_single_joined_file_and_rejects_overlap() {
     // Baseline: single joined VCF containing all 6 chromosomes.
     let joined_store = Store::init(&["--plaintext"]);
@@ -127,6 +129,22 @@ fn per_chromosome_ingest_matches_single_joined_file_and_rejects_overlap() {
         summary_and_cohort_vcf(&list_store),
         (want_summary.clone(), want_vcf.clone())
     );
+    // B-B4: verify INFO tags survive single-command per-chromosome merge in per-callset export.
+    let list_cs1 = list_store.path("list_cs1.vcf");
+    list_store.run(
+        "export",
+        &[
+            "--format",
+            "vcf",
+            "--callset-id",
+            "1",
+            "--output",
+            &list_cs1,
+        ],
+    );
+    let list_cs1_text = fs::read_to_string(&list_cs1).unwrap();
+    assert!(list_cs1_text.contains("CUSTOM_TAG=keep_chr1"));
+    assert!(list_cs1_text.contains("CUSTOM_TAG=keep_chr2"));
 
     // Mode B: repeated `--input` flags in one call.
     let multi_store = Store::init(&["--plaintext"]);
@@ -156,6 +174,48 @@ fn per_chromosome_ingest_matches_single_joined_file_and_rejects_overlap() {
         seq_store.run("ingest", &["--input", &p, "--samples", &seq_map]);
     }
     assert_eq!(summary_and_cohort_vcf(&seq_store), (want_summary, want_vcf));
+
+    // B-B4: verify INFO tags survive sequential per-chromosome append in per-callset export.
+    let seq_callsets = seq_store.run("callsets", &["--json"]);
+    let alice_cid = seq_callsets["callsets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["sample"] == "ALICE" && c["status"] == "active")
+        .unwrap()["callset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seq_alice_vcf = seq_store.path("seq_alice.vcf");
+    seq_store.run(
+        "export",
+        &[
+            "--format",
+            "vcf",
+            "--callset-id",
+            &alice_cid,
+            "--output",
+            &seq_alice_vcf,
+        ],
+    );
+    let seq_alice_text = fs::read_to_string(&seq_alice_vcf).unwrap();
+    assert!(seq_alice_text.contains("CUSTOM_TAG=keep_chr1"));
+    assert!(seq_alice_text.contains("CUSTOM_TAG=keep_chr2"));
+
+    // B-H2: cross-person append onto an existing subject_id with a different sample name MUST fail.
+    let impostor_vcf = seq_store.write(
+        "impostor_chr19.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr19,length=58617616>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tIMPOSTOR\n\
+         chr19\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n",
+    );
+    let imp_err = seq_store.fail("ingest", &["--input", &impostor_vcf, "--subject-id", "1"]);
+    assert!(
+        imp_err.contains("ALICE") && imp_err.contains("IMPOSTOR"),
+        "expected cross-person rejection, got: {imp_err}"
+    );
 
     // Overlapping chromosome re-ingest of the same subject must be rejected cleanly.
     let dup_chr1 = seq_store.write(
@@ -230,6 +290,37 @@ fn stdin_pipe_supports_plain_vcf_bgzf_and_bcf() {
             "summary mismatch for stdin ({label})"
         );
     }
+
+    // B-H6: truncated BGZF stream on stdin (missing 28-byte BGZF EOF marker) MUST fail cleanly.
+    let mut bgzf_writer = ParallelBgzf::new(Vec::new());
+    bgzf_writer.write_all(joined_text.as_bytes()).unwrap();
+    let bgzf_full = bgzf_writer.finish().unwrap();
+    let bgzf_truncated = &bgzf_full[..bgzf_full.len() - 28];
+    let trunc_store = Store::init(&["--plaintext"]);
+    let trunc_map = trunc_store.write("samples.tsv", SAMPLES_MAP);
+    let mut child = trunc_store
+        .command("ingest", &["--input", "-", "--samples", &trunc_map])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(bgzf_truncated)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "truncated BGZF on stdin should have failed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_lowercase().contains("bgzf") || stderr.to_lowercase().contains("truncat"),
+        "expected BGZF truncation error, got: {stderr}"
+    );
 }
 
 #[test]
@@ -301,6 +392,47 @@ chr2\t500\trs_chr2_out\tG\tT,<NON_REF>\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30
     assert_eq!(lines.len(), 2, "expected 2 sites in region, got {lines:?}");
     assert!(lines[0].contains("chr1\t250") || lines[0].contains("chr1\t249"));
     assert!(lines[1].contains("chr2\t50") || lines[1].contains("chr2\t49"));
+
+    // B-B3: Two disjoint regions on the same contig spanning one `<NON_REF>` block MUST NOT
+    // call the gap between them.
+    let gap_store = Store::init(&["--plaintext"]);
+    let gap_path = gap_store.write("sample.g.vcf", gvcf);
+    gap_store.run(
+        "ingest",
+        &[
+            "--input",
+            &gap_path,
+            "--region",
+            "chr1:120-200",
+            "--region",
+            "chr1:300-380",
+        ],
+    );
+    assert_eq!(
+        gap_store.run("an", &["--contig", "chr1", "--pos", "149"])["an_non_star"],
+        2
+    );
+    assert_eq!(
+        gap_store.run("an", &["--contig", "chr1", "--pos", "349"])["an_non_star"],
+        2
+    );
+    assert_eq!(
+        gap_store.run("an", &["--contig", "chr1", "--pos", "249"])["an_non_star"],
+        0,
+        "gap between two disjoint --region flags must remain uncalled"
+    );
+
+    // B-M3: Unknown `--region` contig absent from VCF `##contig` headers must fail cleanly.
+    let bad_reg_store = Store::init(&["--plaintext"]);
+    let bad_reg_path = bad_reg_store.write("sample.g.vcf", gvcf);
+    let reg_err = bad_reg_store.fail(
+        "ingest",
+        &["--input", &bad_reg_path, "--region", "chr99:1-100"],
+    );
+    assert!(
+        reg_err.contains("chr99"),
+        "expected unknown contig error, got: {reg_err}"
+    );
 }
 
 #[test]

@@ -7,12 +7,8 @@ mod stream;
 
 use std::collections::BTreeSet;
 
-use arrow_array::{
-    Array, BooleanArray, Float32Array, RecordBatch, StringArray, UInt8Array, UInt32Array,
-    UInt64Array,
-};
+use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field};
-use serde_json::{Map, Number, Value};
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{CarrierCall, LocusQueryResult};
 use warptile_core::{
@@ -22,14 +18,15 @@ use warptile_core::{
 use warptile_stripe::{AlleleAnnotationTable, ConsequenceClass};
 
 pub use self::binary::{
-    ParquetCompression, ParquetExportOptions, write_arrow_ipc_batches, write_parquet_batches,
+    ArrowRecordBatchReader, ParquetCompression, ParquetExportOptions, record_batch_to_json,
+    record_batch_to_json_string, write_arrow_ipc_batches, write_parquet_batches,
 };
 pub use self::stream::{
-    ArrowRecordBatchReader, CapsuleArrowBatchIter, CarrierArrowBatchIter, LocusArrowBatchIter,
+    CapsuleArrowBatchIter, CarrierArrowBatchIter, LocusArrowBatchIter, build_projection_schema,
 };
 use self::stream::{
     ColumnAcc, append_capsule_record_to_accs, append_carrier_row_to_accs, append_locus_row_to_accs,
-    build_projection_schema, collect_capsule_star_map, finish_batch,
+    collect_capsule_star_map, finish_batch,
 };
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
@@ -80,10 +77,16 @@ pub enum ArrowColumn {
     M5mc,
     /// 5-hydroxymethylcytosine score (`UInt8`, nullable, maps to `FieldId::M5HMC`).
     M5hmc,
+    /// Reference allele sequence (`Utf8`, nullable).
+    Ref,
+    /// Alternate allele sequence (`Utf8`, nullable).
+    Alt,
     /// Cohort germline allele count (`UInt64`, nullable).
     Ac,
     /// Cohort non-star allele number (`UInt64`, nullable).
     AnNonStar,
+    /// Cohort germline allele frequency (`ac / an_non_star`, `Float64`, nullable).
+    Af,
     /// Cohort spanning-deletion (`*`) allele count (`UInt64`, nullable).
     StarAc,
     /// Cohort homozygous-alternate carrier count (`UInt64`, nullable).
@@ -111,8 +114,11 @@ impl ArrowColumn {
             Self::PhaseSet => "ps",
             Self::M5mc => "m5mc",
             Self::M5hmc => "m5hmc",
+            Self::Ref => "ref",
+            Self::Alt => "alt",
             Self::Ac => "ac",
             Self::AnNonStar => "an_non_star",
+            Self::Af => "af",
             Self::StarAc => "star_ac",
             Self::HomAlt => "hom_alt",
             Self::Consequence => "consequence",
@@ -133,8 +139,9 @@ impl ArrowColumn {
             }
             Self::Dp | Self::PhaseSet => Field::new(self.name(), DataType::UInt32, true),
             Self::Vaf => Field::new(self.name(), DataType::Float32, true),
+            Self::Af => Field::new(self.name(), DataType::Float64, true),
             Self::Pass => Field::new(self.name(), DataType::Boolean, true),
-            Self::Gt | Self::Filter | Self::Consequence => {
+            Self::Gt | Self::Filter | Self::Ref | Self::Alt | Self::Consequence => {
                 Field::new(self.name(), DataType::Utf8, true)
             }
         }
@@ -203,9 +210,12 @@ impl ArrowProjectionConfig {
             columns: vec![
                 ArrowColumn::Contig,
                 ArrowColumn::Pos0Based,
+                ArrowColumn::Ref,
+                ArrowColumn::Alt,
                 ArrowColumn::AlleleUidHex,
                 ArrowColumn::Ac,
                 ArrowColumn::AnNonStar,
+                ArrowColumn::Af,
                 ArrowColumn::StarAc,
                 ArrowColumn::HomAlt,
                 ArrowColumn::Consequence,
@@ -500,35 +510,6 @@ pub fn project_carriers_to_record_batch(
     finish_batch(schema, accs)
 }
 
-/// Converts an Arrow [`RecordBatch`] to a JSON array of row objects for CLI inspection/export.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] if an unsupported Arrow column data type is encountered.
-pub fn record_batch_to_json(batch: &RecordBatch) -> Result<Value, CoreError> {
-    let schema = batch.schema();
-    let mut rows = Vec::with_capacity(batch.num_rows());
-    for row_idx in 0..batch.num_rows() {
-        let mut obj = Map::with_capacity(batch.num_columns());
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let col = batch.column(col_idx);
-            let cell = arrow_cell_to_json(col.as_ref(), row_idx)?;
-            obj.insert(field.name().clone(), cell);
-        }
-        rows.push(Value::Object(obj));
-    }
-    Ok(Value::Array(rows))
-}
-
-/// Formats an Arrow [`RecordBatch`] as pretty-printed `JSON`.
-///
-/// # Errors
-/// Propagates [`record_batch_to_json`] or serialization errors.
-pub fn record_batch_to_json_string(batch: &RecordBatch) -> Result<String, CoreError> {
-    let val = record_batch_to_json(batch)?;
-    serde_json::to_string_pretty(&val)
-        .map_err(|e| CoreError::Codec(format!("Arrow JSON serialize: {e}")))
-}
-
 /// Returns the canonical lowercase string label of a [`ConsequenceClass`].
 #[must_use]
 pub const fn consequence_class_name(class: ConsequenceClass) -> &'static str {
@@ -606,33 +587,4 @@ pub(super) fn lookup_consequence_label(
     let set = table.consequences(row)?;
     let names: Vec<&'static str> = set.iter().map(consequence_class_name).collect();
     (!names.is_empty()).then(|| names.join(","))
-}
-
-fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<Value, CoreError> {
-    if array.is_null(row) {
-        return Ok(Value::Null);
-    }
-    if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
-        return Ok(Value::String(a.value(row).to_owned()));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<UInt8Array>() {
-        return Ok(Value::Number(Number::from(a.value(row))));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<UInt32Array>() {
-        return Ok(Value::Number(Number::from(a.value(row))));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
-        return Ok(Value::Number(Number::from(a.value(row))));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<BooleanArray>() {
-        return Ok(Value::Bool(a.value(row)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<Float32Array>() {
-        let f = f64::from(a.value(row));
-        return Ok(Number::from_f64(f).map_or(Value::Null, Value::Number));
-    }
-    Err(CoreError::Codec(format!(
-        "unsupported Arrow DataType for JSON export: {:?}",
-        array.data_type()
-    )))
 }

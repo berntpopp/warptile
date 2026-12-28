@@ -2,13 +2,18 @@
 //! Arrow [`RecordBatch`] streams.
 
 use std::io::Write;
+use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{
+    Array, BooleanArray, Float32Array, Float64Array, RecordBatch, RecordBatchReader, StringArray,
+    UInt8Array, UInt32Array, UInt64Array,
+};
 use arrow_ipc::writer::FileWriter as ArrowIpcFileWriter;
-use arrow_schema::SchemaRef;
+use arrow_schema::{ArrowError, SchemaRef};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
+use serde_json::{Map, Number, Value};
 use warptile_core::CoreError;
 
 /// Compression codec for binary Parquet exports.
@@ -109,6 +114,107 @@ where
     iw.finish()
         .map_err(|e| CoreError::Storage(format!("Arrow IPC finish: {e}")))?;
     Ok(rows)
+}
+
+/// Converts an Arrow [`RecordBatch`] into a `JSON` array of row objects.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an unsupported column type is encountered.
+pub fn record_batch_to_json(batch: &RecordBatch) -> Result<Value, CoreError> {
+    let schema = batch.schema();
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for row_idx in 0..batch.num_rows() {
+        let mut obj = Map::with_capacity(batch.num_columns());
+        for (col_idx, field) in schema.fields().iter().enumerate() {
+            let col = batch.column(col_idx);
+            let cell = arrow_cell_to_json(col.as_ref(), row_idx)?;
+            obj.insert(field.name().clone(), cell);
+        }
+        rows.push(Value::Object(obj));
+    }
+    Ok(Value::Array(rows))
+}
+
+/// Formats an Arrow [`RecordBatch`] as pretty-printed `JSON`.
+///
+/// # Errors
+/// Propagates [`record_batch_to_json`] or serialization errors.
+pub fn record_batch_to_json_string(batch: &RecordBatch) -> Result<String, CoreError> {
+    let val = record_batch_to_json(batch)?;
+    serde_json::to_string_pretty(&val)
+        .map_err(|e| CoreError::Codec(format!("Arrow JSON serialize: {e}")))
+}
+
+fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<Value, CoreError> {
+    if array.is_null(row) {
+        return Ok(Value::Null);
+    }
+    if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+        return Ok(Value::String(a.value(row).to_owned()));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<UInt8Array>() {
+        return Ok(Value::Number(Number::from(a.value(row))));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<UInt32Array>() {
+        return Ok(Value::Number(Number::from(a.value(row))));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
+        return Ok(Value::Number(Number::from(a.value(row))));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<BooleanArray>() {
+        return Ok(Value::Bool(a.value(row)));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<Float32Array>() {
+        let f = f64::from(a.value(row));
+        return Ok(Number::from_f64(f).map_or(Value::Null, Value::Number));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<Float64Array>() {
+        return Ok(Number::from_f64(a.value(row)).map_or(Value::Null, Value::Number));
+    }
+    Err(CoreError::Codec(format!(
+        "unsupported Arrow DataType for JSON export: {:?}",
+        array.data_type()
+    )))
+}
+
+/// Adapter implementing Apache Arrow's [`RecordBatchReader`] trait over any Warptile chunked
+/// Arrow batch iterator.
+pub struct ArrowRecordBatchReader<I> {
+    schema: SchemaRef,
+    inner: I,
+}
+
+impl<I> ArrowRecordBatchReader<I> {
+    pub(super) const fn new(schema: SchemaRef, inner: I) -> Self {
+        Self { schema, inner }
+    }
+}
+
+impl<I> Iterator for ArrowRecordBatchReader<I>
+where
+    I: Iterator<Item = Result<RecordBatch, CoreError>>,
+{
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|res| res.map_err(|e| ArrowError::ExternalError(Box::new(e))))
+    }
+}
+
+impl<I> RecordBatchReader for ArrowRecordBatchReader<I>
+where
+    I: Iterator<Item = Result<RecordBatch, CoreError>>,
+{
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn allele_af(ac: u64, an_non_star: u64) -> Option<f64> {
+    (an_non_star > 0).then(|| (ac as f64) / (an_non_star as f64))
 }
 
 #[cfg(test)]

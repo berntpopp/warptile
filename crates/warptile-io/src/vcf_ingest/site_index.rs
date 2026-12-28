@@ -46,10 +46,20 @@ impl SiteIndex {
         }
     }
 
+    /// Number of currently retained site entries in this cursor.
+    pub(super) const fn len(&self) -> usize {
+        self.sites.len()
+    }
+
     /// The collected alleles by contig, position, and identity.
     pub(super) fn into_sites(self) -> Vec<CohortVariantSite> {
         sort_and_dedup(self.sites)
     }
+}
+
+/// Deduplicates a pre-merged site vector in place.
+pub(super) fn dedup_sites(sites: Vec<CohortVariantSite>) -> Vec<CohortVariantSite> {
+    sort_and_dedup(sites)
 }
 
 /// Sorts and deduplicates per-cursor [`SiteIndex`] buffers in parallel (#65.2), avoiding

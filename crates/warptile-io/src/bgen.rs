@@ -217,8 +217,14 @@ pub fn write_bgen_v12<W: Write>(
     write_bgen_v12_with_compression(writer, samples, variants, BgenCompression::Zstd, true)
 }
 
-/// Reads and strictly validates a `BGEN v1.2` (`Layout = 2`, 8-bit unphased) byte buffer with
-/// hard OOM caps on sample count, variant count, and per-variant decompressed payload size.
+/// Maximum `n_variants * n_samples` total calls loaded into memory by [`read_bgen_v12`] (`64M`).
+const MAX_BGEN_CALLS: u64 = 64_000_000;
+
+/// Reads and strictly validates a `BGEN v1.2` (`Layout = 2`, 8-bit or 16-bit unphased
+/// probabilities; `CompressedSNPBlocks` in `{0 (none), 1 (UKB zlib), 2 (Zstd)}`) byte buffer with
+/// hard OOM caps on sample count, variant count, total calls, and per-variant payload size.
+///
+/// Phased BGEN blocks and non-8/16-bit arbitrary bit-widths are rejected with [`CoreError::Codec`].
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`], [`CoreError::WireEof`], or [`CoreError::IntegerOverflow`] on
@@ -226,6 +232,14 @@ pub fn write_bgen_v12<W: Write>(
 pub fn read_bgen_v12(bytes: &[u8]) -> Result<BgenFile, CoreError> {
     let mut cur = WireCursor::new(bytes);
     let header = parse_header(&mut cur, bytes.len())?;
+    let total_calls = u64::from(header.n_variants).saturating_mul(u64::from(header.n_samples));
+    if total_calls > MAX_BGEN_CALLS {
+        return Err(CoreError::Codec(format!(
+            "BGEN dataset declares {total_calls} calls ({} variants x {} samples), exceeding the \
+             in-memory cap of {MAX_BGEN_CALLS}; split by chromosome or region",
+            header.n_variants, header.n_samples
+        )));
+    }
     let samples = if header.has_sample_ids() {
         parse_sample_block(&mut cur, header)?
     } else {

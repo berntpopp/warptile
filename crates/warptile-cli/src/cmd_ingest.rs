@@ -296,7 +296,7 @@ async fn ingest_vcf_bulk_streaming(
     let (sample_count, stream_cfg) =
         build_bulk_stream_cfg(input_path, params.storage_profile, list_id)?;
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
-    let spool_dir = crate::cmd_ingest_multi::held_capsules_spool_dir();
+    let spool_dir = crate::cmd_ingest_multi::held_capsules_spool_dir(&args.access);
     let (output, mut held) = stream_vcf_bulk(
         input_path,
         options,

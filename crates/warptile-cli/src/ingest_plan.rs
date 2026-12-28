@@ -127,6 +127,15 @@ impl SampleMap {
             .collect()
     }
 
+    /// Sex karyotype per sample name, for ploidy-aware BGEN/PGEN ingestion.
+    #[must_use]
+    pub fn karyotypes(&self) -> BTreeMap<String, SexKaryotype> {
+        self.rows
+            .iter()
+            .map(|(name, &(_, karyotype))| (name.clone(), karyotype))
+            .collect()
+    }
+
     /// Fails unless the table and the input have the same samples.
     ///
     /// # Errors

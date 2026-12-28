@@ -2,6 +2,7 @@
 //! `vrtype = {4, 6, 7}` `difflist` records), `.pvar`, and `.psam` writer and bounded verification
 //! reader.
 
+mod dosage;
 mod encode;
 mod fileset;
 mod fixed;

@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
+use warptile_core::ConsequenceClass;
 
-use crate::args::{ConsequenceArg, StoreAccessArgs};
+use crate::args::StoreAccessArgs;
 use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile export`.
@@ -82,4 +83,51 @@ pub enum ExportFormatArg {
     Vcz,
     /// TSV of the alleles with their GA4GH `VRS` 2.0 identifiers.
     Vrs,
+}
+
+/// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConsequenceArg {
+    /// Missense substitution.
+    Missense,
+    /// Loss-of-function (stop-gained / frameshift / canonical splice).
+    LossOfFunction,
+    /// Synonymous substitution.
+    Synonymous,
+    /// Splice-region variant.
+    Splice,
+    /// Intronic variant.
+    Intronic,
+    /// Intergenic variant.
+    Intergenic,
+    /// Regulatory variant.
+    Regulatory,
+    /// Structural variant consequence.
+    Structural,
+    /// Tandem-repeat expansion.
+    RepeatExpansion,
+}
+
+impl ConsequenceArg {
+    /// Converts 1:1 to canonical [`ConsequenceClass`].
+    #[must_use]
+    pub const fn to_class(self) -> ConsequenceClass {
+        match self {
+            Self::Missense => ConsequenceClass::Missense,
+            Self::LossOfFunction => ConsequenceClass::LossOfFunction,
+            Self::Synonymous => ConsequenceClass::Synonymous,
+            Self::Splice => ConsequenceClass::Splice,
+            Self::Intronic => ConsequenceClass::Intronic,
+            Self::Intergenic => ConsequenceClass::Intergenic,
+            Self::Regulatory => ConsequenceClass::Regulatory,
+            Self::Structural => ConsequenceClass::Structural,
+            Self::RepeatExpansion => ConsequenceClass::RepeatExpansion,
+        }
+    }
+}
+
+impl From<ConsequenceArg> for ConsequenceClass {
+    fn from(value: ConsequenceArg) -> Self {
+        value.to_class()
+    }
 }

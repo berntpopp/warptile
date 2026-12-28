@@ -2,46 +2,57 @@
 //!
 //! 1. **Single-command multi-chromosome ingest** (`--input chr1.vcf --input chr2.vcf` or
 //!    `--input-list chrs.txt` when all files share the same sample set on disjoint chromosomes):
-//!    fuses all chromosome files into ONE unified callset per subject and commits atomically.
+//!    streams per-chromosome `SpooledCallsets` in bounded sample batches, preserves `INFO` tags
+//!    and merged `##contig` headers, and commits atomically in one snapshot.
 //! 2. **Sequential per-chromosome ingest** (`warptile ingest --input chr1.vcf` followed by
-//!    `warptile ingest --input chr2.vcf` for the same subjects): verifies strictly disjoint
-//!    contigs against each subject's existing active callset and atomically swaps in the merged
-//!    callset via `plan_replacement` / `change_callsets`.
+//!    `warptile ingest --input chr2.vcf` for the same subjects): verifies sample identity,
+//!    strictly disjoint contigs, `--samples` matches/karyotypes, and atomically swaps in the
+//!    merged callset via `plan_replacement` / `change_callsets`.
+
+mod append;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use warptile_capsule::{WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter};
-use warptile_catalog::{CallsetStatus, CallsetSubmission, WarptileEngine};
+use warptile_capsule::{WarpCapsuleData, WarpCapsuleWriter};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{
-    CallsetId, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId, LocusAnchor, ModalitySlot,
-    PartitionKind,
+    CallsetId, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId, LocusAnchor,
 };
 use warptile_io::{
     CohortVariantSite, IngestedCallset, SpooledCallsets, VcfIngestOptions, into_callset_submission,
-    sample_names, spool_vcf_or_bcf_path,
+    is_stdin_path, sample_names, spool_vcf_or_bcf_path,
 };
 
+pub(crate) use self::append::try_append_disjoint_chromosomes;
 use crate::args::IngestArgs;
 use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
 use crate::cmd_write::{
-    apply_scope_and_sync, finish_sites_after_commit, next_callset_id, prepare_sites_for_commit,
-    refresh_summaries_after_adding, refresh_summaries_for_stripes, stripes_of,
-    sync_contig_ploidy_kinds,
+    apply_scope_and_sync, finish_sites_after_commit, prepare_sites_for_commit,
+    refresh_summaries_after_adding, stripes_of, sync_contig_ploidy_kinds,
 };
-use crate::import_log::ImportedFile;
+use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_empty_genotypes, check_new_callsets, register_samples,
 };
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
 
+/// Upper bound on in-RAM buffered samples when per-chromosome files list samples in differing
+/// column orders (matching sample order streams 1 sample at a time with `O(1)` sample RAM).
+const MAX_UNORDERED_CHROM_SAMPLES: usize = 256;
+
 /// Returns `true` when `paths` contains `>= 2` files whose sample sets match (per-chromosome
 /// split of the same cohort), as opposed to distinct single-/multi-sample files per wave.
 pub(crate) fn is_same_subject_chrom_split(paths: &[PathBuf]) -> Result<bool, CoreError> {
     if paths.len() < 2 {
         return Ok(false);
+    }
+    if paths.iter().any(|p| is_stdin_path(p)) {
+        return Err(CoreError::Codec(
+            "stdin (`-`) cannot be used with multi-file ingest".to_owned(),
+        ));
     }
     let Some(first_path) = paths.first() else {
         return Ok(false);
@@ -81,7 +92,7 @@ fn header_sample_set(path: &Path) -> Result<BTreeSet<String>, CoreError> {
 }
 
 /// Fuses per-chromosome `VCF`/`GVCF`/`BCF` files of the same cohort into one unified callset per
-/// subject and commits them atomically (works in any chromosome order, e.g. `chr22..chr1`).
+/// subject and commits them atomically in a single MVCC snapshot.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if two files carry overlapping contigs for the same subject.
@@ -98,32 +109,22 @@ pub(crate) async fn ingest_per_chrom_files(
     values: Option<&ImportValues>,
 ) -> Result<Value, CoreError> {
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
-    let (mut ordered_callsets, all_sites, imports) =
-        spool_and_merge_chrom_files(paths, meta, args, params, options)?;
+    let (mut spooled_files, all_sites, imports, sample_order, same_order) =
+        spool_chrom_files(paths, meta, args, params, options)?;
 
-    // Reassign sequential CallsetIds and resolved SubjectIds in canonical sample order.
-    let mut next_callset_id = params.callset_id.0;
-    let mut next_subject_id = options.base_subject_id.0;
-    for (name, data) in &mut ordered_callsets {
-        data.callset_id = CallsetId(next_callset_id);
-        next_callset_id = next_callset_id.saturating_add(1);
-        data.subject = if let Some(&ov) = options.subject_overrides.get(name) {
-            ov
-        } else {
-            let sid = GlobalSubjectId(next_subject_id);
-            next_subject_id = next_subject_id.saturating_add(1);
-            sid
-        };
-    }
+    let first_path = paths
+        .first()
+        .ok_or_else(|| CoreError::Codec("empty per-chromosome file list".to_owned()))?;
+    let real_samples = sample_order.iter().filter(|s| !s.is_empty()).count();
+    let _ = check_empty_genotypes(
+        first_path,
+        real_samples,
+        params.partition,
+        &options.notes,
+        args.allow_empty_genotypes,
+    )?;
 
-    let planned: Vec<PlannedCallset> = ordered_callsets
-        .iter()
-        .map(|(name, d)| PlannedCallset {
-            sample: name.clone(),
-            callset: d.callset_id,
-            subject: d.subject,
-        })
-        .collect();
+    let planned = assign_planned_ids(&sample_order, params.callset_id, options);
     apply_scope_and_sync(engine, meta, args, params.modality)?;
     check_new_callsets(
         engine,
@@ -136,10 +137,11 @@ pub(crate) async fn ingest_per_chrom_files(
         vals.plan(&meta.samples, &planned)?.save(meta)?;
     }
 
-    let is_known = ordered_callsets
+    let is_known = planned
         .iter()
-        .any(|(_, d)| !engine.callsets_for_subject(d.subject).is_empty());
+        .any(|p| !engine.callsets_for_subject(p.subject).is_empty());
     let touched = stripes_of(planned.iter().map(|p| p.subject));
+    let merged_header_sha = register_union_contig_header(meta, &all_sites)?;
     meta.index_sites(all_sites);
     register_samples(engine, meta, sample_map, params.karyotype, &planned)?;
     let all_cids: Vec<CallsetId> = planned.iter().map(|p| p.callset).collect();
@@ -152,36 +154,17 @@ pub(crate) async fn ingest_per_chrom_files(
     commit_scope_first(engine, args).await?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
 
-    let skip_caps = params.storage_profile.is_locus_only();
-    let mut per_callset = Vec::with_capacity(ordered_callsets.len());
-    for (sample_name, data) in ordered_callsets {
-        let header_template_sha256 = data.header_template_sha256;
-        let provenance = data.provenance.clone();
-        let capsule_bytes = if skip_caps {
-            Vec::new()
-        } else {
-            WarpCapsuleWriter::write(&data, cap_cryptor)?
-        };
-        let item = IngestedCallset {
-            sample_name,
-            data,
-            capsule_bytes,
-            header_template_sha256,
-            provenance,
-        };
-        let mut sub = into_callset_submission(item);
-        if skip_caps {
-            sub.capsule_bytes.clear();
-        }
-        let cid = sub.callset_id.0;
-        let sid = sub.subject.0;
-        let receipt = engine.ingest_callset(sub).await?;
-        per_callset.push(json!({
-            "callset_id": cid,
-            "subject_id": sid,
-            "added_events": receipt.added_events,
-        }));
-    }
+    let per_callset = stream_merged_callsets_to_engine(
+        engine,
+        &mut spooled_files,
+        &planned,
+        same_order,
+        merged_header_sha,
+        params.storage_profile.is_locus_only(),
+        cap_cryptor,
+    )
+    .await?;
+
     let committed_seq = engine.flush().await?.seq.0;
     finish_sites_after_commit(&args.access, meta)?;
     refresh_summaries_after_adding(engine, meta, is_known, Some(&touched)).await;
@@ -198,132 +181,43 @@ pub(crate) async fn ingest_per_chrom_files(
     }))
 }
 
-/// Attempts sequential per-chromosome append when an incoming single file targets subjects that
-/// already have active callsets for `(modality, partition)` on strictly disjoint chromosomes (#40).
-///
-/// Returns `Ok(None)` if the subjects do NOT all match existing active callsets (so normal ingest
-/// proceeds). Returns `Err(...)` if any contig overlaps an already-stored contig for that subject.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn try_append_disjoint_chromosomes(
-    engine: &mut WarptileEngine,
-    meta: &mut StoreMeta,
-    cryptor: Option<&dyn EnvelopeCryptor>,
-    args: &IngestArgs,
-    params: ResolvedIngestParams,
-    sample_map: Option<&SampleMap>,
-    callsets: &mut SpooledCallsets,
-    incoming_sites: &[CohortVariantSite],
-    input: ImportedFile,
-) -> Result<Result<Value, ImportedFile>, CoreError> {
-    if engine.storage_profile().is_locus_only() {
-        return Ok(Err(input));
-    }
-    let planned_raw: Vec<(String, CallsetId, GlobalSubjectId)> = callsets
-        .planned()
-        .map(|(s, c, sub)| (s.to_owned(), c, sub))
-        .collect();
-    if planned_raw.is_empty() || planned_raw.iter().any(|(s, ..)| s.is_empty()) {
-        return Ok(Err(input));
-    }
-    // Resolve existing subjects either from `--samples` or by matching existing sample names.
-    let mut existing_slots: Vec<(String, GlobalSubjectId, CallsetId)> =
-        Vec::with_capacity(planned_raw.len());
-    for (name, _, planned_sub) in &planned_raw {
-        let subject = if sample_map.is_some() || args.subject_id.is_some() {
-            *planned_sub
-        } else if let Some(found) =
-            find_active_subject_by_name(engine, meta, name, params.modality, params.partition)?
-        {
-            found
-        } else {
-            return Ok(Err(input));
-        };
-        let Some(active_cid) =
-            active_callset_for(engine, subject, params.modality, params.partition)
-        else {
-            return Ok(Err(input));
-        };
-        existing_slots.push((name.clone(), subject, active_cid));
-    }
-
-    let mut incoming_items = Vec::with_capacity(existing_slots.len());
-    while let Some(item) = callsets.next_callset(None)? {
-        incoming_items.push(item);
-    }
-    let (changes, new_cids, touched_subjects, per_callset) = build_appended_changes(
-        engine,
-        meta,
-        cryptor,
-        args,
-        params,
-        &existing_slots,
-        incoming_items,
-    )
-    .await?;
-
-    apply_scope_and_sync(engine, meta, args, params.modality)?;
-    meta.index_sites(incoming_sites.to_vec());
-    meta.import_log().add(engine, input.finish()?, new_cids)?;
-    meta.save_without_sites()?;
-    prepare_sites_for_commit(&args.access, engine, meta)?;
-    let _receipts = engine.change_callsets(changes).await?;
-    let committed_seq = engine.flush().await?.seq.0;
-    finish_sites_after_commit(&args.access, meta)?;
-    let touched = stripes_of(touched_subjects);
-    refresh_summaries_for_stripes(engine, meta, Some(&touched)).await;
-    sync_contig_ploidy_kinds(engine, meta);
-
-    Ok(Ok(json!({
-        "status": "ingested",
-        "appended_chromosomes": true,
-        "storage_profile": params.storage_profile.as_str(),
-        "committed_seq": committed_seq,
-        "callsets": per_callset,
-    })))
-}
-
-type MergedChromFiles = (
-    Vec<(String, WarpCapsuleData)>,
+type SpooledChromSet = (
+    Vec<(PathBuf, SpooledCallsets)>,
     Vec<CohortVariantSite>,
-    Vec<crate::import_log::ImportRecord>,
+    Vec<ImportRecord>,
+    Vec<String>,
+    bool,
 );
 
-fn spool_and_merge_chrom_files(
+fn spool_chrom_files(
     paths: &[PathBuf],
     meta: &mut StoreMeta,
     args: &IngestArgs,
     params: ResolvedIngestParams,
     options: &VcfIngestOptions,
-) -> Result<MergedChromFiles, CoreError> {
+) -> Result<SpooledChromSet, CoreError> {
     let collapse =
         args.collapse_hom_ref || args.bulk_load || params.storage_profile.is_locus_only();
-    let mut merged_by_sample: BTreeMap<String, WarpCapsuleData> = BTreeMap::new();
-    let mut sample_order: Vec<String> = Vec::new();
+    let mut spooled_files = Vec::with_capacity(paths.len());
     let mut seen_contigs: BTreeSet<ContigId> = BTreeSet::new();
     let mut all_sites: Vec<CohortVariantSite> = Vec::new();
     let mut imports = Vec::with_capacity(paths.len());
+    let mut sample_order: Vec<String> = Vec::new();
+    let mut same_order = true;
 
     for path in paths {
         let import =
             ImportedFile::new(path, args.label.as_deref()).aligned_to(options.reference.as_deref());
+        // Preserve INFO tags in lossless capsules (never call without_info_in_rows here).
         let mut spooled = spool_vcf_or_bcf_path(
             path,
             options,
             collapse,
             &mut meta.headers,
             &mut meta.contigs,
-        )?
-        .without_info_in_rows();
+        )?;
         let file_sites = spooled.take_sites();
-        let mut file_contigs: BTreeSet<ContigId> = BTreeSet::new();
-        let mut file_callsets = Vec::with_capacity(spooled.len());
-        while let Some(item) = spooled.next_callset(None)? {
-            collect_capsule_contigs(&item.data, &mut file_contigs);
-            file_callsets.push(item);
-        }
-        for site in &file_sites {
-            file_contigs.insert(site.contig);
-        }
+        let file_contigs: BTreeSet<ContigId> = file_sites.iter().map(|s| s.contig).collect();
         for &cid in &file_contigs {
             if !seen_contigs.insert(cid) {
                 return Err(CoreError::Codec(format!(
@@ -334,152 +228,220 @@ fn spool_and_merge_chrom_files(
                 )));
             }
         }
+        let cur_names: Vec<String> = spooled.planned().map(|(s, ..)| s.to_owned()).collect();
+        if sample_order.is_empty() {
+            sample_order = cur_names;
+        } else if cur_names != sample_order {
+            same_order = false;
+        }
         all_sites.extend(file_sites);
-        for item in file_callsets {
-            if let Some(existing) = merged_by_sample.get_mut(&item.sample_name) {
+        imports.push(import.finish()?);
+        spooled_files.push((path.clone(), spooled));
+    }
+    if !same_order && sample_order.len() > MAX_UNORDERED_CHROM_SAMPLES {
+        return Err(CoreError::Codec(format!(
+            "per-chromosome files have differing sample column orders with {} samples (cap \
+             {MAX_UNORDERED_CHROM_SAMPLES}); align column order with `bcftools view -S`",
+            sample_order.len()
+        )));
+    }
+    Ok((spooled_files, all_sites, imports, sample_order, same_order))
+}
+
+fn assign_planned_ids(
+    sample_order: &[String],
+    base_callset: CallsetId,
+    options: &VcfIngestOptions,
+) -> Vec<PlannedCallset> {
+    let mut next_cid = base_callset.0;
+    let mut next_subject = options.base_subject_id.0;
+    let mut planned = Vec::with_capacity(sample_order.len());
+    for name in sample_order {
+        let callset = CallsetId(next_cid);
+        next_cid = next_cid.saturating_add(1);
+        let subject = if let Some(&ov) = options.subject_overrides.get(name) {
+            ov
+        } else {
+            let sid = GlobalSubjectId(next_subject);
+            next_subject = next_subject.saturating_add(1);
+            sid
+        };
+        planned.push(PlannedCallset {
+            sample: name.clone(),
+            callset,
+            subject,
+        });
+    }
+    planned
+}
+
+async fn stream_merged_callsets_to_engine(
+    engine: &mut WarptileEngine,
+    spooled_files: &mut [(PathBuf, SpooledCallsets)],
+    planned: &[PlannedCallset],
+    same_order: bool,
+    merged_header_sha: Option<[u8; 32]>,
+    skip_caps: bool,
+    cap_cryptor: Option<&dyn EnvelopeCryptor>,
+) -> Result<Vec<Value>, CoreError> {
+    let mut per_callset = Vec::with_capacity(planned.len());
+    if same_order {
+        // Lockstep streaming: only ONE merged sample capsule in RAM at a time!
+        for p in planned {
+            let mut merged: Option<WarpCapsuleData> = None;
+            let mut seen_contigs = BTreeSet::new();
+            for (path, spooled) in spooled_files.iter_mut() {
+                let Some(item) = spooled.next_callset(None)? else {
+                    return Err(CoreError::Codec(format!(
+                        "{}: ended early before sample {:?}",
+                        path.display(),
+                        p.sample
+                    )));
+                };
+                if item.sample_name != p.sample {
+                    return Err(CoreError::Codec(format!(
+                        "{}: expected sample {:?}, got {:?}",
+                        path.display(),
+                        p.sample,
+                        item.sample_name
+                    )));
+                }
+                check_and_merge_sample(path, &mut merged, item.data, &mut seen_contigs)?;
+            }
+            if let Some(data) = merged {
+                let entry = submit_merged_sample(
+                    engine,
+                    p,
+                    data,
+                    merged_header_sha,
+                    skip_caps,
+                    cap_cryptor,
+                )
+                .await?;
+                per_callset.push(entry);
+            }
+        }
+        return Ok(per_callset);
+    }
+
+    // Bounded unordered fallback (<= MAX_UNORDERED_CHROM_SAMPLES).
+    let mut by_sample: BTreeMap<String, (WarpCapsuleData, BTreeSet<ContigId>)> = BTreeMap::new();
+    for (path, spooled) in spooled_files.iter_mut() {
+        while let Some(item) = spooled.next_callset(None)? {
+            let mut contigs = BTreeSet::new();
+            collect_capsule_contigs(&item.data, &mut contigs);
+            if let Some((existing, seen)) = by_sample.get_mut(&item.sample_name) {
+                if let Some(&dup) = seen.intersection(&contigs).next() {
+                    return Err(CoreError::Codec(format!(
+                        "{}: overlapping contig id {} for sample {:?}",
+                        path.display(),
+                        dup.0,
+                        item.sample_name
+                    )));
+                }
+                seen.extend(contigs);
                 merge_capsule_data(existing, item.data);
             } else {
-                sample_order.push(item.sample_name.clone());
-                merged_by_sample.insert(item.sample_name, item.data);
+                by_sample.insert(item.sample_name, (item.data, contigs));
             }
         }
-        imports.push(import.finish()?);
     }
-
-    let first_path = paths
-        .first()
-        .ok_or_else(|| CoreError::Codec("empty per-chromosome file list".to_owned()))?;
-    let real_samples = sample_order.iter().filter(|s| !s.is_empty()).count();
-    let _ = check_empty_genotypes(
-        first_path,
-        real_samples,
-        params.partition,
-        &options.notes,
-        args.allow_empty_genotypes,
-    )?;
-
-    let mut ordered_callsets: Vec<(String, WarpCapsuleData)> =
-        Vec::with_capacity(sample_order.len());
-    for name in sample_order {
-        if let Some(mut data) = merged_by_sample.remove(&name) {
-            sort_capsule_by_contig(&mut data);
-            ordered_callsets.push((name, data));
+    for p in planned {
+        if let Some((data, _)) = by_sample.remove(&p.sample) {
+            let entry =
+                submit_merged_sample(engine, p, data, merged_header_sha, skip_caps, cap_cryptor)
+                    .await?;
+            per_callset.push(entry);
         }
     }
-    Ok((ordered_callsets, all_sites, imports))
+    Ok(per_callset)
 }
 
-type AppendedChanges = (
-    Vec<warptile_catalog::PlannedChange>,
-    Vec<CallsetId>,
-    Vec<GlobalSubjectId>,
-    Vec<Value>,
-);
+fn check_and_merge_sample(
+    path: &Path,
+    merged: &mut Option<WarpCapsuleData>,
+    incoming: WarpCapsuleData,
+    seen_contigs: &mut BTreeSet<ContigId>,
+) -> Result<(), CoreError> {
+    let mut cur_contigs = BTreeSet::new();
+    collect_capsule_contigs(&incoming, &mut cur_contigs);
+    if let Some(&dup) = seen_contigs.intersection(&cur_contigs).next() {
+        return Err(CoreError::Codec(format!(
+            "{}: overlapping contig id {} across chromosome files",
+            path.display(),
+            dup.0
+        )));
+    }
+    seen_contigs.extend(cur_contigs);
+    if let Some(dst) = merged.as_mut() {
+        merge_capsule_data(dst, incoming);
+    } else {
+        *merged = Some(incoming);
+    }
+    Ok(())
+}
 
-async fn build_appended_changes(
-    engine: &WarptileEngine,
-    meta: &StoreMeta,
+async fn submit_merged_sample(
+    engine: &mut WarptileEngine,
+    p: &PlannedCallset,
+    mut data: WarpCapsuleData,
+    merged_header_sha: Option<[u8; 32]>,
+    skip_caps: bool,
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
-    args: &IngestArgs,
-    params: ResolvedIngestParams,
-    existing_slots: &[(String, GlobalSubjectId, CallsetId)],
-    incoming_items: Vec<IngestedCallset>,
-) -> Result<AppendedChanges, CoreError> {
-    let mut next_cid = args.callset_id.unwrap_or_else(|| next_callset_id(engine));
-    let mut changes = Vec::with_capacity(existing_slots.len());
-    let mut new_cids = Vec::with_capacity(existing_slots.len());
-    let mut per_callset = Vec::with_capacity(existing_slots.len());
-    let mut touched_subjects = Vec::with_capacity(existing_slots.len());
-
-    for ((sample_name, subject, old_cid), incoming) in existing_slots.iter().zip(incoming_items) {
-        let old_bytes = engine.read_callset_capsule(*old_cid).await?;
-        let mut merged = WarpCapsuleReader::open(&old_bytes, cap_cryptor)?.read_all()?;
-        let mut old_contigs = BTreeSet::new();
-        let mut new_contigs = BTreeSet::new();
-        collect_capsule_contigs(&merged, &mut old_contigs);
-        collect_capsule_contigs(&incoming.data, &mut new_contigs);
-        if let Some(&overlap) = old_contigs.intersection(&new_contigs).next() {
-            return Err(CoreError::Storage(format!(
-                "active {:?} callset {} already exists for subject {} (sample {sample_name}) \
-                 modality {:?} on contig {}; use replace, or ingest with --keep-current or \
-                 --make-current to store both; nothing was ingested",
-                params.partition,
-                old_cid.0,
-                subject.0,
-                params.modality,
-                meta.contigs.name_or_fallback(overlap)
-            )));
-        }
-        merge_capsule_data(&mut merged, incoming.data);
-        sort_capsule_by_contig(&mut merged);
-        let new_cid = CallsetId(next_cid);
-        next_cid = next_cid.saturating_add(1);
-        merged.callset_id = new_cid;
-        merged.subject = *subject;
-        let capsule_bytes = WarpCapsuleWriter::write(&merged, cap_cryptor)?;
-        let mut sub = CallsetSubmission::new(new_cid, *subject, params.modality, params.partition);
-        sub.header_template_sha256 = Some(merged.header_template_sha256);
-        sub.capsule_bytes = capsule_bytes;
-        sub.records = merged.records;
-        sub.ref_blocks = merged.ref_blocks;
-        sub.spanning_deletions = merged.spanning_deletions;
-        sub.witnesses = merged.witnesses;
-        changes.push(engine.plan_replacement(*old_cid, sub, None)?);
-        new_cids.push(new_cid);
-        touched_subjects.push(*subject);
-        per_callset.push(json!({
-            "old_callset_id": old_cid.0,
-            "callset_id": new_cid.0,
-            "subject_id": subject.0,
-            "sample_name": sample_name,
-        }));
+) -> Result<Value, CoreError> {
+    sort_capsule_by_contig(&mut data);
+    data.callset_id = p.callset;
+    data.subject = p.subject;
+    if let Some(sha) = merged_header_sha {
+        data.header_template_sha256 = sha;
     }
-    Ok((changes, new_cids, touched_subjects, per_callset))
+    let header_template_sha256 = data.header_template_sha256;
+    let provenance = data.provenance.clone();
+    let capsule_bytes = if skip_caps {
+        Vec::new()
+    } else {
+        WarpCapsuleWriter::write(&data, cap_cryptor)?
+    };
+    let item = IngestedCallset {
+        sample_name: p.sample.clone(),
+        data,
+        capsule_bytes,
+        header_template_sha256,
+        provenance,
+    };
+    let mut sub = into_callset_submission(item);
+    if skip_caps {
+        sub.capsule_bytes.clear();
+    }
+    let receipt = engine.ingest_callset(sub).await?;
+    Ok(json!({
+        "callset_id": p.callset.0,
+        "subject_id": p.subject.0,
+        "added_events": receipt.added_events,
+    }))
 }
 
-fn find_active_subject_by_name(
-    engine: &WarptileEngine,
+fn register_union_contig_header(
     meta: &mut StoreMeta,
-    name: &str,
-    modality: ModalitySlot,
-    partition: PartitionKind,
-) -> Result<Option<GlobalSubjectId>, CoreError> {
-    meta.ensure_samples_loaded()?;
-    let mut matched = None;
-    for (sid_raw, entry) in meta.samples.iter() {
-        if entry.name() == name {
-            let sid = GlobalSubjectId(sid_raw);
-            if active_callset_for(engine, sid, modality, partition).is_some() {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some(sid);
-            }
-        }
+    sites: &[CohortVariantSite],
+) -> Result<Option<[u8; 32]>, CoreError> {
+    let contigs: BTreeSet<ContigId> = sites.iter().map(|s| s.contig).collect();
+    if contigs.is_empty() {
+        return Ok(None);
     }
-    Ok(matched)
+    let mut header = String::from("##fileformat=VCFv4.2\n");
+    for cid in contigs {
+        header.push_str("##contig=<ID=");
+        header.push_str(&meta.contigs.name_or_fallback(cid));
+        header.push_str(">\n");
+    }
+    header.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
+    header.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n");
+    let (sha, _) = meta.headers.ingest_vcf_header(&header)?;
+    Ok(Some(sha))
 }
 
-fn active_callset_for(
-    engine: &WarptileEngine,
-    subject: GlobalSubjectId,
-    modality: ModalitySlot,
-    partition: PartitionKind,
-) -> Option<CallsetId> {
-    engine
-        .callsets_for_subject(subject)
-        .into_iter()
-        .filter(|id| {
-            engine.callset(*id).is_some_and(|c| {
-                c.status == CallsetStatus::Active
-                    && c.modality == modality
-                    && c.partition == partition
-            })
-        })
-        .max()
-}
-
-fn collect_capsule_contigs(data: &WarpCapsuleData, out: &mut BTreeSet<ContigId>) {
+pub(super) fn collect_capsule_contigs(data: &WarpCapsuleData, out: &mut BTreeSet<ContigId>) {
     for r in &data.records {
         if let Some(c) = anchor_contig(&r.anchor) {
             out.insert(c);
@@ -496,7 +458,7 @@ fn collect_capsule_contigs(data: &WarpCapsuleData, out: &mut BTreeSet<ContigId>)
     }
 }
 
-fn merge_capsule_data(dst: &mut WarpCapsuleData, src: WarpCapsuleData) {
+pub(super) fn merge_capsule_data(dst: &mut WarpCapsuleData, src: WarpCapsuleData) {
     dst.records.extend(src.records);
     dst.ref_blocks.extend(src.ref_blocks);
     dst.spanning_deletions.extend(src.spanning_deletions);
@@ -504,7 +466,7 @@ fn merge_capsule_data(dst: &mut WarpCapsuleData, src: WarpCapsuleData) {
     dst.keeps_phase_sets |= src.keeps_phase_sets;
 }
 
-fn sort_capsule_by_contig(data: &mut WarpCapsuleData) {
+pub(super) fn sort_capsule_by_contig(data: &mut WarpCapsuleData) {
     data.records.sort_by_key(|r| {
         let (c, p) = match r.anchor {
             LocusAnchor::Linear {

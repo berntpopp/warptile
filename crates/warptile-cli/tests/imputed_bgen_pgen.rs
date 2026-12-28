@@ -452,3 +452,75 @@ fn bgen_v12_zlib_and_pgen_modes_match_vcf_dosages_in_gwas_prs_and_wdsg() {
     // 34 non-missing diploid samples at chr1:10000 => AN = 68.
     assert_eq!(an["an_non_star"], 68);
 }
+
+#[test]
+fn pgen_chrx_male_haploid_ukb_chrom_normalization_and_validation() {
+    let store = Store::init(&["--plaintext"]);
+    // 4 samples: F1, M1, F2, M2. `.psam` marks sex unknown (0) while `--samples` specifies sex.
+    let psam = "#IID\tSEX\nF1\t0\nM1\t0\nF2\t0\nM2\t0\n";
+    let samples_tsv = "sample\tsubject_id\tsex\nF1\t1\tF\nM1\t2\tM\nF2\t3\tF\nM2\t4\tM\n";
+    // UKB numeric contigs: "01" -> chr1, "23" -> chrX (non-PAR 50,000,000).
+    let pvar = "#CHROM\tPOS\tID\tREF\tALT\n\
+                01\t1000\trs_auto\tA\tG\n\
+                23\t50000000\trs_chrx\tC\tT\n";
+    // Diploid 0..2 scale dosages (PLINK 2 encodes male chrX alt as ~2.0, halved to 1.0 on ingest).
+    let ds_rows = vec![
+        vec![Some(0.0), Some(1.0), Some(2.0), Some(0.0)],
+        vec![Some(1.0), Some(2.0), Some(0.0), Some(0.0)],
+    ];
+    let mut pgen_bytes = Vec::new();
+    write_pgen_dosage_0x10(&mut pgen_bytes, 4, &ds_rows).unwrap();
+    let pgen_path = store.path("ukb_sex.pgen");
+    fs::write(&pgen_path, &pgen_bytes).unwrap();
+    store.write("ukb_sex.pvar", pvar);
+    store.write("ukb_sex.psam", psam);
+    let map_path = store.write("samples.tsv", samples_tsv);
+
+    // Unsupported flag `--region` on PGEN must fail cleanly instead of being silently ignored.
+    let err_region = store.fail(
+        "ingest",
+        &[
+            "--input",
+            &pgen_path,
+            "--format",
+            "pgen",
+            "--region",
+            "chr1:1-2000",
+        ],
+    );
+    assert!(err_region.contains("--region"), "got: {err_region}");
+
+    store.run(
+        "ingest",
+        &[
+            "--input",
+            &pgen_path,
+            "--format",
+            "pgen",
+            "--samples",
+            &map_path,
+        ],
+    );
+    // Autosome "01" normalized to chr1: 4 diploid samples => AN = 8.
+    let auto_an = store.run("an", &["--contig", "chr1", "--pos", "999"]);
+    assert_eq!(auto_an["an_non_star"], 8);
+    // Non-PAR "23" normalized to chrX: 2 female diploid (4) + 2 male haploid (2) => AN = 6!
+    let x_an = store.run("an", &["--contig", "chrX", "--pos", "49999999"]);
+    assert_eq!(x_an["an_non_star"], 6);
+
+    // Multiallelic `.pvar` must be rejected with a clear error rather than corrupting allele UIDs.
+    let bad_store = Store::init(&["--plaintext"]);
+    let bad_pgen = bad_store.path("multi.pgen");
+    fs::write(&bad_pgen, &pgen_bytes).unwrap();
+    bad_store.write(
+        "multi.pvar",
+        "#CHROM\tPOS\tID\tREF\tALT\n01\t1000\trs1\tA\tG,T\n23\t50000000\trs2\tC\tT\n",
+    );
+    bad_store.write("multi.psam", psam);
+    let err_multi = bad_store.fail("ingest", &["--input", &bad_pgen, "--format", "pgen"]);
+    assert!(
+        err_multi.to_lowercase().contains("biallelic")
+            || err_multi.to_lowercase().contains("multiallelic"),
+        "expected multiallelic rejection, got: {err_multi}"
+    );
+}

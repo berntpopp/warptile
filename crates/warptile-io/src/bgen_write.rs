@@ -258,3 +258,68 @@ fn write_all<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
         .write_all(bytes)
         .map_err(|e| CoreError::Storage(format!("BGEN write error: {e}")))
 }
+
+/// Normalizes UK Biobank leading-zero chromosomes (`01`..`09` -> `1`..`9`) and PLINK numeric
+/// sex/mitochondrial codes (`23` -> `X`, `24` -> `Y`, `25`/`XY` -> `X`, `26` -> `MT`).
+#[must_use]
+pub(crate) fn normalize_imputed_chrom(raw: &str) -> &str {
+    match raw.trim() {
+        "01" => "1",
+        "02" => "2",
+        "03" => "3",
+        "04" => "4",
+        "05" => "5",
+        "06" => "6",
+        "07" => "7",
+        "08" => "8",
+        "09" => "9",
+        "23" | "25" | "XY" | "xy" => "X",
+        "24" => "Y",
+        "26" => "MT",
+        other => other,
+    }
+}
+
+pub(crate) fn parse_sample_sex(raw: &str) -> warptile_core::SexKaryotype {
+    match raw.trim() {
+        "1" | "M" | "m" | "male" | "MALE" => warptile_core::SexKaryotype::XY,
+        "2" | "F" | "f" | "female" | "FEMALE" => warptile_core::SexKaryotype::XX,
+        _ => warptile_core::SexKaryotype::Unknown,
+    }
+}
+
+/// Rounds a finite dosage-unit value in `0.0..=131_071.0` to `i32` without truncating `as` casts
+/// (covers `2.0 * DOSAGE_UNITS = 65_536` and `2.0 * 16_384 = 32_768` exactly).
+pub(crate) fn rounded_i32(value: f64) -> i32 {
+    let mut rem = value.round().clamp(0.0, 131_071.0);
+    let mut out = 0_i32;
+    for shift in (0_u32..17).rev() {
+        let bit = 1_i32 << shift;
+        let step = f64::from(bit);
+        if rem >= step {
+            out |= bit;
+            rem -= step;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcf_ingest::DOSAGE_UNITS;
+
+    #[test]
+    fn ds_2_0_produces_zero_residual_and_ukb_plink_chroms_normalize() {
+        let unit_div = DOSAGE_UNITS / 2;
+        let diff = (rounded_i32(2.0 * f64::from(unit_div)) - 2 * unit_div) * 2;
+        assert_eq!(diff, 0, "confident hom-alt DS=2.0 must produce 0 residual");
+        assert_eq!(normalize_imputed_chrom("01"), "1");
+        assert_eq!(normalize_imputed_chrom("09"), "9");
+        assert_eq!(normalize_imputed_chrom("23"), "X");
+        assert_eq!(normalize_imputed_chrom("24"), "Y");
+        assert_eq!(normalize_imputed_chrom("25"), "X");
+        assert_eq!(normalize_imputed_chrom("XY"), "X");
+        assert_eq!(normalize_imputed_chrom("26"), "MT");
+    }
+}

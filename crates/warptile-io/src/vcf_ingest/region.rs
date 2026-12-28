@@ -1,72 +1,87 @@
-//! Region slicing (`--region` / `--regions`) for `VCF`/`GVCF`/`BCF` ingestion:
-//! 1-based inclusive `chr[:start[-end]]` parsing, `.tbi`/`.csi` indexed chunk lookup on `BGZF`
-//! inputs, line-level overlap filtering, and `<NON_REF>` `END=` reference-block clipping so
-//! coordinates outside the requested region stay uncalled (`Band0Uncallable`).
+//! Genomic region slicing (`--region chr1:100-200`, `chr17`, etc.) for `VCF`/`GVCF`/`BCF`
+//! ingestion, supporting companion `.tbi`/`.csi` indexed BGZF virtual-position chunk seeking
+//! (strictly bounded at chunk end offsets) and `<NON_REF>` / `<*>` (`INFO/END` & `FORMAT/LEN`)
+//! reference-block clipping across disjoint regions (#40).
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead as _, Read};
 use std::path::{Path, PathBuf};
 
-use noodles::{bgzf, csi, tabix};
+use noodles::bgzf;
+use noodles::csi;
+use noodles::tabix;
 use warptile_core::CoreError;
 
 use crate::contig::canonical_human_contig_id;
 
-/// One requested genomic region in 0-based half-open coordinates `[start_0based, end_0based_excl)`.
+/// One 0-based half-open genomic region filter `[start_0based, end_0based_excl)` on `contig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestRegion {
-    /// Raw contig name supplied by the caller (matched with `1 <-> chr1` human aliasing).
+    /// Target contig name as supplied by the caller (matched with `1 <-> chr1` aliasing).
     pub contig: String,
-    /// Inclusive 0-based start position.
+    /// Inclusive 0-based start coordinate.
     pub start_0based: u32,
-    /// Exclusive 0-based end position (`u32::MAX` for whole contig).
+    /// Exclusive 0-based end coordinate (`u32::MAX` denotes the entire contig from `start_0based`).
     pub end_0based_excl: u32,
 }
 
 impl IngestRegion {
-    /// Parses a 1-based inclusive region (`chr`, `chr:pos`, or `chr:start-end`).
+    /// Parses a 1-based inclusive CLI region string (`"chr1"`, `"chr1:100"`, `"chr1:100-200"`,
+    /// or `"chr1:100-"`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] for empty contigs, zero coordinates, or `end < start`.
+    /// Returns [`CoreError::Codec`] on malformed coordinates or reversed bounds (`start > end`).
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
-        let text = raw.trim();
-        if text.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             return Err(CoreError::Codec("empty --region specification".to_owned()));
         }
-        let bad = || {
-            CoreError::Codec(format!(
-                "--region: expected chr, chr:pos, or chr:start-end (1-based inclusive), got {raw:?}"
-            ))
-        };
-        let Some((name, span)) = text.rsplit_once(':') else {
+        let Some((contig, rest)) = trimmed.rsplit_once(':') else {
             return Ok(Self {
-                contig: text.to_owned(),
+                contig: trimmed.to_owned(),
                 start_0based: 0,
                 end_0based_excl: u32::MAX,
             });
         };
-        if name.is_empty() || span.is_empty() {
-            return Err(bad());
+        if contig.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "invalid --region {raw:?}: missing contig"
+            )));
         }
-        let (start_s, end_s) = span.split_once('-').unwrap_or((span, span));
-        let start: u32 = start_s.parse().map_err(|_| bad())?;
-        let end: u32 = if end_s.is_empty() {
-            u32::MAX
+        let (start_1, end_1) = if let Some((s, e)) = rest.split_once('-') {
+            let start: u32 = s
+                .trim()
+                .parse()
+                .map_err(|_| CoreError::Codec(format!("invalid --region start in {raw:?}")))?;
+            let end: u32 = if e.trim().is_empty() {
+                u32::MAX
+            } else {
+                e.trim()
+                    .parse()
+                    .map_err(|_| CoreError::Codec(format!("invalid --region end in {raw:?}")))?
+            };
+            (start, end)
         } else {
-            end_s.parse().map_err(|_| bad())?
+            let pos: u32 = rest
+                .trim()
+                .parse()
+                .map_err(|_| CoreError::Codec(format!("invalid --region position in {raw:?}")))?;
+            (pos, pos)
         };
-        if start == 0 || end < start {
-            return Err(bad());
+        if start_1 == 0 || end_1 < start_1 {
+            return Err(CoreError::Codec(format!(
+                "invalid --region {raw:?}: coordinates are 1-based inclusive with start <= end"
+            )));
         }
         Ok(Self {
-            contig: name.to_owned(),
-            start_0based: start - 1,
-            end_0based_excl: end,
+            contig: contig.to_owned(),
+            start_0based: start_1.saturating_sub(1),
+            end_0based_excl: end_1,
         })
     }
 
-    /// Returns `true` when `contig_name` matches this region's contig (including `1 <-> chr1`,
+    /// Returns `true` if `contig_name` matches this region's contig (including `1 <-> chr1`,
     /// `X <-> chrX`, `MT <-> chrM` aliases).
     #[must_use]
     pub fn matches_contig(&self, contig_name: &str) -> bool {
@@ -83,60 +98,132 @@ impl IngestRegion {
     }
 }
 
-/// Checks whether a VCF/BCF data line overlaps any region in `regions`, clipping `<NON_REF>` /
-/// `<*>` `END=` reference blocks strictly to the overlapping region's `[start, end)` bounds.
+/// Validates that every requested region's contig is present in `header_contigs` when the input
+/// header declares `##contig` records.
 ///
-/// Returns `None` when the line does not overlap any region.
+/// # Errors
+/// Returns [`CoreError::Codec`] naming the unknown contig.
+pub(super) fn validate_regions_against_header(
+    regions: &[IngestRegion],
+    header_contigs: &[String],
+) -> Result<(), CoreError> {
+    if regions.is_empty() || header_contigs.is_empty() {
+        return Ok(());
+    }
+    for r in regions {
+        if !header_contigs.iter().any(|c| r.matches_contig(c)) {
+            return Err(CoreError::Codec(format!(
+                "--region contig {:?} is not present in the input header",
+                r.contig
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Filters a VCF/BCF data line against `regions`, emitting zero, one, or multiple lines.
+///
+/// Overlapping/adjacent regions on `chrom` are merged first. Non-ref-block variants overlapping
+/// any region pass through unchanged once. Pure `<NON_REF>` / `<*>` reference blocks (`INFO/END`
+/// and/or `FORMAT/LEN`) emit one strictly clipped line per disjoint overlapping region so gaps
+/// between disjoint regions are never marked callable.
 #[must_use]
 pub(super) fn filter_and_clip_line<'a>(
     line: &'a str,
     regions: &[IngestRegion],
-) -> Option<Cow<'a, str>> {
+) -> Vec<Cow<'a, str>> {
     if regions.is_empty() {
-        return Some(Cow::Borrowed(line));
+        return vec![Cow::Borrowed(line)];
     }
     let mut cols = line.split('\t');
-    let chrom = cols.next()?;
-    let pos_1based: u32 = cols.next()?.parse().ok()?;
-    let _id = cols.next()?;
-    let ref_col = cols.next()?;
-    let alt_col = cols.next()?;
-    let _qual = cols.next()?;
-    let _filter = cols.next()?;
+    let Some(chrom) = cols.next() else {
+        return Vec::new();
+    };
+    let Some(pos_1based) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return Vec::new();
+    };
+    let Some(_id) = cols.next() else {
+        return Vec::new();
+    };
+    let Some(ref_col) = cols.next() else {
+        return Vec::new();
+    };
+    let Some(alt_col) = cols.next() else {
+        return Vec::new();
+    };
+    let _qual = cols.next();
+    let _filter = cols.next();
     let info_col = cols.next().unwrap_or(".");
+    let format_col = cols.next();
 
-    let start_0 = pos_1based.checked_sub(1)?;
+    let Some(start_0) = pos_1based.checked_sub(1) else {
+        return Vec::new();
+    };
     let ref_len = u32::try_from(ref_col.len().max(1)).unwrap_or(u32::MAX);
+    let len_idx = format_col.and_then(|fmt| fmt.split(':').position(|k| k == "LEN"));
+    let max_format_len = len_idx.and_then(|idx| {
+        cols.filter_map(|cell| {
+            cell.split(':')
+                .nth(idx)
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&l| l > 0)
+        })
+        .max()
+    });
     let end_tag = parse_info_end(info_col);
-    let end_0_excl = end_tag.unwrap_or_else(|| start_0.saturating_add(ref_len));
+    let end_0_excl = match (max_format_len, end_tag) {
+        (Some(fl), _) => start_0.saturating_add(fl),
+        (None, Some(e)) => e,
+        (None, None) => start_0.saturating_add(ref_len),
+    };
+    let is_ref_block =
+        is_pure_ref_block_alt(alt_col) && (end_tag.is_some() || max_format_len.is_some());
 
-    let is_ref_block = is_pure_ref_block_alt(alt_col) && end_tag.is_some();
-
-    let mut best_clip: Option<(u32, u32)> = None;
-    for r in regions {
-        if !r.matches_contig(chrom) {
-            continue;
-        }
-        if start_0 < r.end_0based_excl && end_0_excl > r.start_0based {
+    let merged = merged_contig_intervals(chrom, regions);
+    let mut out = Vec::new();
+    for (r_start, r_end) in merged {
+        if start_0 < r_end && end_0_excl > r_start {
             if !is_ref_block {
-                return Some(Cow::Borrowed(line));
+                return vec![Cow::Borrowed(line)];
             }
-            let c_start = start_0.max(r.start_0based);
-            let c_end = end_0_excl.min(r.end_0based_excl);
+            let c_start = start_0.max(r_start);
+            let c_end = end_0_excl.min(r_end);
             if c_start < c_end {
-                best_clip = Some(match best_clip {
-                    Some((s, e)) => (s.min(c_start), e.max(c_end)),
-                    None => (c_start, c_end),
-                });
+                if c_start == start_0 && c_end == end_0_excl {
+                    out.push(Cow::Borrowed(line));
+                } else {
+                    out.push(Cow::Owned(rewrite_ref_block_bounds(
+                        line, c_start, c_end, len_idx,
+                    )));
+                }
             }
         }
     }
+    out
+}
 
-    let (c_start, c_end) = best_clip?;
-    if c_start == start_0 && c_end == end_0_excl {
-        return Some(Cow::Borrowed(line));
+fn merged_contig_intervals(chrom: &str, regions: &[IngestRegion]) -> Vec<(u32, u32)> {
+    let mut intervals: Vec<(u32, u32)> = regions
+        .iter()
+        .filter(|r| r.matches_contig(chrom))
+        .map(|r| (r.start_0based, r.end_0based_excl))
+        .collect();
+    if intervals.len() <= 1 {
+        return intervals;
     }
-    Some(Cow::Owned(rewrite_ref_block_bounds(line, c_start, c_end)))
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        match merged.last_mut() {
+            Some((_, prev_e)) if s <= *prev_e => {
+                if e > *prev_e {
+                    *prev_e = e;
+                }
+            }
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
 }
 
 fn is_pure_ref_block_alt(alt: &str) -> bool {
@@ -152,7 +239,12 @@ fn parse_info_end(info: &str) -> Option<u32> {
         .and_then(|v| v.parse::<u32>().ok())
 }
 
-fn rewrite_ref_block_bounds(line: &str, new_start_0: u32, new_end_0_excl: u32) -> String {
+fn rewrite_ref_block_bounds(
+    line: &str,
+    new_start_0: u32,
+    new_end_0_excl: u32,
+    len_idx: Option<usize>,
+) -> String {
     let mut parts: Vec<String> = line.split('\t').map(ToOwned::to_owned).collect();
     if let Some(pos_slot) = parts.get_mut(1) {
         *pos_slot = new_start_0.saturating_add(1).to_string();
@@ -170,13 +262,25 @@ fn rewrite_ref_block_bounds(line: &str, new_start_0: u32, new_end_0_excl: u32) -
             .collect();
         *info_slot = updated.join(";");
     }
+    if let Some(idx) = len_idx {
+        let new_len = new_end_0_excl.saturating_sub(new_start_0).to_string();
+        for cell in parts.iter_mut().skip(9) {
+            let mut sub: Vec<String> = cell.split(':').map(ToOwned::to_owned).collect();
+            if let Some(slot) = sub.get_mut(idx)
+                && slot.parse::<u32>().is_ok()
+            {
+                slot.clone_from(&new_len);
+                *cell = sub.join(":");
+            }
+        }
+    }
     parts.join("\t")
 }
 
 /// Companion `.tbi` or `.csi` indexed BGZF virtual-position reader for a set of regions.
 ///
-/// Yields the decompressed bytes of only the BGZF chunks overlapping `regions` (merged and sorted
-/// by virtual start offset so each chunk is read at most once).
+/// Strictly enforces chunk `end` virtual positions via `fill_buf()` + `consume()` so bytes past
+/// a chunk's uncompressed end offset are never leaked or duplicated across adjacent chunks.
 pub(super) struct IndexedBgzfBody {
     reader: bgzf::io::Reader<File>,
     chunks: Vec<(bgzf::VirtualPosition, bgzf::VirtualPosition)>,
@@ -185,16 +289,19 @@ pub(super) struct IndexedBgzfBody {
 }
 
 impl IndexedBgzfBody {
-    /// Looks for `<path>.tbi` or `<path>.csi` and, if present, opens an indexed BGZF body reader
-    /// covering only the chunks overlapping `regions`. Returns `Ok(None)` when no index exists.
+    /// Looks for `<path>.tbi` or `<path>.csi` and opens an indexed BGZF body reader covering only
+    /// the chunks overlapping `regions`. Uses `header_contigs` when an htslib BCF `.csi` index
+    /// omits its auxiliary header. Returns `Ok(None)` when no index exists or no contig map is
+    /// available (falling back cleanly to linear scan).
     pub(super) fn try_open(
         path: &Path,
         regions: &[IngestRegion],
+        header_contigs: &[String],
     ) -> Result<Option<Self>, CoreError> {
         if regions.is_empty() {
             return Ok(None);
         }
-        let Some(raw_chunks) = query_companion_index(path, regions)? else {
+        let Some(raw_chunks) = query_companion_index(path, regions, header_contigs)? else {
             return Ok(None);
         };
         let chunks = merge_virtual_chunks(raw_chunks);
@@ -212,6 +319,9 @@ impl IndexedBgzfBody {
 impl Read for IndexedBgzfBody {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use noodles::bgzf::io::Seek as _;
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
             let Some(&(start, end)) = self.chunks.get(self.chunk_idx) else {
                 return Ok(0);
@@ -220,18 +330,41 @@ impl Read for IndexedBgzfBody {
                 self.reader.seek_to_virtual_position(start)?;
                 self.positioned = true;
             }
-            if self.reader.virtual_position() >= end {
+            let cur = self.reader.virtual_position();
+            if cur >= end {
                 self.chunk_idx = self.chunk_idx.saturating_add(1);
                 self.positioned = false;
                 continue;
             }
-            let n = self.reader.read(buf)?;
-            if n == 0 {
+            let avail_len = self.reader.fill_buf()?.len();
+            if avail_len == 0 {
                 self.chunk_idx = self.chunk_idx.saturating_add(1);
                 self.positioned = false;
                 continue;
             }
-            return Ok(n);
+            let after_fill = self.reader.virtual_position();
+            if after_fill >= end {
+                self.chunk_idx = self.chunk_idx.saturating_add(1);
+                self.positioned = false;
+                continue;
+            }
+            let max_in_chunk = if after_fill.compressed() == end.compressed() {
+                usize::from(end.uncompressed().saturating_sub(after_fill.uncompressed()))
+            } else {
+                avail_len
+            };
+            let take = avail_len.min(buf.len()).min(max_in_chunk);
+            if take == 0 {
+                self.chunk_idx = self.chunk_idx.saturating_add(1);
+                self.positioned = false;
+                continue;
+            }
+            let avail = self.reader.fill_buf()?;
+            if let (Some(dst), Some(src)) = (buf.get_mut(..take), avail.get(..take)) {
+                dst.copy_from_slice(src);
+            }
+            self.reader.consume(take);
+            return Ok(take);
         }
     }
 }
@@ -239,20 +372,19 @@ impl Read for IndexedBgzfBody {
 fn query_companion_index(
     path: &Path,
     regions: &[IngestRegion],
+    header_contigs: &[String],
 ) -> Result<Option<Vec<(bgzf::VirtualPosition, bgzf::VirtualPosition)>>, CoreError> {
     let tbi_path = append_ext(path, ".tbi");
     if tbi_path.exists() {
         let index = tabix::fs::read(&tbi_path)
             .map_err(|e| CoreError::Codec(format!("read {}: {e}", tbi_path.display())))?;
-        let chunks = collect_chunks_from_index(&index, regions)?;
-        return Ok(Some(chunks));
+        return collect_chunks_from_index(&index, regions, header_contigs);
     }
     let csi_path = append_ext(path, ".csi");
     if csi_path.exists() {
         let index = csi::fs::read(&csi_path)
             .map_err(|e| CoreError::Codec(format!("read {}: {e}", csi_path.display())))?;
-        let chunks = collect_chunks_from_index(&index, regions)?;
-        return Ok(Some(chunks));
+        return collect_chunks_from_index(&index, regions, header_contigs);
     }
     Ok(None)
 }
@@ -260,20 +392,24 @@ fn query_companion_index(
 fn collect_chunks_from_index<I>(
     index: &I,
     regions: &[IngestRegion],
-) -> Result<Vec<(bgzf::VirtualPosition, bgzf::VirtualPosition)>, CoreError>
+    header_contigs: &[String],
+) -> Result<Option<Vec<(bgzf::VirtualPosition, bgzf::VirtualPosition)>>, CoreError>
 where
     I: csi::BinningIndex,
 {
     use noodles::core::Position;
 
-    let Some(header) = index.header() else {
-        return Ok(Vec::new());
+    let names: Vec<String> = if let Some(header) = index.header() {
+        header
+            .reference_sequence_names()
+            .iter()
+            .map(|s| String::from_utf8_lossy(s.as_ref()).into_owned())
+            .collect()
+    } else if !header_contigs.is_empty() {
+        header_contigs.to_vec()
+    } else {
+        return Ok(None);
     };
-    let names: Vec<String> = header
-        .reference_sequence_names()
-        .iter()
-        .map(|s| String::from_utf8_lossy(s.as_ref()).into_owned())
-        .collect();
     let mut out = Vec::new();
     for r in regions {
         let Some(ref_id) = names.iter().position(|n| r.matches_contig(n)) else {
@@ -300,7 +436,7 @@ where
             out.push((chunk.start(), chunk.end()));
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn merge_virtual_chunks(
@@ -328,34 +464,80 @@ fn append_ext(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     #[test]
-    fn region_parsing_and_ref_block_clipping() {
-        let r = IngestRegion::parse("chr1:100-200").unwrap();
-        assert_eq!((r.start_0based, r.end_0based_excl), (99, 200));
-        assert!(r.matches_contig("1"));
-        assert!(r.matches_contig("chr1"));
-        assert!(!r.matches_contig("chr2"));
+    fn region_parsing_disjoint_clipping_format_len_and_header_validation() {
+        let r1 = IngestRegion::parse("chr1:100-200").unwrap();
+        let r2 = IngestRegion::parse("chr1:300-400").unwrap();
+        assert_eq!((r1.start_0based, r1.end_0based_excl), (99, 200));
+        assert!(r1.matches_contig("1"));
+        assert!(!r1.matches_contig("chr2"));
 
         // Variant inside region passes unchanged.
         let var = "1\t150\t.\tA\tG\t.\tPASS\t.\tGT\t0/1";
-        assert_eq!(
-            filter_and_clip_line(var, std::slice::from_ref(&r)).as_deref(),
-            Some(var)
-        );
-        // Variant outside region is dropped.
+        assert_eq!(filter_and_clip_line(var, std::slice::from_ref(&r1)), [var]);
         let outside = "1\t201\t.\tA\tG\t.\tPASS\t.\tGT\t0/1";
-        assert!(filter_and_clip_line(outside, std::slice::from_ref(&r)).is_none());
+        assert_eq!(
+            filter_and_clip_line(outside, std::slice::from_ref(&r1)),
+            Vec::<Cow<'_, str>>::new()
+        );
 
-        // <NON_REF> ref block spanning 50..=300 is clipped strictly to 100..=200.
-        let blk = "chr1\t50\t.\tA\t<NON_REF>\t.\t.\tEND=300\tGT:GQ\t0/0:40";
-        let clipped = filter_and_clip_line(blk, &[r]).unwrap();
+        // <NON_REF> ref block spanning 50..=500 across TWO disjoint regions emits TWO clipped
+        // lines and never marks the gap 201..299 callable.
+        let blk = "chr1\t50\t.\tA\t<NON_REF>\t.\t.\tEND=500\tGT:GQ\t0/0:40";
+        let clipped = filter_and_clip_line(blk, &[r2.clone(), r1.clone()]);
         assert_eq!(
             clipped,
-            "chr1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=200\tGT:GQ\t0/0:40"
+            [
+                "chr1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=200\tGT:GQ\t0/0:40",
+                "chr1\t300\t.\tA\t<NON_REF>\t.\t.\tEND=400\tGT:GQ\t0/0:40",
+            ]
         );
+
+        // FORMAT/LEN block is clipped in POS, INFO/END, and FORMAT/LEN.
+        let len_blk = "chr1\t50\t.\tA\t<*>\t.\t.\t.\tGT:LEN:GQ\t0/0:451:40";
+        let len_clipped = filter_and_clip_line(len_blk, std::slice::from_ref(&r1));
+        assert_eq!(
+            len_clipped,
+            ["chr1\t100\t.\tA\t<*>\t.\t.\t.\tGT:LEN:GQ\t0/0:101:40"]
+        );
+
+        // Missing region contig fails header validation cleanly.
+        assert!(validate_regions_against_header(&[r1], &["chr2".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn indexed_bgzf_body_strictly_stops_at_chunk_end_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked.vcf.gz");
+        let mut vpos_starts = Vec::new();
+        {
+            let file = File::create(&path).unwrap();
+            let mut w = bgzf::io::Writer::new(file);
+            for line in ["A_FIRST_RECORD\n", "B_SECOND_RECORD\n", "C_THIRD_RECORD\n"] {
+                vpos_starts.push(w.virtual_position());
+                w.write_all(line.as_bytes()).unwrap();
+            }
+            vpos_starts.push(w.virtual_position());
+            w.finish().unwrap();
+        }
+        // Two non-adjacent chunks inside the SAME BGZF block: [0..1] and [2..3], skipping B!
+        let mut body = IndexedBgzfBody {
+            reader: bgzf::io::Reader::new(File::open(&path).unwrap()),
+            chunks: vec![
+                (vpos_starts[0], vpos_starts[1]),
+                (vpos_starts[2], vpos_starts[3]),
+            ],
+            chunk_idx: 0,
+            positioned: false,
+        };
+        let mut got = String::new();
+        body.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "A_FIRST_RECORD\nC_THIRD_RECORD\n");
     }
 }
