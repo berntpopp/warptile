@@ -65,7 +65,7 @@ fn vcf(
          ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
     );
-    write!(vcf, "\t{}\n", people.join("\t")).unwrap();
+    writeln!(vcf, "\t{}", people.join("\t")).unwrap();
     for site in 0..SITES {
         let contig = if site < SITES / 2 { "chr1" } else { "chr2" };
         let alleles = if is_swapped { "G\t.\tA" } else { "A\t.\tG" };

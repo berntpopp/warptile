@@ -122,7 +122,9 @@ impl AncestryModel {
             scatters.push((name.0, count, mean, sums));
         }
         let freedom = usize_to_f64(people.len().saturating_sub(names.len()));
-        shared.iter_mut().flatten().for_each(|v| *v /= freedom);
+        for value in shared.iter_mut().flatten() {
+            *value /= freedom;
+        }
 
         let classes = scatters.into_iter().map(|(group, count, mean, mut sums)| {
             let freedom = count - 1.0 + SHARED;
@@ -179,7 +181,7 @@ impl AncestryModel {
                 .filter_map(|row| row.last())
                 .map(|v| v.ln())
                 .sum();
-            let half = 0.5 * (class.freedom + dimensions);
+            let half = f64::midpoint(class.freedom, dimensions);
             let siblings = self
                 .classes
                 .iter()
@@ -208,7 +210,9 @@ impl AncestryModel {
         let most = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let mut populations: Vec<f64> = logs.iter().map(|log| (log - most).exp()).collect();
         let sum: f64 = populations.iter().sum();
-        populations.iter_mut().for_each(|p| *p /= sum);
+        for probability in &mut populations {
+            *probability /= sum;
+        }
         let mut groups = vec![0.0; self.groups.len()];
         for (class, probability) in self.classes.iter().zip(&populations) {
             if let Some(group) = groups.get_mut(class.group) {

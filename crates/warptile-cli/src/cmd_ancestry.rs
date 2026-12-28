@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{AncestryModel, AncestryPlace, AncestryReference, SitePlan};
+use warptile_catalog::{AncestryModel, AncestryPlace, AncestryReference, Projection, SitePlan};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_ancestry::AncestryArgs;
@@ -22,6 +22,7 @@ use crate::dosage_use::warn_if_unused;
 use crate::pca_loadings::{Reference, ReferencePerson, read_loadings, read_reference};
 use crate::relatives_input::read_keep;
 use crate::sample_lookup::SampleLookup;
+use crate::store_meta::StoreMeta;
 
 /// The value of samples without a group.
 const UNASSIGNED: &str = "unassigned";
@@ -133,65 +134,7 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
     let plan = SitePlan::new(subjects, modality)?;
     let (subjects, found) = place(plan, &fitted, true, &engine, &meta, &mut result)?;
 
-    let by_name = reference
-        .people
-        .iter()
-        .map(|person| (person.name.as_str(), person));
-    let by_name: HashMap<&str, &ReferencePerson> = by_name.collect();
-    let width = found.factors.len();
-    let scores = found.scores.chunks_exact(width);
-    let scores = scores.zip(found.variances.chunks_exact(width));
-    let people = subjects.iter().zip(scores);
-    let people = people.zip(found.called.iter().zip(&found.means));
-    let mut rows: Vec<Row> = Vec::with_capacity(subjects.len());
-    for ((subject, (scores, variances)), (called, mean)) in people {
-        let basis = if *called < FEWEST_GENOTYPES {
-            "too_few_genotypes"
-        } else if mean.abs() > MOST_MEAN {
-            "reference_genotypes_missing"
-        } else {
-            "projected"
-        };
-        let place = model
-            .place(scores, variances)
-            .filter(|_| basis == "projected");
-        let mut row = Row {
-            subject: *subject,
-            group: assigned(&model, place.as_ref(), args),
-            place,
-            basis,
-            called: *called,
-        };
-        // Reference people are part of what the components were calculated from, so their own label holds.
-        if let Some(person) = by_name.get(name_of(&meta, *subject).as_str()) {
-            let (own, _) = labels(person)?;
-            let nearest = row.place.as_ref().map(|place| largest(&place.groups).0);
-            if nearest
-                .and_then(|i| model.groups.get(i))
-                .is_some_and(|g| g == own)
-            {
-                own.clone_into(&mut row.group);
-                row.basis = "reference";
-            } else {
-                warn!(
-                    "sample {} has the name of a reference person of {own}, but another genome or too \
-                     few genotypes, and is treated like any other",
-                    person.name
-                );
-            }
-        }
-        rows.push(row);
-    }
-    let unusable = rows
-        .iter()
-        .filter(|r| r.basis == "reference_genotypes_missing");
-    let unusable = unusable.count();
-    if unusable > 0 {
-        warn!(
-            "{unusable} samples have genotypes mostly where they differ from REF, so nothing can be said \
-             about them. Import gVCF files, or genotypes of all samples at all sites"
-        );
-    }
+    let rows = compare(&model, &reference, (&subjects, &found), args, &meta)?;
     write_file(&args.out, &table(&rows, &model, &meta))?;
     if let Some(column) = &args.save {
         let values = rows.iter().map(|row| (row.subject, row.group.clone()));
@@ -222,6 +165,76 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
+/// Compares each of `subjects` with the reference groups.
+fn compare(
+    model: &AncestryModel,
+    reference: &Reference,
+    (subjects, found): (&[GlobalSubjectId], &Projection),
+    args: &AncestryArgs,
+    meta: &StoreMeta,
+) -> Result<Vec<Row>, CoreError> {
+    let by_name = reference
+        .people
+        .iter()
+        .map(|person| (person.name.as_str(), person));
+    let by_name: HashMap<&str, &ReferencePerson> = by_name.collect();
+    let width = found.factors.len();
+    let scores = found.scores.chunks_exact(width);
+    let scores = scores.zip(found.variances.chunks_exact(width));
+    let people = subjects.iter().zip(scores);
+    let people = people.zip(found.called.iter().zip(&found.means));
+    let mut rows: Vec<Row> = Vec::with_capacity(subjects.len());
+    for ((subject, (scores, variances)), (called, mean)) in people {
+        let basis = if *called < FEWEST_GENOTYPES {
+            "too_few_genotypes"
+        } else if mean.abs() > MOST_MEAN {
+            "reference_genotypes_missing"
+        } else {
+            "projected"
+        };
+        let place = model
+            .place(scores, variances)
+            .filter(|_| basis == "projected");
+        let mut row = Row {
+            subject: *subject,
+            group: assigned(model, place.as_ref(), args),
+            place,
+            basis,
+            called: *called,
+        };
+        // Reference people are part of what the components were calculated from, so their own label holds.
+        if let Some(person) = by_name.get(name_of(meta, *subject).as_str()) {
+            let (own, _) = labels(person)?;
+            let nearest = row.place.as_ref().map(|place| largest(&place.groups).0);
+            if nearest
+                .and_then(|i| model.groups.get(i))
+                .is_some_and(|g| g == own)
+            {
+                own.clone_into(&mut row.group);
+                row.basis = "reference";
+            } else {
+                warn!(
+                    "sample {} has the name of a reference person of {own}, but another genome or too \
+                     few genotypes, and is treated like any other",
+                    person.name
+                );
+            }
+        }
+        rows.push(row);
+    }
+    let unusable = rows
+        .iter()
+        .filter(|r| r.basis == "reference_genotypes_missing");
+    let unusable = unusable.count();
+    if unusable > 0 {
+        warn!(
+            "{unusable} samples have genotypes mostly where they differ from REF, so nothing can be said \
+             about them. Import gVCF files, or genotypes of all samples at all sites"
+        );
+    }
+    Ok(rows)
+}
+
 /// The group that a place is in, or [`UNASSIGNED`].
 fn assigned(model: &AncestryModel, place: Option<&AncestryPlace>, args: &AncestryArgs) -> String {
     let group = place.and_then(|place| {
@@ -233,7 +246,7 @@ fn assigned(model: &AncestryModel, place: Option<&AncestryPlace>, args: &Ancestr
     group.map_or(UNASSIGNED, String::as_str).to_owned()
 }
 
-fn table(rows: &[Row], model: &AncestryModel, meta: &crate::store_meta::StoreMeta) -> String {
+fn table(rows: &[Row], model: &AncestryModel, meta: &StoreMeta) -> String {
     let mut text = String::from(
         "sample\tancestry\tprobability\ttypical\tnearest_population\tpopulation_probability\tbasis\tgenotypes",
     );

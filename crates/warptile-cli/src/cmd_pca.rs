@@ -120,14 +120,21 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
             }
         }
     }
+    write_file(&args.out, &table(&lines, width, &meta))?;
+    set(&mut result, "out", json!(args.out.display().to_string()));
+    state_basis(&engine, &mut result);
+    Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+fn table(lines: &Lines, width: usize, meta: &StoreMeta) -> String {
     let mut text = String::from("SAMPLE");
     for nth in 1..=width {
         // Formatting into a `String` cannot fail.
         let _ = write!(text, "\tPC{nth}");
     }
     text.push('\n');
-    for (subject, row) in &lines {
-        text.push_str(&name_of(&meta, *subject));
+    for (subject, row) in lines {
+        text.push_str(&name_of(meta, *subject));
         for value in row {
             let _ = if value.is_finite() {
                 write!(text, "\t{value:.7e}")
@@ -137,10 +144,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
         }
         text.push('\n');
     }
-    write_file(&args.out, &text)?;
-    set(&mut result, "out", json!(args.out.display().to_string()));
-    state_basis(&engine, &mut result);
-    Ok(finish(result, started, engine.range_fetch_stats()))
+    text
 }
 
 /// Adds the labels of a table to the samples in `lines` that have them.

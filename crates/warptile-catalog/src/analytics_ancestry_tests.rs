@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
 use super::*;
 
 /// Two groups on one component: `A` with the populations `a1` around 0 and `a2` around 10, `B` with `b`

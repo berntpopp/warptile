@@ -90,7 +90,7 @@ chromosome() {
     awk -v c="chr$1" '$1 == c' candidates.bed > "candidates.$1.bed"
     local try
     for try in 1 2 3 4 5; do
-        if curl -sS --fail \
+        if curl -sS --fail --speed-limit 200000 --speed-time 60 \
             "$TGP/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr$1.filtered.SNV_INDEL_SV_phased_panel.vcf.gz" |
             bcftools view -T "candidates.$1.bed" -S people.txt -m2 -M2 -v snps -Ou - |
             bcftools view -q 0.05:minor -e '(REF="A" && ALT="T") || (REF="T" && ALT="A") || (REF="C" && ALT="G") || (REF="G" && ALT="C")' -Ou - |
