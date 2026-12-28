@@ -6,7 +6,7 @@ use std::path::Path;
 use rayon::prelude::*;
 use tracing::warn;
 use warptile_core::CoreError;
-use warptile_io::{ContigRegistry, open_text};
+use warptile_io::ContigRegistry;
 
 use crate::annotation_formats::Source;
 use crate::annotation_input::{AnnotationInput, InputOptions};
@@ -23,6 +23,9 @@ struct Lines<'a> {
     /// The first line of a file without column names, which is still to be parsed.
     pending: Vec<u8>,
 }
+
+/// A text and what it is called in messages.
+pub type NamedText<'a> = (&'a Path, Box<dyn BufRead + Send>);
 
 /// What a block says, and its number of lines.
 type Parsed = Result<(AnnotationInput, u64), (u64, String)>;
@@ -100,7 +103,7 @@ fn parse(block: &[u8], source: &Source, contigs: &ContigRegistry, n_fields: usiz
     Ok((out, number))
 }
 
-/// Adds the content of `path` to `input` and returns its format, [`Source::format`].
+/// Adds the content of `reader`, which is called `path` in messages, to `input` and returns its format, [`Source::format`].
 /// Calls `take`, which empties [`AnnotationInput::windows`], after every few blocks. The result does
 /// not depend on the number of threads.
 ///
@@ -108,7 +111,7 @@ fn parse(block: &[u8], source: &Source, contigs: &ContigRegistry, n_fields: usiz
 /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] on input without
 /// annotation, on a requested field that it lacks, and on malformed lines.
 pub fn read_annotations(
-    path: &Path,
+    (path, reader): NamedText,
     contigs: &ContigRegistry,
     options: InputOptions,
     input: &mut AnnotationInput,
@@ -116,7 +119,7 @@ pub fn read_annotations(
 ) -> Result<&'static str, CoreError> {
     let mut lines = Lines {
         path,
-        reader: open_text(path)?,
+        reader,
         number: 0,
         pending: Vec::new(),
     };
@@ -177,7 +180,8 @@ mod tests {
         pool.build().unwrap().install(|| {
             let mut input = AnnotationInput::default();
             let mut taken = std::collections::BTreeMap::new();
-            let result = read_annotations(path, &contigs, options, &mut input, |input| {
+            let file = (path, warptile_io::open_text(path).unwrap());
+            let result = read_annotations(file, &contigs, options, &mut input, |input| {
                 for (window, mut alleles) in std::mem::take(&mut input.windows) {
                     let known: &mut Vec<_> = taken.entry(window).or_default();
                     known.append(&mut alleles);

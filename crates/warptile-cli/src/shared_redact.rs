@@ -60,6 +60,9 @@ fn without_annotation_source(header: &[u8]) -> Result<Option<Vec<u8>>, CoreError
         remove(file, &["file", "path"]);
     }
     remove(&mut origin, &["file", "path"]);
+    if let Some(vep) = origin.get_mut("vep") {
+        remove(vep, &["program", "arguments"]);
+    }
     if let Some(lines) = origin.get_mut("annotator").and_then(Value::as_array_mut) {
         // The command lines of annotators name their input.
         lines.retain(|line| !line.as_str().is_some_and(|l| l.starts_with("##SnpEffCmd")));
@@ -109,6 +112,7 @@ mod tests {
         let origin = json!({
             "warptile": "1",
             "files": [{"file": "Smith.vcf", "path": "/x/Smith.vcf", "sha256": "ab", "format": "vcf"}],
+            "vep": {"program": "/home/smith/vep", "arguments": ["--cache"]},
             "annotator": ["##VEP=\"v110\" cache=\"/home/smith\"", "##SnpEffCmd=\"x Smith.vcf\""],
         });
         let mut w = WireWriter::new();
@@ -124,6 +128,7 @@ mod tests {
         let expected = json!({
             "warptile": "1",
             "files": [{"sha256": "ab", "format": "vcf"}],
+            "vep": {},
             "annotator": ["##VEP=\"v110\""],
         });
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);

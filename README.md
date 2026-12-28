@@ -331,15 +331,15 @@ In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the e
 ### Annotation (`annotate --input`)
 
 ```bash
-warptile export --store "$STORE" --format vcf --sites-only --output sites.vcf.gz   # give this to VEP or SnpEff
-warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED
+warptile annotate --store "$STORE" --vep vep --fields gnomADe_AF -- --cache --offline --af_gnomade   # runs VEP
+warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED         # reads its output
 warptile query --store "$STORE" --mode summary --contig chr1 --annotation default --out chr1.tsv
 ```
 
-- [vep-rs](https://github.com/natera-open-source/vep-rs) works like Ensembl VEP: run either with `--vcf`, `--json` or
-  `--tab --uploaded_allele`, plain or compressed. All three outputs of vep-rs give the same annotation in the tests. For
-  records with several alleles add `--allele_number`. Use `--vcf` for frequencies of known variants, which `JSON` nests
-  in another place, and for `INFO`.
+- `--vep PROGRAM -- OPTIONS` runs Ensembl VEP or [vep-rs](https://github.com/natera-open-source/vep-rs) on all alleles of the
+  store. For files, `export --format vcf --sites-only` writes the alleles; run VEP with `--vcf`, `--json` or `--tab
+  --uploaded_allele`, and with `--allele_number` for records with several alleles. All three give the same annotation in the
+  tests. Use `--vcf` for frequencies of known variants, which `JSON` nests in another place, and for `INFO`.
 - Reads VEP `CSQ`, the field `vep` of gnomAD, SnpEff `ANN`, and tables with `CHROM POS REF ALT` and any of `GENE GENE_ID IMPACT
   CONSEQUENCE LOF`. Annotating again replaces one small file; genotypes are not touched.
 - Effects and numbers are kept per allele and gene, so a loss-of-function effect or score in one gene never

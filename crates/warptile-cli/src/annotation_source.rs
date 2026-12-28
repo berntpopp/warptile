@@ -91,9 +91,30 @@ fn store_options(dir: &Path) -> String {
     }
 }
 
+/// The command that annotates the store again if a program did so, and not files.
+fn program_command(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> {
+    let vep = header.origin.get("vep")?;
+    // Neither is kept in a shared store.
+    let program = vep.get("program").and_then(Value::as_str);
+    let arguments = vep.get("arguments").and_then(Value::as_array);
+    let arguments: Option<Vec<String>> =
+        arguments.map(|all| all.iter().filter_map(Value::as_str).map(quoted).collect());
+    Some(format!(
+        "warptile annotate {} --name {}{} --vep {} -- {}",
+        store_options(dir),
+        quoted(name),
+        field_options(header),
+        program.map_or_else(|| "PROGRAM".to_owned(), quoted),
+        arguments.map_or_else(|| "OPTIONS".to_owned(), |all| all.join(" ")),
+    ))
+}
+
 /// The command that imports the layer `name` below `dir` again. A file that is not where it was has to
 /// be named; then the command has the directory `DIR` in the place of its own.
 pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
+    if let Some(command) = program_command(dir, name, header) {
+        return command;
+    }
     let store = store_options(dir);
     let mut out = format!(
         "warptile annotate {store} --name {} --refresh",
@@ -177,6 +198,12 @@ pub fn plan_refresh(
     given: &[PathBuf],
     digest_of: impl Fn(&Path) -> Result<String, CoreError>,
 ) -> Result<ImportPlan, CoreError> {
+    // A store must not decide which program runs.
+    if let Some(command) = program_command(dir, name, header) {
+        return Err(CoreError::Codec(format!(
+            "annotation {name:?} was made by a program and not from files. Run it again with `{command}`"
+        )));
+    }
     let files = files(header);
     if files.is_empty() {
         return Err(CoreError::Codec(format!(
@@ -231,17 +258,9 @@ pub fn plan_refresh(
     })
 }
 
-/// The error for a file that was not imported, with the options that import it instead.
-fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
-    let files = files(header).into_iter();
-    let files: Vec<String> = files
-        .map(|f| format!("{} (SHA-256 {})", f.name(), f.sha256))
-        .collect();
-    let mut options = format!(
-        "--name {} --input {}",
-        quoted(name),
-        quoted(&path.to_string_lossy())
-    );
+/// The options for the fields of a layer, each after a space.
+fn field_options(header: &LayerHeader) -> String {
+    let mut options = String::new();
     let texts: Vec<&str> = header.text_fields.iter().map(|f| f.name.as_str()).collect();
     let rules = rules(header).into_iter();
     let numbers = header.fields.iter().zip(rules).map(|(name, rule)| {
@@ -261,9 +280,27 @@ fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
         ("--transcripts-with", transcripts),
     ] {
         if !values.is_empty() {
-            options = format!("{options} {option} {}", quoted(&values.join(",")));
+            options.push(' ');
+            options.push_str(option);
+            options.push(' ');
+            options.push_str(&quoted(&values.join(",")));
         }
     }
+    options
+}
+
+/// The error for a file that was not imported, with the options that import it instead.
+fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
+    let files = files(header).into_iter();
+    let files: Vec<String> = files
+        .map(|f| format!("{} (SHA-256 {})", f.name(), f.sha256))
+        .collect();
+    let options = format!(
+        "--name {} --input {}{}",
+        quoted(name),
+        quoted(&path.to_string_lossy()),
+        field_options(header)
+    );
     CoreError::Codec(format!(
         "{} is not what annotation {name:?} was imported from: {}. To import it all the same, leave \
          out --refresh: `annotate {options}`",
