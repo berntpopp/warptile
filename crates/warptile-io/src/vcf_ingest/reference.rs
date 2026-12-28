@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -19,8 +20,11 @@ use crate::contig::canonical_human_contig_id;
 /// Most bases that an allele is moved. `bcftools norm` sorts its output over this distance too.
 pub(super) const MAX_SHIFT: usize = 1000;
 
-/// Maximum whole contigs retained simultaneously per FASTA file across all cursors.
-const MAX_CACHED_CONTIGS: usize = 2;
+/// Fixed non-overlapping FASTA block size (`2 MiB`) shared across all cursors sweeping a genome.
+pub(super) const BLOCK_BYTES: usize = 2 << 20;
+
+/// Maximum cached FASTA bases retained per reference file (`256 MiB`, i.e., up to 128 blocks).
+const MAX_CACHE_BYTES: usize = 256 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -30,30 +34,49 @@ struct CacheKey {
     fai_digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlockKey {
+    contig: Vec<u8>,
+    block_idx: usize,
+}
+
 type CacheRegistry = Mutex<HashMap<CacheKey, Weak<SharedContigCache>>>;
 
 static CONTIG_CACHE_REGISTRY: OnceLock<CacheRegistry> = OnceLock::new();
 
-#[derive(Default)]
 struct CacheState {
-    /// Bounded LRU of `(fai_record_name, Arc<Bases>)`; back is most recently used.
-    entries: VecDeque<(Vec<u8>, Arc<Bases>)>,
-    /// Per-contig single-flight locks so concurrent cursors load each contig once.
-    loaders: HashMap<Vec<u8>, Weak<Mutex<()>>>,
+    /// Bounded byte-budgeted LRU of `(BlockKey, Arc<Bases>)`; back is most recently used.
+    entries: VecDeque<(BlockKey, Arc<Bases>)>,
+    cached_bytes: usize,
+    max_bytes: usize,
+    /// Per-block single-flight locks so concurrent cursors load each block once.
+    loaders: HashMap<BlockKey, Weak<Mutex<()>>>,
+}
+
+impl CacheState {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            cached_bytes: 0,
+            max_bytes,
+            loaders: HashMap::new(),
+        }
+    }
 }
 
 struct SharedContigCache {
     path: PathBuf,
     index: fai::Index,
     state: Mutex<CacheState>,
-    contig_reads: AtomicUsize,
+    block_reads: AtomicUsize,
+    bytes_read: AtomicUsize,
 }
 
 impl std::fmt::Debug for SharedContigCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedContigCache")
             .field("path", &self.path)
-            .field("contig_reads", &self.contig_reads.load(Ordering::Relaxed))
+            .field("block_reads", &self.block_reads.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -63,8 +86,9 @@ impl SharedContigCache {
         Self {
             path,
             index,
-            state: Mutex::new(CacheState::default()),
-            contig_reads: AtomicUsize::new(0),
+            state: Mutex::new(CacheState::new(MAX_CACHE_BYTES)),
+            block_reads: AtomicUsize::new(0),
+            bytes_read: AtomicUsize::new(0),
         }
     }
 
@@ -89,11 +113,8 @@ impl SharedContigCache {
         Ok((record.name().to_vec(), length))
     }
 
-    fn get_cached(state: &mut CacheState, name: &[u8]) -> Option<Arc<Bases>> {
-        let pos = state
-            .entries
-            .iter()
-            .position(|(k, _)| k.as_slice() == name)?;
+    fn get_cached(state: &mut CacheState, key: &BlockKey) -> Option<Arc<Bases>> {
+        let pos = state.entries.iter().position(|(k, _)| k == key)?;
         if pos.saturating_add(1) < state.entries.len()
             && let Some(entry) = state.entries.remove(pos)
         {
@@ -102,69 +123,84 @@ impl SharedContigCache {
         state.entries.back().map(|(_, bases)| Arc::clone(bases))
     }
 
-    fn contig(&self, contig: &str) -> Result<Arc<Bases>, CoreError> {
-        let (record_name, length) = self.resolve_record(contig)?;
+    fn load_block(
+        &self,
+        record_name: &[u8],
+        contig_len: usize,
+        block_idx: usize,
+    ) -> Result<Arc<Bases>, CoreError> {
+        let key = BlockKey {
+            contig: record_name.to_vec(),
+            block_idx,
+        };
         let loader = {
             let mut state = self
                 .state
                 .lock()
-                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
-            if let Some(hit) = Self::get_cached(&mut state, &record_name) {
+                .map_err(|_| CoreError::Storage("reference block cache poisoned".to_owned()))?;
+            if let Some(hit) = Self::get_cached(&mut state, &key) {
                 return Ok(hit);
             }
             state.loaders.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = state.loaders.get(&record_name).and_then(Weak::upgrade) {
+            if let Some(existing) = state.loaders.get(&key).and_then(Weak::upgrade) {
                 existing
             } else {
                 let created = Arc::new(Mutex::new(()));
-                state
-                    .loaders
-                    .insert(record_name.clone(), Arc::downgrade(&created));
+                state.loaders.insert(key.clone(), Arc::downgrade(&created));
                 created
             }
         };
 
         let _load_guard = loader
             .lock()
-            .map_err(|_| CoreError::Storage("reference contig loader poisoned".to_owned()))?;
+            .map_err(|_| CoreError::Storage("reference block loader poisoned".to_owned()))?;
         {
             let mut state = self
                 .state
                 .lock()
-                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
-            if let Some(hit) = Self::get_cached(&mut state, &record_name) {
+                .map_err(|_| CoreError::Storage("reference block cache poisoned".to_owned()))?;
+            if let Some(hit) = Self::get_cached(&mut state, &key) {
                 return Ok(hit);
             }
         }
 
-        let bases = self.read_full_contig(&record_name, length)?;
+        let bases = self.read_block(record_name, contig_len, block_idx)?;
         {
             let mut state = self
                 .state
                 .lock()
-                .map_err(|_| CoreError::Storage("reference contig cache poisoned".to_owned()))?;
-            state.entries.retain(|(k, _)| k != &record_name);
-            state.entries.push_back((record_name, Arc::clone(&bases)));
-            while state.entries.len() > MAX_CACHED_CONTIGS {
-                let _ = state.entries.pop_front();
+                .map_err(|_| CoreError::Storage("reference block cache poisoned".to_owned()))?;
+            if let Some(pos) = state.entries.iter().position(|(k, _)| k == &key)
+                && let Some((_, old)) = state.entries.remove(pos)
+            {
+                state.cached_bytes = state.cached_bytes.saturating_sub(old.text.len());
+            }
+            state.cached_bytes = state.cached_bytes.saturating_add(bases.text.len());
+            state.entries.push_back((key, Arc::clone(&bases)));
+            while state.entries.len() > 1
+                && state.cached_bytes > state.max_bytes
+                && let Some((_, evicted)) = state.entries.pop_front()
+            {
+                state.cached_bytes = state.cached_bytes.saturating_sub(evicted.text.len());
             }
         }
         Ok(bases)
     }
 
-    fn read_full_contig(&self, record_name: &[u8], length: usize) -> Result<Arc<Bases>, CoreError> {
-        let Some(last) = Position::new(length) else {
+    fn read_block(
+        &self,
+        record_name: &[u8],
+        contig_len: usize,
+        block_idx: usize,
+    ) -> Result<Arc<Bases>, CoreError> {
+        let start = block_idx.saturating_mul(BLOCK_BYTES);
+        let end = start.saturating_add(BLOCK_BYTES).min(contig_len);
+        let first = Position::new(start.saturating_add(1));
+        let (Some(first), Some(last)) = (first, Position::new(end).filter(|_| start < end)) else {
             return Ok(Arc::new(Bases {
                 start: 0,
                 text: Vec::new(),
-                length,
-            }));
-        };
-        let Some(first) = Position::new(1) else {
-            return Ok(Arc::new(Bases {
-                start: 0,
-                text: Vec::new(),
-                length,
+                length: contig_len,
             }));
         };
         let mut reader = Builder::default()
@@ -174,21 +210,71 @@ impl SharedContigCache {
         let region = Region::new(record_name, first..=last);
         let found = reader.query(&region).map_err(|e| self.failed(&e))?;
         let bases = found.sequence().as_ref().to_ascii_uppercase();
-        if bases.len() != length || !bases.iter().all(u8::is_ascii_alphabetic) {
+        if bases.len() != end - start || !bases.iter().all(u8::is_ascii_alphabetic) {
             return Err(self.failed(&"the .fai index does not fit the file"));
         }
-        self.contig_reads.fetch_add(1, Ordering::Relaxed);
+        self.block_reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read.fetch_add(bases.len(), Ordering::Relaxed);
         Ok(Arc::new(Bases {
-            start: 0,
+            start,
             text: bases,
+            length: contig_len,
+        }))
+    }
+
+    fn bases_view(&self, contig: &str, start: usize, end: usize) -> Result<BasesView, CoreError> {
+        let (record_name, length) = self.resolve_record(contig)?;
+        let end = end.min(length);
+        if start >= end {
+            return Ok(BasesView::Owned(Bases {
+                length,
+                ..Bases::default()
+            }));
+        }
+        let first_block = start / BLOCK_BYTES;
+        let last_block = end.saturating_sub(1) / BLOCK_BYTES;
+        if first_block == last_block {
+            let block = self.load_block(&record_name, length, first_block)?;
+            return Ok(BasesView::Shared(block));
+        }
+        let mut text = Vec::with_capacity(end.saturating_sub(start));
+        for block_idx in first_block..=last_block {
+            let block = self.load_block(&record_name, length, block_idx)?;
+            let slice_start = start.saturating_sub(block.start);
+            let slice_end = end.saturating_sub(block.start).min(block.text.len());
+            if let Some(piece) = block.text.get(slice_start..slice_end) {
+                text.extend_from_slice(piece);
+            }
+        }
+        Ok(BasesView::Owned(Bases {
+            start,
+            text,
             length,
         }))
     }
 }
 
+/// Borrowed reference slice: zero-copy `Arc<Bases>` inside one cached block, or stitched across
+/// adjacent cached blocks when a site straddles a [`BLOCK_BYTES`] boundary.
+pub(super) enum BasesView {
+    Shared(Arc<Bases>),
+    Owned(Bases),
+}
+
+impl Deref for BasesView {
+    type Target = Bases;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(arc) => arc,
+            Self::Owned(bases) => bases,
+        }
+    }
+}
+
 fn shared_cache_for(
     key: CacheKey,
-    path: &Path,
+    canonical_path: PathBuf,
     index: &fai::Index,
 ) -> Result<Arc<SharedContigCache>, CoreError> {
     let registry = CONTIG_CACHE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
@@ -199,7 +285,7 @@ fn shared_cache_for(
     if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
         return Ok(existing);
     }
-    let cache = Arc::new(SharedContigCache::new(path.to_owned(), index.clone()));
+    let cache = Arc::new(SharedContigCache::new(canonical_path, index.clone()));
     map.insert(key, Arc::downgrade(&cache));
     Ok(cache)
 }
@@ -245,18 +331,18 @@ impl ReferenceGenome {
         let bytes = std::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
         let index = fai::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
         let digest = sha256_hex(&bytes);
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let _ = Builder::default()
             .set_index(index.clone())
-            .build_from_path(path)
+            .build_from_path(&canonical)
             .map_err(|e| failed(path, &e))?;
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let key = CacheKey {
-            path: canonical,
+            path: canonical.clone(),
             file_len: meta.len(),
             modified: meta.modified().ok(),
             fai_digest: digest.clone(),
         };
-        let cache = shared_cache_for(key, path, &index)?;
+        let cache = shared_cache_for(key, canonical, &index)?;
         Ok(Self { digest, cache })
     }
 
@@ -267,19 +353,30 @@ impl ReferenceGenome {
         &self.digest
     }
 
-    #[allow(clippy::unnecessary_wraps)]
-    pub(super) fn reader(&self) -> Result<GenomeReader<'_>, CoreError> {
-        Ok(GenomeReader { genome: self })
+    pub(super) const fn reader(&self) -> GenomeReader<'_> {
+        GenomeReader { genome: self }
     }
 
     #[cfg(test)]
-    pub(super) fn contig_reads(&self) -> usize {
-        self.cache.contig_reads.load(Ordering::Relaxed)
+    pub(super) fn block_reads(&self) -> usize {
+        self.cache.block_reads.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
-    pub(super) fn cached_contig_count(&self) -> usize {
+    pub(super) fn bytes_read(&self) -> usize {
+        self.cache.bytes_read.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_block_count(&self) -> usize {
         self.cache.state.lock().map_or(0, |s| s.entries.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_cache_max_bytes_for_test(&self, max_bytes: usize) {
+        if let Ok(mut state) = self.cache.state.lock() {
+            state.max_bytes = max_bytes;
+        }
     }
 
     #[cfg(test)]
@@ -303,14 +400,19 @@ pub(super) struct Bases {
 }
 
 impl GenomeReader<'_> {
-    /// Returns the shared full-contig uppercase bases, loading from disk at most once across all
-    /// readers sharing the same FASTA file.
+    /// Returns a zero-copy view of `[start, end)` from the shared block cache when inside one
+    /// [`BLOCK_BYTES`] block, or stitches adjacent cached blocks across a block boundary.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for an unknown contig, and [`CoreError::Storage`] if the file
     /// cannot be read or does not fit its index.
-    pub(super) fn contig(&mut self, contig: &str) -> Result<Arc<Bases>, CoreError> {
-        self.genome.cache.contig(contig)
+    pub(super) fn bases_view(
+        &mut self,
+        contig: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<BasesView, CoreError> {
+        self.genome.cache.bases_view(contig, start, end)
     }
 
     /// Reads `contig`, which can have the other usual name (`1` or `chr1`), from `start` to `end` or
@@ -326,16 +428,18 @@ impl GenomeReader<'_> {
         start: usize,
         end: usize,
     ) -> Result<Bases, CoreError> {
-        let full = self.contig(contig)?;
-        let length = full.length;
-        let end = end.min(length);
-        if start >= end {
+        let view = self.bases_view(contig, start, end)?;
+        let length = view.length;
+        let clamped = end.min(length);
+        if start >= clamped {
             return Ok(Bases {
                 length,
                 ..Bases::default()
             });
         }
-        let text = full.text.get(start..end).unwrap_or_default().to_vec();
+        let from = start.saturating_sub(view.start);
+        let to = clamped.saturating_sub(view.start).min(view.text.len());
+        let text = view.text.get(from..to).unwrap_or_default().to_vec();
         Ok(Bases {
             start,
             text,

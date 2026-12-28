@@ -11,7 +11,7 @@ use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
-use super::parts::CompactedTile;
+use super::parts::{CompactedTile, RawSpooledPart, rebuild_from_spooled_parts};
 use super::{BulkWindowIngestSession, CompactedWin};
 use crate::columns::{ColumnarWindow, sort_facts};
 use crate::compactor::compact_window_direct_facts;
@@ -98,6 +98,11 @@ pub(super) enum Stored<'e> {
     Facts(Option<&'e StripeStateRef>, Vec<&'e WalEntry>),
 }
 
+pub(super) enum RebuildSource {
+    Facts(Vec<Fact>),
+    Spooled(Vec<RawSpooledPart>),
+}
+
 pub(super) enum Outcome {
     /// The new tile, or `None` if nothing is left.
     Replaced(Option<CompactedTile>),
@@ -107,8 +112,8 @@ pub(super) enum Outcome {
     Added(usize, CompactedTile),
     /// Nobody was added, so the stored tile stays.
     Unchanged,
-    /// The tile must be built again from facts.
-    Rebuild(Vec<Fact>),
+    /// The tile must be built again from facts (or deferred spooled parts inside `REBUILT_AT_ONCE`).
+    Rebuild(RebuildSource),
 }
 
 impl BulkWindowIngestSession {
@@ -185,6 +190,9 @@ impl BulkWindowIngestSession {
         stripe: SubjectStripeId,
         tile: warptile_stripe::SuperTile,
     ) -> Result<Option<CountedTile>, CoreError> {
+        if self.counted_tiles.is_full() {
+            return Ok(None);
+        }
         let ctx = QueryContext {
             vectors: &self.working_vectors,
             ..engine.query_context()
@@ -268,10 +276,14 @@ impl BulkWindowIngestSession {
             }
             Stored::Tile(tile) => (tile, None),
             Stored::TileOfOthers(tile, people) => (tile, Some(people)),
-            Stored::Facts(..) => return Ok(Outcome::Rebuild(added.into_facts(stripe))),
+            Stored::Facts(..) => {
+                return Ok(Outcome::Rebuild(RebuildSource::Facts(
+                    added.into_facts(stripe),
+                )));
+            }
         };
         if matches!(&added, Prepared::Facts(facts) if facts.is_empty()) {
-            return Ok(Outcome::Rebuild(Vec::new()));
+            return Ok(Outcome::Rebuild(RebuildSource::Facts(Vec::new())));
         }
         let (new, added) = assemble(stripe, window, added, vector, opts)?;
         if new.tile.sections().next().is_none() && new.tile.somatic().is_empty() {
@@ -279,7 +291,8 @@ impl BulkWindowIngestSession {
         }
         let outcome =
             Self::unite_with_stored(engine, tile, newcomers, new, vector, opts, generation)?;
-        Ok(outcome.unwrap_or_else(|| Outcome::Rebuild(added.into_facts(stripe))))
+        Ok(outcome
+            .unwrap_or_else(|| Outcome::Rebuild(RebuildSource::Facts(added.into_facts(stripe)))))
     }
 
     pub(super) fn prepare_work(
@@ -316,9 +329,10 @@ impl BulkWindowIngestSession {
         };
         let mut direct = Vec::new();
         let mut spooled = Vec::new();
+        let spool_enabled = self.spooled_parts.is_enabled();
         for item in work {
             let use_spool = match &item.added {
-                Added::Facts(facts) => !facts.is_empty(),
+                Added::Facts(facts) => spool_enabled && !facts.is_empty(),
                 Added::Columns(..) => self.spooled_parts.contains(item.stripe, item.window),
             };
             if use_spool {
@@ -327,7 +341,7 @@ impl BulkWindowIngestSession {
                 direct.push(item);
             }
         }
-        let mut count = self.spool_work_parts(spooled, opts)?;
+        let mut count = self.spool_work_parts(spooled, opts, engine.cryptor.is_some())?;
         let mut work = direct.into_iter().peekable();
         while work.peek().is_some() {
             let mut group = Vec::new();
@@ -390,9 +404,9 @@ impl BulkWindowIngestSession {
                     after.insert((stripe, window), kept);
                 }
                 Outcome::Unchanged => {}
-                Outcome::Rebuild(facts) => {
+                Outcome::Rebuild(source) => {
                     self.rebuilt_windows.insert(window);
-                    rebuilt.push((stripe, window, facts));
+                    rebuilt.push((stripe, window, source));
                 }
             }
         }
@@ -408,13 +422,18 @@ impl BulkWindowIngestSession {
             let session = &*self;
             let done = few
                 .into_par_iter()
-                .map(|(stripe, window, added)| {
+                .map(|(stripe, window, source)| {
                     let (generation, _) = session.meta_of(stripe)?;
                     let base = session.stored_facts(engine, stripe, window)?;
                     let vector = session.vector_of(stripe)?;
-                    let out = compact_window_direct_facts(
-                        stripe, window, generation, base, added, vector, opts,
-                    )?;
+                    let out = match source {
+                        RebuildSource::Facts(added) => compact_window_direct_facts(
+                            stripe, window, generation, base, added, vector, opts,
+                        )?,
+                        RebuildSource::Spooled(parts) => rebuild_from_spooled_parts(
+                            stripe, window, generation, base, parts, vector, opts,
+                        )?,
+                    };
                     Ok((stripe, window, out.encoded.map(CompactedTile::Encoded)))
                 })
                 .collect::<Result<Vec<CompactedWin>, CoreError>>()?;

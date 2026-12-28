@@ -6,7 +6,9 @@ use rayon::prelude::*;
 use warptile_core::CoreError;
 
 use super::notes::IngestNotes;
-use super::reference::{Aligned, Bases, GenomeReader, MAX_SHIFT, ReferenceGenome, Site};
+use super::reference::{
+    Aligned, BLOCK_BYTES, Bases, GenomeReader, MAX_SHIFT, ReferenceGenome, Site,
+};
 use super::site::unsorted;
 use super::source::{LineBatch, NumberedLine, VariantSource, at_line, last_split};
 
@@ -95,13 +97,14 @@ impl PlacedLine {
 
 impl<'g> Aligner<'g> {
     /// # Errors
-    /// Returns [`CoreError::Storage`] if the genome cannot be opened.
+    /// Kept fallible for caller compatibility; reading validates on demand via the shared cache.
+    #[allow(clippy::unnecessary_wraps)]
     pub(super) fn new(
         genome: &'g ReferenceGenome,
         notes: &'g IngestNotes,
     ) -> Result<Self, CoreError> {
         Ok(Self {
-            genome: genome.reader()?,
+            genome: genome.reader(),
             notes,
             input: LineBatch::default(),
             held: Vec::new(),
@@ -156,9 +159,18 @@ impl<'g> Aligner<'g> {
         lines: Vec<NumberedLine<'static>>,
         unit: &str,
     ) -> Result<Vec<PlacedLine>, CoreError> {
+        struct AlignPart {
+            contig: String,
+            lines: Range<usize>,
+            block: Option<usize>,
+            start: usize,
+            end: usize,
+        }
+
         let mut out: Vec<PlacedLine> = Vec::with_capacity(lines.len());
-        // Contiguous ranges of lines belonging to each contig.
-        let mut parts: Vec<(String, Range<usize>)> = Vec::new();
+        // Group consecutive sites whose `[need_start, need_end)` fits in one shared `BLOCK_BYTES`
+        // block (zero-copy `Arc<Bases>`), isolating block-boundary straddlers into tiny slices.
+        let mut parts: Vec<AlignPart> = Vec::new();
         for line in lines {
             if let Some((contig, _, site, _)) = site_of(&line.text) {
                 if contig != self.contig {
@@ -172,11 +184,29 @@ impl<'g> Aligner<'g> {
                     return Err(at_line(error, unit, line.number));
                 }
                 self.last = site.pos;
-                match parts.last_mut().filter(|(name, _)| name == contig) {
-                    Some((_, lines)) => {
-                        lines.end = out.len().saturating_add(1);
+                let need_start = site.pos.saturating_sub(MAX_SHIFT.saturating_add(1));
+                let need_end = site.pos.saturating_add(site.reference.len());
+                let first_blk = need_start / BLOCK_BYTES;
+                let last_blk = need_end.saturating_sub(1) / BLOCK_BYTES;
+                let single_blk = (first_blk == last_blk).then_some(first_blk);
+                let merged = single_blk.and_then(|blk| {
+                    parts
+                        .last_mut()
+                        .filter(|p| p.contig == contig && p.block == Some(blk))
+                });
+                match merged {
+                    Some(part) => {
+                        part.lines.end = out.len().saturating_add(1);
+                        part.start = part.start.min(need_start);
+                        part.end = part.end.max(need_end);
                     }
-                    None => parts.push((contig.to_owned(), out.len()..out.len().saturating_add(1))),
+                    None => parts.push(AlignPart {
+                        contig: contig.to_owned(),
+                        lines: out.len()..out.len().saturating_add(1),
+                        block: single_blk,
+                        start: need_start,
+                        end: need_end,
+                    }),
                 }
             }
             out.push(PlacedLine {
@@ -185,11 +215,13 @@ impl<'g> Aligner<'g> {
                 line,
             });
         }
-        for (contig, range) in parts {
-            let part = out.get_mut(range).unwrap_or_default();
+        for part_spec in parts {
+            let part = out.get_mut(part_spec.lines).unwrap_or_default();
             let Some(first) = part.first() else { continue };
             let number = first.line.number;
-            let genome = self.genome.contig(&contig);
+            let genome = self
+                .genome
+                .bases_view(&part_spec.contig, part_spec.start, part_spec.end);
             let genome = genome.map_err(|e| match e {
                 CoreError::Codec(_) => at_line(e, unit, number),
                 other => other,
@@ -299,10 +331,13 @@ mod tests {
     fn sparse_sites_across_large_gap_align_in_subchunks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparse.fa");
-        // 1.1 Mb contig with a homopolymer near the start and another past MAX_GAP_BP.
-        let mut seq = vec![b'C'; 1_100_000];
+        // Multi-megabase contig with homopolymers separated by >2 MiB blocks and one straddling a
+        // 2 MiB block boundary.
+        let mut seq = vec![b'C'; BLOCK_BYTES * 2 + 100_000];
         seq[10..20].fill(b'A');
-        seq[1_050_010..1_050_020].fill(b'A');
+        // Straddles the BLOCK_BYTES boundary so left-shift crosses from block 1 into block 0.
+        seq[BLOCK_BYTES - 10..BLOCK_BYTES + 10].fill(b'A');
+        seq[BLOCK_BYTES * 2 + 50_010..BLOCK_BYTES * 2 + 50_020].fill(b'A');
         let seq_str = std::str::from_utf8(&seq).unwrap();
         std::fs::write(&path, format!(">chr1\n{seq_str}\n")).unwrap();
         let len = seq.len();
@@ -312,12 +347,17 @@ mod tests {
         )
         .unwrap();
         let genome = ReferenceGenome::open(&path).unwrap();
-        let vcf = "\
+        let vcf = format!(
+            "\
 ##fileformat=VCFv4.2
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
 chr1\t19\t.\tAA\tA\t.\t.\t.
-chr1\t1050019\t.\tAA\tA\t.\t.\t.
-";
+chr1\t{}\t.\tAA\tA\t.\t.\t.
+chr1\t{}\t.\tAA\tA\t.\t.\t.
+",
+            BLOCK_BYTES + 9,
+            BLOCK_BYTES * 2 + 50_019,
+        );
         let mut source = VariantSource::from_vcf(vcf.as_bytes()).unwrap();
         let notes = IngestNotes::default();
         let mut aligner = Aligner::new(&genome, &notes).unwrap();
@@ -334,7 +374,7 @@ chr1\t1050019\t.\tAA\tA\t.\t.\t.
                 })
                 .unwrap();
         }
-        assert_eq!(positions, [10, 1_050_010]);
-        assert_eq!(notes.aligned_lines(), 2);
+        assert_eq!(positions, [10, BLOCK_BYTES - 10, BLOCK_BYTES * 2 + 50_010]);
+        assert_eq!(notes.aligned_lines(), 3);
     }
 }

@@ -176,7 +176,7 @@ fn parts_of_a_genome_are_read_by_its_index() {
     let index = dir.path().join("g.fa.fai");
     fs::write(&index, "1\t10\t9\t4\t5\nchr2\t5\t28\t4\t5\n").unwrap();
     let genome = ReferenceGenome::open(&path).unwrap();
-    let mut reader = genome.reader().unwrap();
+    let mut reader = genome.reader();
     for (contig, start, end, expected) in [
         ("chr1", 2, 9, "GTACGTA"),
         ("1", 0, 99, "ACGTACGTAC"),
@@ -190,7 +190,7 @@ fn parts_of_a_genome_are_read_by_its_index() {
     assert!(error.contains("contig 'chr3' is not in"), "{error}");
     fs::write(&index, "1\t20\t9\t4\t5\n").unwrap();
     let genome = ReferenceGenome::open(&path).unwrap();
-    let error = genome.reader().unwrap().bases("1", 0, 20).err().unwrap();
+    let error = genome.reader().bases("1", 0, 20).err().unwrap();
     assert!(error.to_string().contains("does not fit"), "{error}");
 }
 
@@ -219,8 +219,16 @@ fn write_four_contig_fasta(dir: &std::path::Path) -> PathBuf {
     path
 }
 
+fn shared_arc(view: BasesView) -> Arc<Bases> {
+    let shared = match view {
+        BasesView::Shared(arc) => Some(arc),
+        BasesView::Owned(_) => None,
+    };
+    shared.unwrap()
+}
+
 #[test]
-fn concurrent_256_cursors_read_each_contig_once_and_share_arc() {
+fn concurrent_256_cursors_read_each_block_once_and_share_arc() {
     use rayon::prelude::*;
 
     let dir = tempfile::tempdir().unwrap();
@@ -233,61 +241,115 @@ fn concurrent_256_cursors_read_each_contig_once_and_share_arc() {
         .into_par_iter()
         .map(|idx| {
             let g = if idx % 2 == 0 { &genome } else { &second };
-            let mut reader = g.reader().unwrap();
+            let mut reader = g.reader();
             let name = if idx % 2 == 0 { "chr1" } else { "1" };
-            reader.contig(name).unwrap()
+            shared_arc(reader.bases_view(name, 0, 24).unwrap())
         })
         .collect();
 
-    assert_eq!(genome.contig_reads(), 1, "256 cursors must read chr1 once");
-    assert_eq!(genome.cached_contig_count(), 1);
+    assert_eq!(genome.block_reads(), 1, "256 cursors must read block once");
+    assert_eq!(genome.cached_block_count(), 1);
     let first = &results[0];
     assert!(results.iter().all(|b| Arc::ptr_eq(first, b)));
     assert_eq!(first.text, b"GGCACACATTTTTTTGACGTACGT");
 }
 
 #[test]
-fn shared_cache_evicts_past_cap_and_drops_when_cursors_drop() {
+fn shared_cache_evicts_past_byte_cap_and_drops_when_cursors_drop() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_four_contig_fasta(dir.path());
     let weak = {
         let genome = ReferenceGenome::open(&path).unwrap();
+        // Each contig is 24 bytes; cap at 48 bytes (2 blocks) to test deterministic LRU eviction.
+        genome.set_cache_max_bytes_for_test(48);
         let weak = genome.cache_weak();
-        let mut reader = genome.reader().unwrap();
+        let mut reader = genome.reader();
 
-        let c1 = reader.contig("1").unwrap();
-        let c2 = reader.contig("chr2").unwrap();
-        assert_eq!(genome.contig_reads(), 2);
-        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+        let c1 = shared_arc(reader.bases_view("1", 0, 24).unwrap());
+        let c2 = shared_arc(reader.bases_view("chr2", 0, 24).unwrap());
+        assert_eq!(genome.block_reads(), 2);
+        assert_eq!(genome.cached_block_count(), 2);
 
         // Hitting chr1 promotes it to MRU, so loading chr3 evicts chr2 (LRU).
-        assert!(Arc::ptr_eq(&c1, &reader.contig("chr1").unwrap()));
-        assert_eq!(genome.contig_reads(), 2);
+        let c1_again = shared_arc(reader.bases_view("chr1", 0, 24).unwrap());
+        assert!(Arc::ptr_eq(&c1, &c1_again));
+        assert_eq!(genome.block_reads(), 2);
 
-        let _c3 = reader.contig("chr3").unwrap();
-        assert_eq!(genome.contig_reads(), 3);
-        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+        let _c3 = reader.bases_view("chr3", 0, 24).unwrap();
+        assert_eq!(genome.block_reads(), 3);
+        assert_eq!(genome.cached_block_count(), 2);
 
         // chr1 is still cached; chr4 evicts chr1 (leaving chr3 and chr4).
-        assert!(Arc::ptr_eq(&c1, &reader.contig("1").unwrap()));
-        assert_eq!(genome.contig_reads(), 3);
+        let c1_hit = shared_arc(reader.bases_view("1", 0, 24).unwrap());
+        assert!(Arc::ptr_eq(&c1, &c1_hit));
+        assert_eq!(genome.block_reads(), 3);
 
-        let _c4 = reader.contig("chr4").unwrap();
-        assert_eq!(genome.contig_reads(), 4);
-        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+        let _c4 = reader.bases_view("chr4", 0, 24).unwrap();
+        assert_eq!(genome.block_reads(), 4);
+        assert_eq!(genome.cached_block_count(), 2);
 
         // chr2 was evicted earlier, so reading it again reloads from disk.
-        let c2_reloaded = reader.contig("chr2").unwrap();
+        let c2_reloaded = reader.bases_view("chr2", 0, 24).unwrap();
         assert_eq!(c2_reloaded.text, c2.text);
-        assert_eq!(genome.contig_reads(), 5);
-        assert_eq!(genome.cached_contig_count(), MAX_CACHED_CONTIGS);
+        assert_eq!(genome.block_reads(), 5);
+        assert_eq!(genome.cached_block_count(), 2);
         weak
     };
 
     assert!(
         weak.upgrade().is_none(),
-        "shared contig cache must drop 100% of cached memory when last ReferenceGenome drops"
+        "shared block cache must drop 100% of cached memory when last ReferenceGenome drops"
     );
+}
+
+#[test]
+fn sparse_multi_contig_panel_reads_only_touched_blocks_without_thrashing() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse_panel.fa");
+    // 3 contigs of 3 * BLOCK_BYTES each (6 MiB each = 18 MiB total).
+    let contig_len = BLOCK_BYTES * 3;
+    let seq = "A".repeat(contig_len);
+    let mut fa = String::new();
+    let mut fai = String::new();
+    for name in ["chr1", "chr2", "chr3"] {
+        let _ = writeln!(fa, ">{name}");
+        let offset = fa.len();
+        fa.push_str(&seq);
+        fa.push('\n');
+        let _ = writeln!(
+            fai,
+            "{name}\t{contig_len}\t{offset}\t{contig_len}\t{}",
+            contig_len + 1
+        );
+    }
+    fs::write(&path, fa).unwrap();
+    fs::write(dir.path().join("sparse_panel.fa.fai"), fai).unwrap();
+
+    let genome = ReferenceGenome::open(&path).unwrap();
+    let mut reader = genome.reader();
+    // Touch only block 0 and block 2 on chr1, block 1 on chr2, block 2 on chr3 (4 of 9 blocks).
+    for (contig, pos) in [
+        ("chr1", 100),
+        ("chr1", BLOCK_BYTES * 2 + 500),
+        ("chr2", BLOCK_BYTES + 100),
+        ("chr3", BLOCK_BYTES * 2 + 100),
+        // Re-touching all 4 must hit cache with zero thrashing.
+        ("chr1", 100),
+        ("chr2", BLOCK_BYTES + 100),
+        ("chr3", BLOCK_BYTES * 2 + 100),
+    ] {
+        let view = reader.bases_view(contig, pos, pos + 10).unwrap();
+        assert!(matches!(view, BasesView::Shared(_)));
+    }
+    assert_eq!(
+        genome.block_reads(),
+        4,
+        "must read only the 4 touched blocks"
+    );
+    assert_eq!(genome.bytes_read(), 4 * BLOCK_BYTES);
+    assert_eq!(genome.cached_block_count(), 4);
 }
 
 #[test]
@@ -331,9 +393,9 @@ chr2\t9\t.\tAA\tA\t.\t.\t.
         .collect();
 
     assert_eq!(
-        genome.contig_reads(),
+        genome.block_reads(),
         2,
-        "only 1 read per contig across 256 Aligners"
+        "only 1 block read per contig across 256 Aligners"
     );
     for (positions, aligned) in results {
         assert_eq!(positions, [2, 4]);

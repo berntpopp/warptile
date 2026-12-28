@@ -1,9 +1,12 @@
 //! Window-chunked streaming bulk-ingest and compaction session on [`WarptileEngine`].
 //!
-//! [`BulkWindowIngestSession`] caps peak RAM at `O(chunk_windows * samples)` by compacting and
-//! uploading `.wtl` + `.wtl.col` Super-Tiles window-chunk by window-chunk, immediately dropping
-//! chunk facts and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until
-//! all windows and `.warp` capsules finish.
+//! [`BulkWindowIngestSession`] caps peak RAM at `O(chunk_windows * samples)` by compacting
+//! `.wtl` + `.wtl.col` Super-Tiles window-chunk by window-chunk, immediately dropping chunk facts
+//! and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until all windows
+//! and `.warp` capsules finish. Single-wave sessions stream tiles directly to object storage;
+//! multi-wave sessions can opt into local tile-part spooling via
+//! [`BulkWindowIngestSession::enable_wave_spool`] so each `(stripe, window)` is united once at
+//! commit with zero intermediate `.wtls` rewrites.
 
 #[path = "engine_bulk_columns.rs"]
 mod columns;
@@ -14,6 +17,7 @@ mod windows;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -200,6 +204,16 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
 }
 
 impl BulkWindowIngestSession {
+    /// Enables temporary local tile-part spooling for multi-wave ingests so each `(stripe, window)`
+    /// is united once at commit with zero intermediate `.wtls` rewrites or orphaned tile files.
+    ///
+    /// Uses `dir` when provided, or `std::env::temp_dir()` otherwise. When the engine has an
+    /// active [`EnvelopeCryptor`](warptile_core::EnvelopeCryptor), spooled parts are encrypted
+    /// under an ephemeral per-session ChaCha20-Poly1305 key before touching disk.
+    pub fn enable_wave_spool(&mut self, dir: Option<PathBuf>) {
+        self.spooled_parts.enable(dir);
+    }
+
     /// Accumulates parsed record and reference-block counts reported in [`BulkIngestReport`].
     pub const fn record_counts(&mut self, records: usize, ref_blocks: usize) {
         self.report.total_records = self.report.total_records.saturating_add(records);

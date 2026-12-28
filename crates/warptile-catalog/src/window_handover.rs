@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigPloidyKind, CoreError, PrecedenceOrder, SubjectStripeId,
-    VariantClass, WindowId,
+    AlleleUid, CallabilityBand, ContigPloidyKind, CoordSystemDigest, CoreError, PrecedenceOrder,
+    SubjectStripeId, VariantClass, WindowId,
 };
 use warptile_stripe::{SuperTile, TileAllele};
 
@@ -24,8 +24,64 @@ use crate::window_track::{
     CallableTrack, StripeCounts, count_scan, count_stripe, unzigzag, window_request, zigzag,
 };
 
-/// Bytes of counts that wait for the summaries at most. The tiles of a larger import are read again.
+/// Bytes of compressed counts that wait for the summaries at most.
 const MAX_BYTES: usize = 64 << 20;
+/// Separate byte budget for in-memory deduplicated allele directories (~3M alleles at 44 B each).
+/// When full, allele lists are omitted first (falling back to `.wtl` allele-directory reads) while
+/// keeping `counts` and `modalities` intact.
+const MAX_ALLELE_BYTES: usize = 128 << 20;
+
+/// Ordered alleles of one window sharing a single [`CoordSystemDigest`], saving 24 B per allele.
+#[derive(Debug)]
+struct CompactAlleles {
+    coord_system: Option<CoordSystemDigest>,
+    entries: Vec<(u32, [u8; 16], [u8; 24])>,
+}
+
+impl CompactAlleles {
+    fn from_ordered(ordered: &[(u32, AlleleUid)]) -> Option<Self> {
+        let Some(&(_, first)) = ordered.first() else {
+            return Some(Self {
+                coord_system: None,
+                entries: Vec::new(),
+            });
+        };
+        if ordered
+            .iter()
+            .any(|(_, uid)| uid.coord_system != first.coord_system)
+        {
+            return None;
+        }
+        let entries = ordered
+            .iter()
+            .map(|&(pos, uid)| (pos, uid.anchor_sort_key, uid.vrs_digest))
+            .collect();
+        Some(Self {
+            coord_system: Some(first.coord_system),
+            entries,
+        })
+    }
+
+    const fn byte_size(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_mul(std::mem::size_of::<(u32, [u8; 16], [u8; 24])>())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, AlleleUid)> + '_ {
+        let coord = self.coord_system;
+        self.entries.iter().filter_map(move |&(pos, anchor, vrs)| {
+            Some((
+                pos,
+                AlleleUid {
+                    coord_system: coord?,
+                    anchor_sort_key: anchor,
+                    vrs_digest: vrs,
+                },
+            ))
+        })
+    }
+}
 
 /// Counts of one tile.
 #[derive(Debug)]
@@ -34,18 +90,34 @@ pub(crate) struct CountedTile {
     inputs: [u8; 32],
     /// Bitmask of modalities present in the tile.
     modalities: u8,
-    /// Alleles of the tile in window range, ordered by `(pos_0based, AlleleUid)`.
-    alleles: Vec<(u32, AlleleUid)>,
+    /// Optional deduplicated ordered alleles in window range; omitted if allele budget is tight.
+    alleles: Option<CompactAlleles>,
     counts: Vec<u8>,
 }
 
 /// Counted tiles with their [name](StripeStateRef::data_key) as soon as they have one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct CountedTiles {
     tiles: BTreeMap<(WindowId, SubjectStripeId), (CountedTile, String)>,
     bytes: usize,
+    allele_bytes: usize,
+    max_bytes: usize,
+    max_allele_bytes: usize,
     /// The subjects that were counted.
     vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
+}
+
+impl Default for CountedTiles {
+    fn default() -> Self {
+        Self {
+            tiles: BTreeMap::new(),
+            bytes: 0,
+            allele_bytes: 0,
+            max_bytes: MAX_BYTES,
+            max_allele_bytes: MAX_ALLELE_BYTES,
+            vectors: BTreeMap::new(),
+        }
+    }
 }
 
 /// Alleles of a tile in the window, ordered by position and identifier.
@@ -72,12 +144,8 @@ impl CountedTile {
             && !ctx.wal.has_entries(window, stripe)
     }
 
-    fn byte_size(&self) -> usize {
-        self.counts.len().saturating_add(
-            self.alleles
-                .len()
-                .saturating_mul(std::mem::size_of::<(u32, AlleleUid)>()),
-        )
+    fn allele_byte_size(&self) -> usize {
+        self.alleles.as_ref().map_or(0, CompactAlleles::byte_size)
     }
 
     /// Counts the subjects of `ctx` in `tile`, which is about to be the only data of `window` in
@@ -125,18 +193,20 @@ impl CountedTile {
         Ok(carried.next().is_none().then_some(Self {
             inputs: window_digest(ctx, window, order, u8::MAX)?,
             modalities,
-            alleles: ordered,
+            alleles: CompactAlleles::from_ordered(&ordered),
             counts: w.into_bytes(),
         }))
     }
 
-    /// Reads the in-memory counts without fetching the stored `.wtl` tile.
-    fn read(&self) -> Result<StripeCounts, CoreError> {
+    fn read_ordered(
+        &self,
+        alleles: impl Iterator<Item = (u32, AlleleUid)>,
+    ) -> Result<StripeCounts, CoreError> {
         let mut r = WireCursor::new(&self.counts);
         let modalities = r.read_u8()?;
         let track = CallableTrack::read(&mut r)?;
-        let (mut listed, mut own) = (Vec::with_capacity(self.alleles.len()), Vec::new());
-        for &(pos, uid) in &self.alleles {
+        let (mut listed, mut own) = (Vec::new(), Vec::new());
+        for (pos, uid) in alleles {
             listed.push(uid);
             if r.read_u8()? != 0 {
                 let mut counts = track.levels_at(pos);
@@ -156,6 +226,11 @@ impl CountedTile {
 }
 
 impl CountedTiles {
+    /// Whether the counts byte budget is already saturated.
+    pub(crate) const fn is_full(&self) -> bool {
+        self.bytes >= self.max_bytes
+    }
+
     /// Notes the counts of the present tile of a window, or that there are none.
     pub(crate) fn set(
         &mut self,
@@ -164,14 +239,24 @@ impl CountedTiles {
         tile: Option<CountedTile>,
     ) {
         if let Some((old, _)) = self.tiles.remove(&(window, stripe)) {
-            self.bytes = self.bytes.saturating_sub(old.byte_size());
+            self.bytes = self.bytes.saturating_sub(old.counts.len());
+            self.allele_bytes = self.allele_bytes.saturating_sub(old.allele_byte_size());
         }
-        let Some(tile) = tile else { return };
-        let bytes = self.bytes.saturating_add(tile.byte_size());
-        if bytes <= MAX_BYTES {
-            self.bytes = bytes;
-            self.tiles.insert((window, stripe), (tile, String::new()));
+        let Some(mut tile) = tile else { return };
+        let bytes = self.bytes.saturating_add(tile.counts.len());
+        if bytes > self.max_bytes {
+            return;
         }
+        let a_bytes = tile.allele_byte_size();
+        if self.allele_bytes.saturating_add(a_bytes) <= self.max_allele_bytes {
+            self.allele_bytes = self.allele_bytes.saturating_add(a_bytes);
+        } else {
+            // Preserve `counts` and `modalities` under allele-budget pressure; fallback reads only
+            // the `.wtl` allele directory instead of re-decoding genotypes.
+            tile.alleles = None;
+        }
+        self.bytes = bytes;
+        self.tiles.insert((window, stripe), (tile, String::new()));
     }
 
     /// Notes the name of a tile.
@@ -215,9 +300,9 @@ impl CountedTiles {
             return Ok(None);
         };
         let tile = ctx.partitions.tile_stripe_ref(window, stripe);
-        if tile.is_none_or(|tile| tile.data_key() != name.as_str()) {
+        let Some(tile) = tile.filter(|tile| tile.data_key() == name.as_str()) else {
             return Ok(None);
-        }
+        };
         if self.vectors.get(&stripe) != ctx.vectors.get(&stripe)
             || ctx.call_filter.is_some()
             || order != PrecedenceOrder::default_for_class(VariantClass::Snv)
@@ -225,7 +310,15 @@ impl CountedTiles {
         {
             return Ok(None);
         }
-        counted.read().map(Some)
+        if let Some(alleles) = &counted.alleles {
+            return counted.read_ordered(alleles.iter()).map(Some);
+        }
+        let range = window_request(window, order).range;
+        let view = ctx.tile_cache.get_or_load_view(tile)?;
+        let alleles = view.alleles_in_range(range.start, range.end)?;
+        counted
+            .read_ordered(in_order(window, &alleles).into_iter())
+            .map(Some)
     }
 }
 
@@ -245,5 +338,77 @@ impl WarptileEngine {
             Some(counts) => Ok(counts),
             None => count_stripe(ctx, window, stripe, order),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use warptile_core::{AllelePayload, ContigId, LocusAnchor};
+
+    fn make_uid(pos: u32) -> AlleleUid {
+        AlleleUid::compute(
+            CoordSystemDigest::from_descriptor("GRCh38-handover-test"),
+            &LocusAnchor::Linear {
+                contig: ContigId(1),
+                pos_0based: pos,
+                ref_len: 1,
+            },
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn allele_budget_overflow_drops_alleles_but_preserves_counts_and_modalities() {
+        let mut tiles = CountedTiles {
+            max_bytes: 1024,
+            max_allele_bytes: 88, // Fits at most 2 compact alleles (2 * 44 B).
+            ..CountedTiles::default()
+        };
+        let ordered = vec![(100, make_uid(100)), (200, make_uid(200))];
+        let compact = CompactAlleles::from_ordered(&ordered).unwrap();
+        assert_eq!(compact.byte_size(), 88);
+        assert_eq!(compact.iter().collect::<Vec<_>>(), ordered);
+
+        let w0 = WindowId::from_linear_pos(ContigId(1), 0).0;
+        let w1 = WindowId::from_linear_pos(ContigId(1), 65_536).0;
+        let s0 = SubjectStripeId(0);
+        tiles.set(
+            w0,
+            s0,
+            Some(CountedTile {
+                inputs: [0; 32],
+                modalities: 1,
+                alleles: CompactAlleles::from_ordered(&ordered),
+                counts: vec![1, 2, 3, 4],
+            }),
+        );
+        tiles.set(
+            w1,
+            s0,
+            Some(CountedTile {
+                inputs: [0; 32],
+                modalities: 2,
+                alleles: CompactAlleles::from_ordered(&ordered),
+                counts: vec![5, 6, 7, 8],
+            }),
+        );
+
+        // Both tiles keep their counts & modalities; only the overflowing second tile drops alleles.
+        assert_eq!(tiles.tiles.len(), 2);
+        assert_eq!(tiles.bytes, 8);
+        assert_eq!(tiles.allele_bytes, 88);
+        assert!(tiles.tiles.get(&(w0, s0)).unwrap().0.alleles.is_some());
+        assert!(tiles.tiles.get(&(w1, s0)).unwrap().0.alleles.is_none());
+        assert_eq!(tiles.tiles.get(&(w1, s0)).unwrap().0.modalities, 2);
+
+        // Replacing w0 releases its allele bytes cleanly.
+        tiles.set(w0, s0, None);
+        assert_eq!(tiles.bytes, 4);
+        assert_eq!(tiles.allele_bytes, 0);
     }
 }

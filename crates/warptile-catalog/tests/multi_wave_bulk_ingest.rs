@@ -431,6 +431,7 @@ async fn ten_wave_session_has_zero_orphaned_wtls_and_zero_summary_rereads() -> R
     let min_dp = multi.current_snapshot().policy.min_dp;
     let mut session =
         multi.begin_bulk_window_ingest(submissions.iter().map(meta_tuple), SexKaryotype::XX)?;
+    session.enable_wave_spool(None);
     for wave in submissions.chunks(12) {
         for chunk in derive_wave_chunks(wave, min_dp)? {
             let n = session.start_window_chunk(&mut multi, chunk).await?;
@@ -553,6 +554,7 @@ async fn incremental_multi_wave_over_compacted_and_wal_matches_sequential() -> R
     let min_dp = multi.current_snapshot().policy.min_dp;
     let mut session =
         multi.begin_bulk_window_ingest(new_subs.iter().map(meta_tuple), SexKaryotype::XX)?;
+    session.enable_wave_spool(None);
     for wave in new_subs.chunks(8) {
         for chunk in derive_wave_chunks(wave, min_dp)? {
             let _ = session
@@ -583,6 +585,10 @@ async fn incremental_multi_wave_over_compacted_and_wal_matches_sequential() -> R
         .await?;
 
     assert_exact_parity(&multi, &seq, &active_ids, &stripes, "inc multi-wave").await?;
+    let w_m = multi.refresh_window_summaries(&|_| Vec::new()).await?;
+    let w_s = seq.refresh_window_summaries(&|_| Vec::new()).await?;
+    assert_eq!(w_m, w_s);
+    assert_wsum_parity(&multi, &seq)?;
     Ok(())
 }
 
@@ -610,6 +616,7 @@ async fn overlapping_subject_chunks_in_same_session_fallback_cleanly() -> Result
     }
 
     let mut session = split.begin_bulk_window_ingest([meta_tuple(&sub)], SexKaryotype::XX)?;
+    session.enable_wave_spool(None);
     let _ = session
         .compact_and_upload_window_chunk(&mut split, first_half)
         .await?;
