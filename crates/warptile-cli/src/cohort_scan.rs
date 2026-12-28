@@ -16,7 +16,7 @@ use warptile_io::{CohortVariantSite, CohortVcfWriter, ContigRegistry, site_batch
 
 use crate::args_export::ExportArgs;
 use crate::cohort_names::scope_samples;
-use crate::selection::SelectedAlleles;
+use crate::selection::{Groups, SelectedAlleles, attribute_names};
 use crate::store_meta::StoreMeta;
 
 /// Genotype cells held in memory per batch (6 bytes each).
@@ -74,8 +74,7 @@ pub fn active_subjects(
 }
 
 impl<'a> CohortScope<'a> {
-    /// Resolves `--samples` and `--regions` against the store. The samples must be loaded with
-    /// [`load_wanted`](crate::cohort_names::load_wanted).
+    /// Resolves `--samples` and `--regions` against the store. The samples must be loaded.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown sample or contig and [`CoreError::Codec`] for
@@ -86,7 +85,15 @@ impl<'a> CohortScope<'a> {
         args: &ExportArgs,
         selected: Option<&SelectedAlleles>,
     ) -> Result<Self, CoreError> {
-        let samples = scope_samples(engine, &meta.samples, &args.samples)?;
+        let chosen = if args.samples.is_empty() {
+            None
+        } else {
+            let live = engine.live_subjects(None)?;
+            let given = &args.filter.group;
+            let groups = Groups::new(engine, meta, &live, &attribute_names(meta), given, None)?;
+            Some(groups.in_order(&args.samples)?)
+        };
+        let samples = scope_samples(engine, &meta.samples, chosen.as_deref())?;
         if samples.is_empty() {
             return Err(CoreError::NotFound(
                 "the store has no active germline samples to export".to_owned(),

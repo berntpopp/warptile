@@ -9,18 +9,20 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, TraitKind, WarptileEngine, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, WarptileEngine, cauchy_combination,
 };
-use warptile_core::{AlleleUid, CoreError, ModalitySlot, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, ModalitySlot, WindowId};
 
 use crate::args_analytics::GeneTestArgs;
-use crate::cmd_analytics::{finish, region};
+use crate::cmd_analytics::{finish, region, set};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::gene_alleles::TestedAlleles;
 use crate::gene_sets::{Pick, Sets, batch_size};
+use crate::gwas_models::Described;
+use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
 use crate::selection::{describe_rejected, reject_genotypes};
 use crate::traits::Traits;
@@ -48,26 +50,30 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
     let region = region((&args.contig, None, None), &meta)?;
     if let Some(text) = &args.traits.genotypes {
-        reject_genotypes(text, &args.filter, region, &mut engine, &mut meta)?;
+        // A prediction uses alleles of all chromosomes.
+        let read = (!args.loco.loco).then_some(region);
+        let read = read.unwrap_or_default();
+        reject_genotypes(text, &args.filter, read, &mut engine, &mut meta)?;
     }
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
     let names: Vec<&str> = alleles.masks.iter().map(String::as_str).collect();
-    let kind = if args.traits.case_control {
-        TraitKind::CaseControl
-    } else {
-        TraitKind::Quantitative
+    let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
+    let loco = LocoTraits::new(&engine, &args.loco, &traits, modality, depth.as_ref())?;
+    let mut first: Option<Described> = None;
+    let mut plan = |contig: Option<ContigId>| {
+        let (columns, own) = loco.of(contig);
+        let covariates = traits.covariates.as_ref();
+        let mut plan = engine.gene_plan(traits.kind, &columns, covariates, &own, modality)?;
+        let related = traits.related.as_ref();
+        let reports = related.map(|pairs| plan.correct_for_relatives(pairs));
+        let reports = reports.transpose()?;
+        first.get_or_insert_with(|| (reports, plan.constant_covariates.clone()));
+        if let Some(depth) = &depth {
+            plan.require_depth(depth.clone());
+        }
+        Ok::<_, CoreError>(plan)
     };
-    let covariates = traits.covariates.as_ref();
-    let mut plan = engine.gene_plan(kind, &traits.columns, covariates, modality)?;
-    if let Some(pairs) = &traits.related {
-        let reports = plan.correct_for_relatives(pairs)?;
-        traits.report_relatives(&reports);
-    }
-    traits.report_constant(&plan.constant_covariates);
-    if let Some(filter) = traits.depth_filter(&args.traits, &engine, &meta, modality)? {
-        plan.require_depth(filter);
-    }
 
     let table = Table {
         sets: alleles.sets()?,
@@ -75,7 +81,6 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         max_af: &args.max_af,
         traits: &traits.names,
         case_control: args.traits.case_control,
-        plan: &plan,
         options,
     };
     let mut file = OutputFile::create(&args.out)?;
@@ -83,15 +88,39 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         file.write_all(text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", args.out.display())))
     };
-    write(table.header())?;
+    write(&table.header())?;
     let name = |id: WindowId| meta.contigs.name_or_fallback(id.contig);
-    let tested_sets = table.run(&engine, &alleles.picks, name, &mut write)?;
-    file.commit()?;
-
-    let kind = if args.regions.is_some() {
-        "regions"
+    let one = if args.loco.loco {
+        None
     } else {
-        "genes"
+        Some(plan(None)?)
+    };
+    let mut tested_sets = 0_usize;
+    for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
+        let contig = picks.first().map(|(id, _)| id.contig);
+        let of_contig = if one.is_none() {
+            Some(plan(contig)?)
+        } else {
+            None
+        };
+        if let Some(plan) = one.as_ref().or(of_contig.as_ref()) {
+            let sets = table.run(&engine, plan, picks, name, &mut write)?;
+            tested_sets = tested_sets.saturating_add(sets);
+        }
+    }
+    file.commit()?;
+    let loco = loco.describe();
+    if let Some((relatives, constant)) = first {
+        if let Some(relatives) = relatives {
+            traits.report_relatives(&relatives);
+        }
+        traits.report_constant(&constant);
+    }
+
+    let kind = match (&args.regions, &args.set_list) {
+        (Some(_), _) => "regions",
+        (None, Some(_)) => "sets",
+        (None, None) => "genes",
     };
     let mut result = json!({
         kind: tested_sets,
@@ -100,6 +129,9 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         "options": options,
         "out": args.out.display().to_string(),
     });
+    if let Some(loco) = loco {
+        set(&mut result, "loco", loco);
+    }
     describe_rejected(&mut result, &engine);
     traits.describe(&mut result);
     alleles.describe(&mut result, region);
@@ -130,6 +162,8 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
         weights: [a, b],
         min_call_rate: args.min_call_rate,
         max_call_rate_difference: args.max_call_rate_difference,
+        skat_o: args.skat_o || args.gene_p,
+        sbat: args.gene_p,
         ..GeneTestOptions::default()
     })
 }
@@ -140,36 +174,43 @@ struct Table<'a> {
     max_af: &'a [f64],
     traits: &'a [String],
     case_control: bool,
-    plan: &'a GenePlan,
     options: GeneTestOptions,
 }
 
 impl Table<'_> {
-    const fn header(&self) -> &'static str {
-        if self.case_control {
+    fn header(&self) -> String {
+        let start = if self.case_control {
             "CHROM\tSTART\tEND\tGENE\tGENE_ID\tMASK\tMAX_AF\tTRAIT\tALLELES\tCOLLAPSED\t\
              LOW_CALL_RATE\tN_CASES\tCARRIERS_CASES\tN_CONTROLS\tCARRIERS_CONTROLS\tBETA\tSE\t\
-             P_BURDEN\tP_SKAT\tP_ACATV\tP\n"
+             P_BURDEN\tP_SKAT\tP_ACATV\tP"
         } else {
             "CHROM\tSTART\tEND\tGENE\tGENE_ID\tMASK\tMAX_AF\tTRAIT\tALLELES\tCOLLAPSED\t\
-             LOW_CALL_RATE\tN\tCARRIERS\tBETA\tSE\tP_BURDEN\tP_SKAT\tP_ACATV\tP\n"
-        }
+             LOW_CALL_RATE\tN\tCARRIERS\tBETA\tSE\tP_BURDEN\tP_SKAT\tP_ACATV\tP"
+        };
+        let more = match (self.options.skat_o, self.options.sbat) {
+            (_, true) => "\tP_SKATO\tP_SBAT\tP_GENE",
+            (true, false) => "\tP_SKATO",
+            (false, false) => "",
+        };
+        format!("{start}{more}\n")
     }
 
     /// Reads the genotypes window by window and tests each gene after its last window, so that only
-    /// unfinished genes are held. Returns the number of genes.
+    /// unfinished genes are held. All windows are on one contig. Returns the number of genes.
     fn run(
         &self,
         engine: &WarptileEngine,
+        plan: &GenePlan,
         picks: &[(WindowId, Vec<Pick>)],
         contig_name: impl Fn(WindowId) -> String + Sync,
         write: &mut impl FnMut(&str) -> Result<(), CoreError>,
     ) -> Result<usize, CoreError> {
-        // A symbol can name genes on two contigs, such as those of the pseudoautosomal regions.
+        // A symbol can name genes on two contigs, such as those of the pseudoautosomal regions. They
+        // are tested apart.
         let mut last_window = HashMap::new();
         for (id, picks) in picks {
             for pick in picks {
-                last_window.insert((id.contig, pick.set), *id);
+                last_window.insert(pick.set, *id);
             }
         }
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
@@ -179,15 +220,15 @@ impl Table<'_> {
                 .par_iter()
                 .map(|(id, picks)| {
                     let wanted: BTreeSet<AlleleUid> = picks.iter().map(|p| p.uid).collect();
-                    let mut alleles = engine.gene_alleles(self.plan, *id, &wanted)?;
-                    alleles.retain(|a| a.frequency(self.plan) <= highest);
+                    let mut alleles = engine.gene_alleles(plan, *id, &wanted)?;
+                    alleles.retain(|a| a.frequency(plan) <= highest);
                     let alleles = alleles.into_iter().map(|a| (a.allele_uid, Arc::new(a)));
                     Ok(alleles.collect::<BTreeMap<_, _>>())
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
-            for ((id, picks), alleles) in picks.iter().zip(read) {
+            for ((_, picks), alleles) in picks.iter().zip(read) {
                 for pick in picks {
-                    let gene = unfinished.entry((id.contig, pick.set)).or_default();
+                    let gene = unfinished.entry(pick.set).or_default();
                     if let Some(allele) = alleles.get(&pick.uid) {
                         gene.alleles.push((Arc::clone(allele), pick.masks));
                     }
@@ -206,11 +247,11 @@ impl Table<'_> {
             complete.sort_unstable();
             let complete: Vec<(WindowId, u32, Gathered)> = complete
                 .into_iter()
-                .filter_map(|(id, key)| Some((id, key.1, unfinished.remove(&key)?)))
+                .filter_map(|(id, key)| Some((id, key, unfinished.remove(&key)?)))
                 .collect();
             let lines: Vec<String> = complete
                 .par_iter()
-                .map(|(id, gene, gathered)| self.lines(&contig_name(*id), *gene, gathered))
+                .map(|(id, gene, gathered)| self.lines(plan, &contig_name(*id), *gene, gathered))
                 .collect();
             for text in &lines {
                 write(text)?;
@@ -219,7 +260,7 @@ impl Table<'_> {
         Ok(last_window.len())
     }
 
-    fn lines(&self, contig: &str, gene: u32, gathered: &Gathered) -> String {
+    fn lines(&self, plan: &GenePlan, contig: &str, gene: u32, gathered: &Gathered) -> String {
         let mut text = String::new();
         let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
         alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
@@ -239,7 +280,7 @@ impl Table<'_> {
         for (bit, mask) in (0_u32..).zip(self.masks) {
             for &max_af in self.max_af {
                 let members = alleles.iter().enumerate().filter(|(_, (allele, masks))| {
-                    masks >> bit & 1 == 1 && allele.frequency(self.plan) <= max_af
+                    masks >> bit & 1 == 1 && allele.frequency(plan) <= max_af
                 });
                 sets.push((mask, max_af, members.map(|(i, _)| i).collect::<Vec<_>>()));
             }
@@ -247,21 +288,34 @@ impl Table<'_> {
         let genotypes: Vec<&GeneAllele> = alleles.iter().map(|(a, _)| a.as_ref()).collect();
         let members: Vec<Vec<usize>> = sets.iter().map(|s| s.2.clone()).collect();
         for (i, trait_name) in self.traits.iter().enumerate() {
-            let results = self.plan.test_sets(i, &genotypes, &members, &self.options);
-            let mut ps = Vec::new();
+            let (results, sbat) = plan.test_sets(i, &genotypes, &members, &self.options);
             for ((mask, max_af, _), result) in sets.iter().zip(&results) {
                 if result.alleles == 0 && result.low_call_rate == 0 {
                     continue;
                 }
-                ps.extend(result.p.map(|p| (p, 1.0)));
                 let _ = write!(text, "{place}\t{mask}\t{max_af}\t{trait_name}");
                 self.push_result(&mut text, result);
             }
-            if sets.len() > 1 && !ps.is_empty() {
+            let together = |p: fn(&GeneTest) -> Option<f64>| {
+                cauchy_combination(results.iter().filter_map(p).map(|p| (p, 1.0)))
+            };
+            let p = together(|r| r.p);
+            if sets.len() > 1 && p.is_some() {
                 let _ = write!(text, "{place}\tALL\tNA\t{trait_name}");
                 let blank = if self.case_control { 12 } else { 10 };
                 text.push_str(&"\tNA".repeat(blank));
-                push_number(&mut text, cauchy_combination(ps), true);
+                push_number(&mut text, p, true);
+                let skat_o = together(|r| r.p_skato);
+                if self.options.skat_o {
+                    push_number(&mut text, skat_o, true);
+                }
+                if self.options.sbat {
+                    let burden = together(|r| r.p_burden);
+                    let tests = [burden, together(|r| r.p_acatv), skat_o, sbat];
+                    let tests = tests.into_iter().flatten().map(|p| (p, 1.0));
+                    push_number(&mut text, sbat, true);
+                    push_number(&mut text, cauchy_combination(tests), true);
+                }
                 text.push('\n');
             }
         }
@@ -282,6 +336,12 @@ impl Table<'_> {
         push_number(text, result.se, false);
         for p in [result.p_burden, result.p_skat, result.p_acatv, result.p] {
             push_number(text, p, true);
+        }
+        if self.options.skat_o {
+            push_number(text, result.p_skato, true);
+        }
+        if self.options.sbat {
+            text.push_str("\tNA\tNA");
         }
         text.push('\n');
     }

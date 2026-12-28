@@ -82,7 +82,7 @@ pub struct WindowSelection {
 /// Counts over all samples for the alleles of a window, by index.
 #[derive(Debug)]
 pub struct WindowCounts {
-    rows: Vec<Option<SiteCounts>>,
+    pub(super) rows: Vec<Option<SiteCounts>>,
     pub unreadable_summary: bool,
 }
 
@@ -509,7 +509,7 @@ fn settled_counts(
 }
 
 /// Counts the samples that each condition asks for, for some alleles of a window.
-fn count_samples(
+pub(super) fn count_samples(
     (plan, tests): &Counted,
     engine: &WarptileEngine,
     input: &WindowInput<'_>,

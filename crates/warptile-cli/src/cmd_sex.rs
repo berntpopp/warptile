@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use serde_json::json;
+use tracing::warn;
 use warptile_catalog::SexGenotypes;
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, SexKaryotype};
 
@@ -16,6 +17,7 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
+use crate::selection::chosen_samples;
 use crate::sex_estimate::{Cohort, Estimate, RelativeDepth, Sex, het_ratio, part};
 use crate::store_open::{open_store_for_query, open_store_for_read};
 
@@ -43,7 +45,8 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         let subjects = meta.samples.keys().map(GlobalSubjectId);
         depth_filter(&meta, depth, subjects)
     });
-    let evidence = engine.sex_evidence(modality, filter.transpose()?)?;
+    let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
+    let evidence = engine.sex_evidence(modality, filter.transpose()?, chosen.as_deref())?;
     let stated = match &args.pedigree {
         Some(path) => Some(sexes(&read(path)?)?),
         None => None,
@@ -91,6 +94,16 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         return Err(CoreError::Codec(
             "the store has neither genotypes nor depths of chrX and chrY".to_owned(),
         ));
+    }
+    let in_one_region = samples.iter().filter(|sample| {
+        sample.estimate.sex == Sex::Unclear && cohort.is_one_region_of_x(&sample.genotypes)
+    });
+    let in_one_region = in_one_region.count();
+    if in_one_region > 0 {
+        warn!(
+            "{in_one_region} samples have hardly any heterozygous genotype on chrX, but their genotypes are \
+             all in a small part of it. There both copies of a woman can be the same, so that SEX is unclear"
+        );
     }
     write_file(&args.out, &table(&samples, evidence.y_sites))?;
     let mut result = summary(&samples);

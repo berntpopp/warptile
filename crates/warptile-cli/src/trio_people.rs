@@ -1,16 +1,14 @@
 //! The trios that a command looks at.
 
-use std::collections::BTreeSet;
-
 use serde_json::Value;
 use warptile_catalog::{Trio, WarptileEngine};
-use warptile_core::{CoreError, GlobalSubjectId};
+use warptile_core::CoreError;
 
 use crate::args_filter::FilterArgs;
 use crate::args_trios::TrioArgs;
 use crate::cmd_relatedness::name_of;
 use crate::families::Families;
-use crate::selection::named_samples;
+use crate::selection::chosen_samples;
 use crate::store_meta::StoreMeta;
 
 /// Trios with the names of their persons.
@@ -36,8 +34,7 @@ impl Trios {
         meta: &mut StoreMeta,
     ) -> Result<Self, CoreError> {
         let families = Families::read(args.pedigree.as_deref(), engine, meta)?;
-        let wanted = named_samples(&args.samples, filter, engine, meta)?;
-        let wanted: BTreeSet<GlobalSubjectId> = wanted.into_iter().flatten().collect();
+        let wanted = chosen_samples(&args.samples, &filter.group, engine, meta)?;
         let status = families.describe(&engine.live_subjects(None)?);
         let trios = families.parents.into_iter().filter_map(|(child, parents)| {
             let [father, mother] = parents;
@@ -47,7 +44,11 @@ impl Trios {
                 mother: mother?,
             })
         });
-        let is_wanted = |t: &Trio| args.samples.is_empty() || wanted.contains(&t.child);
+        let is_wanted = |t: &Trio| {
+            wanted
+                .as_ref()
+                .is_none_or(|w| w.binary_search(&t.child).is_ok())
+        };
         let mut trios: Vec<Trio> = trios.filter(is_wanted).collect();
         trios.sort_unstable_by_key(|trio| trio.child);
         if trios.is_empty() {

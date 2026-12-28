@@ -7,7 +7,8 @@ use serde_json::json;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_catalog::{LocusQuery, LocusQueryResult, QueryPolicy, WarptileEngine};
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ContigId, CoreError, ModalitySlot, STRIPE_WIDTH, VariantClass,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, ModalitySlot, STRIPE_WIDTH,
+    VariantClass,
 };
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
@@ -21,7 +22,7 @@ use crate::carriers_json;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
-use crate::selection::Selection;
+use crate::selection::{ChosenCounts, Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_region;
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
@@ -42,12 +43,39 @@ pub fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
             return Err(CoreError::Codec(format!("{option} needs --mode summary")));
         }
     }
+    if !args.samples.is_empty() && mode == QueryModeArg::Consequence {
+        return Err(CoreError::Codec(
+            "--samples has no meaning in --mode consequence, which lists alleles without looking at \
+             samples"
+                .to_owned(),
+        ));
+    }
     Ok(mode)
 }
 
 /// The range with `pos` alone.
 const fn at(pos: u32) -> Range<u32> {
     pos..pos.saturating_add(1)
+}
+
+/// The alleles of `query --mode carriers`.
+fn alleles_at(
+    args: &QueryArgs,
+    contig: ContigId,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Vec<AlleleUid>, CoreError> {
+    if let Some(hex) = &args.allele {
+        Ok(vec![decode_uid_hex(hex)?])
+    } else {
+        let direct = engine.alleles_at_pos(contig, args.pos)?;
+        if direct.is_empty() {
+            let sites = meta.region_sites()?.at(contig, args.pos)?;
+            Ok(sites.iter().map(|s| s.allele_uid).collect())
+        } else {
+            Ok(direct)
+        }
+    }
 }
 
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
@@ -91,31 +119,29 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         return Ok(out);
     }
     let contig = resolve_query_contig(name, &meta.contigs)?;
+    let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
+    let is_chosen = |subject: &GlobalSubjectId| {
+        let chosen = chosen.as_ref();
+        chosen.is_none_or(|chosen| chosen.binary_search(subject).is_ok())
+    };
 
     let mut out = match mode {
         QueryModeArg::Carriers => {
-            let alleles = if let Some(hex) = &args.allele {
-                vec![decode_uid_hex(hex)?]
-            } else {
-                let direct = engine.alleles_at_pos(contig, args.pos)?;
-                if direct.is_empty() {
-                    let sites = meta.region_sites()?.at(contig, args.pos)?;
-                    sites.iter().map(|s| s.allele_uid).collect()
-                } else {
-                    direct
-                }
-            };
+            let alleles = alleles_at(args, contig, &engine, &mut meta)?;
             let mut found = Vec::new();
             for uid in alleles {
                 let q = LocusQuery::at(contig, args.pos, class).with_allele(uid);
-                found.push((uid, engine.query_carriers(&q)?));
+                let mut carriers = engine.query_carriers(&q)?;
+                carriers.retain(|carrier| is_chosen(&carrier.subject));
+                found.push((uid, carriers));
             }
             let (place, stats) = ((name, args.pos), engine.range_fetch_stats());
             return carriers_json::write(std::io::stdout().lock(), place, &found, stats);
         }
         QueryModeArg::Witnesses => {
             let allele = args.allele.as_deref().map(decode_uid_hex).transpose()?;
-            let hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
+            let mut hits = engine.query_subthreshold_witnesses(contig, args.pos, allele)?;
+            hits.retain(|hit| is_chosen(&hit.subject));
             json!({
                 "mode": "witnesses",
                 "contig": name,
@@ -394,6 +420,11 @@ fn run_region_summary(
         let layer = name.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
         (None, layer.transpose()?)
     };
+    let chosen = chosen_samples(&args.samples, &args.filter.group, engine, meta)?;
+    let counts = chosen
+        .as_ref()
+        .map(|chosen| ChosenCounts::new(engine, chosen));
+    let counts = counts.transpose()?;
     let totals = summarize_regions(
         engine,
         meta,
@@ -401,6 +432,7 @@ fn run_region_summary(
         args.out.as_deref(),
         layer,
         selection.as_ref(),
+        counts.as_ref(),
     )?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let mut out = json!({
@@ -419,6 +451,9 @@ fn run_region_summary(
         "alleles_without_ref_alt": totals.unresolved,
         "carried_alleles_without_ref_alt": totals.unresolved_carried,
     });
+    if let (Some(chosen), Some(out)) = (&chosen, out.as_object_mut()) {
+        out.insert("samples".to_owned(), json!(chosen.len()));
+    }
     if let Some(selection) = &selection {
         selection.describe(&mut out, totals.sites, totals.unknown);
     }

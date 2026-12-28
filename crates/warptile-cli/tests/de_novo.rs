@@ -397,3 +397,24 @@ fn random_trios_agree_with_a_plain_evaluation() {
         }
     }
 }
+
+/// The benchmark calls of GIAB for HG002: `DP` counts the reads of all data sets, `AD` those of a part.
+#[test]
+fn a_depth_of_more_reads_than_those_of_the_alleles_is_told() {
+    let lines = [
+        "chr1 10863415 C T GT:GQ:DP:AD 0/1:255:996:302,244 0/0:.:.:. 0/0:.:.:.",
+        "chr1 14046040 G T GT:GQ:DP:AD 0/1:255:1383:343,289 0/0:.:.:. 0/0:.:.:.",
+    ];
+    let vcf = cohort("KID DAD MOM", &lines.map(str::to_owned));
+    let store = import("clinical-dual", false, &vcf, "KID:M DAD:M MOM:F");
+    let ped = store.write("p.ped", PED);
+    let out = store.path("o");
+    let args = ["--pedigree", &ped, "--out", &out];
+    let status = store.run("de-novo", &args);
+    // 244 / 996 = 0.245 and 289 / 1383 = 0.209.
+    assert_eq!(status["left_out_by_child_ab"], 2);
+    assert_eq!(status["alleles_of_children"]["child_few_reads"], 2);
+    let status = store.run("de-novo", &[&args[..], &["--child-ab", "0.2"]].concat());
+    assert_eq!(status["left_out_by_child_ab"], 0);
+    assert_eq!(summary(&out).len(), 2);
+}

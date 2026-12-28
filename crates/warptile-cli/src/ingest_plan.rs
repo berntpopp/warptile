@@ -6,8 +6,11 @@ use std::path::Path;
 use warptile_catalog::{CallsetStatus, WarptileEngine};
 use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
+    StorageProfile,
 };
+use warptile_io::sample_count;
 
+use crate::args::IngestArgs;
 use crate::dosage_layer::Person;
 use crate::store_meta::StoreMeta;
 
@@ -279,6 +282,37 @@ pub fn register_samples(
         meta.register_sample(p.subject.0, &p.sample, karyotype)?;
     }
     Ok(())
+}
+
+/// People of a file up to which a store without capsules takes them one after the other.
+const FEW_PEOPLE: u64 = 16;
+
+/// Whether the people of the file are imported together, as with `--bulk-load`. Stores without
+/// capsules give the same answers either way, so that the faster way is taken: one after the other
+/// for a few people, whose tiles are written later.
+pub(crate) fn takes_all_at_once(
+    engine: &WarptileEngine,
+    args: &IngestArgs,
+    profile: StorageProfile,
+) -> Result<bool, CoreError> {
+    if args.bulk_load || !profile.is_locus_only() {
+        return Ok(args.bulk_load);
+    }
+    let people = sample_count(&args.input)?;
+    let stored = engine.partitions().callsets.len();
+    Ok(people > FEW_PEOPLE && people.saturating_mul(100) >= stored)
+}
+
+/// `report` with the list of callsets that an import of one person after the other gives.
+pub(crate) fn with_callsets(
+    mut report: serde_json::Value,
+    planned: &[PlannedCallset],
+) -> serde_json::Value {
+    let callset = |p: &PlannedCallset| serde_json::json!({"callset_id": p.callset.0, "subject_id": p.subject.0, "sample_name": p.sample});
+    if let Some(report) = report.as_object_mut() {
+        report.insert("callsets".to_owned(), planned.iter().map(callset).collect());
+    }
+    report
 }
 
 #[cfg(test)]

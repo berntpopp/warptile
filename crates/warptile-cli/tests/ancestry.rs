@@ -143,18 +143,8 @@ fn people_get_the_population_they_were_simulated_from() {
     assert!(right >= 28, "{right} of 30");
     // The column can choose samples.
     let one = rows.values().filter(|row| row["ancestry"] == "ONE").count();
-    let (_, table) = store.table("samples", &[]);
-    let origin = table
-        .lines()
-        .next()
-        .unwrap()
-        .split('\t')
-        .position(|c| c == "origin")
-        .unwrap();
-    let saved = table
-        .lines()
-        .filter(|line| line.split('\t').nth(origin) == Some("ONE"));
-    assert_eq!(saved.count(), one);
+    let chosen = ["--samples", "origin == ONE", "--set", "x=1", "--dry-run"];
+    assert_eq!(store.run("samples", &chosen)["chosen_samples"], one);
     let of_samples = store.run("samples", &[]);
     assert_eq!(of_samples["columns"]["origin"]["values"]["ONE"], one);
 }

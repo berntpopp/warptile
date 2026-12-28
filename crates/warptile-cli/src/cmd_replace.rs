@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use serde_json::json;
 use warptile_capsule::{CapsuleDiffer, CapsuleOpenOptions, WarpCapsuleReader};
-use warptile_catalog::CallsetDescriptor;
+use warptile_catalog::{CallsetDescriptor, WarptileEngine};
 use warptile_core::{CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor};
 use warptile_io::{
-    IngestedCallset, SiteList, VcfIngestOptions, into_callset_submission, spool_vcf_or_bcf_path,
+    IngestedCallset, ReferenceGenome, SiteList, VcfIngestOptions, into_callset_submission,
+    spool_vcf_or_bcf_path,
 };
 
 use crate::args::CapsuleModeArg;
 use crate::args_catalog::ReplaceArgs;
 use crate::cleanup;
+use crate::cmd_analytics::set;
 use crate::cmd_ingest::{open_genome, report_notes};
 use crate::cmd_write::{refresh_summaries, sync_contig_ploidy_kinds};
 use crate::count_basis::warn_before_ingest;
@@ -22,6 +24,8 @@ use crate::dosage_import::{self, Source, prepare};
 use crate::dosage_layer::Person;
 use crate::erasure::{PendingErasure, Replacement};
 use crate::import_log::ImportedFile;
+use crate::ingest_plan::PlannedCallset;
+use crate::sample_values::{self, ImportValues, PendingValues};
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{coord_system_of, open_store_for_few, require_store, settle_coord_system};
@@ -53,22 +57,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     };
 
     let genome = open_genome(args.reference.as_deref())?;
-    let options = VcfIngestOptions {
-        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(&engine)),
-        base_callset_id: CallsetId(args.new_callset_id),
-        base_subject_id: old_desc.subject,
-        subject_overrides: BTreeMap::new(),
-        catalog_epoch: engine.staged_snapshot().epoch,
-        modality: old_desc.modality,
-        mode: CapsuleModeArg::resolve(args.mode, storage_profile),
-        partition: old_desc.partition,
-        min_dp: engine.staged_snapshot().policy.min_dp,
-        // Only capsules keep it.
-        strip_cohort_info: storage_profile.is_locus_only(),
-        storage_profile,
-        notes: Arc::default(),
-        reference: genome.clone(),
-    };
+    let options = options_for(args, &engine, &old_desc, genome.clone());
     dosage_import::check(&args.input, args.dosages)?;
     let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
@@ -80,19 +69,17 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         )));
     }
     let renames = check_sample_name(&mut meta, &old_desc, &ingested, args)?;
+    let values = plan_values(&mut meta, args, &ingested)?;
     let dosages = import_dosages(&mut meta, args, &options)?;
 
     warn_before_ingest(&engine);
-    let differ_events_opt = if let Some(ref old_bytes) = old_capsule_bytes {
-        let read = CapsuleOpenOptions {
-            skip_ext_tags: true,
-            ..CapsuleOpenOptions::default()
-        };
-        let old_reader = WarpCapsuleReader::open_with(old_bytes, cryptor_ref, read)?;
-        let new_reader = WarpCapsuleReader::open_with(&ingested.capsule_bytes, cap_cryptor, read)?;
-        count_diff_events(&meta, &old_reader, &new_reader)?
-    } else {
-        None
+    let differ_events_opt = match &old_capsule_bytes {
+        Some(old) => events_between(
+            &meta,
+            (old, cryptor_ref),
+            (&ingested.capsule_bytes, cap_cryptor),
+        )?,
+        None => None,
     };
     sync_contig_ploidy_kinds(&mut engine, &meta);
     drop(old_capsule_bytes);
@@ -106,6 +93,9 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let mut erasure = PendingErasure::plan(&engine, &meta, [old_desc.subject].into(), None, stars)?;
     erasure.replacement = Some(plan_replacement(&meta, &ingested, renames)?);
     erasure.save(&state_root)?;
+    if let Some(values) = values {
+        values.save(&meta)?;
+    }
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     // Contig ids, header and sites go to disk before the engine commits the callset using them, the
@@ -124,6 +114,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let (added_events, retracted_events) = events.unwrap_or_default();
     let snapshot = engine.flush().await?;
     erasure.finish(&args.access, &mut engine, &mut meta).await?;
+    let values = sample_values::settle(&engine, &mut meta)?;
     refresh_summaries(&mut engine, &meta).await;
     cleanup::after_change(&mut engine, &args.access).await;
     let differ_events =
@@ -138,8 +129,67 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         "committed_seq": snapshot.seq.0,
     });
     let mut report = dosage_import::state(report, dosages);
+    if let Some(values) = values {
+        set(&mut report, "sample_values", values);
+    }
     report_notes(Path::new(&args.input), &options, &mut report)?;
     Ok(report)
+}
+
+fn options_for(
+    args: &ReplaceArgs,
+    engine: &WarptileEngine,
+    old_desc: &CallsetDescriptor,
+    genome: Option<Arc<ReferenceGenome>>,
+) -> VcfIngestOptions {
+    let storage_profile = engine.storage_profile();
+    VcfIngestOptions {
+        coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
+        base_callset_id: CallsetId(args.new_callset_id),
+        base_subject_id: old_desc.subject,
+        subject_overrides: BTreeMap::new(),
+        catalog_epoch: engine.staged_snapshot().epoch,
+        modality: old_desc.modality,
+        mode: CapsuleModeArg::resolve(args.mode, storage_profile),
+        partition: old_desc.partition,
+        min_dp: engine.staged_snapshot().policy.min_dp,
+        // Only capsules keep it.
+        strip_cohort_info: storage_profile.is_locus_only(),
+        storage_profile,
+        notes: Arc::default(),
+        reference: genome,
+    }
+}
+
+/// The values of `--tag`, `--set` and `--sample-info`.
+fn plan_values(
+    meta: &mut StoreMeta,
+    args: &ReplaceArgs,
+    ingested: &IngestedCallset,
+) -> Result<Option<PendingValues>, CoreError> {
+    let planned = PlannedCallset {
+        sample: ingested.sample_name.clone(),
+        callset: ingested.data.callset_id,
+        subject: ingested.data.subject,
+    };
+    let values = ImportValues::read(&args.values, meta)?;
+    let plan = |values: ImportValues| values.plan(&meta.samples, &[planned]);
+    values.map(plan).transpose()
+}
+
+/// Number of events that differ between two capsules, each with what decrypts it.
+fn events_between(
+    meta: &StoreMeta,
+    old: (&[u8], Option<&dyn EnvelopeCryptor>),
+    new: (&[u8], Option<&dyn EnvelopeCryptor>),
+) -> Result<Option<u64>, CoreError> {
+    let read = CapsuleOpenOptions {
+        skip_ext_tags: true,
+        ..CapsuleOpenOptions::default()
+    };
+    let old = WarpCapsuleReader::open_with(old.0, old.1, read)?;
+    let new = WarpCapsuleReader::open_with(new.0, new.1, read)?;
+    count_diff_events(meta, &old, &new)
 }
 
 fn import_dosages(

@@ -26,7 +26,7 @@ use crate::window_summary_inputs::{StripeSubjects, inputs_digest, window_digest}
 use crate::window_summary_stripes::{
     StripeInputs, StripesNow, TilesBefore, compare, stripe_digest,
 };
-use crate::window_track::{CallableTrack, StripeCounts, count_stripe};
+use crate::window_track::{CallableTrack, StripeCounts};
 
 /// Digest identifying a list of alleles, in order.
 #[must_use]
@@ -259,7 +259,7 @@ impl WarptileEngine {
         }
         let class = VariantClass::Snv;
         let order = PrecedenceOrder::default_for_class(class);
-        let (alleles, counts, track) = match Self::count_window(ctx, window, order, listed)? {
+        let (alleles, counts, track) = match self.count_window(ctx, window, order, listed)? {
             Some(counted) => counted,
             None => self.count_window_with_log(ctx, window, class, listed)?,
         };
@@ -288,6 +288,7 @@ impl WarptileEngine {
     /// Counts the genotypes of a window in one pass over its tiles. `None` if it has uncompacted data,
     /// which may bring alleles of its own.
     fn count_window(
+        &self,
         ctx: QueryContext<'_>,
         window: WindowId,
         order: PrecedenceOrder,
@@ -298,7 +299,7 @@ impl WarptileEngine {
             if ctx.wal.has_entries(window, stripe) {
                 return Ok(None);
             }
-            all.add(count_stripe(ctx, window, stripe, order)?);
+            all.add(self.count_tile(ctx, window, stripe, order)?);
         }
         let mut alleles = Vec::with_capacity(listed.len());
         add_alleles(window, listed.iter().chain(&all.listed), &mut alleles);

@@ -2,7 +2,7 @@
 
 use warptile_core::{
     ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass,
-    WindowId,
+    WINDOW_SIZE_BP, WindowId,
 };
 
 use crate::analytics_depth::DepthFilter;
@@ -26,9 +26,16 @@ pub struct SexGenotypes {
     pub x_haploid: u32,
     /// Homozygous positions expected in a subject with two different copies.
     pub x_expected_hom: f64,
+    /// Over how many parts of chrX of [`PART_BP`] the positions with a genotype spread: the number of
+    /// parts if all have as many, and 1 if nearly all are in one.
+    pub x_parts: f64,
     /// Positions of chrY with a genotype.
     pub y_called: u32,
 }
+
+/// Length of the parts of chrX for [`SexGenotypes::x_parts`]. Few people have the same chrX from both
+/// parents over several of them.
+const PART_BP: u64 = 5_000_000;
 
 impl SexGenotypes {
     /// Inbreeding coefficient of chrX: about 0 with two different copies, 1 with one.
@@ -245,9 +252,61 @@ impl Counts {
     }
 }
 
+/// Genotypes on the parts of chrX. Windows come in their order.
+struct Parts {
+    part: Option<u64>,
+    /// Positions of the current part, and those without a genotype by subject.
+    sites: u32,
+    without: Vec<u32>,
+    /// Sum of the squares of the genotypes of each part.
+    squares: Vec<f64>,
+}
+
+impl Parts {
+    fn new(subjects: usize) -> Self {
+        Self {
+            part: None,
+            sites: 0,
+            without: vec![0; subjects],
+            squares: vec![0.0; subjects],
+        }
+    }
+
+    fn add(&mut self, window: WindowId, counts: &Counts) {
+        let part = u64::from(window.window_idx) * u64::from(WINDOW_SIZE_BP) / PART_BP;
+        if self.part != Some(part) {
+            self.close();
+            self.part = Some(part);
+        }
+        self.sites = self.sites.saturating_add(counts.x_sites);
+        for (sum, more) in self.without.iter_mut().zip(&counts.genotypes) {
+            // The positions without a genotype, until all counts are summed up.
+            *sum = sum.saturating_add(more.x_called);
+        }
+    }
+
+    fn close(&mut self) {
+        let sites = std::mem::take(&mut self.sites);
+        for (sum, without) in self.squares.iter_mut().zip(&mut self.without) {
+            let called = sites.saturating_sub(std::mem::take(without));
+            *sum += f64::from(called).powi(2);
+        }
+    }
+
+    fn finish(mut self, genotypes: &mut [SexGenotypes]) {
+        self.close();
+        for (genotypes, squares) in genotypes.iter_mut().zip(self.squares) {
+            if squares > 0.0 {
+                genotypes.x_parts = f64::from(genotypes.x_called).powi(2) / squares;
+            }
+        }
+    }
+}
+
 impl WarptileEngine {
     /// Counts the genotypes on the sex chromosomes outside the pseudoautosomal regions, at positions
     /// with one alternative allele. The registered karyotypes have no influence.
+    /// Only `people`, ascending, are looked at if they are given.
     ///
     /// # Errors
     /// Returns errors of the subject registry, and `.wtl` storage or decoding errors.
@@ -255,8 +314,9 @@ impl WarptileEngine {
         &self,
         modality: Option<ModalitySlot>,
         depth: Option<DepthFilter>,
+        people: Option<&[GlobalSubjectId]>,
     ) -> Result<SexEvidence, CoreError> {
-        let mut index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live_among(self, modality, people)?;
         if let Some(depth) = depth {
             index.require_depth(depth);
         }
@@ -271,20 +331,27 @@ impl WarptileEngine {
         let mut windows = self.gwas_windows(GwasRegion::default());
         windows.retain(|w| matches!(kind(w), ContigPloidyKind::ChrX | ContigPloidyKind::ChrY));
         let mut all = Counts::new(index.subjects.len());
+        let mut parts = Parts::new(index.subjects.len());
         map_in_order(
             &windows,
             |window| {
                 let on_x = kind(window) == ContigPloidyKind::ChrX;
                 self.leaving_tile_cache(*window, || {
                     sex_counts(ctx, &index, *window, modality, on_x)
+                        .map(|counts| (on_x.then_some(*window), counts))
                 })
             },
-            |counts| {
+            |(window_of_x, counts)| {
+                if let Some(window) = window_of_x {
+                    parts.add(window, &counts);
+                }
                 all.merge(&counts);
                 Ok(())
             },
         )?;
-        Ok(all.finish(index.subjects))
+        let mut out = all.finish(index.subjects);
+        parts.finish(&mut out.genotypes);
+        Ok(out)
     }
 }
 

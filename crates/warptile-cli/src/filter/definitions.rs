@@ -6,6 +6,7 @@ use super::check::is_field_name;
 use super::error::{FilterError, Problem};
 use super::lexer::{is_number, is_word_char};
 use super::parser::parse;
+use super::schema::Group;
 use super::syntax::{Expr, FUNCTIONS, Node, Operand, RESERVED, Samples};
 
 /// Reads `NAME=EXPR`, the argument of `--define`. The expression is checked on use.
@@ -25,6 +26,16 @@ pub fn parse_definition(text: &str) -> Result<(String, String), FilterError> {
 /// Whether a definition can have this name.
 pub fn is_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(is_word_char) && !is_number(name)
+}
+
+/// Whether a word means something else to the language: a field, a function or a group that is always
+/// there.
+pub fn is_word_of_language(name: &str) -> bool {
+    is_field_name(name) || is_keyword(name) || Group::fixed(name).is_some()
+}
+
+fn is_keyword(name: &str) -> bool {
+    RESERVED.contains(&name) || FUNCTIONS.contains(&name)
 }
 
 /// Reads the text of `--definitions`: a definition per line, which indented lines continue.
@@ -76,7 +87,7 @@ pub(super) fn parse_all(
         if is_field_name(name) {
             return refuse("this is the name of a field");
         }
-        if RESERVED.contains(&name.as_str()) || FUNCTIONS.contains(&name.as_str()) {
+        if is_keyword(name) {
             return refuse("this is a word of the language");
         }
         if all.contains_key(name) {

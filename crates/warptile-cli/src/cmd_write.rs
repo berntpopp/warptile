@@ -16,6 +16,7 @@ use warptile_core::{
 
 use crate::args::{CapsuleModeArg, CompactArgs, DeleteArgs, IngestArgs, IngestFormatArg, InitArgs};
 use crate::cleanup;
+use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
     ResolvedIngestParams, ingest_gaf_file, ingest_rgfa_file, ingest_vcf_or_bcf_file,
     resolve_ingest_format,
@@ -23,6 +24,7 @@ use crate::cmd_ingest::{
 use crate::count_basis::warn_before_ingest;
 use crate::erasure::{self, PendingErasure};
 use crate::ingest_versions;
+use crate::sample_values;
 use crate::shared_state::{NameOptions, changing, changing_names};
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, open_keyring_for_read, open_keyring_for_write};
@@ -193,7 +195,7 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         karyotype: SexKaryotype::from(args.karyotype),
         storage_profile,
     };
-    let report = match format {
+    let mut report = match format {
         IngestFormatArg::Rgfa => {
             ingest_rgfa_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
@@ -204,6 +206,9 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
             ingest_vcf_or_bcf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
     }?;
+    if let Some(values) = sample_values::settle(&engine, &mut meta)? {
+        set(&mut report, "sample_values", values);
+    }
     cleanup::after_change(&mut engine, &args.access).await;
     Ok(report)
 }

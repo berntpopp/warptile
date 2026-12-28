@@ -30,7 +30,7 @@ pub type Picks = Vec<(WindowId, Vec<Pick>)>;
 
 /// Named parts of the genome, each of one interval or more.
 pub struct NamedRegions {
-    names: Vec<String>,
+    pub names: Vec<String>,
     /// Start, end and index of the name, by start. 0-based and half-open.
     intervals: BTreeMap<ContigId, Vec<(u32, u32, u32)>>,
     /// Bases of the longest interval.
@@ -40,7 +40,8 @@ pub struct NamedRegions {
 /// What the alleles are tested for.
 pub enum Sets<'a> {
     Genes(&'a LayerHeader),
-    Regions(&'a NamedRegions),
+    /// Regions or sets of a file, by name.
+    Named(&'a [String]),
 }
 
 impl Sets<'_> {
@@ -52,8 +53,8 @@ impl Sets<'_> {
                 let id = if gene.id.is_empty() { "." } else { &gene.id };
                 Some((&gene.symbol, id))
             }
-            Self::Regions(regions) => {
-                let name = regions.names.get(usize::try_from(set).ok()?)?;
+            Self::Named(names) => {
+                let name = names.get(usize::try_from(set).ok()?)?;
                 Some((name, "."))
             }
         }

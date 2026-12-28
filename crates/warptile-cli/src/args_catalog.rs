@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::args::{CapsuleModeArg, StoreAccessArgs};
+use crate::sample_values::ValueArgs;
 
 /// Arguments for `warptile replace`.
 #[derive(Debug, Args)]
@@ -41,6 +42,9 @@ pub struct ReplaceArgs {
     /// Store imputed dosages too, see `warptile ingest`.
     #[arg(long)]
     pub dosages: bool,
+    /// Tags and values of the person.
+    #[command(flatten)]
+    pub values: ValueArgs,
 }
 
 /// Arguments for `warptile cleanup`.

@@ -102,9 +102,6 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
             "--min-probability is a number from 0.5 to 1, and --min-typical one from 0 to below 1",
         ));
     }
-    if let Some(column) = &args.save {
-        check_column(column)?;
-    }
     let reference = read_reference(&args.reference)?;
     let components = args.components.unwrap_or_else(|| separating(&reference));
     let mut known = Vec::with_capacity(reference.people.len());
@@ -125,6 +122,9 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
     let modality = args.modality.map(ModalitySlot::from);
     let mut subjects = engine.live_subjects(modality)?;
     meta.ensure_samples_loaded()?;
+    if let Some(column) = &args.save {
+        check_column(&meta, column)?;
+    }
     if let Some(path) = &args.keep {
         let kept = read_keep(path, &SampleLookup::new(&meta, &subjects), &subjects)?;
         subjects = those(&subjects, &kept, true);

@@ -14,7 +14,22 @@ use crate::facts::{
 };
 use crate::facts_runs::CoverIndex;
 use crate::query_bits::Bits;
-use crate::query_eval::ModEvidence;
+use crate::query_eval::{AlleleDose, LocusState, ModEvidence};
+
+/// Adds uncompacted calls to `dose`, attributing each to the evidence entry of its modality.
+pub(crate) fn add_hot_calls(
+    calls: &[(u32, CallFact)],
+    evidence: &[ModEvidence],
+    state: &LocusState,
+    dose: &mut AlleleDose,
+) {
+    for (_, call) in calls {
+        if let Some(entry) = evidence.iter().position(|ev| ev.modality == call.modality) {
+            let local = call.subject.local_id().0;
+            dose.add_call(state, entry, local, call.dosage, call.pass);
+        }
+    }
+}
 
 /// What an interval contributes while it covers the current position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

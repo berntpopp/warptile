@@ -10,8 +10,9 @@ use warptile_core::{
 
 use crate::args_annotate::AnnotateArgs;
 use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
-use crate::args_filter::FilterArgs;
+use crate::args_filter::{FilterArgs, USES_GROUPS};
 pub use crate::args_store::StoreAccessArgs;
+use crate::sample_values::ValueArgs;
 
 /// Warptile billion-sample genomic variant and pangenome storage engine CLI.
 #[derive(Debug, Parser)]
@@ -63,7 +64,7 @@ pub enum Command {
     /// Regress quantitative traits on the dosage of every allele, optionally with covariates.
     Gwas(crate::args_analytics::GwasArgs),
     /// Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics.
-    Samples(crate::args_analytics::SamplesArgs),
+    Samples(crate::args_samples::SamplesArgs),
     /// Show what filters can refer to in this store: fields, their values, groups and region sets.
     Fields(FieldsArgs),
     /// List the callsets: person, technology, status, and the file each was read from.
@@ -201,7 +202,9 @@ pub struct IngestArgs {
     /// It does not keep everything: plain hom-ref calls become reference blocks (as with
     /// `--collapse-hom-ref`), without their `DP` and with their `GQ` as one of a few bands, and
     /// `INFO` is not stored. Calls of an allele keep the common fields that the profile stores (`GT`,
-    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`.
+    /// `GQ`, `DP`, `AD`, `PL`, `PS`, `VAF`), but not others, such as `SB` or `FT`. `locus-bcf` and
+    /// `locus-gt` take the same fast way for more than 16 samples without it. With it, `locus-bcf` also
+    /// stores how many reads of an allele its noncarriers have.
     #[arg(long, default_value_t = false)]
     pub bulk_load: bool,
     /// Store the callsets beside the current ones of the same technology, which stay current. For
@@ -221,6 +224,9 @@ pub struct IngestArgs {
     /// genomes need another one.
     #[arg(long)]
     pub dosages: bool,
+    /// Tags and values of the persons.
+    #[command(flatten)]
+    pub values: ValueArgs,
 }
 
 /// Arguments for `warptile delete`.
@@ -250,6 +256,11 @@ pub struct QueryArgs {
     /// Which alleles `--mode summary` lists.
     #[command(flatten)]
     pub filter: FilterArgs,
+    /// List or count only these samples: samples or groups between commas, `@FILE` with a sample per
+    /// line, or a condition on the sample table such as 'ukb and age >= 60'. Counts in --where, such
+    /// as `af`, stay those of all.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", group = USES_GROUPS)]
+    pub samples: Vec<String>,
     /// Adds the genes, effects and numbers of this annotation (see `warptile annotate --input`) to
     /// the table of `--mode summary`. `--where` uses the annotation `default` without this option.
     #[arg(long, value_name = "NAME")]

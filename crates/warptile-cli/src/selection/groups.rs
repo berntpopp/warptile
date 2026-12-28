@@ -4,6 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
+use serde_json::json;
 use warptile_catalog::{
     AlleleGenotype, GenotypeCondition, GroupPlan, GroupTest, GroupVerdict, WarptileEngine,
 };
@@ -16,10 +17,13 @@ use crate::filter::{
     self, AttributeTest, DepthLevels, Genotype, Group, GroupFacts, Outcomes, SampleFilter,
     SampleNames, SampleTest, Verdict, parse_definition,
 };
+use crate::run_record;
 use crate::sample_columns::Sample;
 use crate::sample_lookup::SampleLookup;
+use crate::saved_groups::SavedGroup;
 use crate::store_meta::StoreMeta;
 use crate::subject_table::is_missing;
+use crate::tags::column_of;
 use crate::traits::case_status;
 
 /// Attribute that tells cases from controls.
@@ -28,25 +32,35 @@ const STATUS: &str = "status";
 /// Subjects in ascending order.
 pub type Members = Vec<GlobalSubjectId>;
 
-/// A group of `--group`.
+/// Where a group with a name comes from, and who is in it.
+enum Origin {
+    /// The persons with a value in this column of the sample table.
+    Tag(String),
+    /// Given with `--group`.
+    Option(SampleFilter),
+    /// Saved with the store, with the condition as written. It can have become useless, which matters
+    /// only to those who use it.
+    Saved(String, Result<SampleFilter, String>),
+}
+
 struct NamedGroup {
-    members: Members,
-    filter: SampleFilter,
+    origin: Origin,
+    members: OnceCell<Result<Members, String>>,
 }
 
 /// The samples of a store.
 pub struct Groups<'a> {
-    meta: &'a StoreMeta,
-    live: &'a [GlobalSubjectId],
+    pub(super) meta: &'a StoreMeta,
+    pub(super) live: &'a [GlobalSubjectId],
     /// Samples with a callset, by technology.
     technologies: BTreeMap<ModalitySlot, Members>,
-    lookup: SampleLookup<'a>,
+    pub(super) lookup: SampleLookup<'a>,
     names: Vec<String>,
     named: BTreeMap<String, NamedGroup>,
     /// Whether each live sample is a case, if known.
     status: OnceCell<Result<Vec<Option<bool>>, String>>,
     coverage: OnceCell<Result<Coverage, String>>,
-    attributes: Vec<String>,
+    pub(super) attributes: Vec<String>,
     tested: Option<&'a Tested>,
 }
 
@@ -67,8 +81,8 @@ impl SampleNames for Groups<'_> {
 }
 
 impl<'a> Groups<'a> {
-    /// `live` are the live subjects, and `named` has groups as `NAME=EXPR`, where the expression is
-    /// about `attributes` and groups before it. `tested` are the people of an association test.
+    /// `live` are the subjects to choose from, ascending, and `named` has groups as `NAME=EXPR`, where
+    /// the expression is about `attributes`, stored groups and those before it. `tested` are the people of an association test.
     pub fn new(
         engine: &WarptileEngine,
         meta: &'a StoreMeta,
@@ -76,6 +90,26 @@ impl<'a> Groups<'a> {
         attributes: &[String],
         named: &[String],
         tested: Option<&'a Tested>,
+    ) -> Result<Self, CoreError> {
+        let mut out =
+            Self::with_saved(engine, meta, live, attributes, &meta.saved_groups().read()?)?;
+        out.tested = tested;
+        for text in named {
+            out.add_given(text)?;
+        }
+        Ok(out)
+    }
+
+    /// Same as [`Self::new`] with the groups `saved` instead of those of the store, and no others.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the persons cannot be read.
+    pub fn with_saved(
+        engine: &WarptileEngine,
+        meta: &'a StoreMeta,
+        live: &'a [GlobalSubjectId],
+        attributes: &[String],
+        saved: &[SavedGroup],
     ) -> Result<Self, CoreError> {
         let mut technologies = BTreeMap::new();
         for slot in ModalitySlot::ALL {
@@ -94,23 +128,41 @@ impl<'a> Groups<'a> {
             status: OnceCell::new(),
             coverage: OnceCell::new(),
             attributes: attributes.to_vec(),
-            tested,
+            tested: None,
         };
-        for text in named {
-            let (name, condition) = parse_definition(text)?;
-            let filter =
-                SampleFilter::of_group(&name, &condition, attributes, &out.names, &read_list)?;
-            out.check(&filter)?;
-            let live = out.live.iter().copied();
-            let members = live.filter(|s| out.truth(&filter, *s).is_true());
-            let members = members.collect();
-            let group = NamedGroup { members, filter };
-            if out.named.insert(name.clone(), group).is_some() {
-                return Err(CoreError::Codec(format!("--group {name} is given twice")));
-            }
-            out.names.push(name);
+        for tag in meta.samples.tag_names() {
+            out.insert(tag.to_owned(), Origin::Tag(column_of(tag)));
+        }
+        for SavedGroup { name, condition } in saved {
+            let filter = SampleFilter::of_group(name, condition, attributes, &out.names, &no_list);
+            let filter = filter.map_err(|e| e.to_string());
+            out.insert(name.clone(), Origin::Saved(condition.clone(), filter));
         }
         Ok(out)
+    }
+
+    /// Adds a group of `--group`.
+    fn add_given(&mut self, text: &str) -> Result<(), CoreError> {
+        let (name, condition) = parse_definition(text)?;
+        let known = self.named.get(&name).map(|group| match group.origin {
+            Origin::Option(_) => "is given twice",
+            Origin::Tag(_) => "has the name of a tag of this store",
+            Origin::Saved(..) => "has the name of a group that is saved with this store",
+        });
+        if let Some(problem) = known {
+            return Err(CoreError::Codec(format!("--group {name} {problem}")));
+        }
+        let (attributes, names) = (&self.attributes, &self.names);
+        let filter = SampleFilter::of_group(&name, &condition, attributes, names, &read_list)?;
+        self.check(&filter)?;
+        self.insert(name, Origin::Option(filter));
+        Ok(())
+    }
+
+    fn insert(&mut self, name: String, origin: Origin) {
+        let members = OnceCell::new();
+        self.names.push(name.clone());
+        self.named.insert(name, NamedGroup { origin, members });
     }
 
     /// Reads a condition of `option` on the attributes and groups.
@@ -121,6 +173,11 @@ impl<'a> Groups<'a> {
         let (attributes, groups) = (&self.attributes, &self.names);
         let filter = SampleFilter::compile(option, condition, attributes, groups, &read_list)?;
         self.check(&filter)?;
+        if run_record::is_wanted() {
+            for group in filter.names().1 {
+                self.members(group).map_err(CoreError::Codec)?;
+            }
+        }
         Ok(filter)
     }
 
@@ -133,7 +190,36 @@ impl<'a> Groups<'a> {
         {
             self.status().map_err(CoreError::Codec)?;
         }
+        for group in groups {
+            if let Group::Named(name) = group
+                && let Some(filter) = self.condition_of(name).map_err(CoreError::Codec)?
+            {
+                self.check(filter)?;
+            }
+        }
         Ok(())
+    }
+
+    /// The condition of a group, which tags do not have.
+    fn condition_of(&self, name: &str) -> Result<Option<&SampleFilter>, String> {
+        match self.named.get(name).map(|group| &group.origin) {
+            Some(Origin::Option(filter) | Origin::Saved(_, Ok(filter))) => Ok(Some(filter)),
+            Some(Origin::Saved(_, Err(problem))) => Err(format!(
+                "the saved group {name} cannot be used any more: {problem}"
+            )),
+            Some(Origin::Tag(_)) | None => Ok(None),
+        }
+    }
+
+    /// Why each saved group cannot be used, if so.
+    pub fn saved(&self) -> BTreeMap<String, Option<String>> {
+        let saved = self.named.iter();
+        let saved = saved.filter(|(_, group)| matches!(group.origin, Origin::Saved(..)));
+        let saved = saved.map(|(name, _)| {
+            let problem = self.members(&Group::Named(name.clone())).err();
+            (name.clone(), problem)
+        });
+        saved.collect()
     }
 
     /// Truth of a condition for a sample. The membership of a group is unknown if its own condition
@@ -151,10 +237,16 @@ impl<'a> Groups<'a> {
             Group::Everyone => Outcomes::TRUE,
             Group::Cases => is_case(true),
             Group::Controls => is_case(false),
-            Group::Named(name) => {
-                let group = self.named.get(name);
-                group.map_or(Outcomes::UNKNOWN, |g| self.truth(&g.filter, subject))
-            }
+            Group::Named(name) => match self.named.get(name).map(|group| &group.origin) {
+                Some(Origin::Tag(column)) => {
+                    let sample = self.meta.samples.get(subject.0);
+                    Outcomes::of(sample.is_some_and(|s| s.attribute(column).is_some()))
+                }
+                Some(Origin::Option(filter) | Origin::Saved(_, Ok(filter))) => {
+                    self.truth(filter, subject)
+                }
+                Some(Origin::Saved(_, Err(_))) | None => Outcomes::UNKNOWN,
+            },
             _ => Outcomes::UNKNOWN,
         };
         filter.outcome(&|name| self.attribute(subject, name), &is_in)
@@ -175,14 +267,14 @@ impl<'a> Groups<'a> {
         out.extend(attributes.filter(|name| self.attribute(subject, name).is_none()));
         for group in groups {
             if let Group::Named(name) = group
-                && let Some(group) = self.named.get(name)
+                && let Ok(Some(filter)) = self.condition_of(name)
             {
-                self.missing(&group.filter, subject, out);
+                self.missing(filter, subject, out);
             }
         }
     }
 
-    /// Names of the groups of `--group`.
+    /// Names of the tags, the saved groups and those of `--group`.
     pub fn names(&self) -> &[String] {
         &self.names
     }
@@ -240,11 +332,43 @@ impl<'a> Groups<'a> {
         self.members(&Group::fixed(name).unwrap_or_else(given))
     }
 
+    /// Whether the store has a tag or saved group of this name.
+    pub(super) fn is_stored(&self, name: &str) -> bool {
+        let group = self.named.get(name).map(|group| &group.origin);
+        matches!(group, Some(Origin::Tag(_) | Origin::Saved(..)))
+    }
+
+    /// Whether the command line gives a group this name.
+    pub(super) fn is_given(&self, name: &str) -> bool {
+        let group = self.named.get(name).map(|group| &group.origin);
+        matches!(group, Some(Origin::Option(_)))
+    }
+
     /// The live sample with this name or `id:NUMBER`.
-    fn sample(&self, name: &str) -> Result<GlobalSubjectId, String> {
+    pub(super) fn sample(&self, name: &str) -> Result<GlobalSubjectId, String> {
         let subject = self.lookup.resolve(name)?;
         let subject = subject.filter(|s| self.live.binary_search(s).is_ok());
         subject.ok_or_else(|| format!("there is no sample {name:?}"))
+    }
+
+    /// The members of a group with a name, which the run record notes.
+    fn find(&self, name: &str, group: &NamedGroup) -> Result<Members, String> {
+        if let Some(filter) = self.condition_of(name)? {
+            self.check(filter).map_err(|e| message(&e))?;
+        }
+        let named = Group::Named(name.to_owned());
+        let filter = SampleFilter::of_members(named);
+        let live = self.live.iter().copied();
+        let members: Members = live.filter(|s| self.truth(&filter, *s).is_true()).collect();
+        let how = match &group.origin {
+            Origin::Tag(_) => json!({ "tag": name, "samples": members.len() }),
+            Origin::Saved(condition, _) => {
+                json!({ "saved_group": condition, "samples": members.len() })
+            }
+            Origin::Option(_) => json!({ "samples": members.len() }),
+        };
+        run_record::note("groups", name, how);
+        Ok(members)
     }
 
     fn members(&self, group: &Group) -> Result<Members, String> {
@@ -256,8 +380,9 @@ impl<'a> Groups<'a> {
             Group::TestedControls => self.tested_with(0),
             Group::TestedCases => self.tested_with(1),
             Group::Named(name) => {
-                let members = self.named.get(name).map(|group| group.members.clone());
-                members.ok_or_else(|| format!("there is no group {name}"))
+                let group = self.named.get(name);
+                let group = group.ok_or_else(|| format!("there is no group {name}"))?;
+                group.members.get_or_init(|| self.find(name, group)).clone()
             }
             Group::Sample(name) => Ok(vec![self.sample(name)?]),
             Group::Attribute(test) => Ok(self.by_attribute(test)),
@@ -415,6 +540,11 @@ fn message(error: &CoreError) -> String {
 
 fn read_list(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Saved groups are for all machines, which do not have the same files.
+fn no_list(_path: &str) -> Result<String, String> {
+    Err("a saved group cannot use a file; save its values in the sample table".to_owned())
 }
 
 /// The table of a condition for the engine, for which the coverage is the number of `levels`

@@ -13,7 +13,7 @@ use warptile_catalog::{
     cut_stars_at_no_calls, is_explicit_star, settle_phase,
 };
 use warptile_codec::bitmap_from_u16s;
-use warptile_core::bits::set_bit;
+use warptile_core::bits::{has_bit, set_bit};
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
     LocalSubjectId, SubjectStripeId, WindowId,
@@ -145,6 +145,7 @@ pub(super) fn transpose(
         for (all, mut part) in build.iter_mut().zip(part) {
             all.columns.append(&mut part.columns);
             all.facts.append(&mut part.facts);
+            all.shared.append(&mut part.shared);
         }
     }
 
@@ -283,7 +284,7 @@ fn finish(
     let StripeBuilder {
         mut columns,
         mut facts,
-        shared,
+        mut shared,
         phase,
     } = builder;
     columns.retain(|c| !c.carriers.is_empty());
@@ -299,6 +300,7 @@ fn finish(
     {
         facts.extend(coverage.facts(stripe, slots.modality));
     }
+    take_stars_of_no_calls(stripe, &mut shared, &mut facts);
     cut_stars_at_no_calls(&mut facts);
     settle_phase(window, &mut facts);
     facts.extend(phase.into_iter().map(Fact::Phase));
@@ -309,6 +311,38 @@ fn finish(
         shared,
         facts,
     })
+}
+
+/// Turns the `shared` stars of everybody with a no-call among `facts` into `facts`, because they may
+/// have to be cut.
+fn take_stars_of_no_calls(
+    stripe: SubjectStripeId,
+    shared: &mut Vec<SharedFact>,
+    facts: &mut Vec<Fact>,
+) {
+    let no_calls = facts.iter().filter_map(|f| match f {
+        Fact::Band(b) if b.band == CallabilityBand::Band0Uncallable => Some(b.subject.local_id().0),
+        _ => None,
+    });
+    let mut no_calls: Vec<u16> = no_calls.collect();
+    no_calls.sort_unstable();
+    no_calls.dedup();
+    let no_calls = bitmap_from_u16s(&no_calls);
+    if no_calls.is_empty() {
+        return;
+    }
+    for star in shared
+        .iter_mut()
+        .filter(|s| matches!(s.fact, Fact::Star(_)))
+    {
+        let of_no_calls = SharedFact {
+            fact: star.fact,
+            subjects: star.subjects.and(&no_calls),
+        };
+        facts.extend(of_no_calls.facts(stripe));
+        star.subjects.andnot_inplace(&no_calls);
+    }
+    shared.retain(|s| !s.subjects.is_empty());
 }
 
 /// Adds the uncallable positions of no-calls inside a deletion of the same sample, so that no `*` is
@@ -333,13 +367,18 @@ fn mark_no_calls_in_deletions(
     if no_calls.is_empty() {
         return earlier;
     }
-    // (sample, line, end) of the deletions in this window.
+    let last = no_calls.last().map_or(0, |(sample, _)| *sample);
+    let mut asked = vec![0; usize::try_from(last / 64).unwrap_or(0).saturating_add(1)];
+    for (sample, _) in no_calls {
+        set_bit(&mut asked, *sample);
+    }
+    // (sample, line, end) of the deletions in this window, of samples with a no-call.
     let mut deletions: Vec<(u32, usize, u32)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         for alt in &line.site.precomputed_alts {
             if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
                 let cells = line.all_cells();
-                let cells = cells.iter();
+                let cells = cells.iter().filter(|cell| has_bit(&asked, cell.sample));
                 let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
                 deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
             }
