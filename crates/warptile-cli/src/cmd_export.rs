@@ -27,6 +27,7 @@ use crate::cmd_write::open_store_for_read;
 use crate::cohort_names::load_wanted;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::dosage_use::warn_if_unused;
 use crate::output::{OutputFile, is_bgzf_name, is_stdout, with_suffix};
 use crate::selection::SelectedAlleles;
 use crate::slot_view;
@@ -59,6 +60,9 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     let chosen = selected.as_ref();
     count_every_call(&mut engine);
     warn_about_basis(&engine, false);
+    if args.callset_id.is_none() {
+        warn_if_unused(&meta, "cohort exports have")?;
+    }
     let cryptor: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
     if args.callset_id.is_some() && !engine.storage_profile().is_locus_only() {

@@ -25,6 +25,10 @@ const CASE_CONTROL_HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tA
      TEST\tN_CASES\tAC_CASES\tAN_CASES\tMISSING_CASES\tN_CONTROLS\tAC_CONTROLS\tAN_CONTROLS\t\
      MISSING_CONTROLS\tP_MISSING\n";
 
+/// Further columns if dosages were tested: their mean per allele, and their variance by that expected
+/// of genotypes.
+const DOSAGE_COLUMNS: &str = "\tALT_FREQ\tR2\n";
+
 /// Columns of the GWAS catalog in the order that `GWAS-SSF` prescribes.
 const SSF_HEADER: &str = "chromosome\tbase_pair_location\teffect_allele\tother_allele\tbeta\t\
      standard_error\teffect_allele_frequency\tp_value\tn\tref_allele\n";
@@ -57,6 +61,8 @@ pub struct Results<'a> {
     pub layout: Layout,
     /// Counts all results and says which lines to leave out.
     pub summary: Option<&'a TestSummary<'a>>,
+    /// Adds the columns [`DOSAGE_COLUMNS`].
+    pub has_dosages: bool,
 }
 
 /// Sites returned as JSON when no file is written.
@@ -102,6 +108,7 @@ pub fn test_region(
         out_path,
         layout,
         summary,
+        has_dosages,
     } = results;
     let mut file = out_path
         .map(|path| Ok::<_, CoreError>((path, TableFile::create(path)?)))
@@ -112,7 +119,13 @@ pub fn test_region(
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display()))),
         None => Ok(()),
     };
-    write(layout.header())?;
+    // GWAS-SSF has a column for the frequency.
+    if has_dosages && layout != Layout::Ssf {
+        write(layout.header().trim_end())?;
+        write(DOSAGE_COLUMNS)?;
+    } else {
+        write(layout.header())?;
+    }
     let contigs = meta.contigs.clone();
     // Loads the index if its format cannot be read window by window.
     meta.region_sites()?;
@@ -279,6 +292,13 @@ impl Part {
                 self.text.push('\t');
                 push_float(&mut self.text, groups.missing_p);
             }
+            for value in r.dosage.iter().flat_map(|d| [d.frequency, d.r2]) {
+                self.text.push('\t');
+                match value {
+                    Some(v) => push_float(&mut self.text, v),
+                    None => self.text.push_str("NA"),
+                }
+            }
             self.text.push('\n');
         }
     }
@@ -314,7 +334,9 @@ impl Part {
         // Formatting into a `String` cannot fail.
         let _ = write!(self.text, "{chromosome}\t{pos}\t{alt}\t{reference}");
         #[allow(clippy::cast_precision_loss)]
-        let frequency = r.ac as f64 / r.an as f64;
+        let of_copies = r.ac as f64 / r.an as f64;
+        let of_dosages = r.dosage.and_then(|d| d.frequency);
+        let frequency = of_dosages.unwrap_or(of_copies);
         for value in [beta, se, frequency, p] {
             self.text.push('\t');
             push_float(&mut self.text, value);
@@ -396,6 +418,10 @@ fn site_json(
                 "trait": name, "n": r.n, "ac": r.ac, "an": r.an, "beta": r.beta, "se": r.se,
                 "t_stat": r.t_stat, "p_value": r.p_value, "xty": r.xty,
             });
+            if let (Some(dosage), Some(map)) = (r.dosage, out.as_object_mut()) {
+                map.insert("alt_frequency".to_owned(), json!(dosage.frequency));
+                map.insert("r2".to_owned(), json!(dosage.r2));
+            }
             if let (Some(groups), Some(map)) = (site.case_control.get(i), out.as_object_mut()) {
                 let group = |g: GroupCounts| {
                     json!({ "n": g.n, "ac": g.ac, "an": g.an, "missing": g.missing })

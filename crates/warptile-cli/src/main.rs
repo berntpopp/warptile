@@ -61,6 +61,7 @@ mod coverage_input;
 mod coverage_layer;
 mod dosage_import;
 mod dosage_layer;
+mod dosage_use;
 mod erasure;
 mod field_catalog;
 mod field_sections;

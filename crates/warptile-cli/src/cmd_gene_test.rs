@@ -18,6 +18,7 @@ use crate::cmd_analytics::{finish, region};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::dosage_use::warn_if_unused;
 use crate::gene_alleles::TestedAlleles;
 use crate::gene_sets::{Pick, Sets, batch_size};
 use crate::output::OutputFile;
@@ -41,6 +42,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
+    warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);
     let groups = &args.filter.group;
     let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
