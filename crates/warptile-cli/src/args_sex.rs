@@ -15,6 +15,15 @@ pub struct SexCheckArgs {
     /// Table with the estimate, the evidence and the stated sex of every sample.
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
+    /// Look only at these samples, as if the store had no others: samples or groups between commas,
+    /// `@FILE` with a sample per line, or a condition on the sample table such as 'ukb and not
+    /// withdrawn'. Allele frequencies come from them, so do not choose only a few.
+    #[arg(long, value_name = "LIST|EXPR|@FILE", allow_hyphen_values = true)]
+    pub samples: Vec<String>,
+    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
+    pub group: Vec<String>,
     /// Compare with the sex in this file (`PED` or `FAM`, fifth column: 1 male, 2 female) instead of
     /// the one given when the samples were loaded.
     #[arg(long, value_name = "FILE")]

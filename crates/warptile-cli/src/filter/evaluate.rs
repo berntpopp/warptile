@@ -430,7 +430,7 @@ impl GroupNumber {
 
     /// `NaN` if missing.
     fn value(self, alleles: &AlleleTally) -> f64 {
-        let AlleleTally { ac, an, hwe } = *alleles;
+        let AlleleTally { ac, an, hwe, .. } = *alleles;
         match self {
             Self::Ac => ac.into(),
             Self::An => an.into(),

@@ -47,14 +47,19 @@ pub struct Calls(BTreeMap<u32, u64>);
 pub struct CalledDepth {
     /// From the reference blocks of a gVCF. Each counts with its lowest depth.
     pub blocks: ChromosomeDepth,
-    /// Alternative alleles on the autosomes, chrX and chrY.
-    pub variants: [Calls; 3],
+    /// Alternative alleles on the autosomes and chrX.
+    pub variants: [Calls; 2],
+    /// Those on chrY by [`Y_PIECE`].
+    pub y_variants: BTreeMap<u32, Calls>,
 }
 
 /// Autosomes whose genotypes are read for their depth: 8, 9 and 10, of which nobody has a third
 /// copy in all cells. Three are enough for a mean.
 const SKIPPED_AUTOSOMES: usize = 7;
 const READ_AUTOSOMES: usize = 3;
+/// Bases of a piece of chrY. In men of the 1000 Genomes Project, more than half of the variants of chrY are
+/// in two repeats, the centromere and Yq12, with up to four times the depth of an autosome.
+const Y_PIECE: u32 = 1_000_000;
 
 impl Covered {
     fn add(&mut self, bases: u32, depth: f64) {
@@ -115,6 +120,18 @@ fn outside(start: u32, end: u32, regions: &[(u32, u32)]) -> u32 {
     end.saturating_sub(start).saturating_sub(shared.sum())
 }
 
+impl CalledDepth {
+    /// The median of the medians of the pieces of chrY, if it has at least `fewest` calls.
+    pub fn y_median(&self, fewest: u64) -> Option<f64> {
+        let pieces = self.y_variants.values();
+        let calls: u64 = pieces.clone().flat_map(|calls| calls.0.values()).sum();
+        let mut medians: Vec<f64> = pieces.filter_map(|calls| calls.median(1)).collect();
+        medians.sort_by(f64::total_cmp);
+        let middle = medians.get(medians.len().saturating_sub(1) / 2).copied();
+        middle.filter(|_| calls >= fewest)
+    }
+}
+
 impl Chromosomes {
     /// The numbered contigs count as autosomes, or all without a sex if none has a number. Decoys
     /// and unplaced sequences can have any depth.
@@ -171,12 +188,15 @@ impl Chromosomes {
                 self.add(&mut out.blocks, data.contig, range, depth.into());
             }
         }
-        let [autosomes, x, y] = &mut out.variants;
-        let none: &[(u32, u32)] = &[];
-        let (calls, shared) = match self.kinds.get(&data.contig) {
-            Some(ContigPloidyKind::Autosome) => (autosomes, none),
-            Some(ContigPloidyKind::ChrX) => (x, self.par.x_par.as_slice()),
-            Some(ContigPloidyKind::ChrY) => (y, self.par.y_par.as_slice()),
+        let CalledDepth {
+            variants: [autosomes, x],
+            y_variants,
+            ..
+        } = out;
+        let shared: &[(u32, u32)] = match self.kinds.get(&data.contig) {
+            Some(ContigPloidyKind::Autosome) => &[],
+            Some(ContigPloidyKind::ChrX) => &self.par.x_par,
+            Some(ContigPloidyKind::ChrY) => &self.par.y_par,
             _ => return,
         };
         for record in &data.records {
@@ -184,6 +204,13 @@ impl Chromosomes {
                 && let Some(depth) = record.dp_opt()
                 && !shared.iter().any(|(s, e)| (s..e).contains(&pos_0based))
             {
+                let calls = match self.kinds.get(&data.contig) {
+                    Some(ContigPloidyKind::ChrX) => &mut *x,
+                    Some(ContigPloidyKind::ChrY) => {
+                        y_variants.entry(pos_0based / Y_PIECE).or_default()
+                    }
+                    _ => &mut *autosomes,
+                };
                 let count = calls.0.entry(depth).or_default();
                 *count = count.saturating_add(1);
             }
@@ -256,6 +283,9 @@ impl Chromosomes {
                 for (sum, more) in sum.variants.iter_mut().zip(depth.variants) {
                     sum.merge(more);
                 }
+                for (piece, more) in depth.y_variants {
+                    sum.y_variants.entry(piece).or_default().merge(more);
+                }
             }
         }
         Ok(out)
@@ -280,6 +310,30 @@ mod tests {
         assert_eq!(calls.median(10), Some(16.0));
         assert_eq!(calls.median(11), None);
         assert_eq!(Calls::default().median(0), None);
+    }
+
+    #[test]
+    fn repeats_of_chr_y_do_not_look_like_a_second_one() {
+        // Calls and their median depth in pieces of chrY of NA19661, whose autosomes have 32.
+        let pieces = [
+            (3, 38, 14),
+            (4, 26, 10),
+            (7, 28, 10),
+            (10, 302, 25),
+            (11, 1248, 44),
+            (14, 26, 11),
+            (18, 9, 4),
+            (26, 277, 46),
+            (56, 955, 117),
+        ];
+        let y_variants = pieces.map(|(at, calls, depth)| (at, Calls([(depth, calls)].into())));
+        let called = CalledDepth {
+            y_variants: y_variants.into(),
+            ..CalledDepth::default()
+        };
+        assert_eq!(called.y_median(100), Some(14.0));
+        assert_eq!(called.y_median(10_000), None);
+        assert_eq!(CalledDepth::default().y_median(0), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::count_basis::{state_basis, warn_about_basis};
 use crate::families::Families;
 use crate::gene_identity::representatives;
 use crate::output::OutputFile;
-use crate::selection::{Members, SelectedAlleles, Selection, named_samples};
+use crate::selection::{Members, SelectedAlleles, Selection, chosen_samples, with_groups};
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_read;
 use crate::store_sites::SiteBatch;
@@ -62,9 +62,12 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
         return Err(CoreError::Codec("--where is empty".to_owned()));
     };
     let families = Families::read(args.pedigree.as_deref(), &engine, &meta)?;
-    let mut named = |names| named_samples(names, &args.filter, &engine, &mut meta);
-    let persons = named(&args.samples)?.into_iter().flatten().collect();
-    let groups = named(&args.by)?;
+    let given = &args.filter.group;
+    let persons = chosen_samples(&args.samples, given, &engine, &mut meta)?;
+    let groups = with_groups(given, &engine, &mut meta, |groups| {
+        let members = args.by.iter().map(|name| groups.named(name));
+        members.collect::<Result<_, _>>().map_err(CoreError::Codec)
+    })?;
     let selected = SelectedAlleles::of(
         &selection,
         Some(&mut layer),
@@ -76,7 +79,7 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
     let live = engine.live_subjects(None)?;
     let mut status = families.describe(&live);
     let cohort = Cohort {
-        persons: (!args.samples.is_empty()).then_some(persons),
+        persons: persons.map(|persons| persons.into_iter().collect()),
         parents: families.parents,
         names: live.iter().map(|s| (*s, name_of(&meta, *s))).collect(),
     };

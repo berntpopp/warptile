@@ -6,6 +6,7 @@
 
 pub mod analytics;
 mod analytics_allele_test;
+mod analytics_ancestry;
 mod analytics_batch;
 mod analytics_blocks;
 mod analytics_case_control;
@@ -31,6 +32,7 @@ mod analytics_group_reads;
 mod analytics_groups;
 mod analytics_gwas;
 mod analytics_heteroplasmy;
+mod analytics_kernel;
 mod analytics_kinship;
 mod analytics_kinship_tile;
 mod analytics_least;
@@ -52,6 +54,7 @@ mod analytics_quadratic;
 mod analytics_relatives;
 mod analytics_ridge;
 mod analytics_ridge_combine;
+mod analytics_sbat;
 mod analytics_screen;
 mod analytics_sex;
 mod analytics_shared;
@@ -184,6 +187,7 @@ mod window_track;
 pub use analytics::{
     PrsCohortReport, PrsWeightEntry, RohParams, RohRequest, RohSegment, SubjectPrsScore,
 };
+pub use analytics_ancestry::{AncestryModel, AncestryPlace, AncestryReference};
 pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };

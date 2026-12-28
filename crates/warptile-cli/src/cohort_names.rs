@@ -1,8 +1,7 @@
 //! Output names of the samples of an export.
 //!
 //! A sample is called by its name, one without an entry `S<subject>`. If several active samples have
-//! the same name, `.S<subject>` follows it. To find a few samples by such names, only those that
-//! share the part before it matter, not everybody in the store.
+//! the same name, `.S<subject>` follows it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,96 +11,55 @@ use warptile_core::{CoreError, GlobalSubjectId, PartitionKind};
 use crate::cohort_scan::{ScopeSample, active_subjects};
 use crate::sample_table::SampleTable;
 
-/// What `--samples` can refer to.
-struct Wanted<'a> {
-    /// Names of entries.
-    names: BTreeSet<&'a str>,
-    /// Subjects, if they have no entry.
-    subjects: BTreeSet<u64>,
-}
-
-impl<'a> Wanted<'a> {
-    fn new(list: &'a [String]) -> Self {
-        let mut names = BTreeSet::new();
-        for raw in list {
-            let name = raw.trim();
-            names.insert(name);
-            if let Some((before, id)) = name.rsplit_once(".S")
-                && id.parse::<u64>().is_ok()
-            {
-                names.insert(before);
-            }
-        }
-        let subjects = names
-            .iter()
-            .filter_map(|n| n.strip_prefix('S')?.parse().ok());
-        Self {
-            subjects: subjects.collect(),
-            names,
-        }
-    }
-}
-
-/// Loads the entries that [`scope_samples`] needs for the same list.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on corrupt sample files.
-pub fn load_wanted(table: &mut SampleTable, list: &[String]) -> Result<(), CoreError> {
-    if list.is_empty() {
-        return table.load_all();
-    }
-    let wanted = Wanted::new(list);
-    table.load_names(&wanted.names)?;
-    table.load_subjects(wanted.subjects)
-}
-
-/// The active germline samples with their output names: all by subject, or those of `list` in its
+/// The active germline samples with their output names: all by subject, or those of `chosen` in its
 /// order.
 ///
 /// # Errors
-/// Returns [`CoreError::NotFound`] for an unknown name and [`CoreError::Codec`] for a repeated one.
+/// Returns [`CoreError::NotFound`] if a chosen sample is not active.
 pub fn scope_samples(
     engine: &WarptileEngine,
     table: &SampleTable,
-    list: &[String],
+    chosen: Option<&[GlobalSubjectId]>,
 ) -> Result<Vec<ScopeSample>, CoreError> {
-    let sample = |subject: GlobalSubjectId, name: String| {
+    let name = |subject: GlobalSubjectId| {
+        let entry = table.get(subject.0);
+        entry.map_or_else(|| format!("S{}", subject.0), |s| s.name().to_owned())
+    };
+    let sample = |subject: GlobalSubjectId| {
         engine
             .subject_karyotype(subject)
             .map(|karyotype| ScopeSample {
                 subject,
-                name,
+                name: name(subject),
                 karyotype,
             })
     };
-    let default_name = |subject: GlobalSubjectId| format!("S{}", subject.0);
-    if list.is_empty() {
+    let Some(chosen) = chosen else {
         let active = active_subjects(engine, Some(PartitionKind::GermlineDiploid));
-        let named = active.into_iter().map(|subject| {
-            let entry = table.get(subject.0);
-            let name = entry.map_or_else(|| default_name(subject), |s| s.name().to_owned());
-            sample(subject, name)
-        });
-        let mut samples: Vec<ScopeSample> = named.collect::<Result<_, _>>()?;
+        let mut samples: Vec<ScopeSample> =
+            active.into_iter().map(sample).collect::<Result<_, _>>()?;
         make_names_unique(&mut samples);
         return Ok(samples);
-    }
-    let wanted = Wanted::new(list);
-    let named = table.iter().filter_map(|(id, sample)| {
-        let name = sample.name();
-        let is_wanted = wanted.names.contains(name);
-        is_wanted.then(|| (GlobalSubjectId(id), name.to_owned()))
-    });
-    let unnamed = wanted.subjects.iter().map(|id| GlobalSubjectId(*id));
-    let unnamed = unnamed.filter(|subject| !table.contains(subject.0));
-    let mut samples: Vec<ScopeSample> = named
-        .chain(unnamed.map(|subject| (subject, default_name(subject))))
-        .filter(|(subject, _)| is_active(engine, *subject))
-        .map(|(subject, name)| sample(subject, name))
-        .collect::<Result<_, _>>()?;
-    samples.sort_by_key(|s| s.subject);
+    };
+    // Who else has one of the names decides whether they need a suffix.
+    let names: BTreeSet<String> = chosen.iter().map(|subject| name(*subject)).collect();
+    let mut subjects: BTreeSet<GlobalSubjectId> = chosen.iter().copied().collect();
+    let same = table.iter().filter(|(_, s)| names.contains(s.name()));
+    subjects.extend(same.map(|(id, _)| GlobalSubjectId(id)));
+    let active = subjects.into_iter().filter(|s| is_active(engine, *s));
+    let mut samples: Vec<ScopeSample> = active.map(sample).collect::<Result<_, _>>()?;
     make_names_unique(&mut samples);
-    select_samples(&samples, list)
+    let mut by_subject: BTreeMap<GlobalSubjectId, ScopeSample> =
+        samples.into_iter().map(|s| (s.subject, s)).collect();
+    let picked = chosen.iter().map(|subject| {
+        by_subject.remove(subject).ok_or_else(|| {
+            let name = name(*subject);
+            CoreError::NotFound(format!(
+                "--samples: {name:?} has no active germline callset"
+            ))
+        })
+    });
+    picked.collect()
 }
 
 /// Same as whether [`active_subjects`] has the subject.
@@ -126,27 +84,4 @@ fn make_names_unique(samples: &mut [ScopeSample]) {
             sample.name = format!("{}.S{}", sample.name, sample.subject.0);
         }
     }
-}
-
-fn select_samples(
-    samples: &[ScopeSample],
-    wanted: &[String],
-) -> Result<Vec<ScopeSample>, CoreError> {
-    let by_name: BTreeMap<&str, &ScopeSample> =
-        samples.iter().map(|s| (s.name.as_str(), s)).collect();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(wanted.len());
-    for raw in wanted {
-        let name = raw.trim();
-        let sample = by_name.get(name).ok_or_else(|| {
-            CoreError::NotFound(format!("--samples: no active sample named {name:?}"))
-        })?;
-        if !seen.insert(name) {
-            return Err(CoreError::Codec(format!(
-                "--samples: {name:?} is listed twice"
-            )));
-        }
-        out.push((*sample).clone());
-    }
-    Ok(out)
 }

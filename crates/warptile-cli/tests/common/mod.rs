@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod callers;
+pub mod people;
 pub mod samples;
 pub mod trios;
 

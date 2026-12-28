@@ -22,13 +22,15 @@ use warptile_core::{AlleleUid, CoreError, ModalitySlot, PrecedenceOrder, Variant
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlTest, Trait, TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
-use crate::analytics_linalg::dot;
 use crate::analytics_null::Null;
-use crate::analytics_quadratic::{mixture_tail, symmetric_eigenvalues};
+use crate::analytics_sbat::sbat;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 use crate::engine::WarptileEngine;
 use crate::query_window::RegionRequest;
+
+#[path = "analytics_genes_kernel.rs"]
+mod kernel;
 
 /// Settings of the gene tests.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -45,6 +47,10 @@ pub struct GeneTestOptions {
     /// Corrects for the distribution of traits that are far from normal, such as those with few
     /// cases.
     pub calibrate: bool,
+    /// Whether to calculate SKAT-O.
+    pub skat_o: bool,
+    /// Whether to test the burdens of all sets of a gene together, for quantitative traits.
+    pub sbat: bool,
 }
 
 impl Default for GeneTestOptions {
@@ -55,6 +61,8 @@ impl Default for GeneTestOptions {
             min_call_rate: 0.9,
             max_call_rate_difference: 1.0,
             calibrate: true,
+            skat_o: false,
+            sbat: false,
         }
     }
 }
@@ -114,7 +122,9 @@ pub struct GeneTest {
     pub p_skat: Option<f64>,
     /// Aggregated Cauchy association test over the markers.
     pub p_acatv: Option<f64>,
-    /// Cauchy combination of the three.
+    /// SKAT-O, if asked for.
+    pub p_skato: Option<f64>,
+    /// Cauchy combination of burden, SKAT and ACAT-V.
     pub p: Option<f64>,
 }
 
@@ -124,6 +134,7 @@ struct Marker {
     entries: Vec<(usize, f64)>,
     frequency: f64,
     score: f64,
+    variance: f64,
     /// The part of its variance that the covariates explain is the square of this vector.
     explained: Vec<f64>,
     p: f64,
@@ -141,7 +152,8 @@ struct Usable<'a> {
 }
 
 impl WarptileEngine {
-    /// Prepares gene tests. Arguments are those of [`Self::gwas_plan`].
+    /// Prepares gene tests. Arguments are those of [`Self::case_control_plan_with`],
+    /// also for quantitative traits.
     ///
     /// # Errors
     /// Same as [`Self::gwas_plan`] and [`Self::case_control_plan`].
@@ -150,11 +162,12 @@ impl WarptileEngine {
         kind: TraitKind,
         phenotypes: &[Vec<Option<f64>>],
         covariates: Option<&GwasCovariates>,
+        own: &[Vec<Option<f64>>],
         modality: Option<ModalitySlot>,
     ) -> Result<GenePlan, CoreError> {
         let index = SubjectIndex::live(self, modality)?;
         let (traits, constant_covariates) =
-            fit_traits(kind, phenotypes, covariates, &[], index.subjects.len())?;
+            fit_traits(kind, phenotypes, covariates, own, index.subjects.len())?;
         Ok(GenePlan {
             index,
             modality,
@@ -251,6 +264,8 @@ impl GenePlan {
     /// Tests the alleles of `sets`, indices into `alleles`, with the trait at index `of`. The sets
     /// belong to one gene.
     ///
+    /// The second result is the p-value of the sparse burden association test of the sets.
+    ///
     /// Missing genotypes get the expected dosage. Subjects that have no copy of the locus at one of
     /// the alleles are left out.
     #[must_use]
@@ -260,9 +275,9 @@ impl GenePlan {
         alleles: &[&GeneAllele],
         sets: &[Vec<usize>],
         options: &GeneTestOptions,
-    ) -> Vec<GeneTest> {
+    ) -> (Vec<GeneTest>, Option<f64>) {
         let Some(fitted) = self.traits.get(of).and_then(|t| Fitted::new(t, alleles)) else {
-            return vec![GeneTest::default(); sets.len()];
+            return (vec![GeneTest::default(); sets.len()], None);
         };
         let usable: Vec<Result<Usable<'_>, bool>> = alleles
             .iter()
@@ -283,7 +298,12 @@ impl GenePlan {
             .collect();
         let sets = sets.iter();
         let test = |set: &Vec<usize>| fitted.test_set(set, &usable, &single, options);
-        sets.map(test).collect()
+        let (tests, burdens): (Vec<_>, Vec<_>) = sets.map(test).unzip();
+        let is_wanted = options.sbat && fitted.of.kind == TraitKind::Quantitative;
+        let burdens: Vec<&Marker> = burdens.iter().flatten().filter(|_| is_wanted).collect();
+        let kernel = fitted.kernel(&burdens, &vec![1.0; burdens.len()], false);
+        let together = kernel.and_then(|kernel| sbat(&kernel.scores, &kernel.covariance));
+        (tests, together)
     }
 }
 
@@ -424,6 +444,7 @@ impl<'a> Fitted<'a> {
         let mut out = Marker {
             frequency,
             score,
+            variance,
             explained: found.explained,
             p: chi_square_1_tail(score * score / variance),
             effect: (score / variance, variance.sqrt().recip()),
@@ -462,7 +483,7 @@ impl<'a> Fitted<'a> {
         usable: &[Result<Usable<'_>, bool>],
         single: &[Option<Marker>],
         options: &GeneTestOptions,
-    ) -> GeneTest {
+    ) -> (GeneTest, Option<Marker>) {
         let [cases, controls] = self.groups;
         let mut out = GeneTest::default();
         (out.cases.n, out.controls.n) = (cases, controls);
@@ -484,7 +505,7 @@ impl<'a> Fitted<'a> {
         out.alleles = u64::try_from(all.len()).unwrap_or(u64::MAX);
         out.collapsed = u64::try_from(few.len()).unwrap_or(u64::MAX);
         if all.is_empty() {
-            return out;
+            return (out, None);
         }
         let mut carriers: Vec<u32> = Vec::new();
         for u in &all {
@@ -523,7 +544,7 @@ impl<'a> Fitted<'a> {
             .iter()
             .map(|m| beta_density(m.frequency.min(1.0 - m.frequency), options.weights))
             .collect();
-        out.p_skat = self.skat(&markers, &weights, options.calibrate);
+        (out.p_skat, out.p_skato) = self.skat(&markers, &weights, options);
         let single = markers.iter().zip(&weights).map(|(m, w)| {
             let f = m.frequency;
             (m.p, w * w * f * (1.0 - f))
@@ -531,67 +552,7 @@ impl<'a> Fitted<'a> {
         out.p_acatv = cauchy_combination(single);
         let three = [out.p_burden, out.p_skat, out.p_acatv];
         out.p = cauchy_combination(three.into_iter().flatten().map(|p| (p, 1.0)));
-        out
-    }
-
-    fn skat(&self, markers: &[&Marker], weights: &[f64], calibrate: bool) -> Option<f64> {
-        if let ([marker], TraitKind::CaseControl) = (markers, self.of.kind) {
-            return Some(marker.p);
-        }
-        let scale: Vec<f64> = markers
-            .iter()
-            .zip(weights)
-            .map(|(m, w)| w * m.correction.sqrt())
-            .collect();
-        let mut covariance: Vec<Vec<f64>> = markers
-            .iter()
-            .zip(&scale)
-            .enumerate()
-            .map(|(i, (a, x))| {
-                let earlier = markers.iter().zip(&scale).take(i.saturating_add(1));
-                earlier
-                    .map(|(b, y)| -x * y * dot(&a.explained, &b.explained))
-                    .collect()
-            })
-            .collect();
-        // Only subjects with a dosage in both columns add to the product of two columns.
-        let mut entries: Vec<(usize, usize, f64)> = Vec::new();
-        for (column, (marker, x)) in markers.iter().zip(&scale).enumerate() {
-            entries.extend(marker.entries.iter().map(|&(s, d)| (s, column, d * x)));
-        }
-        entries.sort_unstable_by_key(|e| (e.0, e.1));
-        // Variance of the statistic beyond that of normal scores: the fourth cumulant of each
-        // residual times the square of its coefficient.
-        let mut excess = 0.0;
-        for subject in entries.chunk_by(|a, b| a.0 == b.0) {
-            let id = subject.first()?.0;
-            let null = self.null();
-            let (weight, precision) = (*null.weight.get(id)?, null.precision(id)?);
-            let coefficient: f64 = subject.iter().map(|e| e.2 * e.2).sum();
-            let cumulant = match self.of.kind {
-                TraitKind::CaseControl => weight * 6.0_f64.mul_add(-weight, 1.0),
-                TraitKind::Quantitative => self.kurtosis * precision * precision,
-            };
-            excess += cumulant * coefficient * coefficient;
-            for (i, (_, column, a)) in subject.iter().enumerate() {
-                let line = covariance.get_mut(*column)?;
-                for (_, other, b) in subject.iter().take(i.saturating_add(1)) {
-                    *line.get_mut(*other)? += precision * a * b;
-                }
-            }
-        }
-        self.null().add_relatives(&entries, &mut covariance);
-        let scores = markers.iter().zip(weights).map(|(m, w)| w * m.score);
-        let statistic = scores.map(|s| s * s).sum::<f64>() / self.dispersion;
-        let eigenvalues = symmetric_eigenvalues(covariance)?;
-        if !calibrate || excess <= 0.0 {
-            return mixture_tail(&eigenvalues, 1.0, statistic);
-        }
-        // Fewer degrees of freedom at the same mean raise the variance to the right value.
-        let variance = 2.0 * dot(&eigenvalues, &eigenvalues);
-        let ratio = 1.0 + excess / variance;
-        let eigenvalues: Vec<f64> = eigenvalues.iter().map(|l| l * ratio).collect();
-        mixture_tail(&eigenvalues, ratio.recip(), statistic)
+        (out, burden)
     }
 }
 

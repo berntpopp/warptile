@@ -62,7 +62,8 @@ heterodisomy.
 
 `--counts` lists for each trio the sites outside of its segments and how many of them are impossible. With more
 than 5 %, or with segments on more than two chromosomes, the parents or samples may be mixed up. The command
-warns and marks the trio (`DOUBTFUL_PARENTS`).
+warns and marks the trio (`DOUBTFUL_PARENTS`). Unfiltered calls can exceed it without a mix-up: in raw gVCFs of three
+real trios 5 to 6 % were impossible, with `--min-gq 20` 2 %, and with wrong parents 18 to 41 %.
 
 ## Limits
 

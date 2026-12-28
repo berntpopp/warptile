@@ -12,6 +12,15 @@ pub struct RelatednessArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
+    /// Compare only these persons, who also decide which positions are used: samples or groups between
+    /// commas, `@FILE` with a sample per line, or a condition on the sample table such as 'ukb and not
+    /// withdrawn'.
+    #[arg(long, value_name = "LIST|EXPR|@FILE")]
+    pub samples: Vec<String>,
+    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
+    /// repeated.
+    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
+    pub group: Vec<String>,
     /// Table of related pairs, for `--related` of `gwas` and `gene-test`: columns of
     /// `plink2 --make-king-table`, and the relationship.
     #[arg(long, visible_alias = "output")]

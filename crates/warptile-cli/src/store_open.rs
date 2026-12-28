@@ -14,9 +14,10 @@ use warptile_core::{
 use crate::args::StoreAccessArgs;
 use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
+use crate::sample_values;
 use crate::shared_read::{before_reading, busy};
 use crate::shared_state::SharedState;
-use crate::store_lock::{open_keyring_for_read, open_keyring_for_write};
+use crate::store_lock::{META_DIR, open_keyring_for_read, open_keyring_for_write};
 use crate::store_meta::StoreMeta;
 
 /// Attempts to read a remote store that other machines are changing.
@@ -114,21 +115,30 @@ pub async fn open_store_for_write_mode(
     open_for_write(access, mode, profile_override).await
 }
 
-/// Finishes an erasure that a crashed command left behind. The caller must hold the write lock.
+/// Finishes an erasure or import that a crashed command left behind. The caller must hold the write lock.
 ///
 /// # Errors
 /// Propagates the errors of opening the store and of the erasure.
 pub async fn finish_pending_erasure(access: &StoreAccessArgs) -> Result<(), CoreError> {
-    if let Some(pending) = PendingErasure::load(&access.local_state_root()?)? {
-        let mode = WriteMode {
-            // A switch concerns all callsets that are the current ones.
-            few_people: pending.switch.is_none(),
-            ..WriteMode::default()
-        };
-        let (mut engine, mut meta, _keyring) = open_for_write(access, mode, None).await?;
-        erasure::complete(pending, access, &mut engine, &mut meta).await?;
-        after_change(&mut engine, access).await;
+    let state_root = access.local_state_root()?;
+    let erasure = PendingErasure::load(&state_root)?;
+    let has_values = sample_values::is_pending(&state_root.join(META_DIR));
+    if erasure.is_none() && !has_values {
+        return Ok(());
     }
+    let mode = WriteMode {
+        // A switch concerns all callsets that are the current ones.
+        few_people: erasure.as_ref().is_none_or(|e| e.switch.is_none()),
+        ..WriteMode::default()
+    };
+    let (mut engine, mut meta, _keyring) = open_for_write(access, mode, None).await?;
+    if let Some(pending) = erasure {
+        erasure::complete(pending, access, &mut engine, &mut meta).await?;
+    }
+    if has_values {
+        sample_values::settle_interrupted(&mut engine, &mut meta).await?;
+    }
+    after_change(&mut engine, access).await;
     Ok(())
 }
 
@@ -235,7 +245,7 @@ async fn open_for_read(
 ) -> Result<OpenedStore, CoreError> {
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
-    let meta = StoreMeta::load_minimal(&state_root)?;
+    let mut meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
@@ -245,6 +255,7 @@ async fn open_for_read(
     let mut engine = WarptileEngine::open_uri(&access.store, config).await?;
     engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
+    sample_values::show_pending(&engine, &mut meta)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));
@@ -281,7 +292,7 @@ async fn open_for_query(
 ) -> Result<OpenedStore, CoreError> {
     let reader = announce_reader(access)?;
     let state_root = access.local_state_root()?;
-    let meta = StoreMeta::load_minimal(&state_root)?;
+    let mut meta = StoreMeta::load_minimal(&state_root)?;
     let keyring = open_keyring_for_read(access)?;
     let config = EngineConfig {
         contig_kinds: meta.contigs.ploidy_kind_map(),
@@ -304,6 +315,7 @@ async fn open_for_query(
     })?;
     engine.hold(Box::new(reader));
     erasure::ensure_none_pending(&state_root, &engine)?;
+    sample_values::show_pending(&engine, &mut meta)?;
     if let Some(ref kr) = keyring {
         let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
         engine.set_cryptor(Some(dyn_cryptor));

@@ -398,6 +398,100 @@ fn regions_are_tested_like_genes() {
     same(&one, "split", "where", "AAA", "high");
 }
 
+/// Sets, annotation and masks of REGENIE for the effects of `sites`, with alleles that the store does not
+/// have.
+const SET_FILES: [&str; 3] = [
+    "AAA 1 1000 1:1000:A:G,1:1100:A:G,1:1200:A:G,1:30000:A:G,1:70000:A:G,1:70100:A:G,1:5:C:T\n\
+     BBB\t1\t30000\t1:30000:A:G\n\
+     CCC 1 140000 1:140100:A:G,1:140000:A:G,1:140000:A:C\n",
+    "1:1000:A:G AAA LoF\n1:1100:A:G AAA missense\n1:1200:A:G\tAAA\tmissense 0.5\n\
+     1:30000:A:G BBB LoF\n1:70000:A:G AAA LoF\n1:70100:A:G AAA LoF\n\
+     1:140000:A:G CCC LoF\n1:140100:A:G CCC LoF\n1:140000:A:C CCC LoF\n\
+     1:140000:A:C DDD LoF\n\n1:5:C:T AAA missense\n",
+    "high LoF\nhigh_moderate LoF,missense,splice\nrest NULL\n",
+];
+
+/// Writes the files and returns arguments that use them.
+fn with_files(store: &Store, texts: [&str; 3]) -> Vec<String> {
+    let mut args = vec!["--case-control".to_owned()];
+    let options = ["--set-list", "--anno-file", "--mask-def"];
+    for (option, text) in options.into_iter().zip(texts) {
+        args.extend([option.to_owned(), store.write(&option[2..], text)]);
+    }
+    args
+}
+
+#[test]
+fn files_of_regenie_make_the_same_masks() {
+    let store = Store::new();
+    let args = with_files(&store, SET_FILES);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let genes = store.table("gene-test", "case.tsv", &["--case-control"]);
+    let all = store.table("gene-test", "case.tsv", &args);
+    for gene in ["AAA", "BBB", "CCC"] {
+        for mask in ["high", "high_moderate"] {
+            let expected = numbers(find(&genes, gene, mask));
+            assert_eq!(numbers(find(&all, gene, mask)), expected);
+        }
+    }
+    // Listed for the gene, but not in the annotation file.
+    let rest = find(&all, "AAA", "rest");
+    let columns = ["ALLELES", "CARRIERS_CASES", "BETA", "P_BURDEN", "P_SKAT"];
+    let expected = cells(find(&all, "BBB", "high"), &columns);
+    assert_eq!(cells(rest, &columns), expected);
+    let some = [&args[..], &["--genes", "BBB", "--where", "pos > 2"]].concat();
+    let some = store.table("gene-test", "case.tsv", &some);
+    let tested = some.iter().filter(|row| row["MASK"] != "ALL");
+    assert!(tested.map(|row| &row["GENE"]).eq(["BBB", "BBB"]));
+
+    let (traits, out) = (store.path("case.tsv"), store.path("out.tsv"));
+    let more = ["--phenotypes", traits.to_str().unwrap(), "--out"];
+    let args = [&args[..], &more, &[out.to_str().unwrap()]].concat();
+    let files = &store.run("gene-test", &args)["set_files"];
+    for (key, expected) in [
+        ("alleles_of_sets", 11),
+        ("alleles_without_annotation", 1),
+        ("alleles_in_masks", 11),
+        ("alleles_not_in_store", 2),
+    ] {
+        assert_eq!(files[key], expected, "{key}");
+    }
+    let without = &files["categories_without_alleles"];
+    assert_eq!(without, &serde_json::json!(["splice"]));
+    assert_eq!(files["alleles_not_in_store_examples"][0], "1:5:C:T");
+}
+
+#[test]
+fn unusable_files_of_regenie_are_refused() {
+    let store = Store::new();
+    let [sets, annotation, masks] = SET_FILES;
+    let twice = "AAA 1 9 1:1000:A:G\nAAA 1 9 1:1:A:G";
+    let (absent, of_absent) = ("AAA 1 9 1:1:A:G", "1:1:A:G AAA LoF");
+    let several = "1:1000:A:G AAA LoF\n1:1000:A:G AAA low";
+    let domain = "1:1000:A:G AAA domain LoF";
+    let of_rs = "\"rs12\" is not chr:pos:ref:alt";
+    for (texts, message) in [
+        ([twice, annotation, masks], "line 2: the set \"AAA\""),
+        (["AAA 1 1:1:A:G", annotation, masks], "line 1: not a set"),
+        (["AAA 1 9 rs12", "rs12 AAA LoF", masks], of_rs),
+        ([absent, of_absent, masks], "any of the 1 alleles"),
+        (
+            [sets, domain, masks],
+            "line 1: a fourth column with domains",
+        ),
+        ([sets, "1:1000:A:G AAA", masks], "line 1: not an allele"),
+        ([sets, several, masks], "several categories"),
+        ([sets, annotation, "m stop"], "which has LoF, missense"),
+        ([sets, annotation, "ALL LoF"], "ALL"),
+        ([sets, annotation, "m LoF\nm missense"], "different names"),
+    ] {
+        let args = with_files(&store, texts);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let error = store.error(&args);
+        assert!(error.contains(message), "{message}: {error}");
+    }
+}
+
 #[test]
 fn a_number_counts_only_for_its_gene() {
     let store = Store::new();
