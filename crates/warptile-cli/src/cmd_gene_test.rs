@@ -51,11 +51,8 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let region = region((&args.contig, None, None), &meta)?;
     if let Some(text) = &args.traits.genotypes {
         // A prediction uses alleles of all chromosomes.
-        let read = if args.loco.loco {
-            GwasRegion::default()
-        } else {
-            region
-        };
+        let read = Some(region).filter(|_| !args.loco.loco);
+        let read = read.unwrap_or_default();
         reject_genotypes(text, &args.filter, read, &mut engine, &mut meta)?;
     }
     let tested = traits.tested(&args.traits, modality);
@@ -91,7 +88,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         file.write_all(text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", args.out.display())))
     };
-    write(table.header())?;
+    write(&table.header())?;
     let name = |id: WindowId| meta.contigs.name_or_fallback(id.contig);
     let one = if args.loco.loco {
         None
@@ -120,10 +117,10 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         traits.report_constant(&constant);
     }
 
-    let kind = if args.regions.is_some() {
-        "regions"
-    } else {
-        "genes"
+    let kind = match (&args.regions, &args.set_list) {
+        (Some(_), _) => "regions",
+        (None, Some(_)) => "sets",
+        (None, None) => "genes",
     };
     let mut result = json!({
         kind: tested_sets,
@@ -165,6 +162,8 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
         weights: [a, b],
         min_call_rate: args.min_call_rate,
         max_call_rate_difference: args.max_call_rate_difference,
+        skat_o: args.skat_o || args.gene_p,
+        sbat: args.gene_p,
         ..GeneTestOptions::default()
     })
 }
@@ -179,15 +178,21 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    const fn header(&self) -> &'static str {
-        if self.case_control {
+    fn header(&self) -> String {
+        let start = if self.case_control {
             "CHROM\tSTART\tEND\tGENE\tGENE_ID\tMASK\tMAX_AF\tTRAIT\tALLELES\tCOLLAPSED\t\
              LOW_CALL_RATE\tN_CASES\tCARRIERS_CASES\tN_CONTROLS\tCARRIERS_CONTROLS\tBETA\tSE\t\
-             P_BURDEN\tP_SKAT\tP_ACATV\tP\n"
+             P_BURDEN\tP_SKAT\tP_ACATV\tP"
         } else {
             "CHROM\tSTART\tEND\tGENE\tGENE_ID\tMASK\tMAX_AF\tTRAIT\tALLELES\tCOLLAPSED\t\
-             LOW_CALL_RATE\tN\tCARRIERS\tBETA\tSE\tP_BURDEN\tP_SKAT\tP_ACATV\tP\n"
-        }
+             LOW_CALL_RATE\tN\tCARRIERS\tBETA\tSE\tP_BURDEN\tP_SKAT\tP_ACATV\tP"
+        };
+        let more = match (self.options.skat_o, self.options.sbat) {
+            (_, true) => "\tP_SKATO\tP_SBAT\tP_GENE",
+            (true, false) => "\tP_SKATO",
+            (false, false) => "",
+        };
+        format!("{start}{more}\n")
     }
 
     /// Reads the genotypes window by window and tests each gene after its last window, so that only
@@ -283,21 +288,34 @@ impl Table<'_> {
         let genotypes: Vec<&GeneAllele> = alleles.iter().map(|(a, _)| a.as_ref()).collect();
         let members: Vec<Vec<usize>> = sets.iter().map(|s| s.2.clone()).collect();
         for (i, trait_name) in self.traits.iter().enumerate() {
-            let results = plan.test_sets(i, &genotypes, &members, &self.options);
-            let mut ps = Vec::new();
+            let (results, sbat) = plan.test_sets(i, &genotypes, &members, &self.options);
             for ((mask, max_af, _), result) in sets.iter().zip(&results) {
                 if result.alleles == 0 && result.low_call_rate == 0 {
                     continue;
                 }
-                ps.extend(result.p.map(|p| (p, 1.0)));
                 let _ = write!(text, "{place}\t{mask}\t{max_af}\t{trait_name}");
                 self.push_result(&mut text, result);
             }
-            if sets.len() > 1 && !ps.is_empty() {
+            let together = |p: fn(&GeneTest) -> Option<f64>| {
+                cauchy_combination(results.iter().filter_map(p).map(|p| (p, 1.0)))
+            };
+            let p = together(|r| r.p);
+            if sets.len() > 1 && p.is_some() {
                 let _ = write!(text, "{place}\tALL\tNA\t{trait_name}");
                 let blank = if self.case_control { 12 } else { 10 };
                 text.push_str(&"\tNA".repeat(blank));
-                push_number(&mut text, cauchy_combination(ps), true);
+                push_number(&mut text, p, true);
+                let skat_o = together(|r| r.p_skato);
+                if self.options.skat_o {
+                    push_number(&mut text, skat_o, true);
+                }
+                if self.options.sbat {
+                    let burden = together(|r| r.p_burden);
+                    let tests = [burden, together(|r| r.p_acatv), skat_o, sbat];
+                    let tests = tests.into_iter().flatten().map(|p| (p, 1.0));
+                    push_number(&mut text, sbat, true);
+                    push_number(&mut text, cauchy_combination(tests), true);
+                }
                 text.push('\n');
             }
         }
@@ -318,6 +336,12 @@ impl Table<'_> {
         push_number(text, result.se, false);
         for p in [result.p_burden, result.p_skat, result.p_acatv, result.p] {
             push_number(text, p, true);
+        }
+        if self.options.skat_o {
+            push_number(text, result.p_skato, true);
+        }
+        if self.options.sbat {
+            text.push_str("\tNA\tNA");
         }
         text.push('\n');
     }

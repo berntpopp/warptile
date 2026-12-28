@@ -278,6 +278,29 @@ pub struct GeneTestArgs {
     /// bases of its `REF` does. Without `--mask-where`, all alleles that `--where` selects are one mask.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["masks", "rare_in", "genes"])]
     pub regions: Option<PathBuf>,
+    /// Take the sets of alleles from a file of REGENIE instead of the annotation: lines of a set, its
+    /// chromosome and position, and its alleles as `chr:pos:ref:alt`, joined by commas. Alleles that the
+    /// store does not have are counted in the status.
+    #[arg(long, value_name = "FILE", requires_all = ["anno_file", "mask_def"],
+          conflicts_with_all = ["masks", "masks_where", "rare_in", "regions"])]
+    pub set_list: Option<PathBuf>,
+    /// Category of each allele for a set, as for REGENIE: lines of allele, set and category. Further
+    /// columns with weights are not used.
+    #[arg(long, value_name = "FILE", requires = "set_list")]
+    pub anno_file: Option<PathBuf>,
+    /// Masks, as for REGENIE: lines of a name and its categories, joined by commas. `NULL` are the
+    /// alleles of a set without a category. Limits of frequency are those of `--max-af`.
+    #[arg(long, value_name = "FILE", requires = "set_list")]
+    pub mask_def: Option<PathBuf>,
+    /// Add a column with the p-value of SKAT-O, the best mixture of SKAT and a weighted burden test. `P`
+    /// stays the combination of the other three.
+    #[arg(long)]
+    pub skat_o: bool,
+    /// For genes with several masks or limits, add `P_SBAT`, the test of all burdens together with
+    /// effects in one direction (quantitative traits), and `P_GENE`, which combines it with SKAT-O,
+    /// ACAT-V and the burden tests like `GENE_P` of REGENIE. Implies `--skat-o`.
+    #[arg(long)]
+    pub gene_p: bool,
     /// Largest frequency of the alleles in the store. Several values are tested separately.
     #[arg(long, value_delimiter = ',', default_value = "0.01")]
     pub max_af: Vec<f64>,
@@ -297,7 +320,7 @@ pub struct GeneTestArgs {
     /// weights all alike.
     #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
     pub weights: Vec<f64>,
-    /// Test only these genes (symbols or identifiers).
+    /// Test only these genes (symbols or identifiers) or sets of `--set-list`.
     #[arg(long, value_delimiter = ',')]
     pub genes: Vec<String>,
     /// Test only alleles on this contig.
