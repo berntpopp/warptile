@@ -15,9 +15,7 @@ Two lines of UTF-8:
    - `file`: name in `warptile_meta/samples/`,
    - `samples`: number of samples,
    - `names`: first and last name in byte order. A search by name reads only the files whose range
-     contains the name,
-   - `tags`: the tags of its samples. Optional; older releases drop it. An export of samples by name then
-     has to read all files, as one of the names could be a tag.
+     contains the name.
 
 A reader refuses a higher `format`. A file whose first character is `[` is the list of all samples of
 an older release (`subject_id`, `sample_name`, `karyotype`, `attributes`). It is read as a whole and

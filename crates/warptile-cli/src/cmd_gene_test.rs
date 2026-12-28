@@ -9,7 +9,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, GwasRegion, WarptileEngine, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, WarptileEngine, cauchy_combination,
 };
 use warptile_core::{AlleleUid, ContigId, CoreError, ModalitySlot, WindowId};
 
@@ -51,7 +51,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let region = region((&args.contig, None, None), &meta)?;
     if let Some(text) = &args.traits.genotypes {
         // A prediction uses alleles of all chromosomes.
-        let read = Some(region).filter(|_| !args.loco.loco);
+        let read = (!args.loco.loco).then_some(region);
         let read = read.unwrap_or_default();
         reject_genotypes(text, &args.filter, read, &mut engine, &mut meta)?;
     }

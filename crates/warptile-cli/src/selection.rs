@@ -28,7 +28,7 @@ use warptile_io::ContigRegistry;
 pub use self::alleles::{SelectedAlleles, touches};
 pub use self::calls::{describe_rejected, reject_genotypes};
 pub use self::chosen_counts::ChosenCounts;
-pub use self::groups::{Groups, Members, read_list};
+pub use self::groups::{Groups, Members};
 pub use self::open_calls::{OpenCalls, Question};
 pub use self::other_reads::OtherReads;
 pub use self::people::{Chosen, LeftOut, Tested, choose};
