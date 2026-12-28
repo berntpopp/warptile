@@ -121,11 +121,12 @@ pub struct PcaArgs {
     pub tolerance: f64,
     /// Keep genotypes in up to this many MiB of memory instead of reading them again in each pass.
     ///
-    /// Each takes 3 bits for a sample and an allele. The result is the same.
+    /// They take 3 bits for a sample and an allele, so that small cohorts need less. No more than a
+    /// quarter of the free memory is used, and what does not fit is read again. The result is the same.
     #[arg(
         long,
         value_name = "MIB",
-        default_value_t = 0,
+        default_value_t = 1024,
         conflicts_with = "project"
     )]
     pub keep_genotypes: u32,

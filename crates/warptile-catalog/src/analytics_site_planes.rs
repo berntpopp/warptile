@@ -177,6 +177,12 @@ impl SitePlan {
         &self.index.subjects
     }
 
+    /// Number of the alleles, if they are listed.
+    pub(crate) fn count_alleles(&self) -> usize {
+        let windows = self.alleles.iter().flat_map(|all| all.values());
+        windows.map(BTreeSet::len).sum()
+    }
+
     /// How many windows may be read ahead if their genotypes should take at most `memory` bytes, with
     /// up to `sites` sites in each.
     pub(crate) fn windows_ahead(&self, memory: u64, sites: usize) -> usize {
