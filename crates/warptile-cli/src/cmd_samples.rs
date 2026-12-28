@@ -53,7 +53,7 @@ pub async fn run_samples(args: &SamplesArgs) -> Result<Value, CoreError> {
     }
 }
 
-async fn samples(args: &SamplesArgs, saves: bool) -> Result<Value, CoreError> {
+async fn samples(args: &SamplesArgs, keep_changes: bool) -> Result<Value, CoreError> {
     let (engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
     let saved = meta.saved_groups().read()?;
@@ -98,7 +98,7 @@ async fn samples(args: &SamplesArgs, saves: bool) -> Result<Value, CoreError> {
     if !args.force {
         refuse_broken(&usable, &after)?;
     }
-    if saves {
+    if keep_changes {
         // A group is of no use without what it names, but not the other way round.
         meta.samples.save()?;
         if groups != saved {

@@ -14,7 +14,14 @@ pub fn vcf(samples: &[&str], sites: &[(u32, &[&str])]) -> String {
     for (pos, genotypes) in sites {
         let calls: Vec<String> = genotypes.iter().map(|gt| format!("{gt}:50:30")).collect();
         let calls = calls.join("\t");
-        text += &format!("chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t{calls}\n");
+        text += &[
+            "chr1\t",
+            &pos.to_string(),
+            "\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t",
+            &calls,
+            "\n",
+        ]
+        .concat();
     }
     text
 }

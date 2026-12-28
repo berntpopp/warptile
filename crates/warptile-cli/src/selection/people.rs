@@ -182,7 +182,7 @@ impl Groups<'_> {
                 }
                 Some(subject) => persons.push(Entry::Sample(subject)),
                 None if is_own || is_stored => {
-                    persons.push(Entry::Group(self.named(name).map_err(bad)?))
+                    persons.push(Entry::Group(self.named(name).map_err(bad)?));
                 }
                 None => unknown = unknown.or(Some(name)),
             }

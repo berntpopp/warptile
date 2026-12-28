@@ -179,11 +179,8 @@ impl RunRecord {
         Ok(out)
     }
 
-    /// Writes the record of a run that succeeded with `status`.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if an output file cannot be read or the record not written.
-    pub fn finish(self, status: &Value) -> Result<(), CoreError> {
+    /// The output files. A prefix stands for the files of PLINK 2.
+    fn describe_outputs(&self) -> Result<Vec<Value>, CoreError> {
         let mut outputs = Vec::new();
         for path in self.outputs.iter().filter(|p| !is_stdout(p)) {
             let found = describe(path)?;
@@ -196,6 +193,15 @@ impl RunRecord {
             }
             outputs.extend(found);
         }
+        Ok(outputs)
+    }
+
+    /// Writes the record of a run that succeeded with `status`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if an output file cannot be read or the record not written.
+    pub fn finish(self, status: &Value) -> Result<(), CoreError> {
+        let outputs = self.describe_outputs()?;
         let mut used = BTreeSet::new();
         let mut files = Vec::new();
         let mut add = |list: Vec<Value>| {

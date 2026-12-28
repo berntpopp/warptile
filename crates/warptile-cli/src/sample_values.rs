@@ -228,18 +228,20 @@ impl ImportValues {
                 "--set {name}: --sample-info has this column too"
             )));
         }
-        out.unlisted = subjects.len().saturating_sub(table.len());
+        out.unlisted = subjects.len().saturating_sub(table.len()) as u64;
         table.for_each(|i, name, value| {
             // The values are added before anything else changes them.
-            let person = subjects.get(i).and_then(|s| stored.get(s.0));
-            if person.and_then(|s| s.attribute(name)) == value {
+            let Some(GlobalSubjectId(subject)) = subjects.get(i).copied() else {
+                return Ok(());
+            };
+            if stored.get(subject).and_then(|s| s.attribute(name)) == value {
                 return Ok(());
             }
             if out.columns.last().is_none_or(|(last, _)| last != name) {
                 out.columns.push((name.to_owned(), Vec::new()));
             }
             if let Some((_, cells)) = out.columns.last_mut() {
-                cells.push((i, value.map(str::to_owned)));
+                cells.push((subject, value.map(str::to_owned)));
             }
             Ok(())
         })?;
@@ -257,17 +259,20 @@ fn in_option(error: &CoreError) -> CoreError {
     CoreError::Codec(format!("--sample-info: {text}; nothing was ingested"))
 }
 
+/// Subject and value.
+type Cell = (u64, Option<String>);
+
 /// Values that wait for the callsets with which they came.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingValues {
     /// Subjects, ascending, and their callsets.
     persons: Vec<(u64, u64)>,
-    /// Column, and place in `persons` and value of those that change.
-    columns: Vec<(String, Vec<(usize, Option<String>)>)>,
+    /// Columns with the subjects and values that change.
+    columns: Vec<(String, Vec<Cell>)>,
     /// For all persons, in addition.
     every: Vec<Setting>,
     /// Persons without a row in the table, if there is one.
-    unlisted: usize,
+    unlisted: u64,
 }
 
 impl PendingValues {
@@ -294,25 +299,13 @@ impl PendingValues {
             let callset = engine.callset(CallsetId(callset));
             callset.is_some_and(|c| c.subject.0 == subject)
         };
-        let stored: Vec<bool> = out.persons.iter().map(is_stored).collect();
+        out.persons.retain(is_stored);
         engine.partitions().callsets.ensure_read()?;
+        let stored: BTreeSet<u64> = out.persons.iter().map(|(subject, _)| *subject).collect();
         for (_, cells) in &mut out.columns {
-            cells.retain(|(i, _)| stored.get(*i) == Some(&true));
-        }
-        for (person, _) in out.persons.iter_mut().zip(stored).filter(|(_, is)| !is) {
-            // Keeps the places of the others.
-            person.1 = u64::MAX;
+            cells.retain(|(subject, _)| stored.contains(subject));
         }
         Ok(Some(out))
-    }
-
-    /// Subjects whose callset is stored.
-    fn stored(&self) -> impl Iterator<Item = u64> {
-        let stored = self
-            .persons
-            .iter()
-            .filter(|(_, callset)| *callset != u64::MAX);
-        stored.map(|(subject, _)| *subject)
     }
 
     /// Passes subjects, columns and values to `set`.
@@ -321,15 +314,13 @@ impl PendingValues {
         mut set: impl FnMut(u64, &str, Option<&str>) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         for (name, cells) in &self.columns {
-            for (i, value) in cells {
-                if let Some((subject, _)) = self.persons.get(*i) {
-                    set(*subject, name, value.as_deref())?;
-                }
+            for (subject, value) in cells {
+                set(*subject, name, value.as_deref())?;
             }
         }
         for (name, value) in &self.every {
-            for subject in self.stored() {
-                set(subject, name, value.as_deref())?;
+            for (subject, _) in &self.persons {
+                set(*subject, name, value.as_deref())?;
             }
         }
         Ok(())
@@ -344,7 +335,7 @@ impl PendingValues {
         let tags = names.iter().filter_map(|name| name.strip_prefix(PREFIX));
         let columns = names.iter().filter(|name| !name.starts_with(PREFIX));
         json!({
-            "samples": self.stored().count(),
+            "samples": self.persons.len(),
             "tags": tags.collect::<Vec<_>>(),
             "columns": columns.collect::<Vec<_>>(),
             "samples_not_in_table": self.unlisted,
@@ -369,7 +360,8 @@ pub fn settle(
     let Some(pending) = PendingValues::load(engine, meta)? else {
         return Ok(None);
     };
-    meta.samples.load_subjects(pending.stored())?;
+    meta.samples
+        .load_subjects(pending.persons.iter().map(|(subject, _)| *subject))?;
     pending.for_each(|subject, name, value| meta.samples.set_attribute(subject, name, value))?;
     meta.samples.save()?;
     crash_point();

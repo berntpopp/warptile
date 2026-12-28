@@ -52,9 +52,9 @@ pub struct SamplesArgs {
     /// Give a tag another name.
     #[arg(long, value_name = "OLD=NEW")]
     pub rename_tag: Option<String>,
-    /// Save a condition on the sample table as a group, such as 'eur_cases=ancestry == EUR and status
-    /// == 2'. It is evaluated anew at each use and so follows the data; `--add-tag NAME --samples
-    /// GROUP` makes a fixed list of it. Can be repeated.
+    /// Save a condition on the sample table as a group, such as 'cases7=batch == 7 and status == 2'.
+    /// It is evaluated anew at each use and so follows the data; `--add-tag NAME --samples GROUP`
+    /// makes a fixed list of it. Can be repeated.
     #[arg(long, value_name = "NAME=EXPR")]
     pub save_group: Vec<String>,
     /// Remove these saved groups.

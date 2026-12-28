@@ -1,5 +1,10 @@
 //! Tags, saved groups and values given at import.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 mod common;
 
@@ -118,7 +123,7 @@ fn an_import_with_bad_values_changes_nothing() {
         error.contains("--sample-info has this column too"),
         "{error}"
     );
-    assert!(before == common::contents_below(store.path("store").as_ref()));
+    assert_eq!(before, common::contents_below(store.path("store").as_ref()));
 }
 
 /// Persons keep their tags with a new callset, and get those of an import whose file is stored.
@@ -346,7 +351,7 @@ fn tags_are_changed_for_chosen_persons_only() {
         let error = store.fail("samples", args);
         assert!(error.contains(message), "{args:?}: {error}");
     }
-    assert!(before == common::contents_below(store.path("store").as_ref()));
+    assert_eq!(before, common::contents_below(store.path("store").as_ref()));
 
     assert_eq!(change(&["--rename-tag", "x=new"]), 3);
     assert_eq!(
@@ -491,7 +496,7 @@ fn a_saved_group_follows_the_data_and_a_tag_does_not() {
     }
     let clash = ["--where", "any(ukb, het)", "--group", "ukb=everyone"];
     assert!(store.fail("query", &clash).contains("name of a tag"));
-    assert!(before == common::contents_below(store.path("store").as_ref()));
+    assert_eq!(before, common::contents_below(store.path("store").as_ref()));
 
     store.run("samples", &["--remove", "ancestry", "--force"]);
     let status = store.run("samples", &[]);

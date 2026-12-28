@@ -101,15 +101,7 @@ pub async fn ingest(
         |p: &&PlannedCallset| !matches!(steps.get(&p.callset), Some(Step::Stored(_)) | None);
     let new: Vec<PlannedCallset> = planned.iter().filter(is_new).cloned().collect();
     check_identifiers(engine, &new)?;
-    // Persons for whom the same file is stored get its dosages and values too.
-    let stored = |p: &PlannedCallset| match steps.get(&p.callset) {
-        Some(Step::Stored(callset)) => PlannedCallset {
-            callset: *callset,
-            ..p.clone()
-        },
-        _ => p.clone(),
-    };
-    let people: Vec<PlannedCallset> = planned.iter().map(stored).collect();
+    let people = with_stored_callsets(&planned, &steps);
     if let Some(values) = values {
         values.plan(&meta.samples, &people)?.save(meta)?;
     }
@@ -165,21 +157,40 @@ pub async fn ingest(
         }
         refresh_summaries_after_adding(engine, meta, is_known).await;
     }
-    let stored = planned.iter().filter_map(|p| match steps.get(&p.callset) {
-        Some(Step::Stored(id)) => Some(json!({
-            "sample_name": p.sample, "subject_id": p.subject.0, "callset_id": id.0,
-        })),
-        _ => None,
-    });
     let report = json!({
         "status": if new.is_empty() { "unchanged" } else { "ingested" },
         "storage_profile": params.storage_profile.as_str(),
         "encrypted": cryptor.is_some(),
         "committed_seq": engine.current_snapshot().seq.0,
         "callsets": report,
-        "already_stored": stored.collect::<Vec<_>>(),
+        "already_stored": already_stored(&planned, &steps),
     });
     Ok(dosage_import::state(report, dosages))
+}
+
+/// Persons for whom the same file is stored get its dosages and values too, with the stored callset.
+fn with_stored_callsets(
+    planned: &[PlannedCallset],
+    steps: &BTreeMap<CallsetId, Step>,
+) -> Vec<PlannedCallset> {
+    let stored = |p: &PlannedCallset| match steps.get(&p.callset) {
+        Some(Step::Stored(callset)) => PlannedCallset {
+            callset: *callset,
+            ..p.clone()
+        },
+        _ => p.clone(),
+    };
+    planned.iter().map(stored).collect()
+}
+
+fn already_stored(planned: &[PlannedCallset], steps: &BTreeMap<CallsetId, Step>) -> Vec<Value> {
+    let stored = planned.iter().filter_map(|p| match steps.get(&p.callset) {
+        Some(Step::Stored(id)) => Some(json!({
+            "sample_name": p.sample, "subject_id": p.subject.0, "callset_id": id.0,
+        })),
+        _ => None,
+    });
+    stored.collect()
 }
 
 fn planned(callsets: &SpooledCallsets) -> Vec<PlannedCallset> {

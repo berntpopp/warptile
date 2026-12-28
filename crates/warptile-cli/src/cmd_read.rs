@@ -60,6 +60,26 @@ const fn at(pos: u32) -> Range<u32> {
     pos..pos.saturating_add(1)
 }
 
+/// The alleles of `query --mode carriers`.
+fn alleles_at(
+    args: &QueryArgs,
+    contig: ContigId,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Vec<AlleleUid>, CoreError> {
+    if let Some(hex) = &args.allele {
+        Ok(vec![decode_uid_hex(hex)?])
+    } else {
+        let direct = engine.alleles_at_pos(contig, args.pos)?;
+        if direct.is_empty() {
+            let sites = meta.region_sites()?.at(contig, args.pos)?;
+            Ok(sites.iter().map(|s| s.allele_uid).collect())
+        } else {
+            Ok(direct)
+        }
+    }
+}
+
 /// Executes `warptile query` (`carriers`, `witnesses`, `consequence`, or `summary`).
 ///
 /// # Errors
@@ -109,17 +129,7 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 
     let mut out = match mode {
         QueryModeArg::Carriers => {
-            let alleles = if let Some(hex) = &args.allele {
-                vec![decode_uid_hex(hex)?]
-            } else {
-                let direct = engine.alleles_at_pos(contig, args.pos)?;
-                if direct.is_empty() {
-                    let sites = meta.region_sites()?.at(contig, args.pos)?;
-                    sites.iter().map(|s| s.allele_uid).collect()
-                } else {
-                    direct
-                }
-            };
+            let alleles = alleles_at(args, contig, &engine, &mut meta)?;
             let mut found = Vec::new();
             for uid in alleles {
                 let q = LocusQuery::at(contig, args.pos, class).with_allele(uid);
