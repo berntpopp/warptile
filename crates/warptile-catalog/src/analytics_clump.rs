@@ -2,15 +2,16 @@
 //!
 //! The rule is that of `plink2 --clump --clump-unphased`, see `docs/spec/ld-pruning.md`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rayon::prelude::*;
 use warptile_core::{AlleleUid, ContigId, CoreError};
 
 use crate::analytics_loco_memory::half_of_free_memory;
 use crate::analytics_prune::{Correlated, SITES_PER_WINDOW, too_long};
-use crate::analytics_site_planes::{SitePlan, SitePlanes};
+use crate::analytics_site_planes::{AllelesByWindow, SitePlan, SitePlanes, allele_window};
 use crate::engine::WarptileEngine;
+use crate::facts::allele_linear_locus;
 use crate::ordered::map_few_in_order;
 
 /// Which alleles make a group.
@@ -49,10 +50,13 @@ impl WarptileEngine {
     /// distance need more than half of the free memory.
     pub fn clump(
         &self,
-        plan: &SitePlan,
+        mut plan: SitePlan,
         p_values: &BTreeMap<AlleleUid, f64>,
         rule: &ClumpRule,
     ) -> Result<(Vec<Clump>, usize), CoreError> {
+        let alleles = self.alleles_read(&plan);
+        plan.keep_alleles(near_an_index(p_values, rule));
+        let plan = &plan;
         let people = plan.subjects().len();
         let memory = half_of_free_memory();
         let ahead = plan.windows_ahead(memory / 4, SITES_PER_WINDOW);
@@ -95,7 +99,7 @@ impl WarptileEngine {
                             let other = found.get(*other);
                             is_index || other.is_some_and(|(_, p)| *p <= rule.index_p)
                         })
-                        .filter(|(.., other)| site.r2(other) > rule.min_r2)
+                        .filter(|(.., other)| site.is_above(other, rule.min_r2))
                         .map(|(_, other, _)| *other)
                         .collect();
                     let own = found.len();
@@ -115,8 +119,27 @@ impl WarptileEngine {
                 Ok(())
             },
         )?;
-        Ok((group(&found, &linked, rule.index_p), found.len()))
+        Ok((group(&found, &linked, rule.index_p), alleles))
     }
+}
+
+/// The alleles that can name a group, and those close to one of them. No others are in a group.
+fn near_an_index(p_values: &BTreeMap<AlleleUid, f64>, rule: &ClumpRule) -> AllelesByWindow {
+    let place = |uid| allele_linear_locus(uid).map(|(contig, pos, _)| (contig, pos));
+    let indices = p_values.iter().filter(|(_, p)| **p <= rule.index_p);
+    let indices: BTreeSet<(ContigId, u32)> = indices.filter_map(|(uid, _)| place(uid)).collect();
+    let mut out = AllelesByWindow::new();
+    for uid in p_values.keys() {
+        let (Some((contig, pos)), Some(window)) = (place(uid), allele_window(uid)) else {
+            continue;
+        };
+        let around = pos.saturating_sub(rule.bases)..=pos.saturating_add(rule.bases);
+        let mut near = indices.range((contig, *around.start())..=(contig, *around.end()));
+        if near.next().is_some() {
+            out.entry(window).or_default().insert(*uid);
+        }
+    }
+    out
 }
 
 /// Each allele, by ascending p-value, takes those linked to it that no other has taken.

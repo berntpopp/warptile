@@ -177,6 +177,12 @@ impl SitePlan {
         &self.index.subjects
     }
 
+    /// Number of the alleles, if they are listed.
+    pub(crate) fn count_alleles(&self) -> usize {
+        let windows = self.alleles.iter().flat_map(|all| all.values());
+        windows.map(BTreeSet::len).sum()
+    }
+
     /// How many windows may be read ahead if their genotypes should take at most `memory` bytes, with
     /// up to `sites` sites in each.
     pub(crate) fn windows_ahead(&self, memory: u64, sites: usize) -> usize {
@@ -200,6 +206,19 @@ impl WarptileEngine {
             windows.retain(|w| alleles.contains_key(w));
         }
         windows
+    }
+
+    /// Number of the alleles of `plan` that it reads.
+    pub(crate) fn alleles_read(&self, plan: &SitePlan) -> usize {
+        let range = plan.region.range();
+        let is_read = |uid: &&AlleleUid| {
+            allele_linear_locus(uid).is_some_and(|(_, pos, _)| range.contains(&pos))
+        };
+        let windows = self.common_windows(plan).into_iter();
+        let alleles = windows.filter_map(|window| plan.alleles.as_ref()?.get(&window));
+        alleles
+            .map(|here| here.iter().filter(is_read).count())
+            .sum()
     }
 
     /// What `make` finds at the positions of `window` that have one alternative allele, ascending.

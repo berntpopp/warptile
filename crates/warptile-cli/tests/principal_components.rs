@@ -83,13 +83,21 @@ fn components_satisfy_their_definition() {
 fn neither_threads_nor_kept_genotypes_change_the_result() {
     let store = Store::new();
     let mut texts = Vec::new();
-    for (threads, kept) in [("1", "0"), ("4", "0"), ("2", "1")] {
+    let none = ["--keep-genotypes", "0"];
+    for (threads, kept) in [
+        ("1", &none[..]),
+        ("4", &none),
+        ("2", &["--keep-genotypes", "1"]),
+        // By default, and more than there is memory for.
+        ("2", &[]),
+        ("2", &["--keep-genotypes", "4000000000"]),
+    ] {
         let out = store.path("t.tsv").display().to_string();
-        let args = ["--components", "4", "--keep-genotypes", kept, "--out", &out];
+        let args = [&["--components", "4", "--out", &out], kept].concat();
         assert!(store.output("pca", &args, threads).status.success());
         texts.push(std::fs::read_to_string(out).unwrap());
     }
-    assert!(texts[0] == texts[1] && texts[0] == texts[2]);
+    assert!(texts.iter().all(|text| *text == texts[0]));
 }
 
 #[test]

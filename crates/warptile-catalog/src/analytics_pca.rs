@@ -33,8 +33,9 @@ pub struct PcaOptions {
     /// Largest accepted error: the length of `A u - value u` as a part of `value`, where `A` is the
     /// matrix, `u` a component of length 1 and `value` its eigenvalue.
     pub tolerance: f64,
-    /// Bytes for genotypes that are kept from one pass to the next instead of being read again. The
-    /// result does not depend on it.
+    /// Most bytes for genotypes that are kept from one pass to the next instead of being read again. Only
+    /// as many are taken as there are genotypes, and at most a quarter of the free memory. The result
+    /// does not depend on it.
     pub keep: u64,
 }
 
@@ -381,10 +382,16 @@ impl WarptileEngine {
         let numbers = numbers.saturating_add(COLUMNS.saturating_mul(4 + 3 * 8));
         let numbers = numbers.saturating_add(options.components.saturating_mul(8));
         let own = as_u64(people).saturating_mul(as_u64(numbers));
-        let ahead = plan.check_memory(own.saturating_add(options.keep))?;
+        let genotypes = as_u64(plan.count_alleles()).saturating_mul(plan.bytes_per_site());
+        let free = half_of_free_memory().saturating_sub(own);
+        let mut keep = options.keep.min(genotypes).min(free / 2);
+        let ahead = plan.check_memory(own.saturating_add(keep)).or_else(|_| {
+            keep = 0;
+            plan.check_memory(own)
+        })?;
         // The first batches, and what is left to read in each pass.
         let mut kept: Vec<Vec<Scaled>> = Vec::new();
-        let (mut start, mut room) = ((0, 0), options.keep);
+        let (mut start, mut room) = ((0, 0), keep);
         let (mut alleles, mut total) = (0_usize, 0.0);
         let found = leading(search, |vectors| {
             let sum = sum_of(vectors);
