@@ -184,3 +184,25 @@ fn fractions_of_the_file_missing_genotypes_and_choices() {
     );
     assert_eq!(fractions(&out).len(), 1);
 }
+
+/// The store rounds 0.0098 up and 0.0101 down to the same step.
+#[test]
+fn the_smallest_fraction_is_exact_where_reads_are_known() {
+    let lines = [
+        "chrM 100 A G GT:GQ:DP:AD 0:50:10000:9902,98 0:50:10000:10000,0",
+        "chrM 200 A G GT:GQ:DP:AD 0:50:10000:9899,101 0:50:10000:10000,0",
+        "chrM 300 A G GT:GQ:DP:AD 0:50:10000:9900,100 0:50:10000:9905,95",
+        "chrM 400 A G GT:GQ:DP:AD 0:50:10000:10000,0 0:50:10000:9901,99",
+    ];
+    let vcf = cohort("KID MOM", &lines.map(str::to_owned));
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("c.vcf", &vcf);
+    let map = store.write("map.tsv", &sexes("KID:M MOM:F"));
+    store.run("ingest", &["--input", &input, "--samples", &map]);
+    let ped = store.write("p.ped", "f KID 0 MOM 0 0\n");
+    let out = store.path("o");
+    let status = store.run("heteroplasmy", &["--pedigree", &ped, "--out", &out]);
+    let keys: Vec<String> = fractions(&out).into_iter().map(|(key, _)| key).collect();
+    assert_eq!(keys, ["KID 200 G", "KID 300 G"]);
+    assert_eq!(status["lines"], 2);
+}

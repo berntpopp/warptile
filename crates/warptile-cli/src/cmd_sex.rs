@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use serde_json::json;
+use tracing::warn;
 use warptile_catalog::SexGenotypes;
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, SexKaryotype};
 
@@ -91,6 +92,16 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         return Err(CoreError::Codec(
             "the store has neither genotypes nor depths of chrX and chrY".to_owned(),
         ));
+    }
+    let in_one_region = samples.iter().filter(|sample| {
+        sample.estimate.sex == Sex::Unclear && cohort.is_one_region_of_x(&sample.genotypes)
+    });
+    let in_one_region = in_one_region.count();
+    if in_one_region > 0 {
+        warn!(
+            "{in_one_region} samples have hardly any heterozygous genotype on chrX, but their genotypes are \
+             all in a small part of it. There both copies of a woman can be the same, so that SEX is unclear"
+        );
     }
     write_file(&args.out, &table(&samples, evidence.y_sites))?;
     let mut result = summary(&samples);

@@ -232,6 +232,41 @@ fn genotypes_with_one_copy_count_as_homozygous() {
     }
 }
 
+/// As in a panel with one gene of chrX. Of the 1,604 women of the 1000 Genomes Project, 7 look like men by
+/// the 4,000 positions from 2.78 to 2.9 Mb.
+#[test]
+fn a_woman_with_the_same_region_from_both_parents_is_no_man() {
+    let names: Vec<String> = (0..PEOPLE).map(|p| format!("P{p:02}")).collect();
+    let mut vcf = header(&names);
+    for site in 0..X_SITES {
+        write!(
+            vcf,
+            "chrX\t{}\t.\tA\tG\t.\tPASS\t.\tGT",
+            32_000_000 + 500 * site
+        )
+        .unwrap();
+        for person in 0..PEOPLE {
+            // P00 is a woman with two equal copies.
+            let copies = match dosage(site, person).unwrap_or(0) {
+                1 if person == 0 => 2,
+                copies => copies,
+            };
+            write!(vcf, "\t{}", ["0/0", "0/1", "1/1"][copies]).unwrap();
+        }
+        vcf.push('\n');
+    }
+    let store = Store::new();
+    let input = store.write("c.vcf", &vcf);
+    store.run("ingest", &["--input", &input]);
+    let (_, rows) = store.check(&[]);
+    for (person, (name, row)) in rows.iter().enumerate() {
+        let is_open = person == 0 || is_man(person);
+        let expected = if is_open { "unclear" } else { "female" };
+        assert_eq!(row["SEX"], expected, "{name} {row:?}");
+        assert_eq!(row["X_F"] == "1.0000", is_open, "{name} {row:?}");
+    }
+}
+
 /// Depth of chrX and chrY where the autosomes have 30.
 struct Person {
     name: &'static str,
@@ -281,9 +316,11 @@ fn depth_of_a_gvcf_gives_the_karyotype() {
         let mut vcf = header(&[person.name.to_owned()]);
         let mut lines: Vec<(String, usize, String)> = Vec::new();
         let mut variants = |contig: &str, start: usize, count: usize, depth: u32| {
+            // Spread over 60 Mb of chrX, as in a whole genome.
+            let step = if start == 90_000_000 { 300_000 } else { 1_000 };
             for i in 0..count {
                 let gt = if i % 100 < person.het { "0/1" } else { "1/1" };
-                let (pos, depth) = (start + 1_000 * i, depth + [0, 9][i % 40 / 39]);
+                let (pos, depth) = (start + step * i, depth + [0, 9][i % 40 / 39]);
                 let format = format!("GT:DP:GQ\t{gt}:{depth}:50");
                 let line = format!("{pos}\t.\tA\tG,<*>\t.\tPASS\t.\t{format}");
                 lines.push((contig.to_owned(), pos, line));
