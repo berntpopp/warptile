@@ -51,11 +51,10 @@ pub(crate) fn sbat(scores: &[f64], covariance: &[Vec<f64>]) -> Option<f64> {
     p
 }
 
-/// Tail of the mixture whose shares are those of 0, 1, 2 and so on degrees of freedom.
+/// Tail of the mixture whose shares are those of 0, 1, 2 and so on degrees of freedom. If no effect is
+/// above 0 it is the probability of any, as in REGENIE: with 1 instead, this direction would hide the
+/// other one in their combination.
 fn tail(shares: &[f64], q: f64) -> f64 {
-    if q <= 0.0 {
-        return 1.0;
-    }
     let half = 0.5 * q;
     // The tail with two more degrees of freedom has one more term.
     let mut odd = (
@@ -266,11 +265,20 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_without_an_effect_does_not_hide_the_other() {
+        // Shares of 0.25, 0.5 and 0.25; the other direction has nothing and counts as 0.75.
+        let p = sbat(&[1.5, 1.5], &[vec![1.0], vec![0.0, 1.0]]).unwrap();
+        let one = 0.5 * chi_square_1_tail(4.5) + 0.25 * (-2.25_f64).exp();
+        let expected = cauchy_combination([(one, 1.0), (0.75, 1.0)]).unwrap();
+        assert!((p / expected - 1.0).abs() < 0.1, "{p} {expected}");
+    }
+
+    #[test]
     fn one_burden_is_tested_in_both_directions() {
         for score in [0.5, 2.0, 6.0, -6.0] {
             let p = sbat(&[score * 3.0], &[vec![9.0]]).unwrap();
             let one_sided = 0.5 * chi_square_1_tail(score * score);
-            let expected = cauchy_combination([(one_sided, 1.0), (1.0, 1.0)]).unwrap();
+            let expected = cauchy_combination([(one_sided, 1.0), (0.5, 1.0)]).unwrap();
             assert!((p / expected - 1.0).abs() < 0.05, "{score}: {p} {expected}");
         }
     }
