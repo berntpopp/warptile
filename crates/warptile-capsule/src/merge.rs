@@ -4,13 +4,16 @@
 //! these take more space than the calls, and short lanes compress badly.
 
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
+use zeroize::Zeroizing;
 
-use crate::chunk::{SealedContigChunk, contig_chunk_section_id, encode_parts, seal_part};
+use crate::chunk::{
+    SealedContigChunk, contig_chunk_section_id, encode_parts, seal_part, validate_and_sum_chunks,
+};
 use crate::decode_limit::DecodeBudget;
-use crate::format::{WarpCapsuleData, ZSTD_LEVEL};
+use crate::format::{WarpCapsuleData, ZSTD_LEVEL, validate_raw_and_encrypted};
 use crate::group::{DecodedGroup, GroupInput, GroupRecords, decode_group, encode_group};
 use crate::quantize::PackedQuality;
-use crate::section::{SectionCtx, open_section};
+use crate::section::{SectionCtx, open_section, seal_section};
 
 /// Records and intervals after which a joined chunk ends. More would hardly save space.
 const MAX_JOINED: usize = 16_384;
@@ -83,13 +86,30 @@ impl Joined {
 
 /// Joins consecutive `chunks` of the capsule `data`, which must be sorted by contig and ordinal,
 /// up to a useful size. The records and intervals and their order stay the same.
+///
+/// When `input_raw` is `true`, incoming chunks are opened as unencrypted raw sections
+/// (`cryptor = None`, `raw_sections = true`) and each joined chunk is compressed and encrypted
+/// once with `(cryptor, raw_sections)`. When `input_raw` is `false`, incoming chunks are opened
+/// with `(cryptor, raw_sections)`.
 pub(crate) fn join_chunks(
     data: &WarpCapsuleData,
     chunks: Vec<SealedContigChunk>,
     cryptor: Option<&dyn EnvelopeCryptor>,
     raw_sections: bool,
+    input_raw: bool,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
-    let ctx = SectionCtx {
+    validate_raw_and_encrypted(raw_sections, cryptor.is_some())?;
+    let _ = validate_and_sum_chunks(&chunks)?;
+    let open_encrypted = !input_raw && cryptor.is_some();
+    let open_ctx = SectionCtx {
+        callset: data.callset_id,
+        subject: data.subject,
+        cryptor: if input_raw { None } else { cryptor },
+        raw_sections: input_raw || raw_sections,
+        bound_header: None,
+        zstd_level: ZSTD_LEVEL,
+    };
+    let seal_ctx = SectionCtx {
         callset: data.callset_id,
         subject: data.subject,
         cryptor,
@@ -97,6 +117,7 @@ pub(crate) fn join_chunks(
         bound_header: None,
         zstd_level: ZSTD_LEVEL,
     };
+    let same_format = !input_raw || (raw_sections && cryptor.is_none());
     let mut out = Vec::new();
     let mut chunks = chunks.into_iter().peekable();
     while let Some(first) = chunks.next() {
@@ -111,30 +132,54 @@ pub(crate) fn join_chunks(
         }
         let next_ord = out
             .last()
-            .filter(|c: &&SealedContigChunk| c.contig == contig);
-        let next_ord = next_ord.map_or(0, |c| c.chunk_ord.saturating_add(1));
-        if let [only] = same.as_slice()
-            && only.chunk_ord == next_ord
-        {
-            out.append(&mut same);
+            .filter(|c: &&SealedContigChunk| c.contig == contig)
+            .map_or(0, |c| c.chunk_ord.saturating_add(1));
+        if let [only] = same.as_slice() {
+            if same_format && only.chunk_ord == next_ord {
+                out.append(&mut same);
+                continue;
+            }
+            // Single chunk needing only a format/ordinal reseal: skip decode/encode of the group.
+            let old_section = contig_chunk_section_id(contig, only.chunk_ord)?;
+            let plain = Zeroizing::new(open_section(
+                open_ctx,
+                open_encrypted,
+                old_section,
+                &only.stored,
+                only.raw_len,
+                only.crc32,
+            )?);
+            let new_section = contig_chunk_section_id(contig, next_ord)?;
+            let sealed = seal_section(seal_ctx, new_section, &plain)?;
+            out.push(SealedContigChunk {
+                contig,
+                chunk_ord: next_ord,
+                record_count: only.record_count,
+                ref_block_count: only.ref_block_count,
+                spanning_count: only.spanning_count,
+                witness_count: only.witness_count,
+                raw_len: sealed.raw_len,
+                crc32: sealed.crc32,
+                stored: sealed.stored,
+            });
             continue;
         }
         let mut joined = Joined::new(contig);
         for chunk in same {
             let section = contig_chunk_section_id(contig, chunk.chunk_ord)?;
-            let plain = open_section(
-                ctx,
-                cryptor.is_some(),
+            let plain = Zeroizing::new(open_section(
+                open_ctx,
+                open_encrypted,
                 section,
                 &chunk.stored,
                 chunk.raw_len,
                 chunk.crc32,
-            )?;
+            )?);
             // The parts were written by this import, so they need no limit for foreign files.
             let mut budget = DecodeBudget::new(Some(u64::MAX));
             joined.add(data, decode_group(&plain, contig, data.mode, &mut budget)?);
         }
-        joined.seal(data, ctx, &mut out)?;
+        joined.seal(data, seal_ctx, &mut out)?;
     }
     Ok(out)
 }

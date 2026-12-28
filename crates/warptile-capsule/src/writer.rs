@@ -166,7 +166,24 @@ impl WarpCapsuleWriter {
         raw_sections: bool,
     ) -> Result<Vec<u8>, CoreError> {
         chunks.sort_by_key(|c| (c.contig, c.chunk_ord));
-        let joined = merge::join_chunks(template, chunks, cryptor, raw_sections)?;
+        let joined = merge::join_chunks(template, chunks, cryptor, raw_sections, false)?;
+        chunk::stitch_chunks(template, joined, cryptor, raw_sections)
+    }
+
+    /// As [`Self::join_chunks`], except `chunks` were sealed as unencrypted raw sections
+    /// (`cryptor = None`, `raw_sections = true`). Joined chunks are compressed and encrypted
+    /// once with `(cryptor, raw_sections)` before stitching into the final `.warp` v1 capsule.
+    ///
+    /// # Errors
+    /// Those of [`Self::join_chunks`].
+    pub fn join_raw_chunks(
+        template: &WarpCapsuleData,
+        mut chunks: Vec<SealedContigChunk>,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+        raw_sections: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        chunks.sort_by_key(|c| (c.contig, c.chunk_ord));
+        let joined = merge::join_chunks(template, chunks, cryptor, raw_sections, true)?;
         chunk::stitch_chunks(template, joined, cryptor, raw_sections)
     }
 }

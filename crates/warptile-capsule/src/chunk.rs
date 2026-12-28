@@ -320,7 +320,7 @@ pub(crate) fn seal_chunks_with(
 }
 
 /// Validates sorted chunk ordinals (`0..k` per contig, `k <= 65_535`) and sums capsule totals.
-fn validate_and_sum_chunks(
+pub(crate) fn validate_and_sum_chunks(
     chunks: &[SealedContigChunk],
 ) -> Result<(u32, u32, u64, u64), CoreError> {
     let mut prev_contig: Option<ContigId> = None;
