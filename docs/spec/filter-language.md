@@ -108,12 +108,17 @@ The counts and groups always cover the samples of the store, also in an `export 
 number of samples of the group that have a copy of the locus, so that females do not matter on Y; it is
 missing if there are none. `all` stands for `frac(...) == 1`. An empty group is an error.
 
-A group is `everyone`, one sample in quotes, a group given by `--group NAME=EXPR`, a comparison on
-an attribute of the sample table (`count(batch == 3, het)`), or `cases` and `controls`, which come from
-the attribute `status` with the coding that `gwas` accepts. In `gwas` and `gene-test` there is also `tested`,
+A group is `everyone`, one sample in quotes, a tag (`af(ukb) < 0.01`), a group given by `--group NAME=EXPR` or saved
+with `samples --save-group NAME=EXPR`, a comparison on an attribute of the sample table
+(`count(batch == 3, het)`), or `cases` and `controls`, which come from the attribute `status` with the coding that `gwas` accepts. In `gwas` and `gene-test` there is also `tested`,
 see [Association tests](#association-tests). `--group` cannot give one of these names another meaning. The
-expression of a `--group` can use `everyone`, `cases`, `controls` and the groups given before it as conditions:
-`--group 'old=age >= 60' --group 'old_cases=old and cases'`.
+expression of a `--group` can use `everyone`, `cases`, `controls`, tags, saved groups and the groups given before it as
+conditions: `--group 'old=age >= 60' --group 'old_cases=old and cases'`.
+
+A tag as a condition is true or false and never unknown: `not withdrawn` holds for all persons without this
+tag. Tags and saved groups are described in [Sample table](sample-table-v2.md). The expression of a saved group
+cannot use `@FILE` or `tested`. If a saved group cannot be evaluated any more, such as after `--remove ... --force`,
+only the commands that use it stop.
 
 A number without quotes equals an attribute however it is written, so that `batch == 3` finds `3.0`, while
 `batch == "3"` finds only this text. A sample without a value is in neither `batch == 3` nor `batch != 3`.
@@ -231,6 +236,24 @@ another one has. With one as the third argument, only callsets of this technolog
 
 finds what the genome of P1 has and the exome does not. A technology that no sample of the group has is
 an error.
+
+## Choosing persons: `--samples`
+
+`export`, `query` (`carriers` and `witnesses`), `gwas`, `gene-test`, `relatedness`, `compound-het`, `de-novo`, `upd`,
+`roh`, `heteroplasmy` and `samples` (for `--add-tag`, `--remove-tag` and `--set`) take the same `--samples`:
+
+1. `@FILE` is a file with one sample per line. Every line is a name, whatever it looks like.
+2. Otherwise the text is divided at its commas. If every part is the name of a sample, `id:SUBJECT`, or the name of a
+   group (a tag, a saved group, a `--group`, `everyone`, `cases`, `controls`), it is a **list**: all these persons.
+   In an `export` they keep the order of the list, and a sample that is listed twice is an error.
+3. Otherwise it is an **expression** on the sample table: `'ukb and not withdrawn'`, `'sex == 2 and age >= 60'`. A
+   person for whom it is unknown is left out.
+
+A sample called `ukb and x` is thus found by its name, and parentheses always force an expression:
+`'(ukb and x)'`, unless a sample has this very name. A name that a sample and a tag or saved group share is an error
+that asks for `id:SUBJECT` or `(NAME)`. A name of `--group` and the fixed groups come before a sample of the same
+name. `--samples` can be repeated. Nobody left is an error. `ingest --samples` is something else: a table that
+assigns subjects.
 
 ## Association tests
 

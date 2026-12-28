@@ -159,7 +159,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `compact` | Run batched single-stripe `.wtl` compaction for eligible (`>= 5%` tombstone) or `--force` stripes; `--force` also restores the speed of region summaries after a `delete` or `replace` |
 | `inspect` | Print MVCC manifest sequence, encryption status, stripe statistics, callset count, and `.blob` packs |
 | `prs` | Polygenic scores: per subject and trait, the sum of weight times copies or imputed dosage (`--weights`) |
-| `samples` | Add, remove or print attributes of samples: case status, batch, capture kit, quality metrics |
+| `samples` | Tags (cohorts), attributes (case status, batch, quality metrics) and saved groups of samples: add, change, remove or print them |
 | `coverage` | Optional: add the sequencing depth of samples (`mosdepth`, `bedGraph`, `bigWig`) or the target regions of capture kits, for `--min-depth` |
 | `fields` | Show what filters can refer to in this store: fields, values, groups, technologies, region sets |
 | `cleanup` | Delete outdated files, which every change of a store leaves behind; `--dry-run` only shows their number and size. Commands that change a store delete what they made outdated unless another command is reading it, and `compact` deletes all of it, so this is for stores of older versions and after interruptions. In `gs://` stores, files that were current in the last 24 hours stay |
@@ -444,10 +444,10 @@ warptile gwas --store "$STORE" --traits status --case-control --samples 'sex == 
   --genotypes 'gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)' --max-p 1e-5 --out hits.tsv
 ```
 
-- `--samples` leaves out people without the attribute, and the status tells how many. `tested` is who is left.
+- `--samples` leaves out people without the attribute, and the status tells how many. All commands take it alike.
 - `--genotypes` makes a call missing, never `0/0`, for each allele that fails; `gq` and `dp` rule out all its alleles.
   It asks calls with an alternate allele only and `--min-gq` the others, so give both; `--min-depth` is for all.
-- `--max-p` writes fewer lines; the status has the number of all tests and their inflation (`lambda_gc`).
+- `--max-p` writes fewer lines; the status has the number of all tests and `lambda_gc`.
 
 ### Relatives (`relatedness`)
 
@@ -511,15 +511,15 @@ The estimate never uses the stated sex. It combines, outside the pseudoautosomal
 
 ```bash
 warptile samples --store "$STORE" --input samples.tsv     # sample  status  batch  kit  mean_depth ...
-warptile gwas --store "$STORE" --traits status --case-control --covar-names sex,batch,mean_depth --out gwas.tsv
+warptile samples --store "$STORE" --add-tag ukb --set batch=7 --samples @ids.txt
+warptile samples --store "$STORE" --save-group 'eur_cases=ancestry == EUR and status == 2'
+warptile samples --store "$STORE" --add-tag freeze1 --samples 'eur_cases and ukb'     # now a fixed list
 ```
 
-- Columns are free and optional. Adding a table changes the listed samples and columns only.
-- `sex` comes from the karyotype given at ingest: 1 for `XY`, 2 for `XX`.
-- A category with only cases or only controls is an error that names it: there is nothing to compare
-  within such a batch, and no covariate repairs that.
-- The table is kept in `warptile_meta/samples/` with the sample names (`docs/spec/sample-table-v2.md`),
-  is **not encrypted**, and is erased with the subject.
+- Columns are free; `sex` is the karyotype given at ingest. A category with only cases or controls is an error.
+- A **tag** is a fixed list of persons, a **saved group** a condition that follows the data. Both are groups in all
+  filters (`af(ukb) < 0.01`). `ingest` and `replace` also take `--tag`, `--set` and `--sample-info TABLE`.
+- The table (`docs/spec/sample-table-v2.md`) is **not encrypted** (no diagnoses in tag names!), and is erased with the subject.
 
 ### Coverage and capture kits (`coverage`, optional)
 

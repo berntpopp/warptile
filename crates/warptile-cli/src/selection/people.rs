@@ -149,7 +149,9 @@ impl Groups<'_> {
             Ok(subject) => Ok(Some(subject)),
             Err(problem) => match output_name(name) {
                 Some(subject) => Ok(Some(subject)),
-                None if self.lookup.resolve(name).is_err() => Err(bad(problem)),
+                None if self.lookup.resolve(name).is_err() => Err(bad(format!(
+                    "no active sample named only {name:?}: {problem}"
+                ))),
                 None => Ok(None),
             },
         };
@@ -203,7 +205,7 @@ impl Groups<'_> {
             Some(near) => format!("; did you mean {near:?}?"),
             None => String::new(),
         };
-        format!("there is no sample, tag or group {name:?}{help}")
+        format!("no active sample named {name:?}, and no tag or group{help}")
     }
 
     /// The persons of all `texts`, ascending. There is at least one.

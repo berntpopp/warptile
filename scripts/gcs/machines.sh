@@ -57,7 +57,7 @@ on() {
 # The samples of the batches are in several files, one per 65,536 subjects.
 add() { # machine store batch
   on "$1" "$2" ingest --input "$work/$3.vcf" --bulk-load --subject-id "$(($3 * 40000))" \
-    --callset-id "$(($3 * 100))" >/dev/null
+    --callset-id "$(($3 * 100))" --tag "all,batch$3" >/dev/null
 }
 refused() { # expected message, command...
   local expected=$1
@@ -309,7 +309,8 @@ else
   on a gs://bucket/import init --share-names >/dev/null
   add a gs://bucket/import 1
   mv "$work/a" "$work/a.import"
-  crashes import ingest --input "$work/2.vcf" --bulk-load --subject-id 80000 --callset-id 200
+  crashes import ingest --input "$work/2.vcf" --bulk-load --subject-id 80000 --callset-id 200 \
+    --tag all,batch2
 
   # An erasure that one machine began is finished by another one that has the names.
   on local2 "$work/erased" init >/dev/null
