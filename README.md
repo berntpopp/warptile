@@ -572,12 +572,12 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 - Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
   effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
   with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`. `--mask-where 'NAME=EXPR'` takes a filter.
-- `--regions FILE` tests the regions of a `BED` file, by the names in its fourth column, instead of genes.
-- An effect counts only for the gene it is about. An allele without a score does not pass a limit on
-  it; an allele without a population frequency counts as rare.
+- `--regions FILE` tests the regions of a `BED` file. `--set-list`, `--anno-file` and `--mask-def` read the files of REGENIE.
+- An effect counts only for its gene. Without a score an allele fails a limit; without a population frequency it is rare.
+- `--loco` accounts for the other chromosomes as in `gwas`. `--gene-p` adds SBAT and `P_GENE`, the `GENE_P` of REGENIE.
 - `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
   both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
-  (`--weights`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
+  (`--weights`), as does SKAT-O (`--skat-o`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
   Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
 - Alleles with a genotype in less than 90% of the cases or of the controls are left out
   (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
