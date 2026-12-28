@@ -7,6 +7,7 @@ use std::io::Write as _;
 use serde_json::json;
 use warptile_core::{CoreError, GlobalSubjectId, SexKaryotype};
 
+use crate::args::StoreAccessArgs;
 use crate::args_analytics::SamplesArgs;
 use crate::output::OutputFile;
 use crate::sample_lookup::SampleLookup;
@@ -68,6 +69,44 @@ async fn samples(args: &SamplesArgs) -> Result<serde_json::Value, CoreError> {
     }))
 }
 
+/// Checks the name of a new column.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if it is empty, has a comma or is one of the fixed columns.
+pub fn check_column(name: &str) -> Result<(), CoreError> {
+    if name.is_empty()
+        || name.contains([',', '\t', '\n'])
+        || FIXED.iter().any(|f| f.eq_ignore_ascii_case(name))
+    {
+        return Err(CoreError::Codec(format!(
+            "sample table: {name:?} cannot be the name of a column; sample, subject_id and sex are \
+             set by `warptile ingest`"
+        )));
+    }
+    Ok(())
+}
+
+/// Stores a value of one column for some samples.
+///
+/// # Errors
+/// Returns those of [`check_column`], and read and write errors.
+pub async fn save_column(
+    access: &StoreAccessArgs,
+    name: &str,
+    values: &[(GlobalSubjectId, String)],
+) -> Result<(), CoreError> {
+    check_column(name)?;
+    let work = async {
+        let (_engine, mut meta, _keyring) = open_store_for_read(access).await?;
+        meta.ensure_samples_loaded()?;
+        for (subject, value) in values {
+            meta.samples.set_attribute(subject.0, name, Some(value))?;
+        }
+        meta.samples.save()
+    };
+    changing(access, Box::pin(work)).await
+}
+
 /// Stores the values of a table and returns the number of its samples.
 fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
     let subjects: Vec<GlobalSubjectId> = meta.samples.keys().map(GlobalSubjectId).collect();
@@ -78,15 +117,7 @@ fn add(meta: &mut StoreMeta, text: &str) -> Result<usize, CoreError> {
         TableKind::Samples,
     )?;
     for name in &table.names {
-        if name.is_empty()
-            || name.contains(',')
-            || FIXED.iter().any(|f| f.eq_ignore_ascii_case(name))
-        {
-            return Err(CoreError::Codec(format!(
-                "sample table: {name:?} cannot be the name of a column; sample, subject_id and sex \
-                 are set by `warptile ingest`"
-            )));
-        }
+        check_column(name)?;
     }
     for (name, column) in table.names.iter().zip(&table.cells) {
         for ((subject, cell), listed) in subjects.iter().zip(column).zip(&table.listed) {

@@ -19,6 +19,9 @@ const PEOPLE: &str = "##people=";
 const ALLELES: &str = "##alleles=";
 const TOTAL: &str = "##sum-of-all-eigenvalues=";
 const EIGENVALUES: &str = "##eigenvalues=";
+/// Names of the labels of the reference people, and a line for each with name, labels and scores.
+const LABELS: &str = "##reference-labels=";
+const REFERENCE: &str = "##reference=";
 /// How the alleles were chosen, in the files of `ld` and in loadings.
 pub const CHOICE: &str = "##alleles-chosen-by=";
 
@@ -88,6 +91,83 @@ pub fn choice_of(path: &Path) -> Result<String, CoreError> {
         .to_owned())
 }
 
+/// People that the components were calculated from, with labels.
+#[derive(Debug, Default)]
+pub struct Reference {
+    /// Names of the labels, from the widest group to the narrowest.
+    pub labels: Vec<String>,
+    pub people: Vec<ReferencePerson>,
+}
+
+#[derive(Debug)]
+pub struct ReferencePerson {
+    pub name: String,
+    /// One for each of [`Reference::labels`].
+    pub groups: Vec<String>,
+    pub scores: Vec<f64>,
+}
+
+impl Reference {
+    fn header(&self) -> String {
+        if self.people.is_empty() {
+            return String::new();
+        }
+        let mut text = format!("{LABELS}{}\n", self.labels.join("\t"));
+        for person in &self.people {
+            // Formatting into a `String` cannot fail.
+            let _ = write!(
+                text,
+                "{REFERENCE}{}\t{}",
+                person.name,
+                person.groups.join("\t")
+            );
+            for score in &person.scores {
+                let _ = write!(text, "\t{score:.7e}");
+            }
+            text.push('\n');
+        }
+        text
+    }
+}
+
+/// The reference people of a file of loadings.
+///
+/// # Errors
+/// Returns read errors, and [`CoreError::Codec`] if there are none or on a malformed line.
+pub fn read_reference(path: &Path) -> Result<Reference, CoreError> {
+    let text = read(path)?;
+    let labels = header(&text, LABELS).ok_or_else(|| {
+        bad(
+            path,
+            "no reference people: write the file with `warptile pca --labels`",
+        )
+    })?;
+    let labels: Vec<String> = labels.split('\t').map(ToOwned::to_owned).collect();
+    let width = header(&text, EIGENVALUES).map_or(0, |values| values.split(',').count());
+    let lines = text.lines().take_while(|line| line.starts_with('#'));
+    let mut people = Vec::new();
+    for line in lines.filter_map(|line| line.strip_prefix(REFERENCE)) {
+        let mut columns = line.split('\t').map(ToOwned::to_owned);
+        let name = columns.next().unwrap_or_default();
+        let groups: Vec<String> = columns.by_ref().take(labels.len()).collect();
+        let scores = columns.map(|score| score.parse::<f64>().ok().filter(|v| v.is_finite()));
+        let scores: Option<Vec<f64>> = scores.collect();
+        let scores = scores.filter(|scores| scores.len() == width && groups.len() == labels.len());
+        let wrong = || {
+            bad(
+                path,
+                &format!("the line of the reference person {name:?} is malformed"),
+            )
+        };
+        people.push(ReferencePerson {
+            scores: scores.ok_or_else(wrong)?,
+            name,
+            groups,
+        });
+    }
+    Ok(Reference { labels, people })
+}
+
 /// Writes loadings. `choice` says how the alleles were chosen.
 ///
 /// # Errors
@@ -96,19 +176,21 @@ pub fn write(
     path: &Path,
     loadings: &PcaLoadings,
     choice: &str,
+    reference: &Reference,
     engine: &WarptileEngine,
     meta: &mut StoreMeta,
 ) -> Result<(), CoreError> {
     let width = loadings.eigenvalues.len();
     let eigenvalues: Vec<String> = loadings.eigenvalues.iter().map(f64::to_string).collect();
     let mut text = format!(
-        "{VERSION}\n{COORDINATES}{}\n{PEOPLE}{}\n{ALLELES}{}\n{CHOICE}{choice}\n{TOTAL}{}\n{EIGENVALUES}{}\n\
+        "{VERSION}\n{COORDINATES}{}\n{PEOPLE}{}\n{ALLELES}{}\n{CHOICE}{choice}\n{TOTAL}{}\n{EIGENVALUES}{}\n{}\
          CHROM\tPOS\tREF\tALT\tCOUNTED\tFREQUENCY",
         coord_system_of(engine),
         loadings.people,
         loadings.count,
         loadings.total,
-        eigenvalues.join(",")
+        eigenvalues.join(","),
+        reference.header()
     );
     for nth in 1..=width {
         // Formatting into a `String` cannot fail.

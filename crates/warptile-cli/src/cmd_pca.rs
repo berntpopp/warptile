@@ -1,11 +1,12 @@
 //! `warptile pca`: principal components of ancestry.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{PcaOptions, SitePlan, WarptileEngine};
+use warptile_catalog::{PcaOptions, Projection, SitePlan, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_pca::PcaArgs;
@@ -16,8 +17,12 @@ use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
-use crate::pca_loadings::{Fitted, by_window, choice_of, read_alleles, read_loadings, write};
+use crate::pca_loadings::{
+    Fitted, Reference, ReferencePerson, by_window, choice_of, read_alleles, read_loadings, write,
+};
+use crate::sample_lookup::SampleLookup;
 use crate::store_meta::StoreMeta;
+use crate::subject_table::{SubjectTable, TableKind, read_text};
 
 /// People with fewer genotypes than this part are named in a warning.
 const FEW_GENOTYPES: f64 = 0.5;
@@ -88,7 +93,18 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
         if args.loadings.is_some() || !others.is_empty() {
             let loadings = engine.pca_loadings(&plan, &pca)?;
             if let Some(path) = &args.loadings {
-                write(path, &loadings, &choice, &engine, &mut meta)?;
+                let reference = match &args.labels {
+                    Some(labels) => labelled(labels, &lines, &meta)?,
+                    None => Reference::default(),
+                };
+                if args.labels.is_some() {
+                    set(
+                        &mut result,
+                        "reference_samples",
+                        json!(reference.people.len()),
+                    );
+                }
+                write(path, &loadings, &choice, &reference, &engine, &mut meta)?;
                 set(&mut result, "loadings", json!(path.display().to_string()));
             }
             if !others.is_empty() {
@@ -127,7 +143,40 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
-/// Places `people` among the components of `loadings`.
+/// Adds the labels of a table to the samples in `lines` that have them.
+fn labelled(path: &Path, lines: &Lines, meta: &StoreMeta) -> Result<Reference, CoreError> {
+    let text = read_text(path, TableKind::Samples)?;
+    let subjects: Vec<GlobalSubjectId> = lines.iter().map(|(subject, _)| *subject).collect();
+    let live: Vec<GlobalSubjectId> = meta.samples.keys().map(GlobalSubjectId).collect();
+    let lookup = SampleLookup::new(meta, &live);
+    let table = SubjectTable::read(&text, &subjects, &lookup, TableKind::Samples)?;
+    let mut people = Vec::new();
+    for (nth, (subject, scores)) in lines.iter().enumerate() {
+        let groups = table
+            .cells
+            .iter()
+            .map(|column| column.get(nth).copied().flatten());
+        let groups: Option<Vec<&str>> = groups.collect();
+        if let Some(groups) = groups.filter(|groups| !groups.is_empty()) {
+            people.push(ReferencePerson {
+                name: name_of(meta, *subject),
+                groups: groups.into_iter().map(ToOwned::to_owned).collect(),
+                scores: scores.clone(),
+            });
+        }
+    }
+    if people.is_empty() {
+        return Err(CoreError::Codec(format!(
+            "{}: no sample of the components has all labels",
+            path.display()
+        )));
+    }
+    Ok(Reference {
+        labels: table.names,
+        people,
+    })
+}
+
 fn project(
     args: &PcaArgs,
     people: Vec<GlobalSubjectId>,
@@ -136,11 +185,31 @@ fn project(
     meta: &StoreMeta,
     result: &mut serde_json::Value,
 ) -> Result<Lines, CoreError> {
+    let plan = SitePlan::new(people, args.sites.modality.map(ModalitySlot::from))?;
+    let (subjects, found) = place(plan, fitted, !args.uncorrected, engine, meta, result)?;
+    let rows = found.scores.chunks_exact(found.factors.len());
+    Ok(subjects
+        .into_iter()
+        .zip(rows.map(<[f64]>::to_vec))
+        .collect())
+}
+
+/// Places the people of `plan` among the components of `fitted`, and adds to `result` how well that worked.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if there are too few genotypes, or propagates query errors.
+pub fn place(
+    mut plan: SitePlan,
+    fitted: &Fitted,
+    correct: bool,
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    result: &mut serde_json::Value,
+) -> Result<(Vec<GlobalSubjectId>, Projection), CoreError> {
     let loadings = &fitted.loadings;
-    let mut plan = SitePlan::new(people, args.sites.modality.map(ModalitySlot::from))?;
     let alleles = by_window(&loadings.alleles);
     plan.restrict(warptile_catalog::GwasRegion::default(), Some(alleles));
-    let found = engine.project_pca(&plan, loadings, !args.uncorrected)?;
+    let found = engine.project_pca(&plan, loadings, correct)?;
     if found.alleles == 0
         || found
             .errors
@@ -186,13 +255,11 @@ fn project(
             "alleles_swapped": fitted.swapped,
             "alleles_with_genotypes": found.alleles,
             "samples_with_few_genotypes": few.len(),
-            "corrected": !args.uncorrected,
+            "corrected": correct,
             "mean_correction": found.factors,
             "expected_error": found.errors,
             "corrections_limited": found.limited,
         }),
     );
-    let rows = found.scores.chunks_exact(loadings.eigenvalues.len());
-    let rows = rows.map(<[f64]>::to_vec);
-    Ok(plan.subjects().iter().copied().zip(rows).collect())
+    Ok((plan.subjects().to_vec(), found))
 }
