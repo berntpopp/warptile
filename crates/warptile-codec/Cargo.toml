@@ -27,3 +27,7 @@ proptest.workspace = true
 [[bench]]
 name = "sfs_postings"
 harness = false
+
+[[bench]]
+name = "zero_ffi_simd"
+harness = false

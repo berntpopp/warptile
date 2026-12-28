@@ -1,0 +1,438 @@
+//! Parity and property tests for zero-copy [`RoaringStripeView`], [`InlineRareList`],
+//! Harley-Seal 15:4 CSA SIMD kernels, [`NibbleLut`], [`BitSlicedProjection`], and [`WsylBlock`].
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use croaring::{Bitmap, Portable};
+use proptest::prelude::*;
+use warptile_codec::{
+    BitSlicedProjection, EMPTY_PORTABLE_ROARING, InlineRareList, NibbleLut, RoaringStripeView,
+    STRIPE_WORD_COUNT, WsylBlock, WsylSiteInput, harley_seal_and_popcnt,
+    harley_seal_diploid_counts, harley_seal_diploid_dot, harley_seal_diploid_gram,
+    harley_seal_popcnt,
+};
+
+fn rand_words(seed: u64, len: usize) -> Vec<u64> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state
+        })
+        .collect()
+}
+
+fn check_view_parity(mut bm: Bitmap) {
+    for optimize in [false, true] {
+        if optimize {
+            bm.run_optimize();
+        }
+        let wire = bm.serialize::<Portable>();
+        let view = RoaringStripeView::parse(&wire).unwrap();
+        assert_eq!(view.is_empty(), bm.is_empty());
+        assert_eq!(u64::from(view.cardinality()), bm.cardinality());
+        assert_eq!(view.minimum().map(u32::from), bm.minimum());
+        assert_eq!(view.maximum().map(u32::from), bm.maximum());
+
+        let mut expected_words = vec![0_u64; STRIPE_WORD_COUNT];
+        bm.word_range_to_bitset(0, &mut expected_words);
+        let mut got_words = vec![u64::MAX; STRIPE_WORD_COUNT];
+        view.fill_words(&mut got_words);
+        assert_eq!(got_words, expected_words);
+
+        let mut ids = Vec::new();
+        view.for_each_id(|id| ids.push(u32::from(id)));
+        assert_eq!(ids, bm.to_vec());
+
+        for probe in [0_u16, 1, 63, 64, 511, 4096, 32767, 65534, 65535] {
+            assert_eq!(view.contains(probe), bm.contains(u32::from(probe)));
+        }
+
+        let active: Vec<u64> = (0..STRIPE_WORD_COUNT)
+            .map(|i| 0xA5A5_5A5A_F00F_0FF0_u64.rotate_left(u32::try_from(i % 64).unwrap()))
+            .collect();
+        let mut comp = vec![0_u64; STRIPE_WORD_COUNT];
+        view.fill_complement_words(&active, &mut comp);
+        let want_comp: Vec<u64> = active
+            .iter()
+            .zip(&expected_words)
+            .map(|(&a, &e)| a & !e)
+            .collect();
+        assert_eq!(comp, want_comp);
+
+        let mut or_words = active.clone();
+        view.or_into_words(&mut or_words);
+        let want_union: Vec<u64> = active
+            .iter()
+            .zip(&expected_words)
+            .map(|(&a, &e)| a | e)
+            .collect();
+        assert_eq!(or_words, want_union);
+
+        let mut xor_words = active.clone();
+        view.xor_into_words(&mut xor_words);
+        let want_symdiff: Vec<u64> = active
+            .iter()
+            .zip(&expected_words)
+            .map(|(&a, &e)| a ^ e)
+            .collect();
+        assert_eq!(xor_words, want_symdiff);
+
+        let want_and_card: u64 = active
+            .iter()
+            .zip(&expected_words)
+            .map(|(&a, &e)| u64::from((a & e).count_ones()))
+            .sum();
+        assert_eq!(view.and_cardinality_words(&active), want_and_card);
+    }
+}
+
+#[test]
+fn roaring_stripe_view_matches_croaring_across_all_container_types() {
+    check_view_parity(Bitmap::new());
+    check_view_parity(Bitmap::of(&[0, 5, 63, 64, 1_000, 65_535]));
+    let arr_max: Bitmap = (0_u32..4_096).map(|i| i * 16).collect();
+    check_view_parity(arr_max);
+    let dense: Bitmap = (0_u32..65_536).filter(|x| x % 3 == 0).collect();
+    check_view_parity(dense);
+    check_view_parity(Bitmap::from_range(0..65_536));
+    let mut multi_run = Bitmap::new();
+    multi_run.add_range(10..200);
+    multi_run.add(500);
+    multi_run.add_range(1_024..2_048);
+    multi_run.add_range(65_500..65_536);
+    check_view_parity(multi_run);
+}
+
+#[test]
+fn rejects_out_of_stripe_and_corrupt_payloads() {
+    let mut out_of_stripe = Bitmap::of(&[0, 65_536]);
+    assert!(RoaringStripeView::parse(&out_of_stripe.serialize::<Portable>()).is_err());
+    out_of_stripe.run_optimize();
+    assert!(RoaringStripeView::parse(&out_of_stripe.serialize::<Portable>()).is_err());
+
+    let high_only = Bitmap::of(&[65_536, 65_537]);
+    assert!(RoaringStripeView::parse(&high_only.serialize::<Portable>()).is_err());
+    assert!(RoaringStripeView::parse(&[]).is_err());
+    assert!(RoaringStripeView::parse(&[0, 1, 2, 3]).is_err());
+    let mut trailing = EMPTY_PORTABLE_ROARING.to_vec();
+    trailing.push(0);
+    assert!(RoaringStripeView::parse(&trailing).is_err());
+}
+
+#[test]
+fn inline_rare_list_ops_match_bitmap() {
+    let list = InlineRareList::from_sorted_u16s(&[0, 7, 63, 64, 511, 65_535]).unwrap();
+    let sub = InlineRareList::from_sorted_u16s(&[7, 64, 65_535]).unwrap();
+    assert!(sub.is_subset_of(&list));
+    assert!(!list.is_subset_of(&sub));
+    assert!(list.contains(64));
+    assert!(!list.contains(65));
+    assert_eq!(list.to_bitmap(), Bitmap::of(&[0, 7, 63, 64, 511, 65_535]));
+}
+
+#[test]
+fn harley_seal_matches_scalar_across_all_lengths() {
+    for len in [0, 1, 7, 15, 16, 17, 63, 64, 65, 128, 257, 1_024] {
+        let lhs = rand_words(101 + len as u64, len);
+        let rhs = rand_words(909 + len as u64, len);
+        let mask = rand_words(555 + len as u64, len);
+
+        let exp_pop: u64 = lhs.iter().map(|w| u64::from(w.count_ones())).sum();
+        assert_eq!(harley_seal_popcnt(&lhs), exp_pop, "len={len}");
+
+        let exp_and: u64 = lhs
+            .iter()
+            .zip(&rhs)
+            .map(|(&x, &y)| u64::from((x & y).count_ones()))
+            .sum();
+        assert_eq!(harley_seal_and_popcnt(&lhs, &rhs), exp_and, "len={len}");
+
+        let exp_c1: u64 = lhs
+            .iter()
+            .zip(&mask)
+            .map(|(&x, &y)| u64::from((x & y).count_ones()))
+            .sum();
+        let exp_c2: u64 = rhs
+            .iter()
+            .zip(&mask)
+            .map(|(&x, &y)| u64::from((x & y).count_ones()))
+            .sum();
+        assert_eq!(
+            harley_seal_diploid_counts(&lhs, &rhs, &mask),
+            [exp_c1, exp_c2],
+            "len={len}"
+        );
+
+        let pairs_a: Vec<[u64; 2]> = lhs.iter().zip(&rhs).map(|(&x, &y)| [x, y]).collect();
+        let pairs_b: Vec<[u64; 2]> = rhs.iter().zip(&mask).map(|(&x, &y)| [x, y]).collect();
+        let (mut exp_both, mut exp_unlike) = (0_u64, 0_u64);
+        for (&[ha, ta], &[hb, tb]) in pairs_a.iter().zip(&pairs_b) {
+            let mm = ha & hb;
+            exp_both += u64::from(mm.count_ones());
+            exp_unlike += u64::from((mm & (ta ^ tb)).count_ones());
+        }
+        assert_eq!(
+            harley_seal_diploid_dot(&pairs_a, &pairs_b),
+            (exp_both, exp_unlike),
+            "len={len}"
+        );
+
+        let a_het: Vec<u64> = lhs.iter().zip(&rhs).map(|(&x, &y)| x & !y).collect();
+        let a_hom = rhs.clone();
+        let b_het: Vec<u64> = mask.iter().zip(&lhs).map(|(&x, &y)| x & !y).collect();
+        let b_hom: Vec<u64> = mask.iter().zip(&lhs).map(|(&x, &y)| x & y).collect();
+        let mut exp_gram = 0_u64;
+        for i in 0..len {
+            for bit in 0..64 {
+                let ga = ((a_het[i] >> bit) & 1) + 2 * ((a_hom[i] >> bit) & 1);
+                let gb = ((b_het[i] >> bit) & 1) + 2 * ((b_hom[i] >> bit) & 1);
+                exp_gram += ga * gb;
+            }
+        }
+        assert_eq!(
+            harley_seal_diploid_gram(&a_het, &a_hom, &b_het, &b_hom),
+            exp_gram,
+            "len={len}"
+        );
+    }
+}
+
+#[test]
+fn nibble_lut_and_bitsliced_match_exact_dot_products() {
+    let n = 3_202_usize;
+    let words = n.div_ceil(64);
+    let ys: Vec<[f64; 4]> = (0..n)
+        .map(|i| {
+            let f = f64::from(u32::try_from(i).unwrap());
+            [
+                (f * 0.13).sin(),
+                (f * 0.27).cos() * 2.5,
+                (f % 17.0) - 8.0,
+                1.0,
+            ]
+        })
+        .collect();
+    let raw_het = rand_words(42, words);
+    let raw_hom = rand_words(99, words);
+    let mut called = rand_words(777, words);
+    let rem = n % 64;
+    if rem != 0 {
+        *called.last_mut().unwrap() &= (1_u64 << rem) - 1;
+    }
+    let het: Vec<u64> = raw_het
+        .iter()
+        .zip(&raw_hom)
+        .map(|(&h, &d)| h & !d)
+        .collect();
+    let hom = raw_hom;
+
+    let lut = NibbleLut::new(&ys);
+    let (stats, got) = lut.fused_qc_and_dot(&het, &hom, &called);
+    let mut exp_dot = [0.0_f64; 4];
+    let (mut exp_called, mut exp_het, mut exp_hom) = (0_u64, 0_u64, 0_u64);
+    for (s, y) in ys.iter().enumerate() {
+        let w = s >> 6;
+        let bit = 1_u64 << (s & 63);
+        if called[w] & bit == 0 {
+            continue;
+        }
+        exp_called += 1;
+        let d = if hom[w] & bit != 0 {
+            exp_hom += 1;
+            2.0
+        } else if het[w] & bit != 0 {
+            exp_het += 1;
+            1.0
+        } else {
+            0.0
+        };
+        for t in 0..4 {
+            exp_dot[t] += d * y[t];
+        }
+    }
+    assert_eq!(stats.n_called, exp_called);
+    assert_eq!(stats.n_het, exp_het);
+    assert_eq!(stats.n_hom_alt, exp_hom);
+    assert_eq!(stats.n_hom_ref, exp_called - exp_het - exp_hom);
+    for t in 0..4 {
+        assert!((got[t] - exp_dot[t]).abs() < 1e-10);
+    }
+
+    let col0: Vec<f64> = ys.iter().map(|r| r[0]).collect();
+    let proj = BitSlicedProjection::from_column(&col0);
+    let masked_het: Vec<u64> = het.iter().zip(&called).map(|(&h, &m)| h & m).collect();
+    let masked_hom: Vec<u64> = hom.iter().zip(&called).map(|(&d, &m)| d & m).collect();
+    let approx = proj.dot_diploid(&masked_het, &masked_hom);
+    assert!((approx - exp_dot[0]).abs() < 0.05);
+}
+
+type SyntheticSite = (u32, Vec<u64>, Vec<u64>, Vec<u16>);
+
+fn synthetic_founder_cohort(
+    universe: u32,
+    n_sites: usize,
+    n_founders: usize,
+) -> Vec<SyntheticSite> {
+    let words = usize::try_from(universe).unwrap().div_ceil(64);
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        seed ^ (seed >> 21)
+    };
+    let founders: Vec<u64> = (0..n_founders).map(|_| next()).collect();
+    let mut h0_words = vec![vec![0_u64; words]; n_sites];
+    let mut h1_words = vec![vec![0_u64; words]; n_sites];
+    let mut unphased = vec![Vec::new(); n_sites];
+    for s in 0..usize::try_from(universe).unwrap() {
+        let mut f0 = founders[usize::try_from(next() % (n_founders as u64)).unwrap()];
+        let mut f1 = founders[usize::try_from(next() % (n_founders as u64)).unwrap()];
+        if next() % 100 == 0 {
+            f0 ^= 1_u64 << (next() % (n_sites as u64));
+        }
+        if next() % 100 == 0 {
+            f1 ^= 1_u64 << (next() % (n_sites as u64));
+        }
+        let w = s >> 6;
+        let mask = 1_u64 << (s & 63);
+        for b in 0..n_sites {
+            if (f0 >> b) & 1 != 0 {
+                h0_words[b][w] |= mask;
+            }
+            if (f1 >> b) & 1 != 0 {
+                h1_words[b][w] |= mask;
+            }
+            if s % 97 == b && ((f0 ^ f1) >> b) & 1 != 0 {
+                unphased[b].push(u16::try_from(s).unwrap());
+            }
+        }
+    }
+    (0..n_sites)
+        .map(|b| {
+            (
+                u32::try_from(b * 3 + 10).unwrap(),
+                h0_words[b].clone(),
+                h1_words[b].clone(),
+                unphased[b].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn wsyl_roundtrip_phase_mailman_subset_and_gdpr_scrub() {
+    let universe = 3_202_u32;
+    let raw = synthetic_founder_cohort(universe, 64, 64);
+    let inputs: Vec<WsylSiteInput<'_>> = raw
+        .iter()
+        .map(|(k, h0, h1, u)| WsylSiteInput {
+            site_key: *k,
+            hap0: h0,
+            hap1: h1,
+            unphased: u,
+        })
+        .collect();
+
+    let block = WsylBlock::encode(universe, &inputs).unwrap();
+    let wire = block.encode_wire().unwrap();
+    let decoded = WsylBlock::decode_wire(&wire).unwrap();
+    assert_eq!(decoded, block);
+
+    let expanded = decoded.decode_site_haplotypes();
+    for (b, (key, h0, h1, unph)) in raw.iter().enumerate() {
+        let (got0, got1) = expanded.get(key).unwrap();
+        assert_eq!(got0, h0);
+        assert_eq!(got1, h1);
+        let b_u8 = u8::try_from(b).unwrap();
+        for &s in unph {
+            assert!(!decoded.is_phased(b_u8, s));
+        }
+    }
+
+    let ys: Vec<[f64; 3]> = (0..usize::try_from(universe).unwrap())
+        .map(|s| {
+            let f = f64::from(u32::try_from(s).unwrap());
+            [(f * 0.17).sin(), (f * 0.31).cos(), 1.0]
+        })
+        .collect();
+    let mailman = decoded.mailman_xty(&ys);
+    for (b, row) in mailman.iter().enumerate() {
+        let b_u8 = u8::try_from(b).unwrap();
+        let mut exp = [0.0_f64; 3];
+        for (s, y) in ys.iter().enumerate() {
+            let d = f64::from(decoded.dosage(b_u8, u16::try_from(s).unwrap()));
+            for t in 0..3 {
+                exp[t] += d * y[t];
+            }
+        }
+        for t in 0..3 {
+            assert!((row[t] - exp[t]).abs() < 1e-12);
+        }
+    }
+
+    let subset: Vec<u16> = (0..3_202_u16).step_by(10).collect();
+    let y_sub: Vec<[f64; 3]> = subset.iter().map(|&s| ys[usize::from(s)]).collect();
+    let sub_mm = decoded.mailman_xty_subset(&subset, &y_sub);
+    let mut buf = Vec::new();
+    for b in 0..64_u8 {
+        decoded.subset_dosages(b, &subset, &mut buf);
+        let mut exp = [0.0_f64; 3];
+        for (&d, y) in buf.iter().zip(&y_sub) {
+            for t in 0..3 {
+                exp[t] += f64::from(d) * y[t];
+            }
+        }
+        for t in 0..3 {
+            assert!((sub_mm[usize::from(b)][t] - exp[t]).abs() < 1e-12);
+        }
+    }
+
+    let mut scrubbed = decoded;
+    let shredded: Vec<u16> = (0..500_u16).collect();
+    scrubbed.scrub_subjects(&shredded);
+    for &s in &shredded {
+        for b in 0..64_u8 {
+            assert_eq!(scrubbed.dosage(b, s), 0);
+            assert!(scrubbed.is_phased(b, s));
+        }
+    }
+}
+
+#[test]
+fn adaptive_split_triggers_when_dictionary_exceeds_limit() {
+    let universe = 5_000_u32;
+    let raw = synthetic_founder_cohort(universe, 64, 5_000);
+    let inputs: Vec<WsylSiteInput<'_>> = raw
+        .iter()
+        .map(|(k, h0, h1, u)| WsylSiteInput {
+            site_key: *k,
+            hap0: h0,
+            hap1: h1,
+            unphased: u,
+        })
+        .collect();
+    let blocks = WsylBlock::encode_adaptive(universe, &inputs).unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].site_keys().len(), 32);
+    assert_eq!(blocks[1].site_keys().len(), 32);
+}
+
+proptest! {
+    #[test]
+    fn prop_roaring_view_matches_croaring_for_random_sets(
+        ranges in proptest::collection::vec((0_u16..=65_000, 1_u16..=500), 0..24),
+        points in proptest::collection::vec(any::<u16>(), 0..64),
+    ) {
+        let mut bm = Bitmap::new();
+        for (start, len) in ranges {
+            let end = u32::from(start).saturating_add(u32::from(len)).min(65_536);
+            bm.add_range(u32::from(start)..end);
+        }
+        for p in points {
+            bm.add(u32::from(p));
+        }
+        check_view_parity(bm);
+    }
+}

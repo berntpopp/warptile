@@ -1,20 +1,20 @@
-//! Lazy single-sub-block wire evaluation and block decoding for `WBSI`, `WBS2`, `WBS3`, and
-//! `WBS4` callability planes.
+//! Lazy single-sub-block wire evaluation and block decoding for `WBSI`, `WBS2`, `WBS3`, `WBS4`,
+//! and `WBS5` callability planes using zero-copy [`RoaringStripeView`] (zero `croaring` FFI).
 
-use croaring::{Bitmap, Portable};
 use warptile_codec::{
     BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, COMPACT_SET_EMPTY,
-    COMPACT_SET_ROARING, COMPACT_SET_SPARSE_U16, SUBBLOCKS_PER_WINDOW, open_bsi_body,
+    COMPACT_SET_ROARING, COMPACT_SET_SPARSE_U16, EMPTY_PORTABLE_ROARING as CODEC_EMPTY_ROARING,
+    RoaringStripeView, SUBBLOCKS_PER_WINDOW, open_bsi_body,
 };
 use warptile_core::wire::WireCursor;
-use warptile_core::{CallabilityBand, CoreError, LocalSubjectId, STRIPE_WIDTH, WindowId};
+use warptile_core::{CallabilityBand, CoreError, LocalSubjectId, WindowId};
 
 use crate::bitset::StripeBitset;
 use crate::callability::{SUBBLOCK_BP, window_offset_of};
 use crate::wirefmt::{expect_eof, read_window, to_usize};
 
 /// Canonical 8-byte portable Roaring serialization of an empty bitmap.
-pub(crate) const EMPTY_PORTABLE_ROARING: [u8; 8] = [0x3a, 0x30, 0, 0, 0, 0, 0, 0];
+pub(crate) const EMPTY_PORTABLE_ROARING: [u8; 8] = CODEC_EMPTY_ROARING;
 
 /// Wire format version of a serialized `ComplementBsiWindow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,31 +81,6 @@ fn read_varint_slice<'a>(cur: &mut WireCursor<'a>) -> Result<&'a [u8], CoreError
     cur.read_slice(len)
 }
 
-fn decode_portable_slice(bytes: &[u8]) -> Result<Bitmap, CoreError> {
-    let bmp = Bitmap::try_deserialize::<Portable>(bytes)
-        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
-    if bmp.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
-        return Err(CoreError::Codec(
-            "BSI bitmap subject exceeds stripe width".to_owned(),
-        ));
-    }
-    Ok(bmp)
-}
-
-fn read_varint_portable_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError> {
-    let len = usize::try_from(cur.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
-        context: "portable bitmap length",
-    })?;
-    let bytes = cur.read_slice(len)?;
-    let bmp = decode_portable_slice(bytes)?;
-    if bmp.get_serialized_size_in_bytes::<Portable>() != bytes.len() {
-        return Err(CoreError::Codec(
-            "portable Roaring bitmap length mismatch".to_owned(),
-        ));
-    }
-    Ok(bmp)
-}
-
 fn read_u16_gap_list_apply(
     cur: &mut WireCursor<'_>,
     mut on_id: impl FnMut(u16),
@@ -145,26 +120,31 @@ fn read_u16_gap_list_apply(
     Ok(())
 }
 
-fn read_compact_set_bitmap(cur: &mut WireCursor<'_>) -> Result<Bitmap, CoreError> {
+/// Checks whether `offset_in_block` is covered by the `WBS4`/`WBS5` coverage prefix with zero
+/// heap allocation and zero `croaring` FFI.
+fn is_offset_covered(cur: &mut WireCursor<'_>, offset_in_block: u16) -> Result<bool, CoreError> {
     match cur.read_u8()? {
-        COMPACT_SET_EMPTY => Ok(Bitmap::new()),
-        COMPACT_SET_SPARSE_U16 => {
-            let mut ids: Vec<u32> = Vec::new();
-            read_u16_gap_list_apply(cur, |id| ids.push(u32::from(id)))?;
-            Ok(Bitmap::of(&ids))
-        }
-        COMPACT_SET_ROARING => read_varint_portable_bitmap(cur),
-        other => Err(CoreError::Codec(format!(
-            "unknown WBS3 compact set tag {other}"
-        ))),
-    }
-}
-
-/// Reads the coverage prefix of a `WBS4` sub-block body (`None` = every offset).
-fn read_covered_offsets(cur: &mut WireCursor<'_>) -> Result<Option<Bitmap>, CoreError> {
-    match cur.read_u8()? {
-        0 => Ok(None),
-        1 => read_compact_set_bitmap(cur).map(Some),
+        0 => Ok(true),
+        1 => match cur.read_u8()? {
+            COMPACT_SET_EMPTY => Ok(false),
+            COMPACT_SET_SPARSE_U16 => {
+                let mut found = false;
+                read_u16_gap_list_apply(cur, |id| {
+                    if id == offset_in_block {
+                        found = true;
+                    }
+                })?;
+                Ok(found)
+            }
+            COMPACT_SET_ROARING => {
+                let raw = read_varint_slice(cur)?;
+                let view = RoaringStripeView::parse(raw)?;
+                Ok(view.contains(offset_in_block))
+            }
+            other => Err(CoreError::Codec(format!(
+                "unknown WBS3 compact set tag {other}"
+            ))),
+        },
         other => Err(CoreError::Codec(format!(
             "invalid BSI coverage flag {other}"
         ))),
@@ -185,13 +165,13 @@ fn fill_polar_portable(
         }
         return Ok(());
     }
-    let bmp = decode_portable_slice(raw_portable)?;
+    let view = RoaringStripeView::parse(raw_portable)?;
     if is_direct {
-        out.fill_from_roaring(&bmp)
+        view.fill_words(out.words_mut());
     } else {
-        out.clone_from(active);
-        out.clear_from_roaring(&bmp)
+        view.fill_complement_words(active.words(), out.words_mut());
     }
+    Ok(())
 }
 
 fn fill_polar_compact(
@@ -256,7 +236,7 @@ fn xor_compact_delta(
         COMPACT_SET_ROARING => {
             let raw = read_varint_slice(cur)?;
             if apply && raw != EMPTY_PORTABLE_ROARING {
-                dst.xor_from_roaring(&decode_portable_slice(raw)?)?;
+                RoaringStripeView::parse(raw)?.xor_into_words(dst.words_mut());
             }
             Ok(())
         }
@@ -284,7 +264,8 @@ fn read_upfront_subblock_lens(
 
 /// Lazily extracts `(active, ref_pass)` at `pos_0based` from a serialized [`crate::CallabilityPlane`]
 /// payload (`window | u32_len(WBSI/WBS2/WBS3)`), skipping the 15 untouched `4 kb` sub-blocks and
-/// evaluating directly on [`StripeBitset`] without intermediate Roaring allocations.
+/// evaluating directly on [`StripeBitset`] via zero-copy [`RoaringStripeView`] without `croaring`
+/// allocations.
 pub(crate) fn decode_lazy_callability_at(
     cur: &mut WireCursor<'_>,
     expected_window: WindowId,
@@ -314,8 +295,8 @@ pub(crate) fn decode_lazy_callability_at(
         ref_pass_out.clear_all();
         return Ok(());
     }
-    let active = decode_portable_slice(active_bytes)?;
-    active_out.fill_from_roaring(&active)?;
+    let active_view = RoaringStripeView::parse(active_bytes)?;
+    active_view.fill_words(active_out.words_mut());
     if min_band == CallabilityBand::Band0Uncallable {
         ref_pass_out.clone_from(active_out);
         return Ok(());
@@ -376,10 +357,8 @@ pub(crate) fn eval_wbsi_subblock_into(
     };
     let is_v3 = version.is_compact();
     let mut sub = WireCursor::new(&raw_cow);
-    if version.has_coverage()
-        && let Some(covered) = read_covered_offsets(&mut sub)?
-        && !covered.contains(u32::from(offset) % SUBBLOCK_BP)
-    {
+    let off_in_blk = offset % 4096;
+    if version.has_coverage() && !is_offset_covered(&mut sub, off_in_blk)? {
         out.clear_all();
         return Ok(());
     }
@@ -423,7 +402,7 @@ pub(crate) fn eval_wbsi_subblock_into(
             } else {
                 let d0 = read_varint_slice(&mut sub)?;
                 if need_s0 && d0 != EMPTY_PORTABLE_ROARING {
-                    s0.xor_from_roaring(&decode_portable_slice(d0)?)?;
+                    RoaringStripeView::parse(d0)?.xor_into_words(s0.words_mut());
                 }
             }
         }
@@ -433,7 +412,7 @@ pub(crate) fn eval_wbsi_subblock_into(
             } else {
                 let d1 = read_varint_slice(&mut sub)?;
                 if d1 != EMPTY_PORTABLE_ROARING {
-                    out.xor_from_roaring(&decode_portable_slice(d1)?)?;
+                    RoaringStripeView::parse(d1)?.xor_into_words(out.words_mut());
                 }
             }
         }

@@ -3,8 +3,10 @@
 
 use std::collections::HashSet;
 
-use croaring::{Bitmap, Portable};
-use warptile_codec::{SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane};
+use croaring::Bitmap;
+use warptile_codec::{
+    RoaringStripeView, SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane,
+};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, CallabilityBand, ContigId, CoreError, LocalSubjectId,
@@ -485,9 +487,8 @@ pub(crate) fn decode_sparse_inputs_from_wire(
         ));
     }
     if qc_raw != crate::callability::EMPTY_PORTABLE_ROARING {
-        let site_qc_fail = Bitmap::try_deserialize::<Portable>(qc_raw)
-            .ok_or_else(|| CoreError::Codec("corrupt portable Roaring bitmap".to_owned()))?;
-        if site_qc_fail.contains(offset_u32) {
+        let site_qc_fail = RoaringStripeView::parse(qc_raw)?;
+        if u16::try_from(offset_u32).is_ok_and(|off16| site_qc_fail.contains(off16)) {
             out.tech_pass = false;
             return Ok(());
         }
@@ -498,11 +499,9 @@ pub(crate) fn decode_sparse_inputs_from_wire(
         let t_pos = cur.read_u32()?;
         let raw_bmp = cur.read_bytes_u32()?;
         if t_pos == pos_0based {
-            let resolved = Bitmap::try_deserialize::<Portable>(raw_bmp)
-                .ok_or_else(|| CoreError::Codec("corrupt targeted Roaring bitmap".to_owned()))?;
-            check_local_bitmap(&resolved, "targeted resolution")?;
+            let resolved = RoaringStripeView::parse(raw_bmp)?;
             let mut mask = Box::new(StripeBitset::new());
-            mask.fill_from_roaring(&resolved)?;
+            resolved.fill_words(mask.words_mut());
             out.targeted_res = Some(mask);
         }
     }
@@ -590,19 +589,21 @@ pub(crate) fn decode_wire_stars_and_ploidy(
         let het_raw = cur.read_bytes_u32()?;
         let hom_raw = cur.read_bytes_u32()?;
         if s_pos == pos_0based {
-            let s_het = Bitmap::try_deserialize::<Portable>(het_raw)
-                .ok_or_else(|| CoreError::Codec("corrupt star_het bitmap".to_owned()))?;
-            let s_hom = Bitmap::try_deserialize::<Portable>(hom_raw)
-                .ok_or_else(|| CoreError::Codec("corrupt star_hom bitmap".to_owned()))?;
+            let s_het = RoaringStripeView::parse(het_raw)?;
+            let s_hom = RoaringStripeView::parse(hom_raw)?;
             if !s_het.is_empty() {
-                out.star_het
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .or_from_roaring(&s_het)?;
+                s_het.or_into_words(
+                    out.star_het
+                        .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                        .words_mut(),
+                );
             }
             if !s_hom.is_empty() {
-                out.star_hom
-                    .get_or_insert_with(|| Box::new(StripeBitset::new()))
-                    .or_from_roaring(&s_hom)?;
+                s_hom.or_into_words(
+                    out.star_hom
+                        .get_or_insert_with(|| Box::new(StripeBitset::new()))
+                        .words_mut(),
+                );
             }
         }
     }

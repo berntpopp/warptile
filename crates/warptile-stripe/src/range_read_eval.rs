@@ -5,12 +5,10 @@
 //! `tail`), producing bit-exact [`CascadeCounts`] and [`CascadeResult`] parity with
 //! [`crate::SuperTileView`].
 
-use croaring::{Bitmap, Portable};
-use warptile_codec::{CommonPlaneBlock, RareMiniBlock};
+use warptile_codec::{CommonPlaneBlock, RareMiniBlock, RoaringStripeView};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
-    CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, STRIPE_WIDTH, SubjectStripeId,
-    WindowId,
+    CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, SubjectStripeId, WindowId,
 };
 
 use crate::bitset::StripeBitset;
@@ -22,7 +20,7 @@ use crate::inferred_stars::settle_and_borrow;
 use crate::range_read::{SECTION_SUBTOC_LEN_U32, SectionSubToc, SiteBlockKind};
 use crate::section::SparseSectionScratch;
 use crate::section_wire::decode_wire_stars_and_ploidy;
-use crate::wirefmt::{check_local_bitmap, read_count, read_window, to_usize};
+use crate::wirefmt::{read_count, read_window, to_usize};
 
 /// Partial byte slices fetched via `GetRange` for one `(stripe, modality)` section.
 #[derive(Debug, Clone, Copy)]
@@ -99,9 +97,8 @@ fn populate_scratch_from_leaf(
         ));
     }
     if qc_raw != EMPTY_PORTABLE_ROARING {
-        let site_qc_fail = Bitmap::try_deserialize::<Portable>(qc_raw)
-            .ok_or_else(|| CoreError::Codec("corrupt portable Roaring bitmap".to_owned()))?;
-        if site_qc_fail.contains(offset_u32) {
+        let site_qc_fail = RoaringStripeView::parse(qc_raw)?;
+        if site_qc_fail.contains(offset_u16) {
             out.tech_pass = false;
             return Ok(());
         }
@@ -112,11 +109,9 @@ fn populate_scratch_from_leaf(
         let t_pos = cur.read_u32()?;
         let raw_bmp = cur.read_bytes_u32()?;
         if t_pos == pos_0based {
-            let resolved = Bitmap::try_deserialize::<Portable>(raw_bmp)
-                .ok_or_else(|| CoreError::Codec("corrupt targeted Roaring bitmap".to_owned()))?;
-            check_local_bitmap(&resolved, "targeted resolution")?;
+            let resolved = RoaringStripeView::parse(raw_bmp)?;
             let mut mask = Box::new(StripeBitset::new());
-            mask.fill_from_roaring(&resolved)?;
+            resolved.fill_words(mask.words_mut());
             out.targeted_res = Some(mask);
         }
     }
@@ -179,14 +174,8 @@ fn eval_callability_leaf(
     if active_bytes == EMPTY_PORTABLE_ROARING {
         return Ok((active_out, ref_pass_out));
     }
-    let active_bm = Bitmap::try_deserialize::<Portable>(active_bytes)
-        .ok_or_else(|| CoreError::Codec("invalid portable Roaring bitmap".to_owned()))?;
-    if active_bm.maximum().is_some_and(|m| m >= STRIPE_WIDTH) {
-        return Err(CoreError::Codec(
-            "BSI bitmap subject exceeds stripe width".to_owned(),
-        ));
-    }
-    active_out.fill_from_roaring(&active_bm)?;
+    let active_view = RoaringStripeView::parse(active_bytes)?;
+    active_view.fill_words(active_out.words_mut());
     if min_band == CallabilityBand::Band0Uncallable {
         ref_pass_out.clone_from(&active_out);
         return Ok((active_out, ref_pass_out));
@@ -260,11 +249,22 @@ fn populate_site_leaf(
     let mut hom = Box::new(StripeBitset::new());
     match kind {
         SiteBlockKind::Common => {
-            let block = CommonPlaneBlock::decode_wire(site_bytes)?;
-            if let Some(site) = block.site(allele_idx) {
-                hom.fill_from_roaring(&site.hom_alt)?;
-                let het_bm = site.carriers.andnot(&site.hom_alt);
-                het.fill_from_roaring(&het_bm)?;
+            let (_, sites, _) = CommonPlaneBlock::decode_sites(site_bytes)?;
+            if let Some(site) = sites.into_iter().find(|s| s.site_key() == allele_idx) {
+                let (carriers, hom_alt, _, _) = site.into_planes();
+                if let (Some(c_words), Some(h_words)) = (carriers.words(), hom_alt.words()) {
+                    for (dst, &w) in hom.words_mut().iter_mut().zip(h_words) {
+                        *dst = w;
+                    }
+                    for (idx, (dst, &cw)) in het.words_mut().iter_mut().zip(c_words).enumerate() {
+                        let hw = h_words.get(idx).copied().unwrap_or(0);
+                        *dst = cw & !hw;
+                    }
+                } else {
+                    hom.fill_from_roaring(hom_alt.bitmap())?;
+                    let het_bm = carriers.bitmap().andnot(hom_alt.bitmap());
+                    het.fill_from_roaring(&het_bm)?;
+                }
             }
         }
         SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {

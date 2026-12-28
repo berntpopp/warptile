@@ -348,15 +348,13 @@ impl ModalitySection {
         if let Some(site) = self.site(allele_idx)
             && site.k_stripe() > 0
         {
-            if !site.hom_alt().is_empty() {
-                let mut hom = Box::new(StripeBitset::new());
-                hom.fill_from_roaring(site.hom_alt())?;
+            let mut het = Box::new(StripeBitset::new());
+            let mut hom = Box::new(StripeBitset::new());
+            let (has_het, has_hom) = site.fill_het_hom_words(&mut het, &mut hom)?;
+            if has_hom {
                 out.hom = Some(hom);
             }
-            let het_bmp = site.het();
-            if !het_bmp.is_empty() {
-                let mut het = Box::new(StripeBitset::new());
-                het.fill_from_roaring(&het_bmp)?;
+            if has_het {
                 out.het = Some(het);
             }
         }
@@ -438,8 +436,7 @@ impl ModalitySection {
             out.is_targeted_resolution_pass = Some(mask);
         }
         if let Some(site) = self.site(allele_idx) {
-            out.hom_alt_carriers.fill_from_roaring(site.hom_alt())?;
-            out.het_carriers.fill_from_roaring(&site.het())?;
+            let _ = site.fill_het_hom_words(&mut out.het_carriers, &mut out.hom_alt_carriers)?;
         }
         if !self.spanning_deletions.is_empty()
             && let Ok(off16) = u16::try_from(offset_u32)

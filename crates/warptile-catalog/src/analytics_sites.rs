@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
-use warptile_codec::SubjectSet;
+use warptile_codec::{SubjectSet, harley_seal_diploid_counts};
 use warptile_core::bits::{copy_bits, numbers};
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
@@ -282,7 +282,9 @@ impl SiteGenotypes {
         let Some(plane) = plane else {
             return;
         };
-        let left_out = rejected.clone().filter(|l| plane.sets()[0].contains(*l));
+        let left_out = rejected
+            .clone()
+            .filter(|&l| u16::try_from(l).is_ok_and(|id| plane.contains_carrier(id)));
         let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
         self.with_copies = self.with_copies.saturating_add(carriers);
@@ -307,11 +309,9 @@ impl SiteGenotypes {
                     }
                 }
             }
-            let mut copies = 0_u64;
-            for ((one, two), member) in one.iter_mut().zip(&two).zip(&members.words) {
-                let carriers = u64::from((*one & member).count_ones());
-                copies = copies.saturating_add(carriers);
-                copies = copies.saturating_add((two & member).count_ones().into());
+            let [c_all, c_hom] = harley_seal_diploid_counts(&one, &two, &members.words);
+            let copies = c_all.saturating_add(c_hom);
+            for (one, two) in one.iter_mut().zip(&two) {
                 *one &= !two;
             }
             self.add_planes(members, subjects, [&one, &two]);
@@ -320,6 +320,25 @@ impl SiteGenotypes {
             return;
         }
         let first = self.carriers.len();
+        if let (Some(rare_all), Some(rare_hom)) = (plane.rare_carriers(), plane.rare_hom_alt()) {
+            self.carriers.reserve(rare_all.len());
+            let mut hom = rare_hom.iter().copied().peekable();
+            let mut rej = rejected.peekable();
+            for &id in rare_all {
+                let raw = u32::from(id);
+                while rej.next_if(|&r| r < raw).is_some() {}
+                let is_hom = hom.next_if_eq(&id).is_some();
+                if rej.peek() == Some(&raw) {
+                    continue;
+                }
+                if let Some(i) = members.index_of(raw) {
+                    self.carriers.push((i, if is_hom { 2 } else { 1 }));
+                }
+            }
+            let copies = self.carriers.iter().skip(first).map(|&(_, d)| u64::from(d));
+            self.ac = self.ac.saturating_add(copies.sum());
+            return;
+        }
         let [all, hom_alt] = &mut self.scratch;
         for (set, out) in plane.sets().into_iter().zip([&mut *all, &mut *hom_alt]) {
             read_members(set, out);

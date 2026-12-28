@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use warptile_codec::{DiploidSiteStats, NibbleLut, harley_seal_diploid_counts};
+
 use crate::analytics_blocks::vectorised;
 use crate::analytics_sites::{SiteGenotypes, is_rare};
 
@@ -100,18 +102,32 @@ impl<'a> Planes<'a> {
         Some(out)
     }
 
-    /// Subjects of `mask` with one and with two copies.
+    /// Subjects of `mask` with one and with two copies (via 15:4 Harley-Seal CSA).
     pub(crate) fn carriers(&self, mask: &Plane) -> [u64; 2] {
         vectorised(
             #[inline(always)]
-            || {
-                let (mut one, mut two) = (0_u64, 0_u64);
-                for ((&a, &b), &m) in self.one.iter().zip(self.two.iter()).zip(mask) {
-                    one = one.wrapping_add(u64::from((a & m).count_ones()));
-                    two = two.wrapping_add(u64::from((b & m).count_ones()));
-                }
-                [one, two]
-            },
+            || harley_seal_diploid_counts(&self.one, &self.two, mask),
+        )
+    }
+
+    /// Single-pass fused diploid QC summary and branchless Four-Russians nibble-LUT regression dot
+    /// product directly over the bitplanes.
+    #[allow(dead_code, reason = "public kernel hook for fused GWAS/export paths")]
+    pub(crate) fn fused_qc_and_dot<const T: usize>(
+        &self,
+        lut: &NibbleLut<T>,
+        mask: &Plane,
+    ) -> (DiploidSiteStats, [f64; T]) {
+        if self.gone.is_empty() {
+            return vectorised(
+                #[inline(always)]
+                || lut.fused_qc_and_dot(&self.one, &self.two, mask),
+            );
+        }
+        let called: Vec<u64> = mask.iter().zip(&self.gone).map(|(&m, &g)| m & !g).collect();
+        vectorised(
+            #[inline(always)]
+            || lut.fused_qc_and_dot(&self.one, &self.two, &called),
         )
     }
 
@@ -208,5 +224,32 @@ mod tests {
             [commonest(5, 5, 5), commonest(1, 3, 3), commonest(1, 3, 2)],
             [0.0, 2.0, 1.0]
         );
+    }
+
+    #[test]
+    fn fused_qc_and_dot_matches_site_planes() {
+        let subjects = 256_u32;
+        let mut site = SiteGenotypes::default();
+        for s in 0..subjects {
+            match s % 5 {
+                0 => site.missing.push(s),
+                1 | 2 => site.carriers.push((s, 1)),
+                3 => site.carriers.push((s, 2)),
+                _ => {}
+            }
+        }
+        let planes = Planes::of(&site, 256).unwrap();
+        let mask = plane_of((0..subjects).map(|s| s % 7 != 0));
+        let ys: Vec<[f64; 2]> = (0..256_u32)
+            .map(|i| [(f64::from(i) * 0.11).sin(), 1.0])
+            .collect();
+        let lut = NibbleLut::new(&ys);
+        let (stats, dot) = planes.fused_qc_and_dot(&lut, &mask);
+        let [c1, c2] = planes.carriers(&mask);
+        assert_eq!(stats.n_het, c1);
+        assert_eq!(stats.n_hom_alt, c2);
+        let expected_ac = c1 + 2 * c2;
+        assert_eq!(stats.ac(), expected_ac);
+        assert!((dot[1] - f64::from(u32::try_from(expected_ac).unwrap())).abs() < 1e-12);
     }
 }
