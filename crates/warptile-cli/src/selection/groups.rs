@@ -538,7 +538,7 @@ fn message(error: &CoreError) -> String {
     }
 }
 
-fn read_list(path: &str) -> Result<String, String> {
+pub fn read_list(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
