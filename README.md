@@ -306,7 +306,7 @@ Use `ingest --bulk-load` for files with many samples in `clinical-dual` and `bio
 takes far longer and stores much more. `locus-bcf` and `locus-gt` import more than 16 samples at once anyway. In
 every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
 `AD` if 2 or more reads show the allele). Of calls with an allele, `clinical-dual` keeps `GT`, `GQ`, `DP`, `AD`,
-`PL`, phase sets and `VAF`, but no others, such as `SB` or `FT`. Its default import keeps all of them.
+`PL`, phase sets and `VAF`, but not `SB`, `FT` or others. The default import into it keeps them all.
 
 ### Erasing a subject (`delete --shred-subject`)
 
