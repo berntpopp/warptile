@@ -58,6 +58,9 @@ struct StoredShard {
     samples: usize,
     /// First and last name in the order of their bytes.
     names: (String, String),
+    /// The tags of the samples. Older releases leave them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tags: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -376,11 +379,24 @@ impl SampleTable {
         names.filter(|name| !name.starts_with(PREFIX)).collect()
     }
 
-    /// The tags of the loaded entries.
+    /// The tags of the loaded entries, and those that the directory has for the others.
     #[must_use]
     pub fn tag_names(&self) -> BTreeSet<&str> {
         let names = self.column_names();
-        names.filter_map(|name| name.strip_prefix(PREFIX)).collect()
+        let loaded = names.filter_map(|name| name.strip_prefix(PREFIX));
+        let others = self.shards.values().filter(|s| s.samples.is_none());
+        let others = others.filter_map(|s| s.stored.as_ref()?.tags.as_ref());
+        loaded.chain(others.flatten().map(String::as_str)).collect()
+    }
+
+    /// Whether [`Self::tag_names`] has the tags of all entries, loaded or not.
+    #[must_use]
+    pub fn knows_all_tags(&self) -> bool {
+        let is_known = |s: &Shard| {
+            let in_directory = s.stored.as_ref().is_some_and(|s| s.tags.is_some());
+            s.samples.is_some() || in_directory && self.pending.is_none()
+        };
+        self.opened && self.shards.values().all(is_known)
     }
 
     /// Gives an attribute of all loaded entries another name, which none of them has.
@@ -466,11 +482,14 @@ impl SampleTable {
 fn describe(shard: u64, file: String, samples: &SampleColumns) -> StoredShard {
     let names = || samples.iter().map(|(_, sample)| sample.name());
     let own = |name: Option<&str>| name.unwrap_or_default().to_owned();
+    let tags = samples.attribute_names();
+    let tags = tags.filter_map(|name| name.strip_prefix(PREFIX));
     StoredShard {
         shard,
         file,
         samples: samples.len(),
         names: (own(names().min()), own(names().max())),
+        tags: Some(tags.map(str::to_owned).collect()),
     }
 }
 

@@ -24,6 +24,7 @@ use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
 use crate::cmd_write::open_store_for_read;
+use crate::cohort_names::load_wanted;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
@@ -68,7 +69,14 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         meta.ensure_headers_loaded()?;
     } else {
         meta.ensure_alleles_loaded()?;
-        meta.ensure_samples_loaded()?;
+        if args.filter.group.is_empty() {
+            let groups = meta.saved_groups().read()?.into_iter();
+            let groups = groups.map(|group| group.name).collect();
+            let live = engine.live_subjects(None)?;
+            load_wanted(&mut meta.samples, &args.samples, &live, &groups)?;
+        } else {
+            meta.ensure_samples_loaded()?;
+        }
     }
     let mut status = match (args.format, args.callset_id) {
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {
