@@ -291,22 +291,29 @@ impl Persons<'_> {
         for &parent in self.watched.all {
             let local = parent.local_id().0;
             let is_poor = poor.contains(&parent.local_id());
-            let is_known = !is_poor
-                && match state.ploidy_of(local) {
-                    0 => copies(parent) == 0,
-                    1 => scan.phase.as_ref().is_some_and(|phase| {
-                        match phase.cell(local, 1, false).one_copy() {
-                            OneCopy::Haploid => true,
-                            OneCopy::Half => false,
-                            OneCopy::Unknown => copies(parent) == 1,
-                        }
-                    }),
-                    _ => true,
-                };
+            let is_known = !is_poor && has_whole_genotype(scan, local, copies(parent));
             if !is_known {
                 out.uncertain.push(parent);
             }
         }
+    }
+}
+
+/// Whether it is known of every copy of the locus which allele it has. `expected` is the number of
+/// copies that the person has.
+pub(crate) fn has_whole_genotype(scan: &StripeScan<'_>, local: u16, expected: u8) -> bool {
+    match scan.state.ploidy_of(local) {
+        0 => expected == 0,
+        1 => {
+            scan.phase
+                .as_ref()
+                .is_some_and(|phase| match phase.cell(local, 1, false).one_copy() {
+                    OneCopy::Haploid => true,
+                    OneCopy::Half => false,
+                    OneCopy::Unknown => expected == 1,
+                })
+        }
+        _ => true,
     }
 }
 
@@ -315,7 +322,7 @@ fn count<T>(list: &[T]) -> u64 {
 }
 
 /// `expected` is the number of copies of the locus that the person has.
-fn carried_copies(cell: GenotypeCell, expected: u8) -> CarriedCopies {
+pub(crate) fn carried_copies(cell: GenotypeCell, expected: u8) -> CarriedCopies {
     let is_whole = cell.ploidy >= 2 || cell.phase.one_copy() == OneCopy::Haploid;
     match (cell.dosage >= cell.ploidy, expected) {
         (true, 1) => CarriedCopies::Only,

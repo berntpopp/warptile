@@ -45,6 +45,7 @@ mod analytics_shared;
 mod analytics_singles;
 mod analytics_sites;
 mod analytics_stats;
+mod analytics_trios;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
@@ -120,6 +121,7 @@ mod query_eval;
 mod query_genotypes;
 mod query_overlay;
 mod query_own;
+mod query_people;
 mod query_phase;
 pub mod query_region;
 mod query_resolve;
@@ -178,6 +180,7 @@ pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_relatives::{RelatedPair, RelativesReport};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
+pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
@@ -243,6 +246,7 @@ pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_B
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
+pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};

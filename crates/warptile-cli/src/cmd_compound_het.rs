@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,31 +10,26 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_catalog::{CarrierRequest, WarptileEngine};
-use warptile_core::{AlleleUid, ContigId, CoreError, GlobalSubjectId, SexKaryotype, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, GlobalSubjectId, WindowId};
 
 use crate::annotation_layer::AnnotationLayer;
 use crate::args_compound::CompoundHetArgs;
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_read::apply_min_gq;
-use crate::cmd_relatedness::{name_of, read};
+use crate::cmd_relatedness::name_of;
 use crate::compound_phase::PhaseSource;
 use crate::compound_table::{
     Class, Cohort, GeneCarriers, PAIR_HEADER, PERSON_HEADER, Place, Report, Site, Wanted,
 };
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::families::Families;
 use crate::gene_identity::representatives;
 use crate::output::OutputFile;
-use crate::pedigree::Pedigree;
-use crate::sample_lookup::SampleLookup;
 use crate::selection::{Members, SelectedAlleles, Selection, named_samples};
 use crate::store_meta::StoreMeta;
-use crate::store_meta_v2::materialize_site;
 use crate::store_open::open_store_for_read;
 use crate::store_sites::SiteBatch;
-use crate::subject_table::is_missing;
 
-/// Columns of the sample table with the parents.
-const PARENTS: [&str; 2] = ["father", "mother"];
 /// Most windows whose genotypes are read together, per worker thread.
 const WINDOWS_PER_THREAD: usize = 16;
 /// Genotypes that should be read together at most, which takes 24 bytes each.
@@ -120,109 +114,6 @@ pub async fn run_compound_het(args: &CompoundHetArgs) -> Result<Value, CoreError
     selected.describe(&mut status, selected.alleles());
     state_basis(&engine, &mut status);
     Ok(finish(status, started, engine.range_fetch_stats()))
-}
-
-/// Who is whose parent.
-struct Families {
-    parents: HashMap<GlobalSubjectId, [Option<GlobalSubjectId>; 2]>,
-    /// Names that the store does not have.
-    unknown: BTreeSet<String>,
-}
-
-impl Families {
-    fn read(
-        pedigree: Option<&Path>,
-        engine: &WarptileEngine,
-        meta: &StoreMeta,
-    ) -> Result<Self, CoreError> {
-        let live = engine.live_subjects(None)?;
-        let is_live = |s: &GlobalSubjectId| live.binary_search(s).is_ok();
-        let lookup = SampleLookup::new(meta, &live);
-        let mut out = Self {
-            parents: HashMap::new(),
-            unknown: BTreeSet::new(),
-        };
-        let mut add = |child: GlobalSubjectId, names: [Option<&str>; 2]| {
-            let mut parents = [None; 2];
-            for (slot, name) in parents.iter_mut().zip(names) {
-                let Some(name) = name else {
-                    continue;
-                };
-                *slot = lookup.resolve(name).map_err(CoreError::Codec)?;
-                *slot = slot.filter(is_live);
-                if slot.is_none() {
-                    out.unknown.insert(name.to_owned());
-                }
-            }
-            let [father, mother] = parents;
-            if parents.contains(&Some(child)) || (father.is_some() && father == mother) {
-                return Err(CoreError::Codec(format!(
-                    "the father, the mother and {} must be three persons",
-                    name_of(meta, child)
-                )));
-            }
-            if parents.iter().any(Option::is_some) {
-                out.parents.insert(child, parents);
-            }
-            Ok(())
-        };
-        if let Some(path) = pedigree {
-            let text = read(path)?;
-            for (child, names) in Pedigree::read(&text)?.children() {
-                let child = lookup.resolve(child).map_err(CoreError::Codec)?;
-                if let Some(child) = child.filter(is_live) {
-                    add(child, names)?;
-                }
-            }
-        } else {
-            for child in &live {
-                let entry = meta.samples.get(child.0);
-                let names = PARENTS.map(|column| {
-                    let name = entry.and_then(|entry| entry.attribute(column));
-                    name.filter(|name| !is_missing(name) && *name != "0")
-                });
-                add(*child, names)?;
-            }
-        }
-        out.check_sexes(engine);
-        if !out.unknown.is_empty() {
-            let some: Vec<&str> = out.unknown.iter().take(5).map(String::as_str).collect();
-            warn!(
-                "{} parents are not in the store, among them {}",
-                out.unknown.len(),
-                some.join(", ")
-            );
-        }
-        Ok(out)
-    }
-
-    fn check_sexes(&self, engine: &WarptileEngine) {
-        let wrong = |parent: &Option<GlobalSubjectId>, sex| {
-            parent.is_some_and(|p| engine.subject_karyotype(p).is_ok_and(|known| known == sex))
-        };
-        let swapped = self.parents.values().filter(|[father, mother]| {
-            wrong(father, SexKaryotype::XX) || wrong(mother, SexKaryotype::XY)
-        });
-        let swapped = swapped.count();
-        if swapped > 0 {
-            warn!(
-                "{swapped} persons have a female father or a male mother by the sex in the store"
-            );
-        }
-    }
-
-    fn describe(&self, live: &[GlobalSubjectId]) -> Value {
-        let known = |n: usize| {
-            let parents = live.iter().map(|s| self.parents.get(s).copied());
-            let parents = parents.map(|p| p.unwrap_or_default().iter().flatten().count());
-            parents.filter(|count| *count == n).count()
-        };
-        json!({
-            "with_both_parents": known(2),
-            "with_one_parent": known(1),
-            "parents_not_in_store": self.unknown.len(),
-        })
-    }
 }
 
 #[derive(Default)]
@@ -448,21 +339,15 @@ impl Search<'_> {
             locus.map(|(_, pos, _)| pos)
         });
         let positions: BTreeSet<u32> = positions.collect();
-        let mut bases = HashMap::new();
-        let block = labels.window(window)?;
-        for label in block.labels()? {
-            if positions.contains(&label.pos_0based) {
-                let uid = materialize_site(&label)?.allele_uid;
-                let alleles = (label.ref_bases.to_vec(), label.alt_bases.to_vec());
-                bases.insert(uid, (label.pos_0based, alleles));
-            }
-        }
+        let known = labels.window(window)?.sites_at(&positions)?;
+        let known = known.into_iter();
+        let mut known: HashMap<_, _> = known.map(|site| (site.allele_uid, site)).collect();
         let sites = carried.into_iter().filter_map(|carried| {
-            let (pos, (ref_bases, alt_bases)) = bases.remove(&carried.allele_uid)?;
+            let known = known.remove(&carried.allele_uid)?;
             Some(Arc::new(Site {
-                pos,
-                ref_bases,
-                alt_bases,
+                pos: known.pos_0based,
+                ref_bases: known.ref_bases,
+                alt_bases: known.alt_bases,
                 carried,
             }))
         });

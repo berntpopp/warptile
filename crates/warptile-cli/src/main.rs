@@ -21,6 +21,7 @@ mod args_filter;
 mod args_relatedness;
 mod args_sex;
 mod args_store;
+mod args_trios;
 mod bed_qc;
 mod bigwig;
 mod carriers_json;
@@ -33,6 +34,7 @@ mod cmd_callsets;
 mod cmd_compare;
 mod cmd_compound_het;
 mod cmd_coverage;
+mod cmd_de_novo;
 mod cmd_export;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
@@ -56,6 +58,7 @@ mod count_basis;
 mod coverage_input;
 mod coverage_layer;
 mod erasure;
+mod families;
 mod field_catalog;
 mod field_sections;
 mod field_stats;
@@ -104,6 +107,8 @@ mod subject_table;
 mod summary_tsv;
 mod text_table;
 mod traits;
+mod trio_people;
+mod trio_reads;
 mod versions;
 
 #[cfg(feature = "mimalloc")]
@@ -135,6 +140,7 @@ async fn main() -> ExitCode {
         Command::SexCheck(args) => output::is_stdout(&args.out),
         Command::GeneTest(args) => output::is_stdout(&args.out),
         Command::CompoundHet(args) => output::is_stdout(&args.out),
+        Command::DeNovo(args) => output::is_stdout(&args.out),
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Coverage(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
@@ -203,6 +209,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
+        Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
     }
 }
 

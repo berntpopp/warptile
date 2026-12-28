@@ -167,6 +167,7 @@ keyring is never uploaded: copy it after every import, and replace every copy af
 | `regions` | Add, remove or list named sets of regions from `BED` files, for `in_bed(NAME)` in filters |
 | `gwas` | Association of every allele with quantitative or, with `--case-control`, case-control traits (`--phenotypes`), optionally adjusted for `--covariates` |
 | `compound-het` | Finds persons with two selected alleles of a gene on different copies of the chromosome. Class `trans` is proven by genotype, parents or phase; `possible` means assumed compound heterozygous: two heterozygous alleles without proof. [Definitions](docs/spec/compound-het.md) |
+| `de-novo` | Finds alleles that children have and their parents do not, for all trios of a pedigree in one pass. The class tells whether a parent has reads of the allele (`possible_mosaic`). [Definitions](docs/spec/de-novo.md) |
 | `gene-test` | Tests the rare alleles of each gene together: burden, `SKAT`, `ACAT-V` and their combination, for the traits of `gwas` and masks over an annotation |
 | `bench` | Micro-benchmark of the cascade kernel: repeats one synthetic stripe in memory (`rayon` or `--single-thread`). Not a cohort query benchmark |
 
@@ -359,11 +360,12 @@ warptile query --store "$STORE" --where 'impact >= MODERATE and rare(gnomADe_AF,
 warptile query --store "$STORE" --where 'any("CHILD", het) and none(parents, carrier and gq >= 20)' \
   --group 'parents=family == 7 and role == parent' --out new.tsv
 warptile compound-het --store "$STORE" --where 'impact >= HIGH' --pedigree family.ped --out persons.tsv
+warptile de-novo --store "$STORE" --where 'rare(gnomADe_AF, 0.0001)' --pedigree family.ped --out new.tsv
 warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.01' --output pkd1.vcf.gz
 warptile gene-test --store "$STORE" --traits status --case-control --where 'lof == HC or CADD_PHRED >= 25' --out genes.tsv
 ```
 
-- One language for `query`, `export`, `gwas`, `gene-test` and `compound-het`: fields of the allele (`pos`,
+- One language for `query`, `export`, `gwas`, `gene-test`, `compound-het` and `de-novo`: fields of the allele (`pos`,
   `type`, `af`, `carriers`, `hwe`), of the annotation (`gene`, `impact`, `effect`, `lof` and all fields given to
   `annotate`), and genotypes of a person or group (`any`, `all`, `none`, `count`, `frac` of `carrier`, `het`,
   `hom`, `called`, `gq >= 20`, `depth >= 20`) and `af`, `hwe` and `callrate` of a group. `in_bed(NAME)` or `in_bed(@FILE)` keeps regions.
@@ -640,10 +642,8 @@ shred must take effect immediately.
 
 - [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md)
 - [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
-- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md)
-- [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
+- [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md)
 - [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
-- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md)
-- [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), and [Packed Objects](docs/spec/packed-objects-v1.md)
+- [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), and [Packed Objects](docs/spec/packed-objects-v1.md)
 - [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

@@ -6,16 +6,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use warptile_catalog::{CallsetDescriptor, KnownReads, KnownReadsByAllele};
+use warptile_catalog::{CallsetDescriptor, KnownReads, KnownReadsByAllele, WarptileEngine};
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, CallsetId, ContigId, CoordSystemDigest, CoreError, LocalSubjectId,
     ModalitySlot, SubjectStripeId, WINDOW_SIZE_BP, WindowId,
 };
 use warptile_io::{SiteList, SiteReads};
 
+use super::open_calls::OpenCalls;
 use crate::site_lists::SiteLists;
+use crate::store_open::coord_system_of;
 
-type Place = (SubjectStripeId, ModalitySlot);
+pub type Place = (SubjectStripeId, ModalitySlot);
 
 /// A site list and the current callsets of its load.
 struct Load {
@@ -28,7 +30,7 @@ struct Load {
 }
 
 /// See the [module](self).
-pub(super) struct OtherReads {
+pub struct OtherReads {
     coord_system: CoordSystemDigest,
     loads: Vec<Load>,
     /// Subjects whose capsule can have lines in which they lack the allele.
@@ -59,9 +61,27 @@ pub(super) fn members(words: &[u64]) -> impl Iterator<Item = LocalSubjectId> + '
 }
 
 impl OtherReads {
+    /// Finds the site lists of the current callsets of a store, which are those of `calls`.
+    ///
+    /// # Errors
+    /// Returns read and decoding errors.
+    pub fn of_store(
+        lists: &SiteLists,
+        engine: &WarptileEngine,
+        calls: &OpenCalls<'_>,
+    ) -> Result<Self, CoreError> {
+        let callsets = calls.capsules.callsets();
+        let current = calls.callsets.iter().map(|callset| callset.id);
+        let current = current.filter_map(|id| Some((id, callsets.get(&id)?)));
+        // Without `.warp` capsules, a stored version has only what the tiles have.
+        let have_lines = !engine.storage_profile().is_locus_only();
+        let coord_system = CoordSystemDigest::from_descriptor(coord_system_of(engine));
+        Self::open(lists, coord_system, current, have_lines)
+    }
+
     /// Finds the site lists of the current callsets. `have_lines` tells whether capsules have source
     /// lines.
-    pub fn open(
+    fn open(
         lists: &SiteLists,
         coord_system: CoordSystemDigest,
         current: impl IntoIterator<Item = (CallsetId, CallsetDescriptor)>,

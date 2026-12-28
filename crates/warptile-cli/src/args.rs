@@ -80,6 +80,8 @@ pub enum Command {
     GeneTest(crate::args_analytics::GeneTestArgs),
     /// Find persons with two selected alleles in one gene on different copies (compound heterozygous).
     CompoundHet(crate::args_compound::CompoundHetArgs),
+    /// Find alleles that children have and their parents do not (de novo), for all trios at once.
+    DeNovo(crate::args_trios::DeNovoArgs),
 }
 
 /// Arguments for `warptile init`.
