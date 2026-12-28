@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_capsule::{ReadCount, ReadShare};
+use warptile_capsule::{CallReads, ReadCount, ReadShare};
 use warptile_catalog::{NewAllele, PairFractions, PersonCall, Trio, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, LogHeteroplasmy, WindowId};
 
@@ -20,6 +20,10 @@ use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_read;
 use crate::store_sites::RegionSites;
 use crate::trio_reads::{ReadAllele, Reads, TrioReads, count_text};
+
+/// More than half a step of the stored fractions, which are rounded. An allele can have as much more than
+/// its stored fraction says.
+const ROUNDING: f64 = 0.02;
 
 /// Executes `warptile heteroplasmy`.
 ///
@@ -45,11 +49,12 @@ pub async fn run_heteroplasmy(args: &HeteroplasmyArgs) -> Result<Value, CoreErro
     });
     let selected = selected.transpose()?;
     let alleles = selected.as_ref().map(SelectedAlleles::by_window);
-    let found = engine.mitochondrial_fractions(&pairs, alleles, args.min_fraction)?;
-    let table = table(&engine, &mut meta, &pairs, &found)?;
+    let least = args.min_fraction * (1.0 - ROUNDING);
+    let found = engine.mitochondrial_fractions(&pairs, alleles, least)?;
+    let table = table(&engine, &mut meta, &pairs, &found, args.min_fraction)?;
     write_file(&args.out, &table.text)?;
     set(&mut status, "children_with_mother", json!(pairs.len()));
-    set(&mut status, "lines", json!(found.len()));
+    set(&mut status, "lines", json!(table.lines));
     set(&mut status, "unknown_fractions", json!(table.unknown));
     if engine.storage_profile().is_gt_only() {
         warn!(
@@ -103,6 +108,7 @@ fn mothers(
 
 struct Table {
     text: String,
+    lines: usize,
     /// Fractions that are not known.
     unknown: usize,
 }
@@ -112,11 +118,13 @@ fn table(
     meta: &mut StoreMeta,
     pairs: &[Pair],
     found: &[PairFractions],
+    least: f64,
 ) -> Result<Table, CoreError> {
     let mut out = Table {
         text: "CHROM\tPOS\tREF\tALT\tCHILD\tMOTHER\tCHILD_FRACTION\tMOTHER_FRACTION\tCHILD_HAS_ALLELE\t\
                MOTHER_HAS_ALLELE\tCHILD_DP\tMOTHER_DP\n"
             .to_owned(),
+        lines: 0,
         unknown: 0,
     };
     let mut reads = TrioReads::new(engine, &meta.site_lists())?;
@@ -163,7 +171,13 @@ fn table(
         for (pair, allele) in found.iter().zip(&alleles) {
             let [child, _, mother] = &allele.reads;
             let [of_child, of_mother] = pair.fractions;
-            let fractions = [(of_child, child), (of_mother, mother)].map(|(f, r)| fraction(f, r));
+            let fractions = [(of_child, child), (of_mother, mother)];
+            let best = fractions.map(|(stored, reads)| exact(stored, reads).or(stored));
+            if !best.into_iter().flatten().any(|fraction| fraction >= least) {
+                continue;
+            }
+            out.lines = out.lines.saturating_add(1);
+            let fractions = fractions.map(|(stored, reads)| fraction(stored, reads));
             let is_unknown = |text: &&String| *text == "NA";
             out.unknown = out
                 .unknown
@@ -205,23 +219,29 @@ fn bases(
         .collect())
 }
 
+/// The quotient of the reads, if the stored fraction, which is rounded, comes from them.
+fn exact(stored: Option<f64>, reads: &Reads) -> Option<f64> {
+    let Reads::Counted(CallReads {
+        share: Some(ReadShare::Exact(share)),
+        ..
+    }) = reads
+    else {
+        return None;
+    };
+    let is_same =
+        stored.map(LogHeteroplasmy::from_fraction) == Some(LogHeteroplasmy::from_fraction(*share));
+    is_same.then_some(*share)
+}
+
 /// Text of a fraction. An import keeps a fraction whenever a file has one above 0, or reads of the
 /// allele, so that without it `AD` was 0 if it is known.
 fn fraction(stored: Option<f64>, reads: &Reads) -> String {
-    let (count, share) = match reads {
-        Reads::Few => (Some(ReadCount::Exact(0)), None),
-        Reads::Counted(reads) => (reads.allele, reads.share),
-        Reads::Unknown => (None, None),
+    let count = match reads {
+        Reads::Few => Some(ReadCount::Exact(0)),
+        Reads::Counted(reads) => reads.allele,
+        Reads::Unknown => None,
     };
-    // The stored one is rounded. If it comes from the reads, theirs is better.
-    let is_same = |share: &f64| {
-        stored.map(LogHeteroplasmy::from_fraction) == Some(LogHeteroplasmy::from_fraction(*share))
-    };
-    let exact = match share {
-        Some(ReadShare::Exact(share)) => Some(share).filter(is_same),
-        _ => None,
-    };
-    match (exact.or(stored), count) {
+    match (exact(stored, reads).or(stored), count) {
         (Some(fraction), _) => format!("{fraction:.4}"),
         (None, Some(ReadCount::Exact(0))) => "0".to_owned(),
         _ => "NA".to_owned(),

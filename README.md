@@ -462,7 +462,7 @@ kinship equal `plink2 --make-king-table` on the same positions. These are positi
 alternative allele, `--min-maf` 0.01 and `--min-call-rate` 0.95, thinned evenly to 500,000.
 
 - `RELATION` is `duplicate` (or identical twin), `parent_child`, `siblings`, `second_degree` or `third_degree`.
-  A warning says if there are too few data to tell distant relatives from unrelated people.
+  With raw calls add `--min-gq 20`, else errors make `parent_child` look like `siblings`. A warning tells of too few data.
 - `--unrelated` writes many samples of which no two are related. `--pedigree` lists pairs that differ from it (swaps).
 
 With `--related`, `gwas` and `gene-test` fit a mixed model per trait: relatives share a polygenic effect
@@ -503,7 +503,7 @@ The estimate never uses the stated sex. It combines, outside the pseudoautosomal
 - `KARYOTYPE` is `NA` if the depth is between two numbers of copies, as in a mosaic, or if the evidence
   does not decide. `SEX` is `unclear` if one chrX and no chrY show in genotypes only, or if a man's
   single chrX is heterozygous, which points to DNA of two people.
-- A man who lost chrY in all sequenced cells looks like `X0`.
+- A man who lost chrY in all sequenced cells looks like `X0`. One copy needs data from about 15 Mb of chrX or more.
 - `X_HAPLOID` is the part of the genotypes on chrX that the variant caller wrote with one copy. It did
   so because it was told or assumed the sex, so these are not taken as evidence of a man.
 

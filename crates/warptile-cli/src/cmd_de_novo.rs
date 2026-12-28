@@ -228,12 +228,14 @@ pub async fn run_de_novo(args: &DeNovoArgs) -> Result<Value, CoreError> {
         limits,
         counts: vec![Counts::default(); trios.list.len()],
         on_y_par: 0,
+        by_share: 0,
         out,
     };
     search.run(&mut meta)?;
     let Search {
         counts,
         on_y_par,
+        by_share,
         out,
         ..
     } = search;
@@ -251,6 +253,9 @@ pub async fn run_de_novo(args: &DeNovoArgs) -> Result<Value, CoreError> {
     let profile = engine.storage_profile();
     set(&mut status, "alleles_of_children", json!(totals));
     set(&mut status, "on_chr_y_par_left_out", json!(on_y_par));
+    set(&mut status, "left_out_by_child_ab", json!(by_share));
+    let reported = total(0).saturating_add(total(1)).saturating_add(total(2));
+    warn_about_shares(by_share, reported);
     set(&mut status, "reads", json!(describe_profile(profile)));
     if unknown > 0 && profile != StorageProfile::LocusGt {
         warn!(
@@ -271,6 +276,17 @@ pub async fn run_de_novo(args: &DeNovoArgs) -> Result<Value, CoreError> {
     set(&mut status, "out", json!(args.out.display().to_string()));
     state_basis(&engine, &mut status);
     Ok(finish(status, started, engine.range_fetch_stats()))
+}
+
+/// Tells if `--child-ab` alone leaves out more alleles than are reported.
+fn warn_about_shares(by_share: u64, reported: u64) {
+    if by_share > reported {
+        warn!(
+            "--child-ab alone leaves out {by_share} alleles, and {reported} are reported. Errors of the \
+             caller have few reads, but AD / DP is also low for true alleles if DP counts reads that AD does \
+             not, as in the benchmark files of GIAB: compare both in the files, and lower --child-ab then"
+        );
+    }
 }
 
 fn put(file: &mut OutputFile, text: &str) -> Result<(), CoreError> {
@@ -298,6 +314,8 @@ struct Search<'a> {
     limits: Limits,
     counts: Vec<Counts>,
     on_y_par: u64,
+    /// Alleles that only the share of the reads rules out.
+    by_share: u64,
     out: OutputFile,
 }
 
@@ -415,6 +433,10 @@ impl Search<'_> {
         for found in found {
             let outcome = self.limits.of_reads(found, is_mitochondrial);
             add(&mut self.counts, found.allele.trio, outcome, 1);
+            let [child, ..] = &found.reads;
+            if outcome == Outcome::ChildFewReads && !is_below(child.depth(), self.limits.child_dp) {
+                self.by_share = self.by_share.saturating_add(1);
+            }
             if outcome.is_reported() {
                 self.push_line(&mut text, contig, found, outcome);
             }
