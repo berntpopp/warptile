@@ -15,6 +15,7 @@ mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
 mod analytics_depth_levels;
+mod analytics_dosages;
 mod analytics_firth;
 mod analytics_firth_near;
 mod analytics_folds;
@@ -44,6 +45,7 @@ mod analytics_screen;
 mod analytics_sex;
 mod analytics_shared;
 mod analytics_singles;
+mod analytics_site_sums;
 mod analytics_sites;
 mod analytics_stats;
 mod analytics_trios;
@@ -172,6 +174,7 @@ pub use analytics_case_control::{
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
+pub use analytics_dosages::{DosageSource, DosageSummary, DosageWindow};
 pub use analytics_genes::{
     GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
 };

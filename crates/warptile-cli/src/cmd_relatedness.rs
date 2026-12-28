@@ -15,6 +15,7 @@ use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::dosage_use::warn_if_unused;
 use crate::output::OutputFile;
 use crate::pedigree::{groups, stated_kinship, unlinked};
 use crate::store_meta::StoreMeta;
@@ -52,6 +53,7 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
     warn_about_basis(&engine, args.min_gq.is_some());
+    warn_if_unused(&meta, "relatedness compares")?;
     meta.ensure_samples_loaded()?;
     let contig = args.contig.as_ref().map(|name| {
         let id = meta.contigs.id_of(name);

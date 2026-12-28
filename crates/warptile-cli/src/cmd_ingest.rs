@@ -27,6 +27,7 @@ use crate::bed_qc::apply_modality_scope_and_qc;
 use crate::cmd_write::{
     has_callset_of, refresh_summaries, refresh_summaries_after_adding, sync_contig_ploidy_kinds,
 };
+use crate::dosage_import::{self, FileWithDosages, Source, prepare};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::ingest_versions;
@@ -49,19 +50,29 @@ pub(crate) struct ResolvedIngestParams {
 /// Validates and registers the planned callsets, then persists the sidecar files. Everything a
 /// reader needs to interpret the callsets (contig ids, headers, names, sites) is therefore on disk
 /// before the engine commits the first of them.
+/// What is imported.
+pub type Input<'a> = (ImportedFile, FileWithDosages<'a>);
+
 fn check_and_register(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     map: Option<&SampleMap>,
     params: ResolvedIngestParams,
     planned: &[PlannedCallset],
-    input: ImportedFile,
-) -> Result<(), CoreError> {
+    (input, dosages): Input<'_>,
+) -> Result<Option<serde_json::Value>, CoreError> {
     check_new_callsets(engine, map, planned, params.modality, params.partition)?;
+    let source = dosages.map(|(file, options)| Source {
+        file,
+        options,
+        people: planned.iter().map(PlannedCallset::person).collect(),
+    });
+    let dosages = prepare(meta, planned.iter().map(|p| p.callset), source)?;
     register_samples(engine, meta, map, params.karyotype, planned)?;
     meta.import_log()
         .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
-    meta.save()
+    meta.save()?;
+    Ok(dosages)
 }
 
 pub(crate) async fn ingest_vcf_or_bcf_file(
@@ -71,6 +82,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
+    dosage_import::check(&args.input, args.dosages)?;
     let input = ImportedFile::new(&args.input, args.label.as_deref());
     let genome = open_genome(args.reference.as_deref())?;
     let input = input.aligned_to(genome.as_deref());
@@ -94,7 +106,8 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         notes: Arc::default(),
         reference: genome,
     };
-    let how = (&options, sample_map.as_ref(), input);
+    let file = args.dosages.then_some((args.input.as_path(), &options));
+    let how = (&options, sample_map.as_ref(), (input, file));
     let mut report = if args.keep_current || args.make_current {
         ingest_versions::ingest(engine, meta, cryptor, args, params, how).await?
     } else if args.bulk_load {
@@ -165,7 +178,7 @@ async fn ingest_vcf_by_callset(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
 ) -> Result<serde_json::Value, CoreError> {
     let cap_cryptor = if params.storage_profile.is_locus_only() {
         None
@@ -200,7 +213,7 @@ async fn ingest_vcf_by_callset(
         .collect();
     let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     meta.index_sites(callsets.take_sites());
-    check_and_register(engine, meta, sample_map, params, &planned, input)?;
+    let dosages = check_and_register(engine, meta, sample_map, params, &planned, input)?;
     commit_scope_first(engine, args).await?;
     let mut per_callset = Vec::with_capacity(callsets.len());
     while !callsets.is_empty() {
@@ -214,13 +227,14 @@ async fn ingest_vcf_by_callset(
     }
     let snapshot = engine.flush().await?;
     refresh_summaries_after_adding(engine, meta, is_known).await;
-    Ok(json!({
+    let report = json!({
         "status": "ingested",
         "storage_profile": params.storage_profile.as_str(),
         "encrypted": cap_cryptor.is_some(),
         "committed_seq": snapshot.seq.0,
         "callsets": per_callset,
-    }))
+    });
+    Ok(dosage_import::state(report, dosages))
 }
 
 /// Memory for facts of windows whose tiles wait to be written during a bulk import.
@@ -232,7 +246,7 @@ async fn ingest_vcf_bulk_streaming(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, ImportedFile),
+    (options, sample_map, input): (&VcfIngestOptions, Option<&SampleMap>, Input<'_>),
 ) -> Result<serde_json::Value, CoreError> {
     apply_modality_scope_and_qc(
         engine,
@@ -307,7 +321,7 @@ async fn ingest_vcf_bulk_streaming(
     let meta_index_ms = t_meta_idx.elapsed().as_secs_f64() * 1_000.0;
     let t_meta_save = Instant::now();
     meta.site_lists().save(output.site_list.as_deref())?;
-    check_and_register(engine, meta, sample_map, params, &planned, input)?;
+    let dosages = check_and_register(engine, meta, sample_map, params, &planned, input)?;
     let meta_save_ms = t_meta_save.elapsed().as_secs_f64() * 1_000.0;
 
     let active_session = if let Some(s) = session {
@@ -334,7 +348,7 @@ async fn ingest_vcf_bulk_streaming(
         &report,
         output.chunks_emitted,
         params.storage_profile,
-        cap_cryptor.is_some(),
+        (cap_cryptor.is_some(), dosages),
         (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
     ))
 }
@@ -397,11 +411,11 @@ fn format_bulk_streaming_response(
     report: &BulkIngestReport,
     streaming_chunks: usize,
     storage_profile: StorageProfile,
-    encrypted: bool,
+    (encrypted, dosages): (bool, Option<serde_json::Value>),
     timings_ms: (f64, f64, f64, f64),
 ) -> serde_json::Value {
     let (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms) = timings_ms;
-    json!({
+    let out = json!({
         "status": "ingested",
         "bulk_load": true,
         "storage_profile": storage_profile.as_str(),
@@ -422,7 +436,8 @@ fn format_bulk_streaming_response(
         "meta_save_ms": meta_save_ms,
         "catalog_ingest_ms": meta_index_ms + report.seal_and_pack_ms,
         "compact_and_flush_ms": stream_compact_ms + report.upload_and_commit_ms + meta_save_ms,
-    })
+    });
+    dosage_import::state(out, dosages)
 }
 
 async fn stream_ingested_callsets(
@@ -503,7 +518,7 @@ pub(crate) async fn ingest_rgfa_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned], input)?;
+    check_and_register(engine, meta, None, params, &[planned], (input, None))?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;
@@ -569,7 +584,7 @@ pub(crate) async fn ingest_gaf_file(
         callset: params.callset_id,
         subject,
     };
-    check_and_register(engine, meta, None, params, &[planned], input)?;
+    check_and_register(engine, meta, None, params, &[planned], (input, None))?;
     commit_scope_first(engine, args).await?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;

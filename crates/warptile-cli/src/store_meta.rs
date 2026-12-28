@@ -28,6 +28,7 @@ pub(crate) const LEGACY_ALLELES_JSON_FILE: &str = "alleles.json";
 const LEGACY_ALLELE_OWNERS_FILE: &str = "allele_owners.json";
 pub(crate) const ANNOTATIONS_DIR: &str = "annotations";
 pub(crate) const COVERAGE_DIR: &str = "coverage";
+pub(crate) const DOSAGES_DIR: &str = "dosages";
 pub(crate) const REGIONS_DIR: &str = "regions";
 
 /// Sidecar metadata directory accompanying a local Warptile catalog store.
@@ -111,6 +112,12 @@ impl StoreMeta {
     #[must_use]
     pub fn coverage_dir(&self) -> PathBuf {
         self.root.join(COVERAGE_DIR)
+    }
+
+    /// Directory of the imputed dosages.
+    #[must_use]
+    pub fn dosages_dir(&self) -> PathBuf {
+        self.root.join(DOSAGES_DIR)
     }
 
     /// Directory of the named region sets.

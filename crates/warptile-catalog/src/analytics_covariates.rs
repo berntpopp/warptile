@@ -18,13 +18,15 @@ use warptile_core::CoreError;
 use crate::analytics::{u64_to_f64, usize_to_f64};
 use crate::analytics_blocks::vectorised;
 use crate::analytics_columns::Rows;
+use crate::analytics_dosages::DosageSummary;
 use crate::analytics_gwas::{GwasSite, GwasTraitResult};
 use crate::analytics_linalg::{
     Collinear, Factor, cholesky, collinear_column, dot, orthogonalise, solve_lower, subtract_mean,
 };
 use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
+use crate::analytics_site_sums::{Reduced, SiteSums, degrees_of_freedom, test_genotype};
 use crate::analytics_sites::SiteGenotypes;
-use crate::analytics_stats::{Slope, StudentT, slope_of};
+use crate::analytics_stats::{Slope, StudentT};
 
 /// Smallest share of a predictor's or trait's variation that a downdate may leave. Below it,
 /// rounding of the removed part matters and the site is fitted afresh.
@@ -349,7 +351,7 @@ impl Design {
         let n = self.members.len().saturating_sub(removed.len());
         let as_count = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         let (mut common, mut ac) = (0.0, 0_u64);
-        let sums = if let Some(planes) = planes {
+        let mut sums = if let Some(planes) = planes {
             let [one, two] = planes.carriers(&self.mask);
             let zero = as_count(n).saturating_sub(one).saturating_sub(two);
             common = commonest(zero, one, two);
@@ -361,11 +363,20 @@ impl Design {
             }
             self.sums_of_carriers(site, n)
         };
+        for d in &site.differences {
+            if let Some((basis, traits)) = row(d.subject) {
+                sums.shift(d.copies - common, d.more, (basis, traits));
+            }
+        }
         let slopes = self.slopes(table, site, &sums, &removed);
 
         let haploid = site.haploid.iter().filter(|&&s| row(s).is_some()).count();
         let n = as_count(n);
         let an = n.saturating_mul(2).saturating_sub(as_count(haploid));
+        let dosage = site.has_dosages.then(|| {
+            let (x, xx) = sums.of_dosage(common);
+            DosageSummary::new(n, an, x, xx)
+        });
         let raw = sums.by_trait.iter().zip(&self.raw_sums).enumerate();
         let raw = raw.skip(self.traits.len()).map(|(i, (difference, all))| {
             let gone: f64 = removed.iter().filter_map(|(_, y)| y.get(i)).sum();
@@ -382,6 +393,7 @@ impl Design {
                     se: slope.map(|s| s.se),
                     t_stat: slope.map(|s| s.t),
                     p_value: slope.map(|s| s.p),
+                    dosage,
                 };
             }
         }
@@ -455,8 +467,14 @@ impl Design {
     ) -> Vec<Option<Slope>> {
         let undefined = vec![None; self.traits.len()];
         let df = degrees_of_freedom(sums.n, self.covariates.len());
-        // Both terms are whole numbers, so a constant genotype gives exactly zero.
-        let varies = usize_to_f64(sums.n) * sums.xx - sums.x * sums.x > 0.5;
+        let squares = usize_to_f64(sums.n) * sums.xx;
+        // Without dosages both terms are whole numbers, so a constant genotype gives exactly zero.
+        let least = if site.differences.is_empty() {
+            0.5
+        } else {
+            1e-12 * squares
+        };
+        let varies = squares - sums.x * sums.x > least;
         if df < 1.0 || !varies {
             return undefined;
         }
@@ -576,6 +594,7 @@ impl Design {
         let complete = SiteGenotypes {
             carriers: site.carriers.clone(),
             planes: site.planes.clone(),
+            differences: site.differences.clone(),
             ..SiteGenotypes::default()
         };
         let planes = Planes::of(&complete, table.n_subjects);
@@ -593,49 +612,4 @@ impl Design {
             })
             .collect()
     }
-}
-
-/// Sums over the subjects with a genotype at a site, for the genotype coding `x`.
-#[derive(Default)]
-struct SiteSums {
-    /// Subjects with a genotype, the trait and all covariates.
-    n: usize,
-    x: f64,
-    xx: f64,
-    /// `Q'x`.
-    onto_basis: Vec<f64>,
-    /// `x'e` per trait, then `x'y`.
-    by_trait: Vec<f64>,
-}
-
-/// Projections over the subjects left after a downdate.
-struct Reduced {
-    factor: Result<Factor, Collinear>,
-    onto_basis: Vec<f64>,
-    /// Per trait `(x'e, e'e)` of the residuals.
-    traits: Vec<(f64, f64)>,
-}
-
-/// Subjects less intercept, covariates and genotype.
-fn degrees_of_freedom(n: usize, covariates: usize) -> f64 {
-    usize_to_f64(n) - usize_to_f64(covariates) - 2.0
-}
-
-/// Effects of a genotype with projection `onto_basis`; `None` when it is collinear with the
-/// covariates.
-fn test_genotype(
-    factor: &Factor,
-    onto_basis: &[f64],
-    sums: &SiteSums,
-    traits: &[(f64, f64)],
-    residuals: &StudentT,
-) -> Option<Vec<Option<Slope>>> {
-    let (intercept, along) = onto_basis.split_first()?;
-    let total = intercept.mul_add(-*intercept, sums.xx);
-    let left = total - dot(along, along);
-    if !factor.admits(along, total, left) {
-        return None;
-    }
-    let slope = |&(xy, yy): &(f64, f64)| (yy > 0.0).then(|| slope_of(left, xy, yy, residuals));
-    Some(traits.iter().map(slope).collect())
 }

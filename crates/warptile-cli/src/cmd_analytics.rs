@@ -14,8 +14,8 @@ use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 use crate::analytics_input::parse_prs_weights_tsv;
 use crate::args_analytics::{GwasArgs, GwasFormatArg, PrsArgs};
 use crate::cmd_read::apply_min_gq;
-use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
+use crate::dosage_use::{self, UsedDosages};
 use crate::gwas_models::Models;
 use crate::gwas_summary::TestSummary;
 use crate::gwas_table::{Layout, Plans, Results, test_region};
@@ -30,15 +30,18 @@ use crate::traits::Traits;
 /// files, or propagates engine/output write errors.
 pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    let (engine, mut meta, _keyring) =
+        dosage_use::open_store(&args.access, args.hard_calls).await?;
     warn_about_basis(&engine, false);
     let weights = parse_prs_weights_tsv(&args.weights, &mut meta)?;
     meta.ensure_samples_loaded()?;
     let options = PrsOptions {
         mean_imputation: !args.no_mean_imputation,
     };
-    let output =
-        engine.score_prs_batch_with(&weights.specs, args.modality.map(Into::into), options)?;
+    let modality = args.modality.map(Into::into);
+    let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
+    let source = dosages.source.clone();
+    let output = engine.score_prs_batch_dosages(&weights.specs, modality, options, source)?;
     let mut result = json!({
         "traits": output.trait_names,
         "subjects": output.subjects.len(),
@@ -48,6 +51,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         "unknown_weight_rows": weights.unknown_rows,
         "unknown_weight_examples": weights.unknown_examples,
     });
+    dosages.describe(&mut result);
     if let Some(out_path) = &args.out {
         write_prs_tsv(out_path, &meta, &output).map_err(|e| write_error(out_path, &e))?;
         set(&mut result, "out", json!(out_path.display().to_string()));
@@ -123,7 +127,8 @@ fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, Core
 /// phenotype or covariate TSV input or collinear covariates, or propagates engine/output write errors.
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    let (mut engine, mut meta, _keyring) =
+        dosage_use::open_store(&args.access, args.hard_calls).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     let modality = args.modality.map(ModalitySlot::from);
@@ -152,7 +157,9 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
-    let mut models = Models::new(&engine, args, &traits, modality, depth, firth)?;
+    let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
+    let filters = (depth, dosages.source.clone());
+    let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
     let one;
     let mut by_contig;
     let mut plans = if args.loco {
@@ -175,6 +182,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             out_path: args.out.as_deref(),
             layout,
             summary: summary.as_ref(),
+            has_dosages: dosages.source.is_some(),
         },
     )?;
     let all_tests = summary.map(|summary| summary.describe());
@@ -186,6 +194,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         traits.report_constant(&constant);
     }
     let mut result = json!({ "sites": output.sites });
+    dosages.describe(&mut result);
     if let Some(loco) = loco {
         set(&mut result, "loco", loco);
     }

@@ -1,5 +1,6 @@
 //! Files that keep something beside the genotypes: a header, then one block per `64 kb` window.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,19 @@ fn unknown_format(path: &Path, versions: &[Magic], found: [u8; 8]) -> CoreError 
         }
         other => other,
     }
+}
+
+/// The files `<number>.<extension>` below `dir`, which may not exist, by number.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if the directory cannot be read.
+pub fn numbered_in(dir: &Path, extension: &str) -> Result<BTreeMap<u64, PathBuf>, CoreError> {
+    let names = names_in(dir, extension)?.into_iter();
+    let numbered = names.filter_map(|name| {
+        let path = dir.join(format!("{name}.{extension}"));
+        Some((name.parse().ok()?, path))
+    });
+    Ok(numbered.collect())
 }
 
 /// Path of the file that keeps `name`, which a user chose, below `dir`. `what` says in messages what

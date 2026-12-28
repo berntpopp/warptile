@@ -265,6 +265,7 @@ impl PendingErasure {
         engine.partitions().callsets.ensure_read()?;
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
         coverage.retain(|subject| !meta.samples.was_removed(subject.0))?;
+        crate::dosage_import::erase(engine, meta)?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars).await?;

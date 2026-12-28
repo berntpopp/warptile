@@ -28,6 +28,10 @@ pub struct PrsArgs {
     /// subjects that have a genotype.
     #[arg(long)]
     pub no_mean_imputation: bool,
+    /// Use the whole copies of the genotypes although the store has imputed dosages (`warptile ingest
+    /// --dosages`).
+    #[arg(long)]
+    pub hard_calls: bool,
     /// Optional TSV output file path (`SUBJECT_ID\tSAMPLE\tMISSING_GENOTYPES\t<trait1>...`).
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
@@ -119,6 +123,7 @@ pub enum GwasFormatArg {
 
 /// Arguments for `warptile gwas` (regression of each trait on each allele).
 #[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches")]
 pub struct GwasArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -184,6 +189,10 @@ pub struct GwasArgs {
     /// that called it).
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
+    /// Use the whole copies of the genotypes although the store has imputed dosages (`warptile ingest
+    /// --dosages`).
+    #[arg(long)]
+    pub hard_calls: bool,
     /// Write only results with a p-value up to this, such as `1e-5`. The status still has the number of
     /// all tests of each trait and their inflation (`lambda_gc`).
     #[arg(long, value_name = "P", value_parser = parse_p_value)]

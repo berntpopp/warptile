@@ -13,6 +13,7 @@ use warptile_core::{
 };
 
 use crate::analytics::u64_to_f64;
+use crate::analytics_dosages::DosageSource;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
 use crate::engine::WarptileEngine;
 use crate::facts::allele_scan_locus;
@@ -198,7 +199,8 @@ pub(crate) fn allele_frequency(site: &SiteGenotypes) -> f64 {
     if site.an == 0 {
         0.0
     } else {
-        u64_to_f64(site.ac) / u64_to_f64(site.an)
+        let more: f64 = site.differences.iter().map(|d| d.more).sum();
+        (u64_to_f64(site.ac) + more) / u64_to_f64(site.an)
     }
 }
 
@@ -230,9 +232,26 @@ impl WarptileEngine {
         modality: Option<ModalitySlot>,
         options: PrsOptions,
     ) -> Result<BatchPrsOutput, CoreError> {
+        self.score_prs_batch_dosages(traits, modality, options, None)
+    }
+
+    /// [`Self::score_prs_batch_with`] with the dosages of `dosages` instead of whole copies.
+    ///
+    /// # Errors
+    /// Same as [`Self::score_prs_batch_with`] and [`GwasPlan::use_dosages`](crate::GwasPlan::use_dosages).
+    pub fn score_prs_batch_dosages(
+        &self,
+        traits: &[BatchPrsTraitSpec],
+        modality: Option<ModalitySlot>,
+        options: PrsOptions,
+        dosages: Option<DosageSource>,
+    ) -> Result<BatchPrsOutput, CoreError> {
         let n_traits = traits.len();
         let weights = AlleleWeights::new(traits)?;
-        let index = SubjectIndex::live(self, modality)?;
+        let mut index = SubjectIndex::live(self, modality)?;
+        if let Some(dosages) = dosages {
+            index.use_dosages(dosages)?;
+        }
         let ctx = self.query_context();
         let mut total = WindowScores::new(index.subjects.len(), n_traits);
         let windows = weights.alleles.chunk_by(|a, b| a.window == b.window);
@@ -307,6 +326,9 @@ fn score_window(
         }
         for &(subject, dosage) in &site.carriers {
             out.add(n_traits, subject, f64::from(dosage), site_weights);
+        }
+        for d in &site.differences {
+            out.add(n_traits, d.subject, d.more, site_weights);
         }
         let frequency = allele_frequency(site);
         for &idx in &site.missing {

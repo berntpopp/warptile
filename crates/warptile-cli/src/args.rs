@@ -207,6 +207,14 @@ pub struct IngestArgs {
     /// Like `--keep-current`, but the new callsets become current and the former ones are kept.
     #[arg(long, conflicts_with = "bulk_load")]
     pub make_current: bool,
+    /// Store imputed dosages too, for `warptile gwas` and `prs`: `FORMAT/DS`, or else `FORMAT/GP`.
+    ///
+    /// The input is read twice. A dosage is the expected number of copies, from 0 to that of the
+    /// alleles in `GT`; values that do not fit `GT` are an error. Missing genotypes stay missing.
+    /// Calls of `--modality snp-array` count only in the regions of `--resolution-pass`, so imputed
+    /// genomes need another one.
+    #[arg(long)]
+    pub dosages: bool,
 }
 
 /// Arguments for `warptile delete`.
