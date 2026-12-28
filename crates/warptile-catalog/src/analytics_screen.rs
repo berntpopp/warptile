@@ -59,7 +59,9 @@ pub(crate) struct Screen {
     pub(crate) information: Vec<Vec<f64>>,
     pub(crate) inverse: Vec<Vec<f64>>,
     /// Lower rows of the curvature by the covariate effects.
-    curvature: Vec<Vec<f64>>,
+    pub(crate) curvature: Vec<Vec<f64>>,
+    /// Sum of the residuals times the covariates.
+    pub(crate) gradient: Vec<f64>,
     /// Changes of the covariate effects of [`Null`] to the maximum with the penalty.
     pub(crate) step: Vec<f64>,
     /// Sum of `ln(1 + exp(eta))`.
@@ -126,6 +128,13 @@ impl Screen {
         };
         let information = gram(&|eta, _| weight(eta));
         let inverse = inverse_from_factor(&cholesky(&information, f64::MIN_POSITIVE)?);
+        let mut gradient = vec![0.0; width];
+        let subjects = eta.iter().zip(y).zip(rows.chunks(width));
+        for ((eta, y), row) in subjects.filter(|((eta, _), _)| !eta.is_nan()) {
+            for (sum, x) in gradient.iter_mut().zip(row) {
+                *sum += (y - logistic(*eta)) * x;
+            }
+        }
         let penalised = |eta: f64, row: &[f64]| {
             let weight = weight(eta);
             weight * weight.mul_add(quadratic_form(&inverse, row), 1.0)
@@ -166,6 +175,7 @@ impl Screen {
             softplus: subjects.iter().map(softplus).sum(),
             subjects,
             curvature: gram(&penalised),
+            gradient,
             information,
             inverse,
             step,

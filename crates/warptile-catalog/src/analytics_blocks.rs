@@ -94,6 +94,22 @@ impl Block {
         rows.map(|rows| Self::new(rows, width)).collect()
     }
 
+    /// The first predictor.
+    #[inline(always)]
+    pub(crate) fn first(&self) -> Lanes {
+        let mut out = [0.0; LANES];
+        let steps = self
+            .groups
+            .iter()
+            .take(1)
+            .flatten()
+            .filter_map(|step| step.first());
+        for (out, values) in out.as_chunks_mut::<VECTOR>().0.iter_mut().zip(steps) {
+            *out = *values;
+        }
+        out
+    }
+
     /// `x' b` per subject.
     #[inline(always)]
     pub(crate) fn linear<S: Simd>(&self, simd: S, coefficients: &[f64]) -> Lanes {

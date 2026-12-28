@@ -418,7 +418,7 @@ pub(crate) fn expected_copies(
     }
 }
 
-/// Calls `visit` with the genotypes of every requested site of `window`, ascending.
+/// Calls `visit` with the genotypes of every requested site of `window`, ascending. It may take them.
 ///
 /// # Errors
 /// Returns `.wtl` storage or decoding errors, or the first error of `visit`.
@@ -427,7 +427,7 @@ pub(crate) fn for_each_site(
     index: &SubjectIndex,
     window: WindowId,
     request: &RegionRequest<'_>,
-    mut visit: impl FnMut(&SiteGenotypes) -> Result<(), CoreError>,
+    mut visit: impl FnMut(&mut SiteGenotypes) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let mut scan = WindowScan::load(ctx, window, request)?;
     scan.expect_called(|stripe| index.by_stripe.get(&stripe).map(|m| m.words.as_slice()));
