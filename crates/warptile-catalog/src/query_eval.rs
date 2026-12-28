@@ -546,12 +546,6 @@ impl AlleleDose {
         }
     }
 
-    /// Copies of the allele.
-    pub(crate) fn ac(&self) -> u64 {
-        let two = self.two.popcnt().saturating_mul(2);
-        self.one.popcnt().saturating_add(two)
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.one.is_empty() && self.two.is_empty()
     }

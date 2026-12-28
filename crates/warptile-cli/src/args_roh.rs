@@ -28,10 +28,10 @@ pub struct RohArgs {
     #[arg(long, value_name = "BP", default_value_t = 1_000_000)]
     pub min_length: u32,
     /// Lowest number of sites of a run.
-    #[arg(long, value_name = "SITES", default_value_t = 50)]
+    #[arg(long, value_name = "SITES", default_value_t = 10)]
     pub min_sites: usize,
     /// End runs where a person has no genotype for more base pairs, as at centromeres.
-    #[arg(long, value_name = "BP", default_value_t = 1_000_000)]
+    #[arg(long, value_name = "BP", default_value_t = 3_000_000)]
     pub max_gap: u32,
     /// Leave out positions where all alleles but the most frequent one are rarer in the store.
     #[arg(long, value_name = "FREQUENCY", default_value_t = 0.01)]
@@ -41,7 +41,7 @@ pub struct RohArgs {
     #[arg(long, value_name = "FREQUENCY")]
     pub fixed_af: Option<f64>,
     /// Probability of a wrong genotype.
-    #[arg(long, value_name = "PROBABILITY", default_value_t = 0.001)]
+    #[arg(long, value_name = "PROBABILITY", default_value_t = 0.002)]
     pub error_rate: f64,
     /// Treat homozygous-reference calls with a genotype quality below `20` or `30` as missing. Defaults
     /// to the store's policy.
