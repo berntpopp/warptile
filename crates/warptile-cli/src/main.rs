@@ -77,6 +77,7 @@ mod field_sections;
 mod field_stats;
 mod filter;
 mod gene_alleles;
+mod gene_files;
 mod gene_identity;
 mod gene_masks;
 mod gene_sets;

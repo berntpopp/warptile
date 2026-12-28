@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_catalog::{BatchPrsTraitSpec, map_in_order};
+use warptile_catalog::{BatchPrsTraitSpec, allele_linear_locus, map_in_order};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor, WindowId,
     normalize_linear_allele,
@@ -217,22 +217,26 @@ fn named<'a>(
     })
 }
 
-/// Finds alleles given as `chr:pos:ref:alt`.
+/// Finds alleles given as `chr:pos:ref:alt`, with their windows. `None` for those that the store does
+/// not have.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] on other text, and [`CoreError::NotFound`] if the store does not have
-/// an allele.
-pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<AlleleUid>, CoreError> {
+/// Returns [`CoreError::Codec`] on other text.
+pub fn listed_alleles(
+    texts: &[&str],
+    meta: &mut StoreMeta,
+) -> Result<Vec<Option<(WindowId, AlleleUid)>>, CoreError> {
     // Loads the index if its format cannot be read window by window.
     meta.region_sites()?;
     let mut rows = Vec::with_capacity(texts.len());
     for text in texts {
         // Names of contigs can have a colon.
-        let mut parts: Vec<&str> = text.rsplitn(4, ':').collect();
-        parts.reverse();
-        let parts = <[&str; 4]>::try_from(parts)
-            .map_err(|_| CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")))?;
-        let allele = named(&meta.contigs, parts);
+        let mut parts = text.rsplitn(4, ':');
+        let [Some(alt), Some(reference), Some(pos), Some(chrom)] = [(); 4].map(|()| parts.next())
+        else {
+            return Err(CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")));
+        };
+        let allele = named(&meta.contigs, [chrom, pos, reference, alt]);
         rows.push(Row {
             trait_name: "",
             allele: allele.map_err(|what| CoreError::Codec(format!("{text:?}: {what}")))?,
@@ -240,9 +244,25 @@ pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<Allel
         });
     }
     let found = find_alleles(&rows, &meta.window_alleles()?)?;
-    let known = texts.iter().zip(found).map(|(text, (uid, is_known))| {
-        let uid = uid.filter(|_| is_known);
-        uid.ok_or_else(|| CoreError::NotFound(format!("allele {text}")))
+    let found = found.into_iter().map(|(uid, is_known)| {
+        let uid = uid.filter(|_| is_known)?;
+        let (contig, pos, _) = allele_linear_locus(&uid)?;
+        Some((WindowId::from_linear_pos(contig, pos).0, uid))
+    });
+    Ok(found.collect())
+}
+
+/// Finds alleles that the store must have, given as `chr:pos:ref:alt`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on other text, and [`CoreError::NotFound`] if the store does not have
+/// an allele.
+pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<AlleleUid>, CoreError> {
+    let ids: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let found = texts.iter().zip(listed_alleles(&ids, meta)?);
+    let known = found.map(|(text, found)| {
+        let (_, uid) = found.ok_or_else(|| CoreError::NotFound(format!("allele {text}")))?;
+        Ok(uid)
     });
     known.collect()
 }
