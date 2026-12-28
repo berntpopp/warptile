@@ -26,7 +26,7 @@ pub struct SexGenotypes {
     pub x_haploid: u32,
     /// Homozygous positions expected in a subject with two different copies.
     pub x_expected_hom: f64,
-    /// Over how many parts of chrX of [`PART_BP`] the positions with a genotype spread: the number of
+    /// Over how many parts of chrX of `PART_BP` the positions with a genotype spread: the number of
     /// parts if all have as many, and 1 if nearly all are in one.
     pub x_parts: f64,
     /// Positions of chrY with a genotype.
