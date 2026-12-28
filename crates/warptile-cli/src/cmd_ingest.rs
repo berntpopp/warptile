@@ -317,11 +317,7 @@ async fn ingest_vcf_bulk_streaming(
                             params.partition,
                         )?;
                         let metas = chunk.callsets_meta.iter().flatten();
-                        let created = engine.begin_bulk_window_ingest(
-                            metas.map(StreamedCallsetMeta::as_meta_tuple),
-                            SexKaryotype::Unknown,
-                        )?;
-                        session.insert(created)
+                        session.insert(begin_session(engine, metas)?)
                     };
                     sess.record_counts(chunk.record_count, chunk.ref_block_count);
                     let columns = chunk.columns_by_stripe_window;
@@ -350,13 +346,7 @@ async fn ingest_vcf_bulk_streaming(
     let active_session = if let Some(s) = session {
         s
     } else {
-        engine.begin_bulk_window_ingest(
-            output
-                .callsets_meta
-                .iter()
-                .map(StreamedCallsetMeta::as_meta_tuple),
-            SexKaryotype::Unknown,
-        )?
+        begin_session(engine, output.callsets_meta.iter())?
     };
     let report = finish_bulk_session(
         active_session,
@@ -379,6 +369,14 @@ async fn ingest_vcf_bulk_streaming(
     } else {
         with_callsets(out, &planned)
     })
+}
+
+fn begin_session<'a>(
+    engine: &WarptileEngine,
+    callsets: impl Iterator<Item = &'a StreamedCallsetMeta>,
+) -> Result<BulkWindowIngestSession, CoreError> {
+    let callsets = callsets.map(StreamedCallsetMeta::as_meta_tuple);
+    engine.begin_bulk_window_ingest(callsets, SexKaryotype::Unknown)
 }
 
 fn planned_from_stream<'a>(
