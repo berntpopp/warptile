@@ -77,8 +77,32 @@ pub struct HeldCapsules {
     next: usize,
 }
 
+/// Ensures `dst` can hold `additional` more bytes without leaving an unwiped old heap
+/// allocation behind on reallocation when `wipe` is `true`.
+fn reserve_zeroizing(dst: &mut Vec<u8>, additional: usize, wipe: bool) {
+    let need = dst.len().saturating_add(additional);
+    if wipe && need > dst.capacity() {
+        let mut next = Vec::with_capacity(need.max(dst.capacity().saturating_mul(2)));
+        next.extend_from_slice(dst);
+        dst.zeroize();
+        *dst = next;
+    }
+}
+
+/// Appends `src` to `dst`, zeroizing any replaced backing allocation when `wipe` is `true`.
+fn append_zeroizing(dst: &mut Vec<u8>, src: &[u8], wipe: bool) {
+    reserve_zeroizing(dst, src.len(), wipe);
+    dst.extend_from_slice(src);
+}
+
 impl HeldParts {
     pub(super) fn add(&mut self, part: &SealedContigChunk) -> Result<(), CoreError> {
+        let stored_len = length(part.stored.len())?;
+        reserve_zeroizing(
+            &mut self.bytes,
+            HEADER.saturating_add(part.stored.len()),
+            self.raw_for_encrypted,
+        );
         self.bytes.extend(part.contig.0.to_le_bytes());
         self.bytes.extend(part.chunk_ord.to_le_bytes());
         for n in [
@@ -88,11 +112,11 @@ impl HeldParts {
             part.witness_count,
             part.raw_len,
             part.crc32,
-            length(part.stored.len())?,
+            stored_len,
         ] {
             self.bytes.extend(n.to_le_bytes());
         }
-        self.bytes.extend(&part.stored);
+        self.bytes.extend_from_slice(&part.stored);
         let len = u64::try_from(part.stored.len()).unwrap_or(u64::MAX);
         self.capsule_len = self.capsule_len.saturating_add(len);
         Ok(())
@@ -112,7 +136,7 @@ impl HeldParts {
     }
 
     fn drain_into(&mut self, dst: &mut Vec<u8>) {
-        dst.extend_from_slice(&self.bytes);
+        append_zeroizing(dst, &self.bytes, self.raw_for_encrypted);
         if self.raw_for_encrypted {
             self.bytes.zeroize();
         }
@@ -463,19 +487,19 @@ fn read_move(
             let raw = Zeroizing::new(zstd::bulk::decompress(&compressed, frame.raw_len).map_err(
                 |e| CoreError::Storage(format!("read temporary file: decompress failed: {e}")),
             )?);
-            unpack_group(&raw, group).ok_or_else(|| {
+            unpack_group(&raw, group, frame.encrypted).ok_or_else(|| {
                 CoreError::Storage("read temporary file: invalid spill frame".to_owned())
             })
         })
 }
 
 /// Appends the parts in the frame `raw` to those of its samples. `None` if it is damaged.
-fn unpack_group(raw: &[u8], group: &mut [Zeroizing<Vec<u8>>]) -> Option<()> {
+fn unpack_group(raw: &[u8], group: &mut [Zeroizing<Vec<u8>>], wipe: bool) -> Option<()> {
     let (lengths, mut raw) = raw.split_at_checked(group.len().checked_mul(LENGTH)?)?;
     for (bytes, len) in group.iter_mut().zip(lengths.as_chunks().0) {
         let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
         let (parts, rest) = raw.split_at_checked(len)?;
-        bytes.extend_from_slice(parts);
+        append_zeroizing(bytes, parts, wipe);
         raw = rest;
     }
     raw.is_empty().then_some(())

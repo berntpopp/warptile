@@ -70,9 +70,12 @@ fn parts_come_back_from_memory_and_file_in_order() {
         }
         let raw = pack_group(&mut held.parts[..3], None, 0, 0).unwrap();
         let raw = zstd::bulk::decompress(&raw.1, raw.0).unwrap();
-        assert_eq!(unpack_group(&raw, &mut zvecs(3)), Some(()));
-        assert_eq!(unpack_group(&raw[..raw.len() - 1], &mut zvecs(3)), None);
-        assert_eq!(unpack_group(&raw, &mut zvecs(2)), None);
+        assert_eq!(unpack_group(&raw, &mut zvecs(3), false), Some(()));
+        assert_eq!(
+            unpack_group(&raw[..raw.len() - 1], &mut zvecs(3), false),
+            None
+        );
+        assert_eq!(unpack_group(&raw, &mut zvecs(2), false), None);
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
