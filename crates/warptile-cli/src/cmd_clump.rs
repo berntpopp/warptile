@@ -140,7 +140,8 @@ pub fn run_clump(
     let alleles = by_window(p_values.keys());
     plan.keep_alleles(alleles.clone());
     plan.share_positions();
-    let (clumps, found) = engine.clump(&plan, &p_values, &rule)?;
+    let samples = plan.subjects().len();
+    let (clumps, found) = engine.clump(plan, &p_values, &rule)?;
     let left_out = p_values.len().saturating_sub(found);
     if left_out > 0 {
         warn!("{left_out} alleles outside of the autosomes or of --contig are in no group");
@@ -173,7 +174,7 @@ pub fn run_clump(
     }
     write_file(&args.out, &text)?;
     let mut result = json!({
-        "samples": plan.subjects().len(),
+        "samples": samples,
         "alleles": found,
         "alleles_left_out": left_out,
         "clumps": clumps.len(),

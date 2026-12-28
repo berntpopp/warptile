@@ -208,6 +208,19 @@ impl WarptileEngine {
         windows
     }
 
+    /// Number of the alleles of `plan` that it reads.
+    pub(crate) fn alleles_read(&self, plan: &SitePlan) -> usize {
+        let range = plan.region.range();
+        let is_read = |uid: &&AlleleUid| {
+            allele_linear_locus(uid).is_some_and(|(_, pos, _)| range.contains(&pos))
+        };
+        let windows = self.common_windows(plan).into_iter();
+        let alleles = windows.filter_map(|window| plan.alleles.as_ref()?.get(&window));
+        alleles
+            .map(|here| here.iter().filter(is_read).count())
+            .sum()
+    }
+
     /// What `make` finds at the positions of `window` that have one alternative allele, ascending.
     pub(crate) fn common_sites<T>(
         &self,
