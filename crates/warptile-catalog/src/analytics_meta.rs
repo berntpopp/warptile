@@ -2,50 +2,92 @@
 //! from sparse cohort score vectors and regional LD covariance matrices.
 //!
 //! Compatible with `MetaSTAARlite` (Li et al. 2023) and `BRaVa` summary-statistic formats:
-//! each cohort exports dispersion-standardized scores `U_k = S_k / sigma_k^2` and score covariance
-//! `Phi_k = G_k' P_k G_k / sigma_k^2` (zero individual-level data). Across cohorts:
-//! `U_meta = sum_k U_k` and `Phi_meta = sum_k Phi_k`, guaranteeing exact fixed-effect parity with
-//! stratified pooled analysis.
+//! each cohort exports dispersion-standardized scores `U_k = S_k / sigma_k^2`, score covariance
+//! `Phi_k = G_k' P_k G_k / sigma_k^2`, cohort `AN` (so monomorphic cohorts contribute to meta-AF),
+//! and per-variant 4th-cumulant `excess_4` (for unbalanced binary kurtosis calibration). Across
+//! cohorts, `U_meta = sum_k U_k` and `Phi_meta = sum_k Phi_k` yield exact fixed-effect parity
+//! with stratified pooled analysis.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use warptile_core::CoreError;
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_genes::cauchy_combination;
-use crate::analytics_kernel::{Excess, Kernel};
-use crate::analytics_linalg::dot;
-use crate::analytics_staar::{StaarInputs, StaarResult, evaluate_staar_o, lower_quadratic_form};
-use crate::analytics_stats::chi_square_1_tail;
+use crate::analytics_case_control::TraitKind;
+use crate::analytics_staar::StaarResult;
+
+#[path = "analytics_meta_score.rs"]
+mod score;
+use self::score::score_meta_gene;
+
+/// Maximum variants allowed in one `(gene, mask, trait)` meta-analysis block (`#35 Part B M8`).
+pub const MAX_META_VARIANTS: usize = 5_000;
+
+/// Canonical normalized variant key `(plain_chrom, pos_1based, ref_upper, alt_upper)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct VariantKey {
+    chrom: String,
+    pos_1based: u32,
+    ref_allele: String,
+    alt_allele: String,
+}
+
+impl VariantKey {
+    pub(crate) fn new(chrom: &str, pos_1based: u32, ref_a: &str, alt_a: &str) -> Self {
+        let plain = chrom
+            .strip_prefix("chr")
+            .or_else(|| chrom.strip_prefix("CHR"))
+            .unwrap_or(chrom);
+        Self {
+            chrom: plain.to_owned(),
+            pos_1based,
+            ref_allele: ref_a.to_ascii_uppercase(),
+            alt_allele: alt_a.to_ascii_uppercase(),
+        }
+    }
+
+    fn swapped(&self) -> Self {
+        Self {
+            chrom: self.chrom.clone(),
+            pos_1based: self.pos_1based,
+            ref_allele: self.alt_allele.clone(),
+            alt_allele: self.ref_allele.clone(),
+        }
+    }
+}
 
 /// Per-variant summary statistics exported by one cohort for one `(gene, mask, trait)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariantSummary {
-    /// Canonical variant identifier (`CHROM:POS:REF:ALT`, 1-based position).
+    /// Display variant identifier (`CHROM:POS:REF:ALT`, 1-based position).
     pub variant_id: String,
     /// Contig name.
     pub chrom: String,
     /// 1-based genomic coordinate.
     pub pos_1based: u32,
-    /// Reference allele.
+    /// Reference (non-effect) allele.
     pub ref_allele: String,
     /// Alternate (effect) allele.
     pub alt_allele: String,
-    /// Total called subjects in this cohort for this trait.
+    /// Called subjects in this cohort at this variant.
     pub n: u64,
-    /// Cases (equals `n` for quantitative traits).
+    /// Cases in this cohort (equals `n` for quantitative traits).
     pub n_cases: u64,
-    /// Controls (`0` for quantitative traits).
+    /// Controls in this cohort (`0` for quantitative traits).
     pub n_controls: u64,
     /// Alternate allele count in this cohort.
     pub ac: u64,
-    /// Total allele number in this cohort.
+    /// Total allele number in this cohort at this variant.
     pub an: u64,
     /// Dispersion-standardized score `S / dispersion` (`S` for binary traits).
     pub score: f64,
     /// Dispersion-standardized score variance `Var(S) / dispersion` (with SPA calibration if used).
     pub variance: f64,
-    /// Optional functional annotation scores (e.g. CADD, `AlphaMissense`) for STAAR-O.
+    /// Dispersion-standardized 4th-cumulant excess term `sum_i kappa_{4,i} g_{ij}^4 / disp^2`.
+    #[serde(default)]
+    pub excess_4: f64,
+    /// Optional functional annotation scores aligned to `GeneSummary::annotation_names`.
     #[serde(default)]
     pub annotations: Vec<Option<f64>>,
 }
@@ -53,9 +95,9 @@ pub struct VariantSummary {
 /// Sparse upper-triangular score covariance entry between two variants within one `(gene, mask, trait)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CovEntry {
-    /// First canonical variant ID (`CHROM:POS:REF:ALT`).
+    /// First variant ID matching a `VariantSummary::variant_id` in the same cohort.
     pub var1: String,
-    /// Second canonical variant ID (`CHROM:POS:REF:ALT`).
+    /// Second variant ID matching a `VariantSummary::variant_id` in the same cohort.
     pub var2: String,
     /// Dispersion-standardized score covariance `Phi[var1, var2]`.
     pub cov: f64,
@@ -72,12 +114,34 @@ pub struct GeneSummary {
     pub mask: String,
     /// Trait name.
     pub trait_name: String,
+    /// Whether this cohort block is quantitative or case-control (`#35 Part B M7`).
+    #[serde(default = "default_trait_kind")]
+    pub trait_kind: TraitKind,
+    /// Total subjects analysed in this cohort for this `(gene, mask, trait)`.
+    #[serde(default)]
+    pub cohort_n: u64,
+    /// Cases in this cohort (equals `cohort_n` for quantitative traits).
+    #[serde(default)]
+    pub cohort_cases: u64,
+    /// Controls in this cohort (`0` for quantitative traits).
+    #[serde(default)]
+    pub cohort_controls: u64,
+    /// Cohort allele number for monomorphic variants absent from this block (`#35 BLOCKER 7`).
+    #[serde(default)]
+    pub cohort_an: u64,
     /// Residual dispersion `sigma^2` of this cohort (`1.0` for case-control).
     pub dispersion: f64,
+    /// Names of annotation tracks corresponding to `VariantSummary::annotations` (`#35 B-H6`).
+    #[serde(default)]
+    pub annotation_names: Vec<String>,
     /// Variant-level score summaries.
     pub variants: Vec<VariantSummary>,
     /// Sparse regional score covariance entries (off-diagonal pairs; diagonal is `variant.variance`).
     pub covariance: Vec<CovEntry>,
+}
+
+const fn default_trait_kind() -> TraitKind {
+    TraitKind::Quantitative
 }
 
 /// Options controlling `warptile meta-gene`.
@@ -155,25 +219,46 @@ pub struct MetaGeneResult {
     pub staar: Option<StaarResult>,
 }
 
-/// Aggregated meta-level data for one unique variant across cohorts.
-struct MetaVariant {
-    chrom: String,
-    pos_1based: u32,
-    ac: u64,
-    an: u64,
-    score: f64,
-    variance: f64,
-    annotations: Vec<Option<f64>>,
+/// Aggregated meta-level data for one unique normalized variant across cohorts.
+pub(super) struct MetaVariant {
+    pub(super) chrom_display: String,
+    pub(super) pos_1based: u32,
+    pub(super) ac: u64,
+    pub(super) an: u64,
+    /// Cohort indices that explicitly reported this variant (used to add monomorphic cohorts' AN).
+    pub(super) seen_cohorts: Vec<bool>,
+    pub(super) score: f64,
+    pub(super) variance: f64,
+    pub(super) excess_4: f64,
+    pub(super) annotations: Vec<Option<f64>>,
 }
 
-/// Runs federated rare-variant meta-analysis across one or more cohort [`GeneSummary`] blocks
-/// belonging to the same `(gene, mask, trait)`.
-#[must_use]
-pub fn meta_analyze_gene(
+/// Per-cohort mapping from raw `variant_id` -> `(canonical VariantKey, sign +1 or -1 for REF/ALT swap)`.
+type CohortVariantMap = BTreeMap<String, (VariantKey, f64)>;
+
+/// Runs validated federated rare-variant meta-analysis across one or more cohort [`GeneSummary`]
+/// blocks belonging to the same `(gene, mask, trait)`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on mixed quantitative/case-control cohorts, duplicate variants
+/// within one cohort, invalid covariance entries, or exceeding [`MAX_META_VARIANTS`].
+pub fn meta_analyze_gene_checked(
     summaries: &[&GeneSummary],
     options: &MetaGeneOptions,
-) -> Option<MetaGeneResult> {
-    let first = summaries.first()?;
+) -> Result<Option<MetaGeneResult>, CoreError> {
+    let Some(first) = summaries.first() else {
+        return Ok(None);
+    };
+    let expected_kind = first.trait_kind;
+    for s in summaries.iter().skip(1) {
+        if s.trait_kind != expected_kind {
+            return Err(CoreError::Codec(format!(
+                "gene {} mask {} trait {}: cannot mix quantitative and case-control cohorts",
+                first.gene, first.mask, first.trait_name
+            )));
+        }
+    }
+
     let mut out = MetaGeneResult {
         gene: first.gene.clone(),
         gene_id: first.gene_id.clone(),
@@ -183,81 +268,229 @@ pub fn meta_analyze_gene(
         ..MetaGeneResult::default()
     };
 
-    // Track per-cohort sample size (maximum N across variants in that cohort).
-    for summary in summaries {
-        let cohort_n = summary.variants.iter().map(|v| v.n).max().unwrap_or(0);
-        let cohort_cases = summary
-            .variants
-            .iter()
-            .map(|v| v.n_cases)
-            .max()
-            .unwrap_or(0);
-        let cohort_ctrls = summary
-            .variants
-            .iter()
-            .map(|v| v.n_controls)
-            .max()
-            .unwrap_or(0);
-        out.n_total = out.n_total.saturating_add(cohort_n);
-        out.n_cases = out.n_cases.saturating_add(cohort_cases);
-        out.n_controls = out.n_controls.saturating_add(cohort_ctrls);
+    let cohort_ans = accumulate_cohort_sizes(summaries, &mut out);
+    let track_union = build_track_union(summaries);
+    let (kept, cohort_maps) =
+        pool_and_validate_variants(summaries, &cohort_ans, &track_union, options.max_af)?;
+    if kept.len() > MAX_META_VARIANTS {
+        return Err(CoreError::Codec(format!(
+            "gene {} has {} variants (max {MAX_META_VARIANTS})",
+            first.gene,
+            kept.len()
+        )));
     }
-
-    let kept = pool_and_filter_variants(summaries, options.max_af);
     out.alleles = u64::try_from(kept.len()).unwrap_or(u64::MAX);
     if kept.is_empty() {
-        return Some(out);
+        return Ok(Some(out));
     }
     if let (Some((_, first_v, _)), Some((_, last_v, _))) = (kept.first(), kept.last()) {
-        out.chrom.clone_from(&first_v.chrom);
+        out.chrom.clone_from(&first_v.chrom_display);
         out.start_1based = first_v.pos_1based;
         out.end_1based = last_v.pos_1based;
     }
 
-    let cov = assemble_meta_covariance(summaries, &kept);
+    let cov = assemble_meta_covariance(summaries, &kept, &cohort_maps)?;
     score_meta_gene(&kept, &cov, options, &mut out);
-    Some(out)
+    Ok(Some(out))
 }
 
-/// Pools variant summaries across cohorts and filters by meta `AF <= max_af` and positive variance.
-fn pool_and_filter_variants(
+/// Convenience wrapper matching the original `Option` signature (returns `None` on validation error).
+#[must_use]
+pub fn meta_analyze_gene(
     summaries: &[&GeneSummary],
-    max_af: f64,
-) -> Vec<(String, MetaVariant, f64)> {
-    let mut pooled: BTreeMap<String, MetaVariant> = BTreeMap::new();
+    options: &MetaGeneOptions,
+) -> Option<MetaGeneResult> {
+    meta_analyze_gene_checked(summaries, options).ok().flatten()
+}
+
+fn accumulate_cohort_sizes(summaries: &[&GeneSummary], out: &mut MetaGeneResult) -> Vec<u64> {
+    let mut cohort_ans = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        for v in &summary.variants {
-            let entry = pooled
-                .entry(v.variant_id.clone())
-                .or_insert_with(|| MetaVariant {
-                    chrom: v.chrom.clone(),
-                    pos_1based: v.pos_1based,
-                    ac: 0,
-                    an: 0,
-                    score: 0.0,
-                    variance: 0.0,
-                    annotations: v.annotations.clone(),
-                });
-            entry.ac = entry.ac.saturating_add(v.ac);
-            entry.an = entry.an.saturating_add(v.an);
-            entry.score += v.score;
-            entry.variance += v.variance;
-            for (dst, src) in entry.annotations.iter_mut().zip(&v.annotations) {
-                if dst.is_none() && src.is_some() {
-                    *dst = *src;
-                }
+        let cohort_n = if summary.cohort_n > 0 {
+            summary.cohort_n
+        } else {
+            summary.variants.iter().map(|v| v.n).max().unwrap_or(0)
+        };
+        let cohort_cases = if summary.cohort_cases > 0 {
+            summary.cohort_cases
+        } else {
+            summary
+                .variants
+                .iter()
+                .map(|v| v.n_cases)
+                .max()
+                .unwrap_or(cohort_n)
+        };
+        let cohort_ctrls = if summary.cohort_controls > 0 {
+            summary.cohort_controls
+        } else {
+            summary
+                .variants
+                .iter()
+                .map(|v| v.n_controls)
+                .max()
+                .unwrap_or(0)
+        };
+        let total_an = if summary.cohort_an > 0 {
+            summary.cohort_an
+        } else {
+            summary
+                .variants
+                .iter()
+                .map(|v| v.an)
+                .max()
+                .unwrap_or_else(|| cohort_n.saturating_mul(2))
+        };
+        out.n_total = out.n_total.saturating_add(cohort_n);
+        out.n_cases = out.n_cases.saturating_add(cohort_cases);
+        out.n_controls = out.n_controls.saturating_add(cohort_ctrls);
+        cohort_ans.push(total_an);
+    }
+    cohort_ans
+}
+
+fn build_track_union(summaries: &[&GeneSummary]) -> Vec<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for s in summaries {
+        if s.annotation_names.is_empty() {
+            let max_len = s
+                .variants
+                .iter()
+                .map(|v| v.annotations.len())
+                .max()
+                .unwrap_or(0);
+            for idx in 0..max_len {
+                set.insert(format!("TRACK_{idx}"));
+            }
+        } else {
+            for name in &s.annotation_names {
+                set.insert(name.clone());
             }
         }
     }
-    let mut kept: Vec<(String, MetaVariant, f64)> = pooled
+    set.into_iter().collect()
+}
+
+type PooledResult = (Vec<(VariantKey, MetaVariant, f64)>, Vec<CohortVariantMap>);
+
+/// Pools variants by normalized `(chrom, pos, ref, alt)` with REF/ALT swap harmonization,
+/// per-cohort duplicate rejection, header-name annotation alignment, and monomorphic cohort `AN`
+/// inclusion (`#35 BLOCKER 7, B-H3, B-H6, M8`).
+#[allow(clippy::too_many_lines)]
+fn pool_and_validate_variants(
+    summaries: &[&GeneSummary],
+    cohort_ans: &[u64],
+    track_union: &[String],
+    max_af: f64,
+) -> Result<PooledResult, CoreError> {
+    let n_cohorts = summaries.len();
+    let track_idx: BTreeMap<&str, usize> = track_union
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut pooled: BTreeMap<VariantKey, MetaVariant> = BTreeMap::new();
+    let mut cohort_maps: Vec<CohortVariantMap> = Vec::with_capacity(n_cohorts);
+
+    for (c_idx, summary) in summaries.iter().enumerate() {
+        let mut seen_in_cohort: BTreeSet<VariantKey> = BTreeSet::new();
+        let mut vmap: CohortVariantMap = BTreeMap::new();
+        for v in &summary.variants {
+            if !v.score.is_finite()
+                || !v.variance.is_finite()
+                || v.variance <= 0.0
+                || !v.excess_4.is_finite()
+                || v.ac > v.an
+            {
+                return Err(CoreError::Codec(format!(
+                    "invalid variant summary {} in cohort {} (ac={}, an={}, var={})",
+                    v.variant_id, c_idx, v.ac, v.an, v.variance
+                )));
+            }
+            let raw_key = VariantKey::new(&v.chrom, v.pos_1based, &v.ref_allele, &v.alt_allele);
+            let swapped_key = raw_key.swapped();
+            let (canon_key, sign) = if pooled.contains_key(&raw_key) {
+                (raw_key, 1.0_f64)
+            } else if raw_key.ref_allele != raw_key.alt_allele && pooled.contains_key(&swapped_key)
+            {
+                (swapped_key, -1.0_f64)
+            } else {
+                (raw_key, 1.0_f64)
+            };
+            if !seen_in_cohort.insert(canon_key.clone()) {
+                return Err(CoreError::Codec(format!(
+                    "duplicate variant {} in cohort {} for gene {}",
+                    v.variant_id, c_idx, summary.gene
+                )));
+            }
+            vmap.insert(v.variant_id.clone(), (canon_key.clone(), sign));
+            let entry = pooled.entry(canon_key).or_insert_with(|| MetaVariant {
+                chrom_display: v.chrom.clone(),
+                pos_1based: v.pos_1based,
+                ac: 0,
+                an: 0,
+                seen_cohorts: vec![false; n_cohorts],
+                score: 0.0,
+                variance: 0.0,
+                excess_4: 0.0,
+                annotations: vec![None; track_union.len()],
+            });
+            let aligned_ac = if sign < 0.0 {
+                v.an.saturating_sub(v.ac)
+            } else {
+                v.ac
+            };
+            entry.ac = entry.ac.saturating_add(aligned_ac);
+            entry.an = entry.an.saturating_add(v.an);
+            if let Some(slot) = entry.seen_cohorts.get_mut(c_idx) {
+                *slot = true;
+            }
+            entry.score += sign * v.score;
+            entry.variance += v.variance;
+            entry.excess_4 += v.excess_4;
+            for (a_idx, &val) in v.annotations.iter().enumerate() {
+                let Some(score_val) = val else {
+                    continue;
+                };
+                let t_name = summary
+                    .annotation_names
+                    .get(a_idx)
+                    .map_or("", String::as_str);
+                let fallback = format!("TRACK_{a_idx}");
+                let lookup = if t_name.is_empty() {
+                    fallback.as_str()
+                } else {
+                    t_name
+                };
+                if let Some(&u_idx) = track_idx.get(lookup)
+                    && let Some(dst) = entry.annotations.get_mut(u_idx)
+                    && dst.is_none()
+                {
+                    *dst = Some(score_val);
+                }
+            }
+        }
+        cohort_maps.push(vmap);
+    }
+
+    // Add monomorphic cohorts' AN so rare variants absent from large cohorts keep true meta-AF.
+    for mv in pooled.values_mut() {
+        for (c_idx, &seen) in mv.seen_cohorts.iter().enumerate() {
+            if !seen && let Some(&c_an) = cohort_ans.get(c_idx) {
+                mv.an = mv.an.saturating_add(c_an);
+            }
+        }
+    }
+
+    let mut kept: Vec<(VariantKey, MetaVariant, f64)> = pooled
         .into_iter()
-        .filter_map(|(id, mv)| {
+        .filter_map(|(key, mv)| {
             if mv.ac == 0 || mv.an == 0 || !mv.variance.is_finite() || mv.variance <= 0.0 {
                 return None;
             }
             let af = u64_to_f64(mv.ac) / u64_to_f64(mv.an);
             let maf = af.min(1.0 - af);
-            (maf > 0.0 && af <= max_af).then_some((id, mv, af))
+            (maf > 0.0 && af <= max_af).then_some((key, mv, af))
         })
         .collect();
     kept.sort_unstable_by(|a, b| {
@@ -265,19 +498,22 @@ fn pool_and_filter_variants(
             .cmp(&b.1.pos_1based)
             .then_with(|| a.0.cmp(&b.0))
     });
-    kept
+    Ok((kept, cohort_maps))
 }
 
-/// Assembles the lower-triangular pooled score covariance matrix `Phi_meta = sum_k Phi_k`.
+/// Assembles lower-triangular `Phi_meta = sum_k Phi_k`, rejecting unmatched IDs, duplicate pairs
+/// (including symmetric `(a,b)` + `(b,a)` double-counting), and out-of-bound correlations
+/// (`#35 B-H4 & Part B M8`).
 fn assemble_meta_covariance(
     summaries: &[&GeneSummary],
-    kept: &[(String, MetaVariant, f64)],
-) -> Vec<Vec<f64>> {
+    kept: &[(VariantKey, MetaVariant, f64)],
+    cohort_maps: &[CohortVariantMap],
+) -> Result<Vec<Vec<f64>>, CoreError> {
     let m = kept.len();
-    let idx_of: BTreeMap<&str, usize> = kept
+    let idx_of: BTreeMap<&VariantKey, usize> = kept
         .iter()
         .enumerate()
-        .map(|(i, (id, _, _))| (id.as_str(), i))
+        .map(|(i, (key, _, _))| (key, i))
         .collect();
     let mut cov: Vec<Vec<f64>> = (0..m)
         .map(|i| {
@@ -288,286 +524,62 @@ fn assemble_meta_covariance(
             row
         })
         .collect();
-    for summary in summaries {
+
+    for (c_idx, (summary, vmap)) in summaries.iter().zip(cohort_maps).enumerate() {
+        let mut seen_pairs: BTreeSet<(VariantKey, VariantKey)> = BTreeSet::new();
+        let var_by_id: BTreeMap<&str, f64> = summary
+            .variants
+            .iter()
+            .map(|v| (v.variant_id.as_str(), v.variance))
+            .collect();
         for entry in &summary.covariance {
-            if let (Some(&i), Some(&j)) = (
-                idx_of.get(entry.var1.as_str()),
-                idx_of.get(entry.var2.as_str()),
+            if !entry.cov.is_finite() {
+                return Err(CoreError::Codec(format!(
+                    "non-finite covariance for ({}, {}) in cohort {c_idx}",
+                    entry.var1, entry.var2
+                )));
+            }
+            let (Some((k1, s1)), Some((k2, s2))) =
+                (vmap.get(entry.var1.as_str()), vmap.get(entry.var2.as_str()))
+            else {
+                return Err(CoreError::Codec(format!(
+                    "covariance entry ({}, {}) references unknown variant in cohort {c_idx}",
+                    entry.var1, entry.var2
+                )));
+            };
+            if k1 == k2 {
+                continue;
+            }
+            let ordered = if k1 < k2 {
+                (k1.clone(), k2.clone())
+            } else {
+                (k2.clone(), k1.clone())
+            };
+            if !seen_pairs.insert(ordered) {
+                return Err(CoreError::Codec(format!(
+                    "duplicate/symmetric covariance entry ({}, {}) in cohort {c_idx}",
+                    entry.var1, entry.var2
+                )));
+            }
+            if let (Some(&v1), Some(&v2)) = (
+                var_by_id.get(entry.var1.as_str()),
+                var_by_id.get(entry.var2.as_str()),
             ) {
-                if i == j {
-                    continue;
+                let bound = (1.0 + 1e-5) * (v1 * v2).sqrt();
+                if entry.cov.abs() > bound {
+                    return Err(CoreError::Codec(format!(
+                        "covariance {} exceeds Cauchy-Schwarz bound {bound:.4} for ({}, {})",
+                        entry.cov, entry.var1, entry.var2
+                    )));
                 }
+            }
+            if let (Some(&i), Some(&j)) = (idx_of.get(k1), idx_of.get(k2)) {
                 let (r, c) = (i.max(j), i.min(j));
                 if let Some(slot) = cov.get_mut(r).and_then(|row| row.get_mut(c)) {
-                    *slot += entry.cov;
+                    *slot += s1 * s2 * entry.cov;
                 }
             }
         }
     }
-    cov
-}
-
-/// Evaluates Burden, SKAT, SKAT-O, ACAT-V, and optional STAAR-O on pooled `(kept, cov)`.
-fn score_meta_gene(
-    kept: &[(String, MetaVariant, f64)],
-    cov: &[Vec<f64>],
-    options: &MetaGeneOptions,
-    out: &mut MetaGeneResult,
-) {
-    let m = kept.len();
-    let raw_scores: Vec<f64> = kept.iter().map(|(_, mv, _)| mv.score).collect();
-    let all_ones = vec![1.0_f64; m];
-    let burden_u = dot(&raw_scores, &all_ones);
-    let burden_v = lower_quadratic_form(cov, &all_ones);
-    if burden_v.is_finite() && burden_v > 0.0 {
-        out.beta = Some(burden_u / burden_v);
-        out.se = Some(burden_v.sqrt().recip());
-        out.p_burden = Some(chi_square_1_tail(burden_u * burden_u / burden_v));
-    }
-
-    let (common_idx, rare_idx): (Vec<usize>, Vec<usize>) = (0..m).partition(|&i| {
-        kept.get(i)
-            .is_some_and(|(_, mv, _)| mv.ac > options.collapse_copies)
-    });
-    out.collapsed = u64::try_from(rare_idx.len()).unwrap_or(u64::MAX);
-    let (m_scores, m_cov, m_freqs, m_annos) = collapse_markers(kept, cov, &common_idx, &rare_idx);
-    if m_scores.is_empty() {
-        out.p = out.p_burden;
-        return;
-    }
-
-    let weights: Vec<f64> = m_freqs
-        .iter()
-        .map(|&f| beta_density(f.min(1.0 - f).clamp(1e-8, 0.5), options.weights))
-        .collect();
-
-    let w_scores: Vec<f64> = m_scores.iter().zip(&weights).map(|(s, w)| s * w).collect();
-    let w_cov: Vec<Vec<f64>> = m_cov
-        .iter()
-        .zip(&weights)
-        .map(|(row, &wi)| {
-            row.iter()
-                .zip(&weights)
-                .map(|(&v, &wj)| wi * wj * v)
-                .collect()
-        })
-        .collect();
-    let kernel = Kernel {
-        scores: w_scores,
-        covariance: w_cov,
-        excess: Excess::default(),
-    };
-    out.p_skat = kernel.skat();
-    if options.skat_o {
-        out.p_skato = kernel.skat_o();
-    }
-
-    let marker_p: Vec<f64> = m_scores
-        .iter()
-        .zip(&m_cov)
-        .map(|(&s, row)| {
-            let v = row.last().copied().unwrap_or(0.0);
-            if v > 0.0 && s.is_finite() {
-                chi_square_1_tail(s * s / v)
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let acat_pairs = marker_p
-        .iter()
-        .zip(&m_freqs)
-        .zip(&weights)
-        .map(|((&p, &f), &w)| (p, w * w * f * (1.0 - f)));
-    out.p_acatv = cauchy_combination(acat_pairs);
-    out.p = cauchy_combination(
-        [out.p_burden, out.p_skat, out.p_acatv]
-            .into_iter()
-            .flatten()
-            .map(|p| (p, 1.0)),
-    );
-
-    if options.staar_o {
-        out.staar = Some(evaluate_staar_o(&StaarInputs {
-            scores: &m_scores,
-            covariance: &m_cov,
-            frequencies: &m_freqs,
-            marker_p: &marker_p,
-            tracks: &m_annos,
-        }));
-    }
-}
-
-type CollapsedMarkers = (Vec<f64>, Vec<Vec<f64>>, Vec<f64>, Vec<Vec<Option<f64>>>);
-
-/// Collapses ultra-rare markers (`rare_idx`) into one super-marker via linear combination `C' U`
-/// and `C' Phi C` without touching any individual-level genotypes.
-fn collapse_markers(
-    kept: &[(String, MetaVariant, f64)],
-    cov: &[Vec<f64>],
-    common_idx: &[usize],
-    rare_idx: &[usize],
-) -> CollapsedMarkers {
-    let has_rare = !rare_idx.is_empty();
-    let k = common_idx.len().saturating_add(usize::from(has_rare));
-    let n_tracks = kept
-        .iter()
-        .map(|(_, mv, _)| mv.annotations.len())
-        .max()
-        .unwrap_or(0);
-    let mut scores = Vec::with_capacity(k);
-    let mut freqs = Vec::with_capacity(k);
-    let mut annos: Vec<Vec<Option<f64>>> = vec![Vec::with_capacity(k); n_tracks];
-
-    for &i in common_idx {
-        if let Some((_, mv, af)) = kept.get(i) {
-            scores.push(mv.score);
-            freqs.push(*af);
-            for (t_idx, track) in annos.iter_mut().enumerate() {
-                track.push(mv.annotations.get(t_idx).copied().flatten());
-            }
-        }
-    }
-    if has_rare {
-        let mut r_score = 0.0_f64;
-        let mut r_ac = 0_u64;
-        let mut r_an_max = 0_u64;
-        for &i in rare_idx {
-            if let Some((_, mv, _)) = kept.get(i) {
-                r_score += mv.score;
-                r_ac = r_ac.saturating_add(mv.ac);
-                r_an_max = r_an_max.max(mv.an);
-            }
-        }
-        let rare_freq = (u64_to_f64(r_ac) / u64_to_f64(r_an_max.max(1))).clamp(1e-8, 0.5);
-        scores.push(r_score);
-        freqs.push(rare_freq);
-        for (t_idx, track) in annos.iter_mut().enumerate() {
-            let (mut sum, mut cnt) = (0.0_f64, 0_u64);
-            for &i in rare_idx {
-                if let Some(val) = kept
-                    .get(i)
-                    .and_then(|(_, mv, _)| mv.annotations.get(t_idx).copied().flatten())
-                {
-                    sum += val;
-                    cnt = cnt.saturating_add(1);
-                }
-            }
-            track.push((cnt > 0).then(|| sum / u64_to_f64(cnt)));
-        }
-    }
-
-    let entry = |a: usize, b: usize| -> f64 {
-        let (r, c) = (a.max(b), a.min(b));
-        cov.get(r)
-            .and_then(|row| row.get(c))
-            .copied()
-            .unwrap_or(0.0)
-    };
-
-    let mut out_cov: Vec<Vec<f64>> = Vec::with_capacity(k);
-    for (row_pos, &i) in common_idx.iter().enumerate() {
-        let mut row = Vec::with_capacity(row_pos.saturating_add(1));
-        for &j in common_idx.iter().take(row_pos.saturating_add(1)) {
-            row.push(entry(i, j));
-        }
-        out_cov.push(row);
-    }
-    if has_rare {
-        let mut row = Vec::with_capacity(k);
-        for &j in common_idx {
-            let c_sum: f64 = rare_idx.iter().map(|&r| entry(r, j)).sum();
-            row.push(c_sum);
-        }
-        let mut rr = 0.0_f64;
-        for (pos, &a) in rare_idx.iter().enumerate() {
-            for &b in rare_idx.iter().take(pos.saturating_add(1)) {
-                let mult = if a == b { 1.0 } else { 2.0 };
-                rr += mult * entry(a, b);
-            }
-        }
-        row.push(rr.max(0.0));
-        out_cov.push(row);
-    }
-    (scores, out_cov, freqs, annos)
-}
-
-fn beta_density(x: f64, [a, b]: [f64; 2]) -> f64 {
-    x.powf(a - 1.0) * (1.0 - x).powf(b - 1.0)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn federated_sum_of_two_cohorts_equals_pooled_score_and_covariance() {
-        let make = |n: u64, s1, v1, s2, v2, cov12, ac1, ac2| GeneSummary {
-            gene: "BRCA1".to_owned(),
-            gene_id: "ENSG00000012048".to_owned(),
-            mask: "lof".to_owned(),
-            trait_name: "status".to_owned(),
-            dispersion: 1.0,
-            variants: vec![
-                VariantSummary {
-                    variant_id: "chr17:100:A:G".to_owned(),
-                    chrom: "chr17".to_owned(),
-                    pos_1based: 100,
-                    ref_allele: "A".to_owned(),
-                    alt_allele: "G".to_owned(),
-                    n,
-                    n_cases: n / 5,
-                    n_controls: n - n / 5,
-                    ac: ac1,
-                    an: n * 2,
-                    score: s1,
-                    variance: v1,
-                    annotations: vec![],
-                },
-                VariantSummary {
-                    variant_id: "chr17:200:C:T".to_owned(),
-                    chrom: "chr17".to_owned(),
-                    pos_1based: 200,
-                    ref_allele: "C".to_owned(),
-                    alt_allele: "T".to_owned(),
-                    n,
-                    n_cases: n / 5,
-                    n_controls: n - n / 5,
-                    ac: ac2,
-                    an: n * 2,
-                    score: s2,
-                    variance: v2,
-                    annotations: vec![],
-                },
-            ],
-            covariance: vec![CovEntry {
-                var1: "chr17:100:A:G".to_owned(),
-                var2: "chr17:200:C:T".to_owned(),
-                cov: cov12,
-            }],
-        };
-        let c1 = make(500, 3.0, 2.0, 1.5, 1.8, 0.25, 12, 8);
-        let c2 = make(500, 2.0, 2.5, 2.5, 2.2, 0.15, 10, 9);
-        let pooled = make(1000, 5.0, 4.5, 4.0, 4.0, 0.40, 22, 17);
-        let opts = MetaGeneOptions {
-            collapse_copies: 0,
-            max_af: 0.05,
-            skat_o: true,
-            ..MetaGeneOptions::default()
-        };
-        let meta = meta_analyze_gene(&[&c1, &c2], &opts).unwrap();
-        let direct = meta_analyze_gene(&[&pooled], &opts).unwrap();
-        for (a, b) in [
-            (meta.beta.unwrap(), direct.beta.unwrap()),
-            (meta.se.unwrap(), direct.se.unwrap()),
-            (meta.p_burden.unwrap(), direct.p_burden.unwrap()),
-            (meta.p_skat.unwrap(), direct.p_skat.unwrap()),
-            (meta.p_skato.unwrap(), direct.p_skato.unwrap()),
-            (meta.p_acatv.unwrap(), direct.p_acatv.unwrap()),
-            (meta.p.unwrap(), direct.p.unwrap()),
-        ] {
-            assert!((a - b).abs() < 1e-12, "meta={a} direct={b}");
-        }
-    }
+    Ok(cov)
 }

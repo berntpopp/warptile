@@ -527,10 +527,15 @@ fn check_issue26_spa_and_models(store: &Store, pheno: &str, covar_path: &str) {
         .into_iter()
         .find(|r| r["POS"] == "3000")
         .unwrap();
+    assert_eq!(
+        (&g3["BETA"], &g3["SE"]),
+        (&"NA".to_owned(), &"NA".to_owned())
+    );
     assert!(g3["P"].parse::<f64>().unwrap() < 1e-20, "genotypic={g3:?}");
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn issue26_and_27_spa_gwas_genotypic_interaction_spacox_and_recessive_gene() {
     let (store, pheno, pheno_path, covar_path) = build_issue26_27_store();
     check_issue26_spa_and_models(&store, &pheno, &covar_path);
@@ -607,4 +612,22 @@ fn issue26_and_27_spa_gwas_genotypic_interaction_spacox_and_recessive_gene() {
         p_rec < 1e-20 && p_rec < p_dom,
         "p_rec={p_rec:e} p_dom={p_dom:e}"
     );
+    // Reject unsupported flag combinations rather than silently ignoring them (#35 BLOCKER 3, A-H5, B M9).
+    let bad_export = store.path("bad");
+    for (sub, base, extra) in [
+        ("gwas", gxe_args.as_slice(), &["--loco"][..]),
+        ("gwas", surv_args.as_slice(), &["--rank-normalize"][..]),
+        (
+            "gene-test",
+            rec_args.as_slice(),
+            &["--export-summary", bad_export.as_str()][..],
+        ),
+    ] {
+        let mut combined = base.to_vec();
+        combined.extend_from_slice(extra);
+        assert!(
+            !store.output(sub, &combined).status.success(),
+            "{sub} {extra:?} must fail"
+        );
+    }
 }

@@ -520,6 +520,30 @@ impl Trait {
         cache: &mut Option<(Vec<u32>, Option<Null>)>,
         firth_p_threshold: f64,
     ) -> Option<(CaseControlTest, Estimate)> {
+        // Check `|Z| <= SPA_Z_CUTOFF` via the fast `close` projection before paying for a
+        // `null_without(missing)` refit when only a few subjects are missing (#35 Part A M1).
+        let mut fast_found = projection;
+        if !missing.is_empty()
+            && self.relatives.is_none()
+            && self.null.fitted
+            && let Some(close) = close
+        {
+            let found = fast_found
+                .take()
+                .or_else(|| close.project(&self.y, &coded.others))?;
+            if let Some(variance) = found.variance() {
+                let z = found.score / variance.sqrt();
+                if z.is_finite() && z.abs() <= SPA_Z_CUTOFF {
+                    let est = Estimate {
+                        beta: found.score / variance,
+                        se: variance.sqrt().recip(),
+                        z,
+                    };
+                    return Some((CaseControlTest::Score, est));
+                }
+            }
+            fast_found = Some(found);
+        }
         let null = if missing.is_empty() {
             &self.null
         } else {
@@ -528,7 +552,12 @@ impl Trait {
             }
             cache.as_ref()?.1.as_ref()?
         };
-        let found = if let Some(found) = projection {
+        // Unfitted null models (complete separation in covariates) must go through full Firth
+        // rather than SPA on non-converged residuals (#35 Part A M2).
+        if !null.fitted {
+            return self.test(null, coded, effort, None);
+        }
+        let found = if let Some(found) = fast_found {
             found
         } else if let Some(close) = close {
             close.project(&self.y, &coded.others)?

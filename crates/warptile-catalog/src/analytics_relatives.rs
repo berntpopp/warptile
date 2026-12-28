@@ -40,7 +40,7 @@ const MAX_ROUNDS: usize = 100;
 pub type RelatedPair = (u32, u32, f64);
 
 /// Estimate for one trait in a cohort with relatives.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelativesReport {
     /// Subjects of the trait who have a relative among them.
     pub subjects_with_relatives: usize,
@@ -49,6 +49,11 @@ pub struct RelativesReport {
     /// Polygenic part of the variance, for case-control traits on the scale of the liability with
     /// logistic noise.
     pub polygenic_share: f64,
+    /// Linear-algebra backend used for large kinship components (`"cholesky"` or `"pcg"`).
+    pub backend: String,
+    /// Number of deterministic SLQ probes when the matrix-free PCG backend is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcg_slq_probes: Option<usize>,
 }
 
 /// Groups of relatives.
@@ -57,6 +62,9 @@ pub(crate) struct Relatives {
     groups: Vec<Group>,
     pub(crate) clans: Vec<Arc<Clan>>,
     grouped: Vec<bool>,
+    /// Memory budget captured once when constructing `Relatives` so backend selection is stable
+    /// across all LOCO contigs and traits in a run.
+    memory_budget: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +135,12 @@ impl Relatives {
     /// # Errors
     /// Returns [`CoreError::Codec`] if a model has no solution, or if the memory is not enough.
     pub(crate) fn correct(&self, traits: &mut [Trait]) -> Result<Vec<RelativesReport>, CoreError> {
-        Clan::fit_or_use_pcg(&self.clans, traits.len(), half_of_free_memory())?;
+        let budget = if self.memory_budget > 0 {
+            self.memory_budget
+        } else {
+            half_of_free_memory()
+        };
+        Clan::fit_or_use_pcg(&self.clans, traits.len(), budget)?;
         let traits = traits.par_iter_mut().enumerate();
         let reports = traits.map(|(i, t)| {
             let report = t.correct_for(self);
@@ -158,6 +171,7 @@ impl Relatives {
         }
         let mut out = Self {
             grouped: vec![false; subjects],
+            memory_budget: half_of_free_memory(),
             ..Self::default()
         };
         for &start in neighbours.keys() {
@@ -206,6 +220,7 @@ impl Relatives {
         let polygenic = null.relatives.as_ref().map_or(0.0, |p| p.polygenic);
         // The variance of the logistic distribution is pi^2 / 3.
         let noise = std::f64::consts::PI.powi(2) / 3.0;
+        let uses_pcg = self.clans.iter().any(|c| c.uses_pcg());
         RelativesReport {
             subjects_with_relatives: sizes.iter().sum(),
             largest_group: sizes.iter().max().copied().unwrap_or(1),
@@ -214,6 +229,12 @@ impl Relatives {
             } else {
                 polygenic / (polygenic + noise)
             },
+            backend: if uses_pcg {
+                "pcg".to_owned()
+            } else {
+                "cholesky".to_owned()
+            },
+            pcg_slq_probes: uses_pcg.then_some(crate::analytics_pcg::SLQ_PROBES),
         }
     }
 
@@ -549,14 +570,14 @@ impl Null {
     }
 
     /// Adds the products of different subjects to the covariance of columns, given by its lower rows.
-    /// `entries` are subject, column and value, ascending.
+    /// `entries` are subject, column and value, ascending. Returns `None` if a PCG solve fails.
     pub(crate) fn add_relatives(
         &self,
         entries: &[(usize, usize, f64)],
         covariance: &mut [Vec<f64>],
-    ) {
+    ) -> Option<()> {
         let Some(precision) = &self.relatives else {
-            return;
+            return Some(());
         };
         for own in entries.chunk_by(|a, b| a.0 == b.0) {
             let subject = own.first().map_or(0, |e| e.0);
@@ -577,7 +598,8 @@ impl Null {
             }
         }
         for clan in precision.clans.iter() {
-            clan.add_products(entries, &precision.diagonal, covariance);
+            clan.add_products(entries, &precision.diagonal, covariance)?;
         }
+        Some(())
     }
 }

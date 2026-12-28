@@ -8,9 +8,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTestOptions, GwasRegion, WarptileEngine, allele_linear_locus,
+    AnnotationScale, GeneAllele, GenePlan, GeneTestOptions, GwasRegion, WarptileEngine,
+    allele_linear_locus, infer_annotation_scale,
 };
-use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
 use crate::annotation_layer::AnnotationLayer;
@@ -45,7 +46,8 @@ impl BedMaskSpec {
     /// Parses `NAME=PATH` and reads the 4- or 5-column BED file (`CHROM\tSTART\tEND\tGENE[\tSCORE]`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on malformed spec/BED lines or [`CoreError::Storage`] on I/O error.
+    /// Returns [`CoreError::Codec`] on malformed spec/BED lines or negative/non-finite 5th-column
+    /// scores, or [`CoreError::Storage`] on I/O error.
     pub fn parse(spec: &str, contigs: &ContigRegistry) -> Result<Self, CoreError> {
         let (name, path_str) = spec
             .split_once('=')
@@ -98,13 +100,25 @@ impl BedMaskSpec {
                     path.display()
                 )));
             }
-            let score = cells
-                .get(4)
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite());
-            if score.is_some() {
-                has_scores = true;
-            }
+            let score = match cells.get(4).copied().filter(|s| !s.is_empty() && *s != ".") {
+                Some(raw) => {
+                    let parsed = raw.parse::<f64>().map_err(|_| {
+                        CoreError::Codec(format!(
+                            "{}:{line_no}: invalid BED 5th-column score {raw:?}",
+                            path.display()
+                        ))
+                    })?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err(CoreError::Codec(format!(
+                            "{}:{line_no}: BED score must be finite and >= 0 (got {parsed})",
+                            path.display()
+                        )));
+                    }
+                    has_scores = true;
+                    Some(parsed)
+                }
+                None => None,
+            };
             let Some(&contig) = known.get(plain_chrom(chrom)) else {
                 continue;
             };
@@ -123,6 +137,22 @@ impl BedMaskSpec {
             longest,
             has_scores,
         })
+    }
+
+    /// Returns whether `window` can overlap any BED interval in this mask (`#35 Part B M12`).
+    fn touches_window(&self, window: WindowId) -> bool {
+        let Some(list) = self.intervals.get(&window.contig) else {
+            return false;
+        };
+        let win_start = window.window_idx.saturating_mul(WINDOW_SIZE_BP);
+        let win_end = win_start.saturating_add(WINDOW_SIZE_BP);
+        let end_idx = list.partition_point(|(s, _, _, _)| *s < win_end);
+        list.get(..end_idx)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .take_while(|(s, _, _, _)| s.saturating_add(self.longest) > win_start)
+            .any(|(_, end, _, _)| *end > win_start)
     }
 
     fn overlapping(
@@ -154,14 +184,18 @@ pub struct ExtraGeneData {
     pub scores: BTreeMap<(u32, AlleleUid), Vec<Option<f64>>>,
     /// Names of loaded STAAR-O annotation tracks.
     pub track_names: Vec<String>,
+    /// Global numerical scale (`Phred` or `Prob`) per track in `track_names` (`#35 Part B M2`).
+    pub track_scales: Vec<AnnotationScale>,
+    /// Whether any `--mask-bed` carried 5th-column scores (auto-enables `STAAR-O`, `#35 Part B M5`).
+    pub has_bed_scores: bool,
 }
 
-/// Merges noncoding BED/enhancer masks into `picks` and `masks`, returning any extra gene names
-/// and optional 5th-column enhancer scores.
+/// Merges noncoding BED/enhancer masks into `picks` and `masks`, skipping windows outside BED
+/// intervals, matching `gene_sets.rs` `is_symbolic` span semantics, and taking `max` on overlaps.
 ///
 /// # Errors
 /// Returns store metadata read errors or mask-limit errors.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn attach_bed_masks(
     specs: &[BedMaskSpec],
     region: GwasRegion,
@@ -193,6 +227,8 @@ pub fn attach_bed_masks(
             if spec.has_scores {
                 let idx = data.track_names.len();
                 data.track_names.push(spec.name.clone());
+                data.track_scales.push(AnnotationScale::Phred);
+                data.has_bed_scores = true;
                 Some(idx)
             } else {
                 None
@@ -214,15 +250,21 @@ pub fn attach_bed_masks(
     meta.region_sites()?;
     let windows = meta.window_alleles()?;
     for window in engine.gwas_windows(region) {
+        if !specs.iter().any(|spec| spec.touches_window(window)) {
+            continue;
+        }
         let block = windows.labels_of(window)?;
         for site in block.sites()? {
             let uid = site.allele_uid;
             if selected.is_some_and(|sel| !sel.contains(&uid)) {
                 continue;
             }
-            let Some((contig, pos, bases)) = allele_linear_locus(&uid) else {
+            let Some((contig, pos, raw_bases)) = allele_linear_locus(&uid) else {
                 continue;
             };
+            // Match `gene_sets.rs` `is_symbolic` rule (`#35 Part B M4`).
+            let is_symbolic = uid.anchor_sort_key.first() == Some(&3);
+            let bases = if is_symbolic { 1 } else { raw_bases.max(1) };
             for (spec_idx, spec) in specs.iter().enumerate() {
                 let bit_shift = u32::try_from(base_bit.saturating_add(spec_idx)).unwrap_or(63);
                 let bit = 1_u64 << bit_shift;
@@ -252,11 +294,24 @@ pub fn attach_bed_masks(
                             .entry((set_id, uid))
                             .or_insert_with(|| vec![None; n_tracks]);
                         if let Some(dst) = vec.get_mut(slot) {
-                            *dst = Some(val);
+                            // Take max score when multiple intervals overlap the same allele.
+                            *dst = Some(dst.map_or(val, |prev| prev.max(val)));
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Globally infer scale per BED score track (all in [0, 1] -> Prob, else Phred).
+    for slot in 0..n_tracks {
+        let scale = infer_annotation_scale(
+            data.scores
+                .values()
+                .filter_map(|v| v.get(slot).copied().flatten()),
+        );
+        if let Some(s) = data.track_scales.get_mut(slot) {
+            *s = scale;
         }
     }
 
@@ -273,32 +328,57 @@ pub fn attach_bed_masks(
     Ok(data)
 }
 
+/// Parses `FIELD`, `FIELD:phred`, or `FIELD:prob` for `--staar-weights`.
+fn parse_staar_field_spec(spec: &str) -> Result<(&str, Option<AnnotationScale>), CoreError> {
+    if let Some((name, kind)) = spec.rsplit_once(':') {
+        let scale = match kind.to_ascii_lowercase().as_str() {
+            "phred" => AnnotationScale::Phred,
+            "prob" | "probability" => AnnotationScale::Prob,
+            _ => {
+                return Err(CoreError::Codec(format!(
+                    "--staar-weights {spec:?}: expected FIELD, FIELD:phred, or FIELD:prob"
+                )));
+            }
+        };
+        Ok((name, Some(scale)))
+    } else {
+        Ok((spec, None))
+    }
+}
+
 /// Loads numeric annotation fields named in `--staar-weights` from `AnnotationLayer` for picked
-/// `(gene, allele)` pairs, appending them onto `extra`.
+/// `(gene, allele)` pairs, determining each track's global scale and validating score ranges.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] if a requested field is absent from the annotation layer.
+/// Returns [`CoreError::Codec`] if a requested field is absent or has out-of-range scores.
 pub fn load_staar_weights(
-    field_names: &[String],
+    field_specs: &[String],
     layer: &mut AnnotationLayer,
     picks: &Picks,
     extra: &mut ExtraGeneData,
 ) -> Result<(), CoreError> {
-    if field_names.is_empty() {
+    if field_specs.is_empty() {
         return Ok(());
     }
-    let mut field_indices = Vec::with_capacity(field_names.len());
-    for name in field_names {
+    let mut parsed_specs: Vec<(usize, String, Option<AnnotationScale>)> =
+        Vec::with_capacity(field_specs.len());
+    for raw in field_specs {
+        let (name, declared) = parse_staar_field_spec(raw)?;
         let Some(pos) = layer.header.fields.iter().position(|f| f == name) else {
             return Err(CoreError::Codec(format!(
                 "--staar-weights: annotation field {name:?} not found (available: {})",
                 layer.header.fields.join(", ")
             )));
         };
-        field_indices.push(pos);
+        parsed_specs.push((pos, name.to_owned(), declared));
     }
     let base_slot = extra.track_names.len();
-    extra.track_names.extend(field_names.iter().cloned());
+    for (_, name, declared) in &parsed_specs {
+        extra.track_names.push(name.clone());
+        extra
+            .track_scales
+            .push(declared.unwrap_or(AnnotationScale::Phred));
+    }
     let total_tracks = extra.track_names.len();
     for vec in extra.scores.values_mut() {
         vec.resize(total_tracks, None);
@@ -333,7 +413,7 @@ pub fn load_staar_weights(
                         .scores
                         .entry((entry.gene, uid))
                         .or_insert_with(|| vec![None; total_tracks]);
-                    for (offset, &field_idx) in field_indices.iter().enumerate() {
+                    for (offset, &(field_idx, _, _)) in parsed_specs.iter().enumerate() {
                         let val = f64::from(window.number(field_idx, site_idx, Some(pos_idx)));
                         if val.is_finite()
                             && let Some(dst) = slot_vec.get_mut(base_slot.saturating_add(offset))
@@ -341,6 +421,36 @@ pub fn load_staar_weights(
                             *dst = Some(val);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Set global scale per track and validate value bounds (`#35 Part B M2`).
+    for (offset, (_, name, declared)) in parsed_specs.iter().enumerate() {
+        let slot = base_slot.saturating_add(offset);
+        let scale = declared.unwrap_or_else(|| {
+            infer_annotation_scale(
+                extra
+                    .scores
+                    .values()
+                    .filter_map(|v| v.get(slot).copied().flatten()),
+            )
+        });
+        if let Some(s) = extra.track_scales.get_mut(slot) {
+            *s = scale;
+        }
+        for vec in extra.scores.values() {
+            if let Some(val) = vec.get(slot).copied().flatten() {
+                if val < 0.0 {
+                    return Err(CoreError::Codec(format!(
+                        "--staar-weights field {name:?} contains negative score {val} (scores must be >= 0)"
+                    )));
+                }
+                if scale == AnnotationScale::Prob && val > 1.0 {
+                    return Err(CoreError::Codec(format!(
+                        "--staar-weights field {name:?}:prob contains out-of-range probability {val}"
+                    )));
                 }
             }
         }
@@ -354,7 +464,8 @@ pub struct SummaryExporter {
     cov_path: PathBuf,
     sum_file: OutputFile,
     cov_file: OutputFile,
-    n_anno_cols: usize,
+    track_names: Vec<String>,
+    export_min_mac: u64,
     pub blocks_written: usize,
 }
 
@@ -363,7 +474,11 @@ impl SummaryExporter {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] on creation or write error.
-    pub fn create(prefix: &Path, anno_names: &[String]) -> Result<Self, CoreError> {
+    pub fn create(
+        prefix: &Path,
+        anno_names: &[String],
+        export_min_mac: u64,
+    ) -> Result<Self, CoreError> {
         let sum_path = PathBuf::from(format!("{}{SUMSTATS_SUFFIX}", prefix.display()));
         let cov_path = PathBuf::from(format!("{}{COV_SUFFIX}", prefix.display()));
         let mut sum_file = OutputFile::create(&sum_path)?;
@@ -385,7 +500,8 @@ impl SummaryExporter {
             cov_path,
             sum_file,
             cov_file,
-            n_anno_cols: anno_names.len(),
+            track_names: anno_names.to_vec(),
+            export_min_mac,
             blocks_written: 0,
         })
     }
@@ -406,12 +522,20 @@ impl SummaryExporter {
         tracks: &[Vec<Option<f64>>],
         options: &GeneTestOptions,
     ) -> Result<(), CoreError> {
-        let Some(summary) =
-            plan.export_set_summary(trait_idx, alleles, set, labels, gene_info, tracks, options)
-        else {
+        let Some(summary) = plan.export_set_summary(
+            trait_idx,
+            alleles,
+            set,
+            labels,
+            gene_info,
+            tracks,
+            &self.track_names,
+            self.export_min_mac,
+            options,
+        ) else {
             return Ok(());
         };
-        let (sum_text, cov_text) = format_summary_block(&summary, self.n_anno_cols);
+        let (sum_text, cov_text) = format_summary_block(&summary, self.track_names.len());
         self.sum_file
             .write_all(sum_text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", self.sum_path.display())))?;

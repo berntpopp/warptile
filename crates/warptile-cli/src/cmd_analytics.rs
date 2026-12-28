@@ -1,7 +1,5 @@
 //! `warptile prs` (polygenic scores) and `warptile gwas` (single-variant association).
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -10,11 +8,9 @@ use std::time::Instant;
 use clap::ValueEnum;
 use serde_json::json;
 use warptile_catalog::{
-    BatchPrsOutput, CoxNullModel, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine,
-    allele_linear_locus,
+    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine, allele_linear_locus,
 };
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
-use warptile_io::encode_uid_hex;
 
 use crate::analytics_input::{named_alleles, parse_prs_weights_tsv};
 use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg, PrsArgs};
@@ -24,10 +20,13 @@ use crate::dosage_use::{self, UsedDosages};
 use crate::gwas_models::Models;
 use crate::gwas_summary::TestSummary;
 use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
-use crate::output::TableFile;
 use crate::selection::{SelectedAlleles, chosen_samples, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
+
+#[path = "cmd_analytics_special.rs"]
+mod special;
+use self::special::maybe_run_special_gwas;
 
 /// Executes `warptile prs`: one score per subject and trait, the sum of `weight * dosage`.
 ///
@@ -197,7 +196,14 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     let modality = args.modality.map(ModalitySlot::from);
     let groups = &args.filter.group;
-    let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
+    let mut traits = Traits::load_with_event(
+        &args.traits,
+        groups,
+        args.survival_event.as_deref(),
+        &engine,
+        &mut meta,
+        modality,
+    )?;
     let region = region((&args.contig, args.start, args.end), &meta)?;
     let call_filter = setup_gwas_call_filter(args, region, &mut engine, &mut meta)?;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
@@ -224,6 +230,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         region,
         selected.as_ref(),
         modality,
+        dosages.source.is_some(),
         started,
     ) {
         return special;
@@ -296,41 +303,6 @@ fn setup_gwas_call_filter(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn maybe_run_special_gwas(
-    args: &GwasArgs,
-    engine: &WarptileEngine,
-    meta: &mut StoreMeta,
-    traits: &Traits,
-    region: GwasRegion,
-    selected: Option<&SelectedAlleles>,
-    modality: Option<ModalitySlot>,
-    started: Instant,
-) -> Option<Result<serde_json::Value, CoreError>> {
-    if let Some(env_name) = args.interaction.as_deref() {
-        return Some(run_gwas_interaction(
-            args, env_name, engine, meta, traits, region, selected, modality, started,
-        ));
-    }
-    if let (Some(t_col), Some(e_col)) = (
-        args.survival_time.as_deref(),
-        args.survival_event.as_deref(),
-    ) {
-        return Some(run_gwas_survival(
-            args,
-            (t_col, e_col),
-            engine,
-            meta,
-            traits,
-            region,
-            selected,
-            modality,
-            started,
-        ));
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
 fn finalize_gwas_result(
     args: &GwasArgs,
     engine: &WarptileEngine,
@@ -386,7 +358,7 @@ pub fn finish(
     result
 }
 
-fn write_error(path: &Path, error: &std::io::Error) -> CoreError {
+pub(super) fn write_error(path: &Path, error: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("write {}: {error}", path.display()))
 }
 
@@ -420,194 +392,4 @@ fn write_prs_tsv(
         writeln!(writer)?;
     }
     writer.flush()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_gwas_interaction(
-    args: &GwasArgs,
-    env_name: &str,
-    engine: &WarptileEngine,
-    meta: &mut StoreMeta,
-    traits: &Traits,
-    region: GwasRegion,
-    selected: Option<&SelectedAlleles>,
-    modality: Option<ModalitySlot>,
-    started: Instant,
-) -> Result<serde_json::Value, CoreError> {
-    let covs = traits.covariates.as_ref().ok_or_else(|| {
-        CoreError::Codec(format!(
-            "--interaction {env_name:?} requires --covariates or --covar-names containing {env_name:?}"
-        ))
-    })?;
-    let env_idx = covs
-        .names
-        .iter()
-        .position(|n| n == env_name)
-        .ok_or_else(|| {
-            CoreError::NotFound(format!(
-                "interaction covariate {env_name:?} (available: {})",
-                covs.names.join(", ")
-            ))
-        })?;
-    let env_col = covs
-        .columns
-        .get(env_idx)
-        .ok_or_else(|| CoreError::NotFound(env_name.to_owned()))?;
-    let plan = engine.interaction_plan(&traits.columns, Some(covs), env_col, modality)?;
-    meta.region_sites()?;
-    let labels = meta.window_alleles()?;
-    let mut text = String::from(
-        "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE\n",
-    );
-    let mut sites_count = 0_usize;
-    for window in engine.gwas_windows(region) {
-        let alleles = selected.and_then(|s| s.in_window(window));
-        let sites = engine.gwas_interaction_window(&plan, region, window, alleles)?;
-        let chrom = meta.contigs.name_or_fallback(window.contig);
-        let block = labels.labels_of(window)?;
-        let by_uid: BTreeMap<AlleleUid, (String, String)> = block
-            .sites()?
-            .into_iter()
-            .map(|s| {
-                (
-                    s.allele_uid,
-                    (
-                        String::from_utf8_lossy(&s.ref_bases).into_owned(),
-                        String::from_utf8_lossy(&s.alt_bases).into_owned(),
-                    ),
-                )
-            })
-            .collect();
-        for site in sites {
-            sites_count = sites_count.saturating_add(1);
-            let (ref_a, alt_a) = by_uid
-                .get(&site.allele_uid)
-                .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-            let uid = encode_uid_hex(&site.allele_uid);
-            let pos = u64::from(site.pos_0based).saturating_add(1);
-            for (name, res) in traits.names.iter().zip(&site.traits) {
-                let _ = write!(
-                    text,
-                    "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{}\t{}",
-                    site.n, site.ac
-                );
-                match res {
-                    Some(r) => {
-                        let _ = writeln!(
-                            text,
-                            "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6e}",
-                            r.beta_g, r.se_g, r.beta_gxe, r.se_gxe, r.z_gxe, r.p_gxe
-                        );
-                    }
-                    None => text.push_str("\tNA\tNA\tNA\tNA\tNA\tNA\n"),
-                }
-            }
-        }
-    }
-    if let Some(out_path) = &args.out {
-        let mut file = TableFile::create(out_path)?;
-        file.write_all(text.as_bytes())
-            .map_err(|e| write_error(out_path, &e))?;
-        file.commit()?;
-    }
-    let result = json!({
-        "model": "interaction_hc3",
-        "interaction": env_name,
-        "sites": sites_count,
-        "out": args.out.as_ref().map(|p| p.display().to_string()),
-    });
-    Ok(finish(result, started, engine.range_fetch_stats()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_gwas_survival(
-    args: &GwasArgs,
-    (time_col, event_col): (&str, &str),
-    engine: &WarptileEngine,
-    meta: &mut StoreMeta,
-    traits: &Traits,
-    region: GwasRegion,
-    selected: Option<&SelectedAlleles>,
-    modality: Option<ModalitySlot>,
-    started: Instant,
-) -> Result<serde_json::Value, CoreError> {
-    let find_trait = |name: &str| -> Result<&Vec<Option<f64>>, CoreError> {
-        let idx = traits.names.iter().position(|n| n == name).ok_or_else(|| {
-            CoreError::NotFound(format!(
-                "survival column {name:?} in --phenotypes/--traits (available: {})",
-                traits.names.join(", ")
-            ))
-        })?;
-        traits
-            .columns
-            .get(idx)
-            .ok_or_else(|| CoreError::NotFound(name.to_owned()))
-    };
-    let time = find_trait(time_col)?;
-    let event_raw = find_trait(event_col)?;
-    let event: Vec<Option<bool>> = event_raw.iter().map(|opt| opt.map(|v| v > 0.5)).collect();
-    let cov_cols = traits
-        .covariates
-        .as_ref()
-        .map_or(&[][..], |c| c.columns.as_slice());
-    let cox_null = CoxNullModel::fit(time, &event, cov_cols).ok_or_else(|| {
-        CoreError::Codec(
-            "failed to fit Cox proportional-hazards null model (need >= 2 events and non-collinear covariates)"
-                .to_owned(),
-        )
-    })?;
-    meta.region_sites()?;
-    let labels = meta.window_alleles()?;
-    let mut text =
-        String::from("CHROM\tPOS\tREF\tALT\tALLELE_UID\tN\tAC\tSCORE\tVAR\tZ\tP\tTEST\n");
-    let mut sites_count = 0_usize;
-    for window in engine.gwas_windows(region) {
-        let alleles = selected.and_then(|s| s.in_window(window));
-        let sites = engine.gwas_survival_window(&cox_null, region, window, alleles, modality)?;
-        let chrom = meta.contigs.name_or_fallback(window.contig);
-        let block = labels.labels_of(window)?;
-        let by_uid: BTreeMap<AlleleUid, (String, String)> = block
-            .sites()?
-            .into_iter()
-            .map(|s| {
-                (
-                    s.allele_uid,
-                    (
-                        String::from_utf8_lossy(&s.ref_bases).into_owned(),
-                        String::from_utf8_lossy(&s.alt_bases).into_owned(),
-                    ),
-                )
-            })
-            .collect();
-        for site in sites {
-            sites_count = sites_count.saturating_add(1);
-            let (ref_a, alt_a) = by_uid
-                .get(&site.allele_uid)
-                .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-            let uid = encode_uid_hex(&site.allele_uid);
-            let pos = u64::from(site.pos_0based).saturating_add(1);
-            let test_label = if site.used_spa { "SPACOX" } else { "SCORE" };
-            let _ = writeln!(
-                text,
-                "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
-                site.n, site.ac, site.score, site.variance, site.z, site.p_value
-            );
-        }
-    }
-    if let Some(out_path) = &args.out {
-        let mut file = TableFile::create(out_path)?;
-        file.write_all(text.as_bytes())
-            .map_err(|e| write_error(out_path, &e))?;
-        file.commit()?;
-    }
-    let result = json!({
-        "model": "spacox",
-        "survival_time": time_col,
-        "survival_event": event_col,
-        "n_subjects": cox_null.n_subjects,
-        "n_events": cox_null.n_events,
-        "sites": sites_count,
-        "out": args.out.as_ref().map(|p| p.display().to_string()),
-    });
-    Ok(finish(result, started, engine.range_fetch_stats()))
 }

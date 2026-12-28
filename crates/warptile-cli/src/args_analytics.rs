@@ -369,11 +369,11 @@ pub struct GeneTestArgs {
     /// Use fast logistic CGF Saddlepoint Approximation (`SPA`) for binary marker calibration.
     #[arg(long, requires = "case_control")]
     pub spa: bool,
-    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | >=2 alleles`).
-    #[arg(long)]
+    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | trans/unphased >=2 alleles`).
+    #[arg(long, conflicts_with_all = ["export_summary", "skat_o", "gene_p", "staar_weights"])]
     pub recessive_compound_het: bool,
     /// Comma-separated numeric annotation fields for multi-annotation `STAAR-O` weighting (e.g.
-    /// `CADD,AlphaMissense,SpliceAI`). Adds `P_STAAR_O` column.
+    /// `CADD:phred,AlphaMissense:prob,SpliceAI`). Adds `P_STAAR_O` column.
     #[arg(long, value_delimiter = ',')]
     pub staar_weights: Vec<String>,
     /// Noncoding BED/enhancer mask linked to genes, as `NAME=FILE` (`CHROM START END GENE [SCORE]`).
@@ -381,9 +381,14 @@ pub struct GeneTestArgs {
     #[arg(long = "mask-bed", value_name = "NAME=FILE")]
     pub mask_bed: Vec<String>,
     /// Export sparse variant score vector (`<PREFIX>.sumstats.tsv`) and regional LD covariance
-    /// (`<PREFIX>.cov.tsv`) for federated `warptile meta-gene` (zero individual-level data).
+    /// (`<PREFIX>.cov.tsv`) for federated `warptile meta-gene` (no sample IDs; use
+    /// `--export-min-mac` to pre-collapse ultra-rare/singleton variants).
     #[arg(long, value_name = "PREFIX")]
     pub export_summary: Option<PathBuf>,
+    /// Pre-collapse variants with `AC < N` into a per-gene super-marker in `(U, Phi)` before
+    /// exporting summary statistics (`0` exports all variants individually).
+    #[arg(long, default_value_t = 0, requires = "export_summary")]
+    pub export_min_mac: u64,
 }
 
 /// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).
@@ -398,9 +403,13 @@ pub struct MetaGeneArgs {
         required = true
     )]
     pub input: Vec<PathBuf>,
-    /// Optional explicit companion sparse covariance `.cov.tsv` path(s) matching `--input` order.
+    /// Explicit companion sparse covariance `.cov.tsv` path(s) matching `--input` order. Required
+    /// when not auto-discovered next to `--input` unless `--assume-independent` is set.
     #[arg(long, value_name = "COV_TSV", value_delimiter = ',')]
     pub cov: Vec<PathBuf>,
+    /// Allow missing `.cov.tsv` files by assuming zero off-diagonal LD between variants.
+    #[arg(long)]
+    pub assume_independent: bool,
     /// Beta density parameters for meta-MAF weighting (`1,25` upweights rarer alleles).
     #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
     pub weights: Vec<f64>,

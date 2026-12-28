@@ -16,7 +16,7 @@ const MAX_PCG_ITER: usize = 500;
 /// Relative residual tolerance for PCG solves.
 const PCG_TOL: f64 = 1e-10;
 /// Number of deterministic Rademacher probes for SLQ log-determinant estimation.
-const SLQ_PROBES: usize = 24;
+pub(crate) const SLQ_PROBES: usize = 24;
 /// Lanczos tridiagonalization steps per probe (tightly clustered eigenvalues of `D^-1/2 V D^-1/2`).
 const SLQ_STEPS: usize = 20;
 /// Number of deterministic Rademacher probes for `diag(V^-1)` estimation.
@@ -289,7 +289,7 @@ impl PcgPrecision {
             }
             rz = rz_new;
         }
-        if dot(&res, &res) > (1e-5 * b_norm).powi(2) {
+        if dot(&res, &res) > (1e-7 * b_norm).powi(2) {
             return None;
         }
         b_and_x.copy_from_slice(&sol);

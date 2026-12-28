@@ -41,7 +41,7 @@ struct Gathered {
 /// malformed masks and traits, or propagates query and write errors.
 pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
-    let options = options(args)?;
+    let mut options = options(args)?;
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
@@ -53,6 +53,10 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let call_filter = setup_call_filter(args, region, &mut engine, &mut meta)?;
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
+    // Auto-enable STAAR-O when scored BED enhancer masks are provided (`#35 Part B M5`).
+    if alleles.extra.has_bed_scores && !options.recessive_compound_het {
+        options.staar_o = true;
+    }
     let names: Vec<&str> = alleles.masks.iter().map(String::as_str).collect();
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let loco = LocoTraits::new(&engine, &args.loco, &traits, modality, depth.as_ref())?;
@@ -84,7 +88,9 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let mut exporter = args
         .export_summary
         .as_deref()
-        .map(|prefix| SummaryExporter::create(prefix, &alleles.extra.track_names))
+        .map(|prefix| {
+            SummaryExporter::create(prefix, &alleles.extra.track_names, args.export_min_mac)
+        })
         .transpose()?;
     let allele_labels = if exporter.is_some() {
         meta.region_sites()?;
@@ -355,6 +361,8 @@ impl Table<'_> {
             }
         }
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
+        let export_all_af = exporter.is_some();
+        let need_phase = self.options.recessive_compound_het;
         let mut unfinished: BTreeMap<_, Gathered> = BTreeMap::new();
         let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String)> = BTreeMap::new();
         for picks in picks.chunks(batch_size()) {
@@ -363,7 +371,12 @@ impl Table<'_> {
                 .map(|(id, picks)| {
                     let wanted: BTreeSet<AlleleUid> = picks.iter().map(|p| p.uid).collect();
                     let mut alleles = engine.gene_alleles(plan, *id, &wanted)?;
-                    alleles.retain(|a| a.frequency(plan) <= highest);
+                    if !export_all_af {
+                        alleles.retain(|a| a.frequency(plan) <= highest);
+                    }
+                    if need_phase {
+                        engine.populate_allele_phase(plan, *id, &mut alleles)?;
+                    }
                     let alleles = alleles.into_iter().map(|a| (a.allele_uid, Arc::new(a)));
                     Ok(alleles.collect::<BTreeMap<_, _>>())
                 })
@@ -471,14 +484,13 @@ impl Table<'_> {
             })
             .collect();
         let tracks = self.tracks_for(gene, &genotypes);
-        let max_af = self.max_af.iter().copied().fold(0.0, f64::max);
+        // Do NOT filter exported summary variants by small-cohort `--max-af` (`#35 Part B M10`):
+        // pooled meta-AF filtering happens in `warptile meta-gene`.
         for (bit, mask) in (0_u32..).zip(self.masks) {
             let members: Vec<usize> = alleles
                 .iter()
                 .enumerate()
-                .filter(|(_, (allele, masks))| {
-                    masks >> bit & 1 == 1 && allele.frequency(plan) <= max_af
-                })
+                .filter(|(_, (_, masks))| masks >> bit & 1 == 1)
                 .map(|(i, _)| i)
                 .collect();
             if members.is_empty() {
@@ -529,8 +541,14 @@ impl Table<'_> {
         let members: Vec<Vec<usize>> = sets.iter().map(|s| s.2.clone()).collect();
         let tracks = self.tracks_for(gene, &genotypes);
         for (i, trait_name) in self.traits.iter().enumerate() {
-            let (results, sbat) =
-                plan.test_sets_with_annotations(i, &genotypes, &members, &tracks, &self.options);
+            let (results, sbat) = plan.test_sets_with_annotations(
+                i,
+                &genotypes,
+                &members,
+                &tracks,
+                &self.extra.track_scales,
+                &self.options,
+            );
             for ((mask, max_af, _), result) in sets.iter().zip(&results) {
                 if result.alleles == 0 && result.low_call_rate == 0 {
                     continue;

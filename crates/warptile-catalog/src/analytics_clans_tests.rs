@@ -92,7 +92,7 @@ fn a_sparse_factor_gives_the_same_tests_as_an_inverse() {
             let entries: Vec<_> = entries.map(|(s, c)| (s, c, 1.0 + noise(s))).collect();
             let covariance = |null: &Null| {
                 let mut out: Vec<Vec<f64>> = (1..5).map(|len| vec![0.0; len]).collect();
-                null.add_relatives(&entries, &mut out);
+                null.add_relatives(&entries, &mut out).unwrap();
                 out.concat()
             };
             for (a, b) in covariance(&a).iter().zip(covariance(&b)) {
@@ -164,6 +164,24 @@ fn pcg_fallback_matches_cholesky_for_mixed_model_scores_and_covariance() {
         assert_close(pa.score, pb.score, 1e-6);
         assert_close(pa.total, pb.total, 1e-6);
         assert_close(pa.left(), pb.left(), 1e-6);
+    }
+    // Lone carrier (singleton) inside a PCG clan must still solve exact V^-1 g without Hutchinson
+    // diagonal noise in both `project` and `add_relatives` (#35 A-H2).
+    for lone in [0_usize, 5, 41, 120] {
+        if !part[lone] {
+            continue;
+        }
+        let carriers = vec![(lone, 1.0)];
+        let pa = a.project(&carriers, &rows).unwrap();
+        let pb = b.project(&carriers, &rows).unwrap();
+        assert_close(pa.total, pb.total, 1e-6);
+        assert_close(pa.left(), pb.left(), 1e-6);
+        let entries = vec![(lone, 0_usize, 1.0)];
+        let mut cov_a = vec![vec![a.precision(lone).unwrap()]];
+        let mut cov_b = vec![vec![b.precision(lone).unwrap()]];
+        a.add_relatives(&entries, &mut cov_a).unwrap();
+        b.add_relatives(&entries, &mut cov_b).unwrap();
+        assert_close(cov_a[0][0], cov_b[0][0], 1e-6);
     }
     // Tight memory triggers automatic PCG fallback instead of hard-aborting.
     let tight = Relatives::with_limit(&pairs, n, 1);

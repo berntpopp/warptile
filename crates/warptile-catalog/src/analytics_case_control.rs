@@ -149,7 +149,7 @@ pub(crate) struct Trait {
 }
 
 /// How a trait is modelled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraitKind {
     /// Logistic regression.
     CaseControl,

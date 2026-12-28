@@ -243,30 +243,52 @@ fn federated_meta_gene_matches_pooled_cohort_and_leaks_zero_patient_ids() {
 }
 
 #[test]
-fn meta_gene_accepts_brava_metastaarlite_column_aliases() {
+fn meta_gene_accepts_brava_metastaarlite_column_aliases_and_requires_cov_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let c1 = dir.path().join("brava_c1.tsv");
     let c2 = dir.path().join("brava_c2.tsv");
     let out = dir.path().join("brava_meta.tsv");
     fs::write(
         &c1,
-        "GROUP\tMASK\tPHENO\tCHR\tBP\tNEA\tEA\tN\tAC\tAN\tSTAT\tSCORE_VAR\n\
+        "GROUP\tMASK\tPHENO\tCHR\tBP\tNEA\tEA\tN\tAC_Allele2\tAN\tTstat\tvarT\n\
          PCSK9\tpLoF\tLDL\tchr1\t55039974\tG\tA\t10000\t18\t20000\t-8.5\t16.0\n\
          PCSK9\tpLoF\tLDL\tchr1\t55046549\tC\tT\t10000\t12\t20000\t-6.0\t11.0\n",
     )
     .unwrap();
     fs::write(
         &c2,
-        "GROUP\tMASK\tPHENO\tCHR\tBP\tNEA\tEA\tN\tAC\tAN\tSTAT\tSCORE_VAR\n\
+        "GROUP\tMASK\tPHENO\tCHR\tBP\tNEA\tEA\tN\tAC_Allele2\tAN\tTstat\tvarT\n\
          PCSK9\tpLoF\tLDL\tchr1\t55039974\tG\tA\t15000\t24\t30000\t-10.2\t22.0\n\
          PCSK9\tpLoF\tLDL\tchr1\t55046549\tC\tT\t15000\t15\t30000\t-7.1\t14.0\n",
     )
     .unwrap();
+    // Without companion `.cov.tsv` AND without `--assume-independent`, meta-gene MUST fail (#35 B-H4).
+    let fail = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .arg("meta-gene")
+        .args([
+            "--input",
+            c1.to_str().unwrap(),
+            "--input",
+            c2.to_str().unwrap(),
+            "--max-af",
+            "0.05",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail.status.success(),
+        "missing .cov.tsv must fail by default"
+    );
+
+    // With explicit `--assume-independent`, succeeds cleanly.
     let status = run_meta_gene(&[
         "--input",
         c1.to_str().unwrap(),
         "--input",
         c2.to_str().unwrap(),
+        "--assume-independent",
         "--max-af",
         "0.05",
         "--out",
@@ -281,4 +303,168 @@ fn meta_gene_accepts_brava_metastaarlite_column_aliases() {
     let p_burden: f64 = r["P_BURDEN"].parse().unwrap();
     let p_skato: f64 = r["P_SKATO"].parse().unwrap();
     assert!(p_burden < 1e-4 && p_skato < 2e-4, "{r:?}");
+}
+
+fn col_by_index(store: &Store, name: &str, col: usize) -> String {
+    let body = fs::read_to_string(store.path("pheno.tsv"))
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let cells: Vec<&str> = l.split('\t').collect();
+            format!("{}\t{}", cells[0], cells[col])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    store.write(name, &body)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn federated_meta_gene_exact_binary_parity_export_min_mac_and_mixed_trait_rejection() {
+    let cohort_a = build_cohort_store(0, 300, false);
+    let cohort_b = build_cohort_store(300, 300, false);
+    let pooled = build_cohort_store(0, 600, true);
+
+    let (cc_a, cc_b, cc_pool) = (
+        col_by_index(&cohort_a, "cc_a.tsv", 2),
+        col_by_index(&cohort_b, "cc_b.tsv", 2),
+        col_by_index(&pooled, "cc_pool.tsv", 2),
+    );
+    let (sum_a, sum_b) = (cohort_a.path("cc_sum_a"), cohort_b.path("cc_sum_b"));
+    let (out_a, out_b) = (cohort_a.path("cc_out_a.tsv"), cohort_b.path("cc_out_b.tsv"));
+    for (store, cc, sum, out) in [
+        (&cohort_a, &cc_a, &sum_a, &out_a),
+        (&cohort_b, &cc_b, &sum_b, &out_b),
+    ] {
+        store.run(
+            "gene-test",
+            &[
+                "--phenotypes",
+                cc,
+                "--case-control",
+                "--spa",
+                "--mask",
+                "lof=HIGH",
+                "--max-af",
+                "0.1",
+                "--export-summary",
+                sum,
+                "--out",
+                out,
+            ],
+        );
+    }
+
+    let meta_out = pooled.path("cc_meta.tsv");
+    run_meta_gene(&[
+        "--input", &sum_a, "--input", &sum_b, "--max-af", "0.1", "--out", &meta_out,
+    ]);
+    let pool_out = pooled.path("cc_pool_out.tsv");
+    let cov_pool = pooled.path("covar.tsv");
+    pooled.run(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &cc_pool,
+            "--covariates",
+            &cov_pool,
+            "--case-control",
+            "--spa",
+            "--mask",
+            "lof=HIGH",
+            "--max-af",
+            "0.1",
+            "--skat-o",
+            "--out",
+            &pool_out,
+        ],
+    );
+    // Verify binary case-control federated meta-analysis tracks stratified pooled binary gene-test.
+    let meta_rows = read_tsv(&meta_out);
+    let pool_rows = read_tsv(&pool_out);
+    let m_sig = find_gene(&meta_rows, "GENE_SIG");
+    let p_sig = find_gene(&pool_rows, "GENE_SIG");
+    for col in ["P_BURDEN", "P_SKAT", "P_SKATO"] {
+        let (mv, pv): (f64, f64) = (m_sig[col].parse().unwrap(), p_sig[col].parse().unwrap());
+        assert!(
+            mv < 1e-4 && pv < 1e-4,
+            "GENE_SIG {col}: meta={mv} pooled={pv}"
+        );
+    }
+    let m_null = find_gene(&meta_rows, "GENE_NULL");
+    let p_null = find_gene(&pool_rows, "GENE_NULL");
+    let (mn, pn): (f64, f64) = (
+        m_null["P_SKAT"].parse().unwrap(),
+        p_null["P_SKAT"].parse().unwrap(),
+    );
+    assert!(
+        mn > 0.05 && pn > 0.05 && (mn - pn).abs() < 0.2,
+        "null: {mn} vs {pn}"
+    );
+
+    // Verify `--export-min-mac 9` pre-collapses rare variants in `.sumstats.tsv` (#35 B-H5).
+    let mac_prefix = cohort_a.path("mac_collapse");
+    let mac_out = cohort_a.path("mac_out.tsv");
+    cohort_a.run(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &cc_a,
+            "--case-control",
+            "--mask",
+            "lof=HIGH",
+            "--export-summary",
+            &mac_prefix,
+            "--export-min-mac",
+            "9",
+            "--out",
+            &mac_out,
+        ],
+    );
+    let mac_rows = read_tsv(&format!("{mac_prefix}.sumstats.tsv"));
+    assert!(
+        mac_rows
+            .iter()
+            .any(|r| r["REF"] == "COLLAPSED" && r["ALT"] == "MAC9"),
+        "expected collapsed super-marker in {mac_rows:?}"
+    );
+
+    // Verify `meta-gene` rejects mixing quantitative and case-control summaries (#35 Part B M7).
+    let qt_a = first_two_cols(&cohort_a, "qt_mix.tsv");
+    let qt_prefix = cohort_a.path("qt_sum_mix");
+    let qt_out = cohort_a.path("qt_out_mix.tsv");
+    cohort_a.run(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &qt_a,
+            "--mask",
+            "lof=HIGH",
+            "--export-summary",
+            &qt_prefix,
+            "--out",
+            &qt_out,
+        ],
+    );
+    // Align trait name so both land in the same `(gene, mask, trait)` group with mismatched types.
+    let qt_sum_path = format!("{qt_prefix}.sumstats.tsv");
+    let qt_cov_path = format!("{qt_prefix}.cov.tsv");
+    let rewritten = fs::read_to_string(&qt_sum_path)
+        .unwrap()
+        .replace("\tqt\t", "\tcc\t");
+    fs::write(&qt_sum_path, rewritten).unwrap();
+    let rewritten_cov = fs::read_to_string(&qt_cov_path)
+        .unwrap()
+        .replace("\tqt\t", "\tcc\t");
+    fs::write(&qt_cov_path, rewritten_cov).unwrap();
+    let mix_out = pooled.path("mix_fail.tsv");
+    let mix_fail = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .arg("meta-gene")
+        .args(["--input", &qt_prefix, "--input", &sum_b, "--out", &mix_out])
+        .output()
+        .unwrap();
+    assert!(
+        !mix_fail.status.success(),
+        "mixing quantitative and case-control summaries must fail"
+    );
 }

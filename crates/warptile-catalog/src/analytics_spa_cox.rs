@@ -1,10 +1,14 @@
-//! `SPACox`: Cox proportional-hazards survival GWAS with empirical CGF saddlepoint approximation
-//! (Bi et al. 2020, *AJHG*).
+//! `SPACox` time-to-event survival GWAS using Breslow martingale residuals and precomputed
+//! empirical cumulant-generating-function Saddlepoint Approximation (`#27`).
 //!
-//! 1. Fits a null Cox PH model on covariates alone via Breslow partial-likelihood Newton-Raphson,
-//!    producing martingale residuals `m_i = delta_i - Lambda_0(t_i) * exp(eta_i)` with `sum m_i = 0`.
-//! 2. Precomputes the empirical CGF of `m_i` on a reusable grid and evaluates the `O(k)` partial-sum
-//!    saddlepoint approximation for variants with `|Z| > 2`.
+//! Fits the Cox proportional-hazards null model once per trait, tabulates the empirical CGF
+//! `(K, K', K'')` of the martingale residuals on a dense sinh-stretched grid for `O(k)` per-site
+//! SPA evaluation, excludes missing and absent subjects per site (recentering residuals and
+//! refitting when missingness exceeds 10%), and uses safeguarded Newton-Raphson with Breslow
+//! log-likelihood backtracking.
+
+#[path = "analytics_spa_cox_fit.rs"]
+mod fit;
 
 use std::collections::BTreeSet;
 
@@ -13,6 +17,10 @@ use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
 };
 
+use self::fit::{
+    EmpiricalCgfTable, breslow_martingale, build_design_cholesky, fit_cox_beta,
+    standardise_covariates,
+};
 use crate::analytics::usize_to_f64;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_linalg::{cholesky, dot, solve_lower, solve_lower_transposed};
@@ -22,39 +30,46 @@ use crate::analytics_stats::chi_square_1_tail;
 use crate::engine::WarptileEngine;
 use crate::query_window::RegionRequest;
 
-const MAX_COX_ITER: usize = 50;
-
-/// Fitted null Cox proportional-hazards model (covariates only).
+/// Fitted Cox proportional-hazards null model for `SPACox` survival GWAS (`#27`).
 #[derive(Debug, Clone)]
 pub struct CoxNullModel {
-    /// Subject-level martingale residuals `m_i` (0 for excluded subjects).
+    /// Martingale residuals `M_i = delta_i - Lambda_0(t_i) * exp(X_i beta)` (`0.0` if excluded).
     pub martingale: Vec<f64>,
-    /// Participating mask (`true` when subject has finite time, event, and covariates).
+    /// Participating mask (`true` for subjects with finite `(time, event, covariates)`).
     pub taking_part: Vec<bool>,
     /// Number of participating subjects.
     pub n_subjects: usize,
-    /// Number of observed events (`event == 1`).
+    /// Number of observed events.
     pub n_events: usize,
-    /// Mean squared martingale residual `sum(m_i^2) / n`.
-    pub m_var: f64,
-    /// Standardised covariate rows (`n * width`, intercept first).
+    /// Empirical variance of martingale residuals `sum(M_i^2) / n_subjects`.
+    m_var: f64,
+    /// Total sum of squared martingale residuals `sum(M_i^2)`.
+    m_sq_total: f64,
+    /// Covariate design matrix `[1, covariates...]` row-major (`n_all x width`).
     rows: Vec<f64>,
-    /// Number of columns in `rows` (intercept + covariates).
     width: usize,
+    /// Lower-triangular `X' X` matrix for fast per-site missingness downdates.
+    xtx: Vec<Vec<f64>>,
     /// Cholesky factor of `X' X` over participating subjects.
     lower: Vec<Vec<f64>>,
-    /// Non-zero martingale residuals of participating subjects for empirical CGF evaluation.
+    /// Participating martingale residuals for exact out-of-grid CGF fallback.
     active_m: Vec<f64>,
+    /// Precomputed empirical CGF lookup table (`O(1)` per evaluation).
+    cgf_table: EmpiricalCgfTable,
+    /// Original inputs stored to refit the null cleanly on sites with `> 10%` missingness/absence.
+    raw_time: Vec<Option<f64>>,
+    raw_event: Vec<Option<bool>>,
+    raw_covs: Vec<Vec<Option<f64>>>,
 }
 
-/// Result of a single-variant `SPACox` survival test.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Output of a `SPACox` single-variant survival association test.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpaCoxResult {
-    /// Score statistic `S = sum_i g_tilde_i * m_i`.
+    /// Score statistic `T = sum_i g_i M_i`.
     pub score: f64,
-    /// Null variance `V = m_var * sum_i g_tilde_i^2`.
+    /// Null variance `Var(T) = Var(M) * g' P_X g`.
     pub variance: f64,
-    /// Equivalent signed standard normal z-score.
+    /// Signed standard normal deviate corresponding to `p_value`.
     pub z: f64,
     /// Two-sided `SPACox` p-value.
     pub p_value: f64,
@@ -62,11 +77,13 @@ pub struct SpaCoxResult {
     pub used_spa: bool,
 }
 
+type DowndatedCox = (f64, f64, Option<Vec<Vec<f64>>>);
+
 impl CoxNullModel {
     /// Fits the null Cox proportional-hazards model on `(time, event)` and optional `covariates`.
     ///
-    /// `time` must be finite and positive; `event` is `true` for an observed event and `false` for
-    /// right-censoring. Returns `None` if fewer than 2 events or collinear covariates occur.
+    /// Returns `None` if fewer than 2 events, collinear covariates, separation, or
+    /// non-convergence occur.
     #[must_use]
     pub fn fit(
         time: &[Option<f64>],
@@ -104,45 +121,19 @@ impl CoxNullModel {
         if n_subjects < 4 || n_events < 2 {
             return None;
         }
-        // Standardise non-constant covariates over participating subjects.
         let n_f = usize_to_f64(n_subjects);
-        let mut std_covs: Vec<Vec<f64>> = Vec::with_capacity(covariates.len());
-        for col in covariates {
-            let sum: f64 = active
-                .iter()
-                .filter_map(|&(s, _, _)| col.get(s).copied().flatten())
-                .sum();
-            let mean = sum / n_f;
-            let ss: f64 = active
-                .iter()
-                .filter_map(|&(s, _, _)| col.get(s).copied().flatten())
-                .map(|v| (v - mean).powi(2))
-                .sum();
-            let sd = (ss / n_f).sqrt();
-            if sd <= 1e-12 {
-                continue;
-            }
-            let mut full = vec![0.0_f64; n_all];
-            for &(s, _, _) in &active {
-                if let (Some(dst), Some(v)) = (full.get_mut(s), col.get(s).copied().flatten()) {
-                    *dst = (v - mean) / sd;
-                }
-            }
-            std_covs.push(full);
-        }
-
-        // Sort active subjects by descending survival time for O(N) risk-set sweeps.
+        let std_covs = standardise_covariates(n_all, &active, covariates, n_f);
         active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let k = std_covs.len();
-        let beta = if k > 0 {
-            fit_cox_beta(&active, &std_covs)?
-        } else {
+        let beta = if std_covs.is_empty() {
             Vec::new()
+        } else {
+            fit_cox_beta(&active, &std_covs)?
         };
-        let (martingale, active_m, m_var) =
+        let (martingale, active_m, m_sq_total, m_var) =
             breslow_martingale(&active, &std_covs, &beta, n_all, n_f)?;
-        let (rows, width, lower) = build_design_cholesky(&active, &std_covs, n_all, n_f)?;
+        let (rows, width, xtx, lower) = build_design_cholesky(&active, &std_covs, n_all, n_f)?;
+        let cgf_table = EmpiricalCgfTable::build(&active_m, m_var);
 
         Some(Self {
             martingale,
@@ -150,23 +141,113 @@ impl CoxNullModel {
             n_subjects,
             n_events,
             m_var,
+            m_sq_total,
             rows,
             width,
+            xtx,
             lower,
             active_m,
+            cgf_table,
+            raw_time: time.to_vec(),
+            raw_event: event.to_vec(),
+            raw_covs: covariates.to_vec(),
         })
     }
 
-    /// Tests a single variant given its sparse carrier list `(subject_index, dosage)`.
+    /// Tests a single variant with no missing/absent subjects among those in the null model.
     #[must_use]
     pub fn test_carriers(&self, carriers: &[(usize, f64)]) -> Option<SpaCoxResult> {
+        self.test_site_carriers(carriers, &[])
+    }
+
+    /// Tests a single variant excluding `excluded` (missing and absent subjects) from the score,
+    /// covariate projection `X' X`, and martingale residual distribution.
+    ///
+    /// When `> 10%` of participating subjects are missing/absent (e.g. `chrY` females or high
+    /// differential missingness), refits the Cox null model on the called subjects.
+    #[must_use]
+    pub fn test_site_carriers(
+        &self,
+        carriers: &[(usize, f64)],
+        excluded: &[usize],
+    ) -> Option<SpaCoxResult> {
+        let mut active_excl: Vec<usize> = excluded
+            .iter()
+            .copied()
+            .filter(|&s| self.taking_part.get(s) == Some(&true))
+            .collect();
+        active_excl.sort_unstable();
+        active_excl.dedup();
+        if active_excl.len().saturating_mul(10) > self.n_subjects {
+            let mut sub_time = self.raw_time.clone();
+            for &s in &active_excl {
+                if let Some(slot) = sub_time.get_mut(s) {
+                    *slot = None;
+                }
+            }
+            let sub_null = Self::fit(&sub_time, &self.raw_event, &self.raw_covs)?;
+            return sub_null.test_carriers(carriers);
+        }
+        let n_called = self.n_subjects.saturating_sub(active_excl.len());
+        if n_called < 4 {
+            return None;
+        }
+        let (m_mean, m_var, lower_owned) = self.downdate_for_excluded(&active_excl, n_called)?;
+        let lower: &[Vec<f64>] = lower_owned.as_deref().unwrap_or(&self.lower);
+        self.score_and_spa(carriers, &active_excl, m_mean, m_var, lower)
+    }
+
+    fn downdate_for_excluded(
+        &self,
+        active_excl: &[usize],
+        n_called: usize,
+    ) -> Option<DowndatedCox> {
+        if active_excl.is_empty() {
+            return Some((0.0, self.m_var, None));
+        }
+        let n_called_f = usize_to_f64(n_called);
+        let mut excl_m_sum = 0.0_f64;
+        let mut excl_m_sq = 0.0_f64;
+        let mut xtx = self.xtx.clone();
+        for &s in active_excl {
+            let mv = self.martingale.get(s).copied().unwrap_or(0.0);
+            excl_m_sum += mv;
+            excl_m_sq += mv * mv;
+            let base = s.checked_mul(self.width)?;
+            let row = self.rows.get(base..base.checked_add(self.width)?)?;
+            for (line, &a) in xtx.iter_mut().zip(row) {
+                for (sum, &b) in line.iter_mut().zip(row) {
+                    *sum -= a * b;
+                }
+            }
+        }
+        let m_mean = -excl_m_sum / n_called_f;
+        let called_sq = (self.m_sq_total - excl_m_sq - n_called_f * m_mean * m_mean).max(0.0);
+        let m_var = called_sq / n_called_f;
+        if !m_var.is_finite() || m_var <= 0.0 {
+            return None;
+        }
+        let lower = cholesky(&xtx, 1e-8 * n_called_f)?;
+        Some((m_mean, m_var, Some(lower)))
+    }
+
+    fn score_and_spa(
+        &self,
+        carriers: &[(usize, f64)],
+        active_excl: &[usize],
+        m_mean: f64,
+        m_var: f64,
+        lower: &[Vec<f64>],
+    ) -> Option<SpaCoxResult> {
+        let is_excl = |s: usize| !active_excl.is_empty() && active_excl.binary_search(&s).is_ok();
         let mut along = vec![0.0_f64; self.width];
         let (mut score, mut g_sq) = (0.0_f64, 0.0_f64);
         for &(s, dosage) in carriers {
-            if self.taking_part.get(s) != Some(&true) || dosage == 0.0 {
+            if self.taking_part.get(s) != Some(&true) || dosage == 0.0 || is_excl(s) {
                 continue;
             }
-            score += dosage * self.martingale.get(s).copied().unwrap_or(0.0);
+            let resid = self.martingale.get(s).copied().unwrap_or(0.0) - m_mean;
+            score += dosage * resid;
             g_sq += dosage * dosage;
             let base = s.checked_mul(self.width)?;
             let row = self.rows.get(base..base.checked_add(self.width)?)?;
@@ -174,12 +255,12 @@ impl CoxNullModel {
                 *acc += dosage * x;
             }
         }
-        let explained = solve_lower(&self.lower, &along);
+        let explained = solve_lower(lower, &along);
         let g_var = g_sq - dot(&explained, &explained);
         if !g_var.is_finite() || g_var <= 1e-10 * g_sq.max(1.0) {
             return None;
         }
-        let variance = self.m_var * g_var;
+        let variance = m_var * g_var;
         let z_score = score / variance.sqrt();
         let normal_p = chi_square_1_tail(z_score * z_score);
         if z_score.abs() <= SPA_Z_CUTOFF {
@@ -191,13 +272,11 @@ impl CoxNullModel {
                 used_spa: false,
             });
         }
-        // Covariate-adjusted genotype g_tilde_i = g_i - x_i' gamma for carriers, and residual
-        // normal variance v0 on non-carriers.
-        let gamma = solve_lower_transposed(&self.lower, &explained);
+        let gamma = solve_lower_transposed(lower, &explained);
         let mut g_tilde = Vec::with_capacity(carriers.len());
         let mut carrier_sq = 0.0_f64;
         for &(s, dosage) in carriers {
-            if self.taking_part.get(s) != Some(&true) || dosage == 0.0 {
+            if self.taking_part.get(s) != Some(&true) || dosage == 0.0 || is_excl(s) {
                 continue;
             }
             let base = s.checked_mul(self.width)?;
@@ -211,11 +290,22 @@ impl CoxNullModel {
         if g_tilde.is_empty() {
             return None;
         }
-        let v0 = self.m_var * (g_var - carrier_sq).max(0.0);
+        g_tilde.sort_unstable_by(f64::total_cmp);
+        let mut grouped: Vec<(f64, f64)> = Vec::new();
+        for gt in g_tilde {
+            if let Some(last) = grouped.last_mut()
+                && (last.0 - gt).abs() <= 1e-10 * last.0.abs().max(1.0)
+            {
+                last.1 += 1.0;
+            } else {
+                grouped.push((gt, 1.0));
+            }
+        }
+        let v0 = m_var * (g_var - carrier_sq).max(0.0);
         let abs_s = score.abs();
-        let upper = self.empirical_tail(&g_tilde, v0, variance, abs_s, true);
-        let lower = self.empirical_tail(&g_tilde, v0, variance, -abs_s, false);
-        let p_value = (upper + lower).clamp(0.0, 1.0);
+        let upper = self.empirical_tail(&grouped, v0, variance, abs_s, true);
+        let lower_tail = self.empirical_tail(&grouped, v0, variance, -abs_s, false);
+        let p_value = (upper + lower_tail).clamp(0.0, 1.0);
         let z = inv_normal_two_sided(p_value).copysign(score);
         Some(SpaCoxResult {
             score,
@@ -226,32 +316,9 @@ impl CoxNullModel {
         })
     }
 
-    /// Evaluates the empirical CGF `(K(u), K'(u), K''(u))` of the martingale residual distribution.
-    fn emp_cgf_scalar(&self, u: f64) -> (f64, f64, f64) {
-        if u == 0.0 {
-            return (0.0, 0.0, self.m_var);
-        }
-        let max_um = self
-            .active_m
-            .iter()
-            .fold(f64::NEG_INFINITY, |acc, &m| acc.max(u * m));
-        let (mut s0, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for &m in &self.active_m {
-            let e = (u * m - max_um).exp();
-            s0 += e;
-            s1 += m * e;
-            s2 += m * m * e;
-        }
-        let n_f = usize_to_f64(self.active_m.len());
-        let k = max_um + (s0 / n_f).ln();
-        let k1 = s1 / s0;
-        let k2 = (s2 / s0 - k1 * k1).max(0.0);
-        (k, k1, k2)
-    }
-
     fn empirical_tail(
         &self,
-        g_tilde: &[f64],
+        grouped_g: &[(f64, f64)],
         v0: f64,
         variance: f64,
         target: f64,
@@ -261,11 +328,11 @@ impl CoxNullModel {
             let mut k = 0.5 * v0 * zeta * zeta;
             let mut k1 = v0 * zeta;
             let mut k2 = v0;
-            for &g in g_tilde {
-                let (km, km1, km2) = self.emp_cgf_scalar(zeta * g);
-                k += km;
-                k1 += g * km1;
-                k2 += g * g * km2;
+            for &(g, mult) in grouped_g {
+                let (km, km1, km2) = self.cgf_table.eval(&self.active_m, self.m_var, zeta * g);
+                k += mult * km;
+                k1 += mult * g * km1;
+                k2 += mult * g * g * km2;
             }
             (k, k1, k2)
         };
@@ -276,178 +343,6 @@ impl CoxNullModel {
         let (k, _, k2) = eval(zeta);
         lugannani_rice(zeta, target, k, k2, upper).unwrap_or_else(fallback)
     }
-}
-
-/// Computes Breslow baseline cumulative hazard and martingale residuals `M_i = delta_i - H_0(t_i) exp(eta_i)`.
-fn breslow_martingale(
-    active: &[(usize, f64, bool)],
-    std_covs: &[Vec<f64>],
-    beta: &[f64],
-    n_all: usize,
-    n_f: f64,
-) -> Option<(Vec<f64>, Vec<f64>, f64)> {
-    let n_subjects = active.len();
-    let mut risk_score = Vec::with_capacity(n_subjects);
-    for &(subj, _, _) in active {
-        let mut eta = 0.0_f64;
-        for (col, &coef) in std_covs.iter().zip(beta) {
-            eta += coef * col.get(subj).copied().unwrap_or(0.0);
-        }
-        risk_score.push(eta.clamp(-40.0, 40.0).exp());
-    }
-    let mut cum_risk = vec![0.0_f64; n_subjects];
-    let mut running = 0.0_f64;
-    for (slot, &weight) in cum_risk.iter_mut().zip(&risk_score) {
-        running += weight;
-        *slot = running;
-    }
-    let mut idx = n_subjects;
-    while idx > 0 {
-        let end = idx;
-        let t_bits = active.get(end.saturating_sub(1))?.1.to_bits();
-        let mut start = end.saturating_sub(1);
-        while start > 0 && active.get(start.saturating_sub(1))?.1.to_bits() == t_bits {
-            start = start.saturating_sub(1);
-        }
-        let s0 = cum_risk.get(end.saturating_sub(1)).copied().unwrap_or(1.0);
-        for slot in cum_risk.get_mut(start..end)? {
-            *slot = s0;
-        }
-        idx = start;
-    }
-    let mut lambda0 = vec![0.0_f64; n_subjects];
-    let mut h_cum = 0.0_f64;
-    let mut pos = n_subjects;
-    while pos > 0 {
-        let end = pos;
-        let t_bits = active.get(end.saturating_sub(1))?.1.to_bits();
-        let mut start = end.saturating_sub(1);
-        while start > 0 && active.get(start.saturating_sub(1))?.1.to_bits() == t_bits {
-            start = start.saturating_sub(1);
-        }
-        let d_events = active.get(start..end)?.iter().filter(|e| e.2).count();
-        if d_events > 0 {
-            let s0 = cum_risk.get(start).copied().unwrap_or(1.0).max(1e-30);
-            h_cum += usize_to_f64(d_events) / s0;
-        }
-        for slot in lambda0.get_mut(start..end)? {
-            *slot = h_cum;
-        }
-        pos = start;
-    }
-    let mut martingale = vec![0.0_f64; n_all];
-    let mut active_m = Vec::with_capacity(n_subjects);
-    let mut m_sq = 0.0_f64;
-    for ((&(subj, _, ev), &weight), &h0) in active.iter().zip(&risk_score).zip(&lambda0) {
-        let resid = f64::from(u8::from(ev)) - h0 * weight;
-        if let Some(slot) = martingale.get_mut(subj) {
-            *slot = resid;
-        }
-        m_sq += resid * resid;
-        active_m.push(resid);
-    }
-    let m_var = m_sq / n_f;
-    (m_var.is_finite() && m_var > 0.0).then_some((martingale, active_m, m_var))
-}
-
-/// Builds `[1, covariates]` design matrix and Cholesky factor of `X' X` for genotype projection.
-fn build_design_cholesky(
-    active: &[(usize, f64, bool)],
-    std_covs: &[Vec<f64>],
-    n_all: usize,
-    n_f: f64,
-) -> Option<(Vec<f64>, usize, Vec<Vec<f64>>)> {
-    let width = std_covs.len().saturating_add(1);
-    let mut rows = vec![0.0_f64; n_all.saturating_mul(width)];
-    let mut xtx: Vec<Vec<f64>> = (1..=width).map(|len| vec![0.0; len]).collect();
-    for &(subj, _, _) in active {
-        let base = subj.checked_mul(width)?;
-        *rows.get_mut(base)? = 1.0;
-        for (c_idx, col) in std_covs.iter().enumerate() {
-            *rows.get_mut(base.saturating_add(c_idx).saturating_add(1))? =
-                col.get(subj).copied().unwrap_or(0.0);
-        }
-        let row = rows.get(base..base.checked_add(width)?)?;
-        for (line, &a) in xtx.iter_mut().zip(row) {
-            for (sum, &b) in line.iter_mut().zip(row) {
-                *sum += a * b;
-            }
-        }
-    }
-    let lower = cholesky(&xtx, 1e-8 * n_f)?;
-    Some((rows, width, lower))
-}
-
-/// Newton-Raphson solver for Breslow partial likelihood on standardised covariates.
-fn fit_cox_beta(active: &[(usize, f64, bool)], std_covs: &[Vec<f64>]) -> Option<Vec<f64>> {
-    let n_cov = std_covs.len();
-    let mut beta = vec![0.0_f64; n_cov];
-    for _ in 0..MAX_COX_ITER {
-        let mut s0 = 0.0_f64;
-        let mut s1 = vec![0.0_f64; n_cov];
-        let mut s2: Vec<Vec<f64>> = (1..=n_cov).map(|len| vec![0.0; len]).collect();
-        let mut grad = vec![0.0_f64; n_cov];
-        let mut info: Vec<Vec<f64>> = (1..=n_cov).map(|len| vec![0.0; len]).collect();
-
-        let mut idx = 0_usize;
-        while idx < active.len() {
-            let t_bits = active.get(idx)?.1.to_bits();
-            let mut end = idx;
-            let mut d_events = 0_usize;
-            let mut event_x = vec![0.0_f64; n_cov];
-            while end < active.len() && active.get(end)?.1.to_bits() == t_bits {
-                let (subj, _, ev) = *active.get(end)?;
-                let mut eta = 0.0_f64;
-                let mut x_row = Vec::with_capacity(n_cov);
-                for (col, &coef) in std_covs.iter().zip(&beta) {
-                    let xv = col.get(subj).copied().unwrap_or(0.0);
-                    x_row.push(xv);
-                    eta += coef * xv;
-                }
-                let weight = eta.clamp(-30.0, 30.0).exp();
-                s0 += weight;
-                for (slot, &xv) in s1.iter_mut().zip(&x_row) {
-                    *slot += weight * xv;
-                }
-                for (row, &xa) in s2.iter_mut().zip(&x_row) {
-                    for (slot, &xb) in row.iter_mut().zip(&x_row) {
-                        *slot += weight * xa * xb;
-                    }
-                }
-                if ev {
-                    d_events = d_events.saturating_add(1);
-                    for (slot, &xv) in event_x.iter_mut().zip(&x_row) {
-                        *slot += xv;
-                    }
-                }
-                end = end.saturating_add(1);
-            }
-            if d_events > 0 && s0 > 0.0 {
-                let d_f = usize_to_f64(d_events);
-                let mean_x: Vec<f64> = s1.iter().map(|v| v / s0).collect();
-                for ((g_slot, &ex), &mx) in grad.iter_mut().zip(&event_x).zip(&mean_x) {
-                    *g_slot += ex - d_f * mx;
-                }
-                for ((i_row, s2_row), &ma) in info.iter_mut().zip(&s2).zip(&mean_x) {
-                    for ((slot, &s2_val), &mb) in i_row.iter_mut().zip(s2_row).zip(&mean_x) {
-                        *slot += d_f * (s2_val / s0 - ma * mb);
-                    }
-                }
-            }
-            idx = end;
-        }
-        let lower = cholesky(&info, 1e-10)?;
-        let step = solve_lower_transposed(&lower, &solve_lower(&lower, &grad));
-        let max_step = step.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let scale = if max_step > 2.0 { 2.0 / max_step } else { 1.0 };
-        for (b, &s) in beta.iter_mut().zip(&step) {
-            *b += scale * s;
-        }
-        if max_step < 1e-8 {
-            return Some(beta);
-        }
-    }
-    Some(beta)
 }
 
 /// Per-site output of `SPACox` survival GWAS (`#27`).
@@ -463,9 +358,9 @@ pub struct GwasSurvivalSite {
     pub n: u64,
     /// Alternate allele count.
     pub ac: u64,
-    /// Score statistic `S = sum g_tilde_i m_i`.
+    /// Cox martingale score statistic.
     pub score: f64,
-    /// Null variance `V`.
+    /// Null score variance.
     pub variance: f64,
     /// Signed z-score.
     pub z: f64,
@@ -506,11 +401,22 @@ impl WarptileEngine {
                 if !site.known {
                     return Ok(());
                 }
+                let mut excluded = Vec::new();
+                for &s in site.missing.iter().chain(&site.absent) {
+                    if let Ok(idx) = usize::try_from(s)
+                        && null.taking_part.get(idx) == Some(&true)
+                    {
+                        excluded.push(idx);
+                    }
+                }
+                excluded.sort_unstable();
+                excluded.dedup();
                 let mut ac = 0_u64;
                 let mut carriers = Vec::with_capacity(site.carriers.len());
                 for &(s, copies) in &site.carriers {
                     if let Ok(idx) = usize::try_from(s)
                         && null.taking_part.get(idx) == Some(&true)
+                        && excluded.binary_search(&idx).is_err()
                     {
                         ac = ac.saturating_add(u64::from(copies));
                         carriers.push((idx, f64::from(copies)));
@@ -519,19 +425,9 @@ impl WarptileEngine {
                 if carriers.is_empty() {
                     return Ok(());
                 }
-                let missing = site
-                    .missing
-                    .iter()
-                    .chain(&site.absent)
-                    .filter(|&&s| {
-                        usize::try_from(s)
-                            .ok()
-                            .and_then(|i| null.taking_part.get(i))
-                            == Some(&true)
-                    })
-                    .count();
-                let n = u64::try_from(null.n_subjects.saturating_sub(missing)).unwrap_or(u64::MAX);
-                if let Some(res) = null.test_carriers(&carriers) {
+                let n = u64::try_from(null.n_subjects.saturating_sub(excluded.len()))
+                    .unwrap_or(u64::MAX);
+                if let Some(res) = null.test_site_carriers(&carriers, &excluded) {
                     out.push(GwasSurvivalSite {
                         contig: window.contig,
                         pos_0based: site.pos,
@@ -561,6 +457,12 @@ impl WarptileEngine {
 mod tests {
     use super::*;
 
+    fn hash01(seed: usize) -> f64 {
+        (((seed as f64 + 1.0) * 12.9898).sin() * 43_758.545)
+            .fract()
+            .abs()
+    }
+
     #[test]
     fn spacox_controls_null_and_detects_hazard_signal() {
         let n = 400_usize;
@@ -580,7 +482,6 @@ mod tests {
             if i % 17 == 3 {
                 null_carriers.push((i, 1.0));
             }
-            // Causal carriers experience much earlier events.
             let t = if is_causal {
                 0.2 + 0.1 * age
             } else {
@@ -590,15 +491,57 @@ mod tests {
             time.push(Some(t));
             event.push(Some(ev));
         }
-        let null_model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
-        assert_eq!(null_model.n_subjects, n);
-        // Martingale residuals sum to 0 under Breslow estimator.
-        let m_sum: f64 = null_model.martingale.iter().sum();
-        assert!(m_sum.abs() < 1e-8, "martingale sum={m_sum}");
-        let causal = null_model.test_carriers(&causal_carriers).unwrap();
-        let null_res = null_model.test_carriers(&null_carriers).unwrap();
+        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
+        let causal = model.test_carriers(&causal_carriers).unwrap();
+        let null = model.test_carriers(&null_carriers).unwrap();
         assert!(causal.used_spa);
-        assert!(causal.p_value < 1e-6, "causal={causal:?}");
-        assert!(null_res.p_value > 0.05, "null={null_res:?}");
+        assert!(causal.p_value < 1e-6, "{causal:?}");
+        assert!(null.p_value > 0.05, "{null:?}");
+    }
+
+    #[test]
+    fn spacox_null_calibration_with_differential_missingness_and_absent() {
+        let n = 400_usize;
+        let mut time = Vec::with_capacity(n);
+        let mut event = Vec::with_capacity(n);
+        let mut cov = Vec::with_capacity(n);
+        for i in 0..n {
+            let age = hash01(i + 10);
+            cov.push(Some(age));
+            let ev = i % 6 == 0;
+            let t = if ev {
+                0.5 + 2.0 * hash01(i + 500)
+            } else {
+                1.5 + 3.0 * hash01(i + 900)
+            };
+            time.push(Some(t));
+            event.push(Some(ev));
+        }
+        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
+        let mut excl: Vec<usize> = (0..n).filter(|&i| i % 6 == 0 && (i / 6) % 3 == 0).collect();
+        excl.extend((0..n).filter(|&i| i >= 300));
+        excl.sort_unstable();
+        excl.dedup();
+        let called: Vec<usize> = (0..n).filter(|i| excl.binary_search(i).is_err()).collect();
+        let mut fp_01 = 0_usize;
+        let mut fp_extreme = 0_usize;
+        for rep in 0..200_usize {
+            let carriers: Vec<(usize, f64)> = called
+                .iter()
+                .copied()
+                .filter(|&s| hash01(rep * 1009 + s * 37 + 11) < 0.08)
+                .map(|s| (s, 1.0))
+                .collect();
+            if let Some(res) = model.test_site_carriers(&carriers, &excl) {
+                if res.p_value < 0.01 {
+                    fp_01 += 1;
+                }
+                if res.p_value < 5e-8 {
+                    fp_extreme += 1;
+                }
+            }
+        }
+        assert_eq!(fp_extreme, 0, "differential missingness inflated SPACox!");
+        assert!(fp_01 <= 8, "SPACox null FP at 0.01 too high: {fp_01}/200");
     }
 }

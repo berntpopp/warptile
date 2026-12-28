@@ -116,7 +116,7 @@ impl Clan {
         };
         for idx in order {
             if total_bytes(clans) <= free_usize {
-                return Ok(());
+                break;
             }
             if let Some(clan) = clans.get(idx) {
                 clan.enable_pcg();
@@ -285,7 +285,7 @@ impl ClanPrecision {
                 .filter(|(_, x)| *x != 0.0)
                 .collect()
         };
-        if own.len() < 2 {
+        if own.is_empty() || (own.len() < 2 && matches!(self.backend, ClanBackend::Cholesky(_))) {
             return Some(0.0);
         }
         let alone = own.iter().map(|(nth, x)| {
@@ -314,7 +314,9 @@ impl ClanPrecision {
         let mut own: Vec<(usize, usize, f64, f64)> = own.collect();
         let mut wanted: Vec<usize> = own.iter().map(|e| e.0).collect();
         wanted.dedup();
-        if wanted.len() < 2 {
+        if wanted.is_empty()
+            || (wanted.len() < 2 && matches!(self.backend, ClanBackend::Cholesky(_)))
+        {
             return Some(());
         }
         own.sort_by_key(|e| e.1);

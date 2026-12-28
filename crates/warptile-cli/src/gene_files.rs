@@ -156,6 +156,16 @@ impl GeneFiles {
             categories.insert(category);
             let masks = of_category.get(category).copied().unwrap_or(0);
             if let Some(domain_name) = target_set {
+                // Intersect 4-column domain alleles with parent `--set-list` (`#35 Part B M3`).
+                let Some(&parent_id) = set_index.get(set) else {
+                    continue;
+                };
+                let Some(parent_list) = base_alleles.get(&parent_id) else {
+                    continue;
+                };
+                if !parent_list.split(',').any(|listed| listed == allele) {
+                    continue;
+                }
                 let dom_id = if let Some(&id) = set_index.get(&domain_name) {
                     id
                 } else {
@@ -167,12 +177,7 @@ impl GeneFiles {
                 };
                 out.push((dom_id, allele, masks));
                 domain_alleles.push((dom_id, allele));
-                // Also include the allele under the parent gene set if present in `--set-list`.
-                if let Some(&parent_id) = set_index.get(set)
-                    && base_alleles.contains_key(&parent_id)
-                {
-                    out.push((parent_id, allele, masks));
-                }
+                out.push((parent_id, allele, masks));
             } else if let Some(&set_id) = set_index.get(set) {
                 out.push((set_id, allele, masks));
             }

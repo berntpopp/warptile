@@ -215,7 +215,8 @@ pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_meta::{
-    CovEntry, GeneSummary, MetaGeneOptions, MetaGeneResult, VariantSummary, meta_analyze_gene,
+    CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneOptions, MetaGeneResult, VariantSummary,
+    meta_analyze_gene, meta_analyze_gene_checked,
 };
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
@@ -230,7 +231,8 @@ pub use analytics_spa_gxe::{
     GwasInteractionSite, InteractionPlan, InteractionResult, genotypic_2df_f_test, interaction_ols,
 };
 pub use analytics_staar::{
-    StaarResult, normalize_annotation_track, phred_to_weight, prob_to_weight,
+    AnnotationScale, StaarResult, infer_annotation_scale, normalize_annotation_track,
+    normalize_annotation_track_scaled, phred_to_weight, prob_to_weight,
 };
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};

@@ -23,11 +23,13 @@ use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{CaseControlTest, Trait, TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_null::Null;
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
+use crate::analytics_sites::{SubjectIndex, expected_copies, for_each_site};
 use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 use crate::engine::WarptileEngine;
 use crate::query_window::RegionRequest;
 
+#[path = "analytics_genes_export.rs"]
+mod export;
 #[path = "analytics_genes_kernel.rs"]
 mod kernel;
 
@@ -98,11 +100,16 @@ pub struct GeneAllele {
     pub pos_0based: u32,
     /// Identifier.
     pub allele_uid: AlleleUid,
-    carriers: Vec<(u32, u8)>,
+    pub(super) carriers: Vec<(u32, u8)>,
     /// Subjects without a genotype and the copies of the locus they have.
-    missing: Vec<(u32, u8)>,
-    absent: Vec<u32>,
-    haploid: Vec<u32>,
+    pub(super) missing: Vec<(u32, u8)>,
+    pub(super) absent: Vec<u32>,
+    pub(super) haploid: Vec<u32>,
+    /// Carrier subjects whose expected locus ploidy is 1 (chrX non-PAR males, chrY), excluding
+    /// autosomal `./1` half-calls (`#35 B-H1`).
+    pub(super) true_haploid: Vec<u32>,
+    /// Optional phased heterozygous haplotype (`0` = `1|0`, `1` = `0|1`) sorted by subject index.
+    pub(super) phased_hap: Vec<(u32, u8)>,
 }
 
 /// Subjects of one group and those who carry any allele of the set.
@@ -232,53 +239,6 @@ impl WarptileEngine {
 }
 
 impl GeneAllele {
-    fn new(site: &SiteGenotypes, copies: impl Fn(u32) -> Option<(u32, u8)>) -> Option<Self> {
-        let allele_uid = site.uid?;
-        let mut star = site.star.clone();
-        star.sort_unstable();
-        star.dedup();
-        let mut carriers: Vec<(u32, u8)> = if star.is_empty() {
-            site.carriers.clone()
-        } else {
-            site.carriers
-                .iter()
-                .copied()
-                .filter(|(s, _)| star.binary_search(s).is_err())
-                .collect()
-        };
-        if carriers.is_empty() {
-            return None;
-        }
-        carriers.sort_unstable();
-        let mut absent = site.absent.clone();
-        absent.sort_unstable();
-        let missing = if star.is_empty() {
-            site.missing.iter().filter_map(|&s| copies(s)).collect()
-        } else {
-            let mut both: Vec<u32> = site.missing.iter().chain(&star).copied().collect();
-            both.sort_unstable();
-            both.dedup();
-            both.into_iter().filter_map(&copies).collect()
-        };
-        let haploid = if star.is_empty() {
-            site.haploid.clone()
-        } else {
-            site.haploid
-                .iter()
-                .copied()
-                .filter(|s| star.binary_search(s).is_err())
-                .collect()
-        };
-        Some(Self {
-            pos_0based: site.pos,
-            allele_uid,
-            carriers,
-            missing,
-            absent,
-            haploid,
-        })
-    }
-
     /// Frequency among all subjects of the plan with a genotype.
     #[must_use]
     pub fn frequency(&self, plan: &GenePlan) -> f64 {
@@ -291,7 +251,7 @@ impl GeneAllele {
 }
 
 /// Null models of one trait, kept between the sets of a gene.
-pub(crate) struct Fitted<'a> {
+struct Fitted<'a> {
     of: &'a Trait,
     refitted: Option<Null>,
     excluded: Vec<u32>,
@@ -324,7 +284,7 @@ impl GenePlan {
         sets: &[Vec<usize>],
         options: &GeneTestOptions,
     ) -> (Vec<GeneTest>, Option<f64>) {
-        self.test_sets_with_annotations(of, alleles, sets, &[], options)
+        self.test_sets_with_annotations(of, alleles, sets, &[], &[], options)
     }
 }
 
@@ -485,12 +445,14 @@ impl<'a> Fitted<'a> {
         Some(out)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn test_set(
         &self,
         set: &[usize],
         usable: &[Result<Usable<'_>, bool>],
         single: &[Option<Marker>],
         tracks: &[Vec<Option<f64>>],
+        scales: &[crate::analytics_staar::AnnotationScale],
         options: &GeneTestOptions,
     ) -> (GeneTest, Option<Marker>) {
         let [cases, controls] = self.groups;
@@ -537,11 +499,20 @@ impl<'a> Fitted<'a> {
             copies / (2.0 * u64_to_f64(cases.saturating_add(controls)))
         };
         let use_spa = self.uses_spa(options);
-        let entries = if options.recessive_compound_het {
-            self.combine_recessive(&all)
-        } else {
-            kernel::combine(self, &all)
-        };
+        if options.recessive_compound_het {
+            // Pure biallelic recessive / compound-het burden test without mixing additive SKAT/ACAT
+            // into `P` (#35 Part B M9).
+            let entries = self.combine_recessive(&all);
+            let f = frequency(&entries);
+            let burden = self.marker(entries, f, options.calibrate, use_spa);
+            if let Some(b) = &burden {
+                (out.beta, out.se) = (Some(b.effect.0), Some(b.effect.1));
+                out.p_burden = Some(b.p);
+                out.p = Some(b.p);
+            }
+            return (out, burden);
+        }
+        let entries = kernel::combine(self, &all);
         let f = frequency(&entries);
         let burden = self.marker(entries, f, options.calibrate, use_spa);
         let few_usable: Vec<&Usable<'_>> = few.iter().map(|&(_, u)| u).collect();
@@ -580,7 +551,14 @@ impl<'a> Fitted<'a> {
         out.p_acatv = cauchy_combination(single_p);
         if options.staar_o {
             let few_ids: Vec<usize> = few.iter().map(|&(i, _)| i).collect();
-            out.p_staar_o = self.staar_o(&kept_markers, &kept_indices, &few_ids, tracks);
+            out.p_staar_o = self.staar_o(
+                &kept_markers,
+                &kept_indices,
+                &few_ids,
+                tracks,
+                scales,
+                options,
+            );
         }
         let three = [out.p_burden, out.p_skat, out.p_acatv];
         out.p = cauchy_combination(three.into_iter().flatten().map(|p| (p, 1.0)));

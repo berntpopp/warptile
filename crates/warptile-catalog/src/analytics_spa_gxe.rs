@@ -13,9 +13,16 @@ use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_linalg::dot;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
-use crate::analytics_stats::{StudentT, chi_square_1_tail, regularized_beta, slope_of};
+use crate::analytics_stats::{StudentT, regularized_beta, slope_of};
 use crate::engine::WarptileEngine;
 use crate::query_window::RegionRequest;
+
+/// Minimum non-zero genotype carriers required for an HC3 interaction test.
+const MIN_GXE_CARRIERS: usize = 5;
+/// Minimum carriers on each side of the exposure median to avoid single-arm HC3 collapse.
+const MIN_ARM_CARRIERS: usize = 2;
+/// Minimum allowable `1 - h_ii` leverage denominator before rejecting HC3 as degenerate.
+const MIN_ONE_MINUS_H: f64 = 0.01;
 
 /// Result of a `G x E` interaction regression with Huber-White HC3 sandwich SEs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -28,9 +35,9 @@ pub struct InteractionResult {
     pub beta_gxe: f64,
     /// Huber-White HC3 sandwich SE of `beta_{G x E}`.
     pub se_gxe: f64,
-    /// Two-sided Wald z-statistic `beta_{G x E} / se_{G x E}`.
+    /// Two-sided Wald t-statistic `beta_{G x E} / se_{G x E}`.
     pub z_gxe: f64,
-    /// Two-sided p-value of the interaction term.
+    /// Two-sided `t(df)` p-value of the interaction term.
     pub p_gxe: f64,
 }
 
@@ -43,30 +50,41 @@ pub struct GwasInteractionSite {
     pub pos_0based: u32,
     /// Canonical allele identifier.
     pub allele_uid: AlleleUid,
-    /// Participating subjects with a genotype.
+    /// Participating subjects with a genotype (for trait 0).
     pub n: u64,
-    /// Alternate allele count.
+    /// Alternate allele count (for trait 0).
     pub ac: u64,
-    /// Per-trait interaction results (`None` when undefined/collinear).
+    /// Per-trait interaction results (`None` when undefined/collinear/high-leverage).
     pub traits: Vec<Option<InteractionResult>>,
 }
 
-/// Precomputed covariate projection for `G x E` interaction scans.
-pub struct InteractionPlan {
-    index: SubjectIndex,
-    modality: Option<ModalitySlot>,
-    /// Participating subject indices (`0..n_live`).
+/// Per-trait participating design for `G x E` interaction regression (avoids cross-trait dropping).
+struct TraitEnvDesign {
+    /// Participating live subject indices for this trait.
     active: Vec<usize>,
-    /// Centred interaction modifier `e` over `active`.
+    /// Map `live_subject_idx -> position in active`.
+    pos_of: Vec<Option<usize>>,
+    /// Raw covariate columns `[covariates..., env]` over `active` (for exact missingness refit).
+    cov_cols: Vec<Vec<f64>>,
+    /// Centred interaction modifier `e` over `active` (mean 0).
     env: Vec<f64>,
-    /// Orthonormal basis `Q` of `[1, covariates]` (including `e`) over `active`, row-major.
+    /// Orthonormal basis `Q` of `[1, covariates, env]` over `active`, row-major.
     q_rows: Vec<f64>,
     /// Number of columns in `Q`.
     rank: usize,
     /// Covariate leverage `h_ii = ||q_i||^2` over `active`.
     hat_diag: Vec<f64>,
-    /// Covariate-residualized traits over `active`.
-    y_resid: Vec<Vec<f64>>,
+    /// Raw trait values over `active` (used when site has missing/absent subjects).
+    y_raw: Vec<f64>,
+    /// Covariate-residualized trait values over `active`.
+    y_resid: Vec<f64>,
+}
+
+/// Precomputed per-trait covariate projections for `G x E` interaction scans.
+pub struct InteractionPlan {
+    index: SubjectIndex,
+    modality: Option<ModalitySlot>,
+    traits: Vec<TraitEnvDesign>,
 }
 
 impl WarptileEngine {
@@ -90,98 +108,14 @@ impl WarptileEngine {
             ));
         }
         let cov_cols = covariates.map_or(&[][..], |c| c.columns.as_slice());
-        let active: Vec<usize> = (0..n_all)
-            .filter(|&s| {
-                env_column
-                    .get(s)
-                    .copied()
-                    .flatten()
-                    .is_some_and(f64::is_finite)
-                    && cov_cols
-                        .iter()
-                        .all(|c| c.get(s).copied().flatten().is_some_and(f64::is_finite))
-                    && phenotypes
-                        .iter()
-                        .all(|p| p.get(s).copied().flatten().is_some_and(f64::is_finite))
-            })
-            .collect();
-        if active.len() < 8 {
-            return Err(CoreError::Codec(
-                "interaction GWAS needs at least 8 complete subjects".to_owned(),
-            ));
-        }
-        let n_f = usize_to_f64(active.len());
-        let env_raw: Vec<f64> = active
-            .iter()
-            .filter_map(|&s| env_column.get(s).copied().flatten())
-            .collect();
-        let env_mean = env_raw.iter().sum::<f64>() / n_f;
-        let env: Vec<f64> = env_raw.iter().map(|v| v - env_mean).collect();
-        // Orthonormalize [1, covariates..., env] via modified Gram-Schmidt.
-        let mut basis: Vec<Vec<f64>> = vec![vec![n_f.sqrt().recip(); active.len()]];
-        let mut add_col = |raw: Vec<f64>| {
-            let mut q = raw;
-            for b in &basis {
-                let proj = dot(&q, b);
-                for (qi, &bi) in q.iter_mut().zip(b) {
-                    *qi -= proj * bi;
-                }
-            }
-            let norm = dot(&q, &q).sqrt();
-            if norm > 1e-8 {
-                for qi in &mut q {
-                    *qi /= norm;
-                }
-                basis.push(q);
-            }
-        };
-        for col in cov_cols {
-            let vals: Vec<f64> = active
-                .iter()
-                .filter_map(|&s| col.get(s).copied().flatten())
-                .collect();
-            add_col(vals);
-        }
-        add_col(env.clone());
-
-        let rank = basis.len();
-        let mut q_rows = vec![0.0_f64; active.len().saturating_mul(rank)];
-        let mut hat_diag = vec![0.0_f64; active.len()];
-        for (i, h) in hat_diag.iter_mut().enumerate() {
-            let base = i.saturating_mul(rank);
-            let mut sq = 0.0_f64;
-            for (c, col) in basis.iter().enumerate() {
-                let v = col.get(i).copied().unwrap_or(0.0);
-                if let Some(dst) = q_rows.get_mut(base.saturating_add(c)) {
-                    *dst = v;
-                }
-                sq += v * v;
-            }
-            *h = sq;
-        }
-        let mut y_resid = Vec::with_capacity(phenotypes.len());
+        let mut designs = Vec::with_capacity(phenotypes.len());
         for pheno in phenotypes {
-            let mut y: Vec<f64> = active
-                .iter()
-                .filter_map(|&s| pheno.get(s).copied().flatten())
-                .collect();
-            for b in &basis {
-                let proj = dot(&y, b);
-                for (yi, &bi) in y.iter_mut().zip(b) {
-                    *yi -= proj * bi;
-                }
-            }
-            y_resid.push(y);
+            designs.push(build_trait_env_design(n_all, pheno, cov_cols, env_column)?);
         }
         Ok(InteractionPlan {
             index,
             modality,
-            active,
-            env,
-            q_rows,
-            rank,
-            hat_diag,
-            y_resid,
+            traits: designs,
         })
     }
 
@@ -203,17 +137,11 @@ impl WarptileEngine {
             only: plan.modality,
             alleles,
         };
-        let mut active_pos = vec![None; plan.index.subjects.len()];
-        for (pos, &s) in plan.active.iter().enumerate() {
-            if let Some(slot) = active_pos.get_mut(s) {
-                *slot = Some(pos);
-            }
-        }
         let ctx = self.query_context();
         let mut out = Vec::new();
         self.leaving_tile_cache(window, || {
             for_each_site(ctx, &plan.index, window, &request, |site| {
-                if let Some(res) = test_interaction_site(plan, &active_pos, window.contig, site) {
+                if let Some(res) = test_interaction_site(plan, window.contig, site) {
                     out.push(res);
                 }
                 Ok(())
@@ -223,107 +151,302 @@ impl WarptileEngine {
     }
 }
 
+fn orthonormalize_basis(n: usize, cols: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>) {
+    let n_f = usize_to_f64(n);
+    let mut basis: Vec<Vec<f64>> = vec![vec![n_f.sqrt().recip(); n]];
+    for col in cols {
+        let mut q = col.clone();
+        for b in &basis {
+            let proj = dot(&q, b);
+            for (qi, &bi) in q.iter_mut().zip(b) {
+                *qi -= proj * bi;
+            }
+        }
+        let norm = dot(&q, &q).sqrt();
+        if norm > 1e-8 {
+            for qi in &mut q {
+                *qi /= norm;
+            }
+            basis.push(q);
+        }
+    }
+    let rank = basis.len();
+    let mut q_rows = vec![0.0_f64; n.saturating_mul(rank)];
+    let mut hat_diag = vec![0.0_f64; n];
+    for (i, h) in hat_diag.iter_mut().enumerate() {
+        let base = i.saturating_mul(rank);
+        let mut sq = 0.0_f64;
+        for (c, col) in basis.iter().enumerate() {
+            let v = col.get(i).copied().unwrap_or(0.0);
+            if let Some(dst) = q_rows.get_mut(base.saturating_add(c)) {
+                *dst = v;
+            }
+            sq += v * v;
+        }
+        *h = sq;
+    }
+    (basis, q_rows, hat_diag)
+}
+
+fn build_trait_env_design(
+    n_all: usize,
+    pheno: &[Option<f64>],
+    cov_cols: &[Vec<Option<f64>>],
+    env_column: &[Option<f64>],
+) -> Result<TraitEnvDesign, CoreError> {
+    let active: Vec<usize> = (0..n_all)
+        .filter(|&s| {
+            env_column
+                .get(s)
+                .copied()
+                .flatten()
+                .is_some_and(f64::is_finite)
+                && cov_cols
+                    .iter()
+                    .all(|c| c.get(s).copied().flatten().is_some_and(f64::is_finite))
+                && pheno.get(s).copied().flatten().is_some_and(f64::is_finite)
+        })
+        .collect();
+    if active.len() < 10 {
+        return Err(CoreError::Codec(
+            "interaction GWAS needs at least 10 complete subjects per trait".to_owned(),
+        ));
+    }
+    let mut pos_of = vec![None; n_all];
+    for (pos, &s) in active.iter().enumerate() {
+        if let Some(slot) = pos_of.get_mut(s) {
+            *slot = Some(pos);
+        }
+    }
+    let n_f = usize_to_f64(active.len());
+    let env_raw: Vec<f64> = active
+        .iter()
+        .filter_map(|&s| env_column.get(s).copied().flatten())
+        .collect();
+    let env_mean = env_raw.iter().sum::<f64>() / n_f;
+    let env: Vec<f64> = env_raw.iter().map(|v| v - env_mean).collect();
+
+    let mut design_cols: Vec<Vec<f64>> = Vec::with_capacity(cov_cols.len().saturating_add(1));
+    for col in cov_cols {
+        design_cols.push(
+            active
+                .iter()
+                .filter_map(|&s| col.get(s).copied().flatten())
+                .collect(),
+        );
+    }
+    design_cols.push(env.clone());
+    let (basis, q_rows, hat_diag) = orthonormalize_basis(active.len(), &design_cols);
+    let rank = basis.len();
+    let y_raw: Vec<f64> = active
+        .iter()
+        .filter_map(|&s| pheno.get(s).copied().flatten())
+        .collect();
+    let mut y_resid = y_raw.clone();
+    for b in &basis {
+        let proj = dot(&y_resid, b);
+        for (yi, &bi) in y_resid.iter_mut().zip(b) {
+            *yi -= proj * bi;
+        }
+    }
+    Ok(TraitEnvDesign {
+        active,
+        pos_of,
+        cov_cols: design_cols,
+        env,
+        q_rows,
+        rank,
+        hat_diag,
+        y_raw,
+        y_resid,
+    })
+}
+
 fn test_interaction_site(
     plan: &InteractionPlan,
-    active_pos: &[Option<usize>],
     contig: ContigId,
     site: &SiteGenotypes,
 ) -> Option<GwasInteractionSite> {
     let uid = site.uid?;
-    if !site.known {
+    if !site.known || plan.traits.is_empty() {
         return None;
     }
-    let m = plan.active.len();
-    let mut g = vec![0.0_f64; m];
-    let mut ac = 0_u64;
-    for &(s, copies) in &site.carriers {
-        if let Some(pos) = usize::try_from(s)
-            .ok()
-            .and_then(|i| active_pos.get(i).copied().flatten())
-        {
-            if let Some(slot) = g.get_mut(pos) {
-                *slot = f64::from(copies);
-            }
-            ac = ac.saturating_add(u64::from(copies));
+    let mut first_n = 0_u64;
+    let mut first_ac = 0_u64;
+    let mut results = Vec::with_capacity(plan.traits.len());
+    for (idx, design) in plan.traits.iter().enumerate() {
+        let (n_called, ac, res) = test_trait_interaction(design, site);
+        if idx == 0 {
+            first_n = n_called;
+            first_ac = ac;
         }
+        results.push(res);
     }
-    if ac == 0 {
+    if first_ac == 0 && results.iter().all(Option::is_none) {
         return None;
     }
-    let mut missing_pos = Vec::new();
+    Some(GwasInteractionSite {
+        contig,
+        pos_0based: site.pos,
+        allele_uid: uid,
+        n: first_n,
+        ac: first_ac,
+        traits: results,
+    })
+}
+
+fn test_trait_interaction(
+    design: &TraitEnvDesign,
+    site: &SiteGenotypes,
+) -> (u64, u64, Option<InteractionResult>) {
+    let m = design.active.len();
+    let mut excluded = vec![false; m];
+    let mut n_excluded = 0_usize;
     for &s in site.missing.iter().chain(&site.absent) {
         if let Some(pos) = usize::try_from(s)
             .ok()
-            .and_then(|i| active_pos.get(i).copied().flatten())
+            .and_then(|i| design.pos_of.get(i).copied().flatten())
+            && let Some(slot) = excluded.get_mut(pos)
+            && !*slot
         {
-            missing_pos.push(pos);
+            *slot = true;
+            n_excluded = n_excluded.saturating_add(1);
         }
     }
-    let n_called = m.saturating_sub(missing_pos.len());
-    if n_called < 8 {
-        return None;
-    }
-    if !missing_pos.is_empty() {
-        let mean_g = g.iter().sum::<f64>() / usize_to_f64(n_called);
-        for pos in missing_pos {
-            if let Some(slot) = g.get_mut(pos) {
-                *slot = mean_g;
+    let n_called = m.saturating_sub(n_excluded);
+    let n_called_u64 = u64::try_from(n_called).unwrap_or(u64::MAX);
+    let mut g_full = vec![0.0_f64; m];
+    let mut ac = 0_u64;
+    let (mut n_carriers, mut lo_arm, mut hi_arm) = (0_usize, 0_usize, 0_usize);
+    for &(s, copies) in &site.carriers {
+        if let Some(pos) = usize::try_from(s)
+            .ok()
+            .and_then(|i| design.pos_of.get(i).copied().flatten())
+            && excluded.get(pos) != Some(&true)
+        {
+            if let Some(slot) = g_full.get_mut(pos) {
+                *slot = f64::from(copies);
+            }
+            ac = ac.saturating_add(u64::from(copies));
+            if copies > 0 {
+                n_carriers = n_carriers.saturating_add(1);
+                let ev = design.env.get(pos).copied().unwrap_or(0.0);
+                if ev > 0.0 {
+                    hi_arm = hi_arm.saturating_add(1);
+                } else {
+                    lo_arm = lo_arm.saturating_add(1);
+                }
             }
         }
     }
-    let mut ge: Vec<f64> = g.iter().zip(&plan.env).map(|(&gv, &ev)| gv * ev).collect();
-    let mut proj_g = vec![0.0_f64; plan.rank];
-    let mut proj_ge = vec![0.0_f64; plan.rank];
-    for (i, (&gv, &gev)) in g.iter().zip(&ge).enumerate() {
-        let base = i.saturating_mul(plan.rank);
-        if let Some(row) = plan.q_rows.get(base..base.saturating_add(plan.rank)) {
-            for ((pg, pge), &q) in proj_g.iter_mut().zip(&mut proj_ge).zip(row) {
+    if n_called < 10
+        || n_carriers < MIN_GXE_CARRIERS
+        || lo_arm < MIN_ARM_CARRIERS
+        || hi_arm < MIN_ARM_CARRIERS
+    {
+        return (n_called_u64, ac, None);
+    }
+    if n_excluded == 0 {
+        let mut g = g_full;
+        let mut inter: Vec<f64> = g
+            .iter()
+            .zip(&design.env)
+            .map(|(&gv, &ev)| gv * ev)
+            .collect();
+        project_out_q(&mut g, &mut inter, &design.q_rows, design.rank);
+        let df = usize_to_f64(n_called) - usize_to_f64(design.rank.saturating_add(2));
+        let res = interaction_ols(&g, &inter, &design.y_resid, Some(&design.hat_diag), df);
+        return (n_called_u64, ac, res);
+    }
+    // Site has missing or absent subjects: exclude them completely and refit orthogonal basis.
+    let kept: Vec<usize> = (0..m).filter(|&i| excluded.get(i) != Some(&true)).collect();
+    let mut g: Vec<f64> = kept
+        .iter()
+        .map(|&i| g_full.get(i).copied().unwrap_or(0.0))
+        .collect();
+    let sub_env_raw: Vec<f64> = kept
+        .iter()
+        .map(|&i| design.env.get(i).copied().unwrap_or(0.0))
+        .collect();
+    let sub_env_mean = sub_env_raw.iter().sum::<f64>() / usize_to_f64(n_called);
+    let sub_env: Vec<f64> = sub_env_raw.iter().map(|v| v - sub_env_mean).collect();
+    let mut inter: Vec<f64> = g.iter().zip(&sub_env).map(|(&gv, &ev)| gv * ev).collect();
+    let sub_cols: Vec<Vec<f64>> = design
+        .cov_cols
+        .iter()
+        .map(|col| {
+            kept.iter()
+                .map(|&i| col.get(i).copied().unwrap_or(0.0))
+                .collect()
+        })
+        .collect();
+    let (basis, q_rows, hat_diag) = orthonormalize_basis(n_called, &sub_cols);
+    let rank = basis.len();
+    project_out_q(&mut g, &mut inter, &q_rows, rank);
+    let mut y_sub: Vec<f64> = kept
+        .iter()
+        .map(|&i| design.y_raw.get(i).copied().unwrap_or(0.0))
+        .collect();
+    for b in &basis {
+        let proj = dot(&y_sub, b);
+        for (yi, &bi) in y_sub.iter_mut().zip(b) {
+            *yi -= proj * bi;
+        }
+    }
+    let df = usize_to_f64(n_called) - usize_to_f64(rank.saturating_add(2));
+    let res = interaction_ols(&g, &inter, &y_sub, Some(&hat_diag), df);
+    (n_called_u64, ac, res)
+}
+
+fn project_out_q(g: &mut [f64], inter: &mut [f64], q_rows: &[f64], rank: usize) {
+    let mut proj_g = vec![0.0_f64; rank];
+    let mut proj_inter = vec![0.0_f64; rank];
+    for (i, (&gv, &gev)) in g.iter().zip(inter.iter()).enumerate() {
+        let base = i.saturating_mul(rank);
+        if let Some(row) = q_rows.get(base..base.saturating_add(rank)) {
+            for ((pg, pge), &q) in proj_g.iter_mut().zip(&mut proj_inter).zip(row) {
                 *pg += gv * q;
                 *pge += gev * q;
             }
         }
     }
-    for (i, (gv, gev)) in g.iter_mut().zip(&mut ge).enumerate() {
-        let base = i.saturating_mul(plan.rank);
-        if let Some(row) = plan.q_rows.get(base..base.saturating_add(plan.rank)) {
+    for (i, (gv, gev)) in g.iter_mut().zip(inter.iter_mut()).enumerate() {
+        let base = i.saturating_mul(rank);
+        if let Some(row) = q_rows.get(base..base.saturating_add(rank)) {
             *gv -= dot(&proj_g, row);
-            *gev -= dot(&proj_ge, row);
+            *gev -= dot(&proj_inter, row);
         }
     }
-    let traits: Vec<Option<InteractionResult>> = plan
-        .y_resid
-        .iter()
-        .map(|y| interaction_ols(&g, &ge, y, Some(&plan.hat_diag)))
-        .collect();
-    Some(GwasInteractionSite {
-        contig,
-        pos_0based: site.pos,
-        allele_uid: uid,
-        n: u64::try_from(n_called).unwrap_or(u64::MAX),
-        ac,
-        traits,
-    })
 }
 
 /// Fits `y ~ X alpha + beta_G g + beta_{GxE} (g * e)` after Frisch-Waugh projection onto the
 /// orthogonal complement of `[1, covariates]` (including `e`) and returns Huber-White HC3 robust
-/// sandwich standard errors.
+/// sandwich standard errors with exact `t(df_resid)` two-sided p-value.
+///
+/// Returns `None` if `df_resid < 4` or if any observation has total leverage `h_ii > 0.99`
+/// (preventing HC3 `0/0` collapse on rare / single-arm carriers).
 #[must_use]
 pub fn interaction_ols(
     g_resid: &[f64],
     inter_resid: &[f64],
     y_resid: &[f64],
     hat_diag: Option<&[f64]>,
+    df_resid: f64,
 ) -> Option<InteractionResult> {
     let n = g_resid.len();
-    if n < 5 || inter_resid.len() != n || y_resid.len() != n {
+    if n < 8
+        || inter_resid.len() != n
+        || y_resid.len() != n
+        || !df_resid.is_finite()
+        || df_resid < 4.0
+    {
         return None;
     }
     let a11 = dot(g_resid, g_resid);
     let a12 = dot(g_resid, inter_resid);
     let a22 = dot(inter_resid, inter_resid);
     let det = a11 * a22 - a12 * a12;
-    if !det.is_finite() || det <= 1e-12 * a11 * a22 || a11 <= 0.0 || a22 <= 0.0 {
+    if !det.is_finite() || det <= 1e-10 * a11 * a22 || a11 <= 0.0 || a22 <= 0.0 {
         return None;
     }
     let b1 = dot(g_resid, y_resid);
@@ -335,26 +458,42 @@ pub fn interaction_ols(
     let beta_gxe = inv12 * b1 + inv22 * b2;
 
     // Huber-White HC3 meat matrix M = sum_i (r_i / (1 - h_ii))^2 z_i z_i'.
+    // Reject whenever any observation has 1 - h_ii < 0.01 (never clamp to 1e-4!).
+    // Also accumulate Welch-Satterthwaite effective degrees of freedom for beta_gxe so rare
+    // carriers with small effective k use t(df_satt) instead of anti-conservative t(N).
     let (mut m11, mut m12, mut m22) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut c2_sum, mut c4_sum) = (0.0_f64, 0.0_f64);
     for (i, ((&g, &ge), &y)) in g_resid.iter().zip(inter_resid).zip(y_resid).enumerate() {
         let r = y - beta_g * g - beta_gxe * ge;
         let h_cov = hat_diag.and_then(|h| h.get(i).copied()).unwrap_or(0.0);
         let h_g = g * (inv11 * g + inv12 * ge) + ge * (inv12 * g + inv22 * ge);
-        let denom = (1.0 - (h_cov + h_g)).max(1e-4);
-        let w = (r / denom).powi(2);
+        let one_minus_h = 1.0 - (h_cov + h_g);
+        if !one_minus_h.is_finite() || one_minus_h < MIN_ONE_MINUS_H {
+            return None;
+        }
+        let w = (r / one_minus_h).powi(2);
         m11 += w * g * g;
         m12 += w * g * ge;
         m22 += w * ge * ge;
+        let c_gxe = inv12 * g + inv22 * ge;
+        let c2 = (c_gxe * c_gxe) / one_minus_h;
+        c2_sum += c2;
+        c4_sum += c2 * c2;
     }
     let var_g = inv11 * (inv11 * m11 + inv12 * m12) + inv12 * (inv11 * m12 + inv12 * m22);
     let var_gxe = inv12 * (inv12 * m11 + inv22 * m12) + inv22 * (inv12 * m12 + inv22 * m22);
     if !var_g.is_finite() || var_g <= 0.0 || !var_gxe.is_finite() || var_gxe <= 0.0 {
         return None;
     }
+    let df_satt = if c4_sum > 0.0 {
+        ((c2_sum * c2_sum) / c4_sum - 2.0).clamp(2.0, df_resid)
+    } else {
+        df_resid
+    };
     let se_g = var_g.sqrt();
     let se_gxe = var_gxe.sqrt();
     let z_gxe = beta_gxe / se_gxe;
-    let p_gxe = chi_square_1_tail(z_gxe * z_gxe);
+    let p_gxe = StudentT::new(df_satt).two_sided_p(z_gxe);
     Some(InteractionResult {
         beta_g,
         se_g,
@@ -413,59 +552,5 @@ pub fn genotypic_2df_f_test(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::cast_precision_loss
-)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interaction_ols_detects_gxe_signal() {
-        let n = 400_usize;
-        let mut g = Vec::with_capacity(n);
-        let mut e = Vec::with_capacity(n);
-        for i in 0..n {
-            let fi = i as f64;
-            g.push(f64::from(u8::from((fi * 1.7).sin() > 0.2)));
-            e.push((fi * 0.31).cos());
-        }
-        let g_mean = g.iter().sum::<f64>() / n as f64;
-        let e_mean = e.iter().sum::<f64>() / n as f64;
-        let g_r: Vec<f64> = g.iter().map(|v| v - g_mean).collect();
-        let inter_raw: Vec<f64> = g_r
-            .iter()
-            .zip(&e)
-            .map(|(gv, ev)| gv * (ev - e_mean))
-            .collect();
-        let inter_mean = inter_raw.iter().sum::<f64>() / n as f64;
-        let inter_r: Vec<f64> = inter_raw.iter().map(|v| v - inter_mean).collect();
-        let y_r: Vec<f64> = (0..n)
-            .map(|i| 0.3 * g_r[i] + 1.2 * inter_r[i] + 0.2 * ((i as f64) * 13.7).sin())
-            .collect();
-        let res = interaction_ols(&g_r, &inter_r, &y_r, None).unwrap();
-        assert!((res.beta_gxe - 1.2).abs() < 0.08, "{res:?}");
-        assert!(res.p_gxe < 1e-10, "{res:?}");
-    }
-
-    #[test]
-    fn genotypic_2df_detects_overdominant_effect() {
-        let n = 300_usize;
-        let mut add = Vec::with_capacity(n);
-        let mut dom = Vec::with_capacity(n);
-        let mut y = Vec::with_capacity(n);
-        for i in 0..n {
-            let gt = i % 3;
-            add.push(gt as f64 - 1.0);
-            dom.push(if gt == 1 { 2.0 / 3.0 } else { -1.0 / 3.0 });
-            y.push((if gt == 1 { 1.0 } else { 0.0 }) + 0.1 * ((i as f64) * 7.3).sin());
-        }
-        let y_mean = y.iter().sum::<f64>() / n as f64;
-        for v in &mut y {
-            *v -= y_mean;
-        }
-        let (_, _, _, p) = genotypic_2df_f_test(&add, &dom, &y, (n - 3) as f64).unwrap();
-        assert!(p < 1e-20, "p={p:e}");
-    }
-}
+#[path = "analytics_spa_gxe_tests.rs"]
+mod tests;

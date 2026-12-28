@@ -58,7 +58,7 @@ pub struct AdjustedGwas {
 /// Regressions of a GWAS with covariates, ready to be applied to sites.
 pub(crate) struct AdjustedModel {
     table: Table,
-    designs: Vec<Design>,
+    pub(crate) designs: Vec<Design>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
 }
 
@@ -162,9 +162,9 @@ impl AdjustedModel {
 }
 
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
-struct Design {
+pub(crate) struct Design {
     /// Columns of the phenotype table.
-    traits: Vec<usize>,
+    pub(crate) traits: Vec<usize>,
     /// Columns of the covariate table.
     covariates: Vec<usize>,
     members: Vec<usize>,
@@ -175,7 +175,7 @@ struct Design {
     /// subjects that are not included.
     rows: Rows,
     /// Width of the basis: covariates plus intercept.
-    rank: usize,
+    pub(crate) rank: usize,
     /// `R` in `[1, C] = Q R`.
     factor: Factor,
     /// For a genotype without missing values.
