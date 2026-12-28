@@ -80,3 +80,4 @@ pub use shared_tags::SharedTags;
 pub use site_calls::{SiteCall, SiteCallIter, SiteCalls};
 pub use uid_cache::{UidCacheStats, reset_thread_uid_cache_stats, thread_uid_cache_stats};
 pub use writer::WarpCapsuleWriter;
+pub use zeroize::{Zeroize, Zeroizing};

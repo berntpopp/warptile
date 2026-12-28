@@ -307,11 +307,14 @@ fn encrypted_bulk_spill_does_zero_double_encryption_and_matches_monolithic() {
 }
 
 #[test]
-fn encrypted_ingest_fails_closed_if_cryptor_omitted_at_next_capsules() {
+fn encrypted_ingest_fails_closed_without_losing_batch_and_rejects_reverse_mismatch() {
     let dir = TempDir::new().unwrap();
     let vcf_path = dir.path().join("fail_closed.vcf");
     std::fs::write(&vcf_path, build_synthetic_vcf(2, 3, 4)).unwrap();
 
+    // Forward mismatch: encrypted ingest called with `next_capsules(None)` must fail closed
+    // WITHOUT mutating `HeldCapsules` state, so retrying with `Some(&cryptor)` recovers all
+    // capsules intact.
     let cryptor = CountingCryptor::new();
     let (mut h, mut c) = (HeaderTemplateStore::new(), ContigRegistry::new());
     let (_, mut held) = stream_vcf_bulk(
@@ -334,6 +337,96 @@ fn encrypted_ingest_fails_closed_if_cryptor_omitted_at_next_capsules() {
         matches!(err, Err(CoreError::DecryptionFailed(_))),
         "expected DecryptionFailed when omitting cryptor, got {err:?}"
     );
+    let recovered = held.next_capsules(Some(&cryptor)).unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(held.next_capsules(Some(&cryptor)).unwrap().len(), 0);
+    for cap in &recovered {
+        let rd = WarpCapsuleReader::open(&cap.capsule_bytes, Some(&cryptor)).unwrap();
+        assert!(rd.header().is_encrypted());
+        assert_ne!(rd.read_all().unwrap().records, []);
+    }
+
+    // Reverse mismatch: unencrypted Zstd ingest (`raw_sections_for_pack = false`) called with
+    // `next_capsules(Some(&cryptor))` must fail closed without losing the batch on retry.
+    let (mut hp, mut cp) = (HeaderTemplateStore::new(), ContigRegistry::new());
+    let (_, mut held_plain) = stream_vcf_bulk(
+        &vcf_path,
+        &VcfIngestOptions::default(),
+        &mut hp,
+        &mut cp,
+        None,
+        StreamingBulkConfig {
+            chunk_windows: 1,
+            max_held_bytes: 0,
+            raw_sections_for_pack: false,
+            ..StreamingBulkConfig::default()
+        },
+        dir.path(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let rev_err = held_plain.next_capsules(Some(&cryptor));
+    assert!(
+        matches!(rev_err, Err(CoreError::DecryptionFailed(_))),
+        "expected DecryptionFailed on reverse mismatch, got {rev_err:?}"
+    );
+    let plain_recovered = held_plain.next_capsules(None).unwrap();
+    assert_eq!(plain_recovered.len(), 2);
+    for cap in &plain_recovered {
+        let rd = WarpCapsuleReader::open(&cap.capsule_bytes, None).unwrap();
+        assert!(!rd.header().is_encrypted());
+        assert_ne!(rd.read_all().unwrap().records, []);
+    }
+}
+
+#[test]
+fn encrypted_multi_batch_next_capsules_reads_across_group_boundaries() {
+    // 2,112 samples = 33 groups of 64 > MAX_GROUPS (32) * GROUP (64) = 2,048,
+    // forcing `next_capsules` to emit 2 batches (2,048 then 64 with `first = 32 > 0`).
+    let dir = TempDir::new().unwrap();
+    let vcf_path = dir.path().join("wide.vcf");
+    let samples = 2_112_usize;
+    std::fs::write(&vcf_path, build_synthetic_vcf(samples, 2, 1)).unwrap();
+
+    let cryptor = CountingCryptor::new();
+    let (mut h, mut c) = (HeaderTemplateStore::new(), ContigRegistry::new());
+    let (_, mut held) = stream_vcf_bulk(
+        &vcf_path,
+        &VcfIngestOptions::default(),
+        &mut h,
+        &mut c,
+        Some(&cryptor),
+        StreamingBulkConfig {
+            chunk_windows: 1,
+            max_held_bytes: 0,
+            ..StreamingBulkConfig::default()
+        },
+        dir.path(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(cryptor.counts(), (0, 0));
+    assert!(held.spill_bytes() > 0);
+
+    let batch1 = held.next_capsules(Some(&cryptor)).unwrap();
+    let batch2 = held.next_capsules(Some(&cryptor)).unwrap();
+    let batch3 = held.next_capsules(Some(&cryptor)).unwrap();
+    assert_eq!(batch1.len(), 2_048);
+    assert_eq!(batch2.len(), 64);
+    assert_eq!(batch3.len(), 0);
+    assert_eq!(cryptor.counts(), (samples * 4, 0));
+
+    // Spot-check samples from both batches (including the final batch2 with `first > 0`).
+    for cap in [batch1.first(), batch1.last(), batch2.first(), batch2.last()]
+        .into_iter()
+        .flatten()
+    {
+        let rd = WarpCapsuleReader::open(&cap.capsule_bytes, Some(&cryptor)).unwrap();
+        assert!(rd.header().is_encrypted());
+        assert_eq!(rd.directory().len(), 2);
+        let data = rd.read_all().unwrap();
+        assert_eq!(data.provenance.sample_name, cap.sample_name);
+    }
 }
 
 #[test]
@@ -433,70 +526,53 @@ fn split_window_batches(vcf_path: &Path) -> Vec<(WarpCapsuleData, Vec<WarpCapsul
         .collect()
 }
 
-fn run_old_encrypted_spill(
+fn run_bench_pipeline(
     chunk_batches: &[(WarpCapsuleData, Vec<WarpCapsuleData>)],
     cryptor: &CountingCryptor,
+    deferred_raw: bool,
 ) -> (usize, Vec<Vec<u8>>) {
+    let ephemeral = deferred_raw.then(|| {
+        let c = ChaCha20EnvelopeCryptor::new();
+        c.keyring().provision_subject(GlobalSubjectId(0)).unwrap();
+        c
+    });
     let mut spill_bytes = 0_usize;
     let mut capsules = Vec::with_capacity(chunk_batches.len());
     for (template, batches) in chunk_batches {
         let mut next_ord = BTreeMap::new();
-        let mut chunks = Vec::new();
-        let mut raw_spill = Vec::new();
+        let (mut chunks, mut raw_spill) = (Vec::new(), Vec::new());
         for b in batches {
-            let sealed =
+            let sealed = if deferred_raw {
+                WarpCapsuleWriter::seal_chunks_from_data(b, None, true, &mut next_ord).unwrap()
+            } else {
                 WarpCapsuleWriter::seal_chunks_from_data(b, Some(cryptor), false, &mut next_ord)
-                    .unwrap();
-            for s in &sealed {
-                raw_spill.extend_from_slice(&s.stored);
-            }
-            chunks.extend(sealed);
-        }
-        // Old `pack_group` tried to Zstd-compress already-encrypted ciphertext!
-        let spilled = zstd::bulk::compress(&raw_spill, 1).unwrap();
-        spill_bytes += spilled.len();
-        let _unspilled = zstd::bulk::decompress(&spilled, raw_spill.len()).unwrap();
-        capsules
-            .push(WarpCapsuleWriter::join_chunks(template, chunks, Some(cryptor), false).unwrap());
-    }
-    (spill_bytes, capsules)
-}
-
-fn run_new_encrypted_spill(
-    chunk_batches: &[(WarpCapsuleData, Vec<WarpCapsuleData>)],
-    cryptor: &CountingCryptor,
-) -> (usize, Vec<Vec<u8>>) {
-    let spill_ephemeral = ChaCha20EnvelopeCryptor::new();
-    spill_ephemeral
-        .keyring()
-        .provision_subject(GlobalSubjectId(0))
-        .unwrap();
-    let mut spill_bytes = 0_usize;
-    let mut capsules = Vec::with_capacity(chunk_batches.len());
-    for (template, batches) in chunk_batches {
-        let mut next_ord = BTreeMap::new();
-        let mut chunks = Vec::new();
-        let mut raw_spill = Vec::new();
-        for b in batches {
-            let sealed =
-                WarpCapsuleWriter::seal_chunks_from_data(b, None, true, &mut next_ord).unwrap();
+                    .unwrap()
+            };
             for s in &sealed {
                 raw_spill.extend_from_slice(&s.stored);
             }
             chunks.extend(sealed);
         }
         let compressed = zstd::bulk::compress(&raw_spill, 1).unwrap();
-        let encrypted_spill = spill_ephemeral
-            .encrypt_with_aad(GlobalSubjectId(0), &compressed, b"bench-spill")
-            .unwrap();
-        spill_bytes += encrypted_spill.len();
-        let dec_spill = spill_ephemeral
-            .decrypt_with_aad(GlobalSubjectId(0), &encrypted_spill, b"bench-spill")
-            .unwrap();
-        let _unspilled = zstd::bulk::decompress(&dec_spill, raw_spill.len()).unwrap();
-        capsules.push(
-            WarpCapsuleWriter::join_raw_chunks(template, chunks, Some(cryptor), false).unwrap(),
-        );
+        if let Some(eph) = &ephemeral {
+            let enc = eph
+                .encrypt_with_aad(GlobalSubjectId(0), &compressed, b"bench-spill")
+                .unwrap();
+            spill_bytes += enc.len();
+            let dec = eph
+                .decrypt_with_aad(GlobalSubjectId(0), &enc, b"bench-spill")
+                .unwrap();
+            let _ = zstd::bulk::decompress(&dec, raw_spill.len()).unwrap();
+            capsules.push(
+                WarpCapsuleWriter::join_raw_chunks(template, chunks, Some(cryptor), false).unwrap(),
+            );
+        } else {
+            spill_bytes += compressed.len();
+            let _ = zstd::bulk::decompress(&compressed, raw_spill.len()).unwrap();
+            capsules.push(
+                WarpCapsuleWriter::join_chunks(template, chunks, Some(cryptor), false).unwrap(),
+            );
+        }
     }
     (spill_bytes, capsules)
 }
@@ -508,8 +584,7 @@ fn run_new_encrypted_spill(
 fn microbench_new_pipeline_cuts_spill_bytes_and_eliminates_double_crypto() {
     let dir = TempDir::new().unwrap();
     let vcf_path = dir.path().join("bench.vcf");
-    let samples = 16;
-    let windows = 20;
+    let (samples, windows) = (16, 20);
     std::fs::write(&vcf_path, build_synthetic_vcf(samples, windows, 16)).unwrap();
 
     let chunk_batches = split_window_batches(&vcf_path);
@@ -518,14 +593,14 @@ fn microbench_new_pipeline_cuts_spill_bytes_and_eliminates_double_crypto() {
     let old_cryptor = CountingCryptor::new();
     let _ = old_cryptor.provision_subjects_batch(&subjects).unwrap();
     let t_old = Instant::now();
-    let (old_spill_bytes, old_capsules) = run_old_encrypted_spill(&chunk_batches, &old_cryptor);
+    let (old_spill_bytes, old_capsules) = run_bench_pipeline(&chunk_batches, &old_cryptor, false);
     let old_elapsed = t_old.elapsed();
     let (old_enc, old_dec) = old_cryptor.counts();
 
     let new_cryptor = CountingCryptor::new();
     let _ = new_cryptor.provision_subjects_batch(&subjects).unwrap();
     let t_new = Instant::now();
-    let (new_spill_bytes, new_capsules) = run_new_encrypted_spill(&chunk_batches, &new_cryptor);
+    let (new_spill_bytes, new_capsules) = run_bench_pipeline(&chunk_batches, &new_cryptor, true);
     let new_elapsed = t_new.elapsed();
     let (new_enc, new_dec) = new_cryptor.counts();
 
@@ -541,19 +616,10 @@ fn microbench_new_pipeline_cuts_spill_bytes_and_eliminates_double_crypto() {
         old_elapsed.as_secs_f64() / new_elapsed.as_secs_f64().max(1e-9),
     );
 
-    assert_eq!(new_dec, 0, "new pipeline must perform 0 store decryptions");
-    assert!(
-        old_dec >= samples * windows * 2,
-        "old pipeline decrypted every window chunk ({old_dec})"
-    );
-    assert!(
-        new_enc * 5 < old_enc,
-        "new pipeline must drastically cut store encryptions ({new_enc} vs {old_enc})"
-    );
-    assert!(
-        new_spill_bytes * 3 < old_spill_bytes,
-        "new encrypted spill ({new_spill_bytes}B) must be >3x smaller than old ciphertext spill ({old_spill_bytes}B)"
-    );
+    assert_eq!(new_dec, 0);
+    assert!(old_dec >= samples * windows * 2);
+    assert!(new_enc * 5 < old_enc);
+    assert!(new_spill_bytes * 3 < old_spill_bytes);
 
     for (o, n) in old_capsules.iter().zip(&new_capsules) {
         let rdo = WarpCapsuleReader::open(o, Some(&old_cryptor)).unwrap();

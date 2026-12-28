@@ -4,11 +4,12 @@
 //! these take more space than the calls, and short lanes compress badly.
 
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::chunk::{
     SealedContigChunk, contig_chunk_section_id, encode_parts, seal_part, validate_and_sum_chunks,
 };
+use crate::crypto::WARPENC_MAGIC;
 use crate::decode_limit::DecodeBudget;
 use crate::format::{WarpCapsuleData, ZSTD_LEVEL, validate_raw_and_encrypted};
 use crate::group::{DecodedGroup, GroupInput, GroupRecords, decode_group, encode_group};
@@ -135,11 +136,19 @@ pub(crate) fn join_chunks(
             .filter(|c: &&SealedContigChunk| c.contig == contig)
             .map_or(0, |c| c.chunk_ord.saturating_add(1));
         if let [only] = same.as_slice() {
-            if same_format && only.chunk_ord == next_ord {
+            // Never take the verbatim shortcut when expecting encrypted input unless the stored
+            // payload actually begins with `WARPENC1` (prevents embedding unencrypted Zstd bytes).
+            if same_format
+                && only.chunk_ord == next_ord
+                && (!open_encrypted || only.stored.starts_with(&WARPENC_MAGIC))
+            {
                 out.append(&mut same);
                 continue;
             }
             // Single chunk needing only a format/ordinal reseal: skip decode/encode of the group.
+            let Some(mut only) = same.pop() else {
+                continue;
+            };
             let old_section = contig_chunk_section_id(contig, only.chunk_ord)?;
             let plain = Zeroizing::new(open_section(
                 open_ctx,
@@ -149,6 +158,9 @@ pub(crate) fn join_chunks(
                 only.raw_len,
                 only.crc32,
             )?);
+            if input_raw && cryptor.is_some() {
+                only.stored.zeroize();
+            }
             let new_section = contig_chunk_section_id(contig, next_ord)?;
             let sealed = seal_section(seal_ctx, new_section, &plain)?;
             out.push(SealedContigChunk {
@@ -165,7 +177,7 @@ pub(crate) fn join_chunks(
             continue;
         }
         let mut joined = Joined::new(contig);
-        for chunk in same {
+        for mut chunk in same {
             let section = contig_chunk_section_id(contig, chunk.chunk_ord)?;
             let plain = Zeroizing::new(open_section(
                 open_ctx,
@@ -175,6 +187,9 @@ pub(crate) fn join_chunks(
                 chunk.raw_len,
                 chunk.crc32,
             )?);
+            if input_raw && cryptor.is_some() {
+                chunk.stored.zeroize();
+            }
             // The parts were written by this import, so they need no limit for foreign files.
             let mut budget = DecodeBudget::new(Some(u64::MAX));
             joined.add(data, decode_group(&plain, contig, data.mode, &mut budget)?);

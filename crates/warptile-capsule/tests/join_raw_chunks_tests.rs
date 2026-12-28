@@ -265,6 +265,26 @@ fn join_raw_chunks_handles_max_joined_renumbering_empty_and_errors() {
     let dup = vec![raw_chunks[0].clone(), raw_chunks[0].clone()];
     assert!(WarpCapsuleWriter::join_raw_chunks(&template, dup, Some(&cryptor2), false).is_err());
 
+    // Reverse mismatch: a single unencrypted Zstd chunk must NOT bypass encryption via the
+    // verbatim shortcut in `join_chunks(..., Some(cryptor), false)`.
+    let mut zstd_ord = BTreeMap::new();
+    let single_zstd = WarpCapsuleWriter::seal_chunks_from_data(
+        &build_batch(CapsuleMode::LosslessClinical, 0, false),
+        None,
+        false,
+        &mut zstd_ord,
+    )
+    .unwrap();
+    assert_eq!(single_zstd.len(), 1);
+    let mismatch = WarpCapsuleWriter::join_chunks(&template, single_zstd, Some(&cryptor2), false);
+    assert!(
+        matches!(
+            mismatch,
+            Err(CoreError::DecryptionFailed(_) | CoreError::InvalidMagic { .. })
+        ),
+        "expected DecryptionFailed or InvalidMagic, got {mismatch:?}"
+    );
+
     let cryptor3 = CountingCryptor::new(template.subject);
     let bytes =
         WarpCapsuleWriter::join_raw_chunks(&template, raw_chunks, Some(&cryptor3), false).unwrap();
