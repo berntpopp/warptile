@@ -271,7 +271,7 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
   and a line without `ALT`s is reduced to flag `0x01`. Lines keep their numbers.
 
 Capsules without a list may have records whose `ALT` equals `REF`: these are source lines without `ALT`, and
-the blocks made of them are marked as listed, too. gVCF reference blocks are not listed; they stay blocks of
+the blocks made of them are marked as listed, too, as are those of calls without an allele that starts there. gVCF reference blocks are not listed; they stay blocks of
 the capsule. A list is removed with the last active callset that it names. Depth and quality of a listed hom-ref
 call are not stored per line, so exports give them as missing. `locus-bcf` lists only alleles and reads.
 

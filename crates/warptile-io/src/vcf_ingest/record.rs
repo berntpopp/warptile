@@ -123,13 +123,22 @@ fn emit_call_records(
         // Kept hom-ref records say "called reference" themselves.
         if !(fields.gt.is_called_ref_only() && keeps_every_record(mode)) {
             let evidence = ref_evidence(site, fields, mode.options)?;
-            sink.run.push_call(site, evidence, sink.capsule, |pos| {
+            let carries_alt = |pos| {
                 site.precomputed_alts.iter().any(|a| {
                     a.pos_0based == pos
                         && !a.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
                         && fields.gt.alt_dosage_for(a.alt_idx_1based) > 0
                 })
-            });
+            };
+            let push = |sink: &mut SampleSink<'_>| {
+                sink.run
+                    .push_call(site, evidence, sink.capsule, carries_alt);
+            };
+            if keeps_every_record(mode) {
+                push_listed(sink, push);
+            } else {
+                push(sink);
+            }
         }
     } else if germline && !keeps_every_record(mode) {
         sink.run
@@ -150,6 +159,19 @@ fn is_phased_no_call(gt: &GenotypeCall) -> bool {
     gt.phased && gt.alleles.len() > 1 && gt.called_ploidy() == 0
 }
 
+/// Marks the blocks that `push` adds as made of a line whose records are kept too, so exports do not
+/// write them. They never continue a block of the source, nor does a later one continue them.
+fn push_listed<T>(sink: &mut SampleSink<'_>, push: impl FnOnce(&mut SampleSink<'_>) -> T) -> T {
+    sink.run.stop();
+    let before = sink.capsule.ref_blocks.len();
+    let out = push(sink);
+    for block in sink.capsule.ref_blocks.iter_mut().skip(before) {
+        block.attrs.listed = true;
+    }
+    out
+}
+
+/// Whether every line of the source is kept as records.
 const fn keeps_every_record(mode: EmitMode<'_>) -> bool {
     !mode.collapse_hom_ref && matches!(mode.options.mode, CapsuleMode::LosslessClinical)
 }
@@ -163,41 +185,36 @@ fn emit_reference_site(
     sink: &mut SampleSink<'_>,
 ) -> Result<(), CoreError> {
     let keeps_line = keeps_every_record(mode) && !site.is_block_record();
-    if keeps_line {
-        // The next block may continue one of another kind.
-        sink.run.stop();
+    if !keeps_line {
+        return emit_pure_ref_block(site, fields, mode.options, sink);
     }
-    let before = sink.capsule.ref_blocks.len();
-    emit_pure_ref_block(site, fields, mode.options, sink)?;
-    if keeps_line {
-        for block in sink.capsule.ref_blocks.iter_mut().skip(before) {
-            block.attrs.listed = true;
-        }
-        let anchor = LocusAnchor::Linear {
-            contig: site.contig,
-            pos_0based: site.pos_0based,
-            ref_len: u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX),
-        };
-        let payload = AllelePayload::LinearAlt {
-            ref_bases: site.ref_bases.clone(),
-            alt_bases: site.ref_bases.clone(),
-        };
-        let line = PrecomputedAlt {
-            alt_str: String::new(),
-            alt_idx_1based: 1,
-            is_sym_sv: false,
-            allele_uid: AlleleUid::compute(mode.options.coord_system, &anchor, &payload),
-            anchor,
-            payload,
-            flags: AlleleFlags::empty(),
-            pos_0based: site.pos_0based,
-            source_tag: None,
-        };
-        let partition = mode.options.partition;
-        emit_alt_record(site, fields, mode, &line, partition, sink.capsule)?;
-        if let Some(record) = sink.capsule.records.last_mut() {
-            record.ploidy_override = usual_block_ploidy(site, record.ploidy_override);
-        }
+    push_listed(sink, |sink| {
+        emit_pure_ref_block(site, fields, mode.options, sink)
+    })?;
+    let anchor = LocusAnchor::Linear {
+        contig: site.contig,
+        pos_0based: site.pos_0based,
+        ref_len: u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX),
+    };
+    let payload = AllelePayload::LinearAlt {
+        ref_bases: site.ref_bases.clone(),
+        alt_bases: site.ref_bases.clone(),
+    };
+    let line = PrecomputedAlt {
+        alt_str: String::new(),
+        alt_idx_1based: 1,
+        is_sym_sv: false,
+        allele_uid: AlleleUid::compute(mode.options.coord_system, &anchor, &payload),
+        anchor,
+        payload,
+        flags: AlleleFlags::empty(),
+        pos_0based: site.pos_0based,
+        source_tag: None,
+    };
+    let partition = mode.options.partition;
+    emit_alt_record(site, fields, mode, &line, partition, sink.capsule)?;
+    if let Some(record) = sink.capsule.records.last_mut() {
+        record.ploidy_override = usual_block_ploidy(site, record.ploidy_override);
     }
     Ok(())
 }
