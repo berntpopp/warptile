@@ -178,24 +178,7 @@ fn parse_row<'a>(contigs: &ContigRegistry, line: &'a str) -> Result<Row<'a>, Str
             weight: parse_finite_f64(weight)?,
         }),
         [trait_name, chrom, pos, ref_bases, alt_bases, weight] => {
-            let pos_0based = pos
-                .parse::<u32>()
-                .ok()
-                .and_then(|p| p.checked_sub(1))
-                .ok_or_else(|| format!("invalid POS_1BASED {pos:?}"))?;
-            let locus = Locus {
-                pos_0based,
-                ref_bases,
-                alt_bases,
-            };
-            let allele = match contigs.id_of(chrom) {
-                Some(contig) => Allele::Named {
-                    contig,
-                    chrom,
-                    locus,
-                },
-                None => Allele::Unknown { chrom, locus },
-            };
+            let allele = named(contigs, [chrom, pos, ref_bases, alt_bases])?;
             Ok(Row {
                 trait_name,
                 allele,
@@ -208,6 +191,60 @@ fn parse_row<'a>(contigs: &ContigRegistry, line: &'a str) -> Result<Row<'a>, Str
             cols.len()
         )),
     }
+}
+
+fn named<'a>(
+    contigs: &ContigRegistry,
+    [chrom, pos, ref_bases, alt_bases]: [&'a str; 4],
+) -> Result<Allele<'a>, String> {
+    let pos_0based = pos
+        .parse::<u32>()
+        .ok()
+        .and_then(|p| p.checked_sub(1))
+        .ok_or_else(|| format!("invalid POS_1BASED {pos:?}"))?;
+    let locus = Locus {
+        pos_0based,
+        ref_bases,
+        alt_bases,
+    };
+    Ok(match contigs.id_of(chrom) {
+        Some(contig) => Allele::Named {
+            contig,
+            chrom,
+            locus,
+        },
+        None => Allele::Unknown { chrom, locus },
+    })
+}
+
+/// Finds alleles given as `chr:pos:ref:alt`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on other text, and [`CoreError::NotFound`] if the store does not have
+/// an allele.
+pub fn named_alleles(texts: &[String], meta: &mut StoreMeta) -> Result<Vec<AlleleUid>, CoreError> {
+    // Loads the index if its format cannot be read window by window.
+    meta.region_sites()?;
+    let mut rows = Vec::with_capacity(texts.len());
+    for text in texts {
+        // Names of contigs can have a colon.
+        let mut parts: Vec<&str> = text.rsplitn(4, ':').collect();
+        parts.reverse();
+        let parts = <[&str; 4]>::try_from(parts)
+            .map_err(|_| CoreError::Codec(format!("{text:?} is not chr:pos:ref:alt")))?;
+        let allele = named(&meta.contigs, parts);
+        rows.push(Row {
+            trait_name: "",
+            allele: allele.map_err(|what| CoreError::Codec(format!("{text:?}: {what}")))?,
+            weight: 0.0,
+        });
+    }
+    let found = find_alleles(&rows, &meta.window_alleles()?)?;
+    let known = texts.iter().zip(found).map(|(text, (uid, is_known))| {
+        let uid = uid.filter(|_| is_known);
+        uid.ok_or_else(|| CoreError::NotFound(format!("allele {text}")))
+    });
+    known.collect()
 }
 
 /// An identifier, unless the contig is unknown, and whether the store lists the allele.

@@ -89,6 +89,26 @@ fn project_together(
 }
 
 impl CaseControlModel {
+    /// The counts of each trait and its groups, without a test.
+    pub(crate) fn count(&self, site: &SiteGenotypes) -> Vec<(GwasTraitResult, CaseControlCounts)> {
+        let subjects = self.traits.first().map_or(0, |t| t.y.len());
+        let planes = Planes::of(site, subjects);
+        let count = |t: &Trait| {
+            let (counts, _) = t.count(site, planes.as_ref());
+            let (n, ac, an) = counts.both();
+            let dosage = || t.dosage(site, planes.as_ref(), &counts, |_| 2);
+            let result = GwasTraitResult {
+                n,
+                ac,
+                an,
+                dosage: site.has_dosages.then(|| dosage().summary(n, an)),
+                ..GwasTraitResult::default()
+            };
+            (result, counts)
+        };
+        self.traits.iter().map(count).collect()
+    }
+
     pub(crate) fn regress(
         &self,
         site: &SiteGenotypes,
@@ -314,11 +334,10 @@ impl Trait {
             },
             |found| found.xty,
         );
-        let n = counts.cases.n.saturating_add(counts.controls.n);
-        let an = counts.cases.an.saturating_add(counts.controls.an);
+        let (n, ac, an) = counts.both();
         GwasTraitResult {
             n,
-            ac: counts.cases.ac.saturating_add(counts.controls.ac),
+            ac,
             an,
             dosage: site.has_dosages.then(|| dosage.summary(n, an)),
             xty: dosage.common.mul_add(self.y_sum - gone, differences),

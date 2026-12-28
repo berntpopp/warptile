@@ -17,7 +17,8 @@ use crate::analytics_case_control::{
 };
 use crate::analytics_covariates::{AdjustedGwas, AdjustedModel, GwasCovariates};
 use crate::analytics_dosages::DosageSummary;
-use crate::analytics_sites::{SiteGenotypes, SubjectIndex, expected_copies, for_each_site};
+use crate::analytics_model::GeneticModel;
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats::RegressionSums;
 use crate::engine::WarptileEngine;
 use crate::ordered::map_in_order;
@@ -106,6 +107,7 @@ pub struct GwasPlan {
     pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
     model: Model,
+    pub(crate) genetic_model: GeneticModel,
 }
 
 enum Model {
@@ -153,7 +155,7 @@ impl GwasPlan {
         traits == 0 || self.index.subjects.is_empty()
     }
 
-    fn regress(
+    pub(crate) fn regress(
         &self,
         site: &SiteGenotypes,
         copies: impl Fn(u32) -> u8,
@@ -164,6 +166,18 @@ impl GwasPlan {
             Model::Adjusted(model) => (model.regress(site), Vec::new()),
             Model::CaseControl(model) => model.regress(site, copies, cache),
             Model::Related(model) => (model.regress(site, copies, cache).0, Vec::new()),
+        }
+    }
+
+    /// What is known of the allele itself per trait, without its effect, and the counts of its groups.
+    pub(crate) fn count(&self, site: &SiteGenotypes) -> Vec<(GwasTraitResult, CaseControlCounts)> {
+        match &self.model {
+            Model::Simple(_) | Model::Adjusted(_) => {
+                let (traits, _) = self.regress(site, |_| 2, &mut NullCache::new());
+                let count = |t| (t, CaseControlCounts::default());
+                traits.into_iter().map(count).collect()
+            }
+            Model::CaseControl(model) | Model::Related(model) => model.count(site),
         }
     }
 }
@@ -269,6 +283,7 @@ impl WarptileEngine {
             index,
             modality,
             model,
+            genetic_model: GeneticModel::Additive,
         })
     }
 
@@ -316,6 +331,7 @@ impl WarptileEngine {
             index,
             modality,
             model: Model::CaseControl(model),
+            genetic_model: GeneticModel::Additive,
         })
     }
 
@@ -339,6 +355,7 @@ impl WarptileEngine {
             index,
             modality,
             model: Model::Related(model),
+            genetic_model: GeneticModel::Additive,
         })
     }
 
@@ -385,12 +402,7 @@ impl WarptileEngine {
             for_each_site(ctx, &plan.index, window, &request, |site| {
                 // An allele that is asked for can be one that a scan of all does not have.
                 if let Some(allele_uid) = site.uid.filter(|_| site.known) {
-                    let copies = |subject: u32| {
-                        let subject = usize::try_from(subject).ok();
-                        let subject = subject.and_then(|s| plan.index.subjects.get(s));
-                        subject.map_or(0, |s| expected_copies(ctx, window, site.pos, *s))
-                    };
-                    let (traits, case_control) = plan.regress(site, copies, &mut cache);
+                    let (traits, case_control) = plan.test(ctx, window, site, &mut cache);
                     out.push(GwasSite {
                         contig: window.contig,
                         pos_0based: site.pos,

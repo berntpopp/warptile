@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use tracing::warn;
 use warptile_catalog::{
-    DepthFilter, DosageSource, FirthAccuracy, GwasPlan, LocoOptions, LocoPrediction,
+    DepthFilter, DosageSource, FirthAccuracy, GeneticModel, GwasPlan, LocoOptions, LocoPrediction,
     RelativesReport, WarptileEngine,
 };
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
-use crate::args_analytics::GwasArgs;
+use crate::args_analytics::{GeneticModelArg, GwasArgs};
 use crate::traits::Traits;
 
 /// How a model accounts for relatives, by trait, and constant covariates.
@@ -23,6 +23,7 @@ pub struct Models<'a> {
     modality: Option<ModalitySlot>,
     case_control: bool,
     firth: FirthAccuracy,
+    genetic: GeneticModel,
     depth: Option<DepthFilter>,
     dosages: Option<DosageSource>,
     loco: Option<LocoPrediction>,
@@ -61,6 +62,7 @@ impl<'a> Models<'a> {
             modality,
             case_control: args.traits.case_control,
             firth,
+            genetic: genetic_model(args.model),
             depth,
             dosages,
             loco,
@@ -107,6 +109,7 @@ impl<'a> Models<'a> {
             plan.require_depth(depth.clone());
         }
         plan.set_firth(self.firth);
+        plan.set_genetic_model(self.genetic);
         Ok(plan)
     }
 
@@ -123,6 +126,15 @@ impl<'a> Models<'a> {
             })
         });
         (self.first, loco)
+    }
+}
+
+const fn genetic_model(model: GeneticModelArg) -> GeneticModel {
+    match model {
+        GeneticModelArg::Additive => GeneticModel::Additive,
+        GeneticModelArg::Dominant => GeneticModel::Dominant,
+        GeneticModelArg::Recessive => GeneticModel::Recessive,
+        GeneticModelArg::Hetonly => GeneticModel::HetOnly,
     }
 }
 
