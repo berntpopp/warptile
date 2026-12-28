@@ -34,6 +34,7 @@ use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
 use crate::tile_codec::EncodedStripeTile;
 use crate::tile_writer::TileWriter;
+use crate::window_handover::CountedTiles;
 use windows::{Added, Newcomers, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
@@ -64,6 +65,7 @@ pub struct BulkWindowIngestSession {
     /// Windows with a tile that was built again from facts, which tells nothing about what it has
     /// in common with the stored one.
     rebuilt_windows: BTreeSet<WindowId>,
+    counted_tiles: Box<CountedTiles>,
     capsule_locations: HashMap<CallsetId, CapsuleLocation>,
     sealed_packs: Vec<BlobPackDescriptor>,
     report: BulkIngestReport,
@@ -191,6 +193,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         staged_windows: BTreeMap::new(),
         writers: BTreeMap::new(),
         rebuilt_windows: BTreeSet::new(),
+        counted_tiles: Box::default(),
         capsule_locations: HashMap::new(),
         sealed_packs: Vec::new(),
         report: BulkIngestReport::default(),
@@ -424,6 +427,9 @@ impl BulkWindowIngestSession {
         let compacted_stripes = self.working_vectors.len();
         let mut staged_batch = Vec::with_capacity(compacted_stripes);
         for (stripe, mut vector) in self.working_vectors {
+            if vector.tombstone_count() == 0 {
+                self.counted_tiles.counted_for(&vector);
+            }
             let _ = vector.purge_tombstones();
             let (generation, folded_lsn) = self
                 .stripe_meta
@@ -434,7 +440,10 @@ impl BulkWindowIngestSession {
             if let Some(wins) = self.staged_windows.remove(&stripe) {
                 for (w, outcome) in wins {
                     match outcome {
-                        Some(sref) => uploaded_tiles.push((w, sref)),
+                        Some(sref) => {
+                            self.counted_tiles.name(w, stripe, &sref);
+                            uploaded_tiles.push((w, sref));
+                        }
                         None => removed_windows.push(w),
                     }
                 }
@@ -459,6 +468,7 @@ impl BulkWindowIngestSession {
             .flush_with_compactions(&staged_batch, Some(&registration))
             .await?;
         engine.added_people = added_people;
+        engine.counted_tiles = self.counted_tiles;
         self.report.upload_and_commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
         self.report.committed_seq = snapshot.seq.0;
         self.report.callset_count = self.callsets_meta.len();

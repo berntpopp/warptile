@@ -91,6 +91,7 @@ impl WarptileEngine {
             self.flush().await?;
         }
         self.deactivated.clear();
+        self.counted_tiles = Box::default();
         Ok(written)
     }
 

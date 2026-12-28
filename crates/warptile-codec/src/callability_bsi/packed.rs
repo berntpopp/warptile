@@ -23,11 +23,7 @@ type Words = Vec<u64>;
 
 fn to_words(set: &Bitmap, len: usize) -> Words {
     let mut words = vec![0_u64; len];
-    for id in set.iter() {
-        if let Some(word) = words.get_mut(usize::try_from(id / 64).unwrap_or(usize::MAX)) {
-            *word |= 1 << (id % 64);
-        }
-    }
+    set.word_range_to_bitset(0, &mut words);
     words
 }
 

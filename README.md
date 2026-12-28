@@ -302,11 +302,11 @@ Commands that report `AN` or hom-ref genotypes, or add data, warn about this. Th
 
 ### What `--bulk-load` does not keep
 
-Use `ingest --bulk-load` for files with many samples: the default import takes far longer and stores much more.
-In every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
+Use `ingest --bulk-load` for files with many samples in `clinical-dual` and `biobank-dual`: their default import
+takes far longer and stores much more. `locus-bcf` and `locus-gt` import more than 16 samples at once anyway. In
+every profile it leaves out `INFO`, and of plain hom-ref calls `DP` and the exact `GQ` (a band remains, and
 `AD` if 2 or more reads show the allele). Of calls with an allele, `clinical-dual` keeps `GT`, `GQ`, `DP`, `AD`,
-`PL`, phase sets and `VAF`, but no other fields, such as `SB`, `FT` or a caller's own. The default import into
-`clinical-dual` keeps all of them.
+`PL`, phase sets and `VAF`, but no others, such as `SB` or `FT`. Its default import keeps all of them.
 
 ### Erasing a subject (`delete --shred-subject`)
 

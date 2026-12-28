@@ -19,7 +19,7 @@ use warptile_core::{
 use warptile_io::{
     HeldCapsules, IngestedCallset, ReferenceGenome, RgfaGraph, StreamedCallsetMeta,
     StreamedCapsule, StreamingBulkConfig, VcfIngestOptions, ingest_gaf_reader,
-    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
+    into_callset_submission, sample_count, spool_vcf_or_bcf_path, stream_vcf_bulk, unusual_source,
 };
 
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -34,6 +34,8 @@ use crate::ingest_versions;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
+/// People of a file up to which a store without capsules takes them one after the other.
+const FEW_PEOPLE: u64 = 16;
 /// Callsets held uncompressed at a time during default ingest.
 const CALLSET_BATCH: usize = 16;
 
@@ -75,6 +77,22 @@ fn check_and_register(
     Ok(dosages)
 }
 
+/// Whether the people of the file are imported together, as with `--bulk-load`. Stores without
+/// capsules give the same answers either way, so that the faster way is taken: one after the other
+/// for a few people, whose tiles are written later.
+fn takes_all_at_once(
+    engine: &WarptileEngine,
+    args: &IngestArgs,
+    profile: StorageProfile,
+) -> Result<bool, CoreError> {
+    if args.bulk_load || !profile.is_locus_only() {
+        return Ok(args.bulk_load);
+    }
+    let people = sample_count(&args.input)?;
+    let stored = engine.partitions().callsets.len();
+    Ok(people > FEW_PEOPLE && people.saturating_mul(100) >= stored)
+}
+
 pub(crate) async fn ingest_vcf_or_bcf_file(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -110,7 +128,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     let how = (&options, sample_map.as_ref(), (input, file));
     let mut report = if args.keep_current || args.make_current {
         ingest_versions::ingest(engine, meta, cryptor, args, params, how).await?
-    } else if args.bulk_load {
+    } else if takes_all_at_once(engine, args, params.storage_profile)? {
         ingest_vcf_bulk_streaming(engine, meta, cryptor, args, params, how).await?
     } else {
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
@@ -263,10 +281,13 @@ async fn ingest_vcf_bulk_streaming(
     let mut session: Option<BulkWindowIngestSession> = None;
     let handle = tokio::runtime::Handle::current();
 
+    let list_id = args.bulk_load.then(|| meta.site_lists().next_id());
+    let list_id = list_id.transpose()?;
     let stream_cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
         columnar: true,
-        site_list: Some(meta.site_lists().next_id()?),
+        // Filters would know more about the reads than after an import without it.
+        site_list: list_id,
         max_waiting_bytes: MAX_WAITING_BYTES,
         ..StreamingBulkConfig::default()
     };
@@ -344,13 +365,18 @@ async fn ingest_vcf_bulk_streaming(
     .await?;
     refresh_summaries(engine, meta).await;
 
-    Ok(format_bulk_streaming_response(
+    let mut out = format_bulk_streaming_response(
         &report,
         output.chunks_emitted,
         params.storage_profile,
         (cap_cryptor.is_some(), dosages),
         (parse_ms, stream_compact_ms, meta_index_ms, meta_save_ms),
-    ))
+    );
+    if let (false, Some(out)) = (args.bulk_load, out.as_object_mut()) {
+        let callset = |p: &PlannedCallset| json!({"callset_id": p.callset.0, "subject_id": p.subject.0, "sample_name": p.sample});
+        out.insert("callsets".to_owned(), planned.iter().map(callset).collect());
+    }
+    Ok(out)
 }
 
 fn planned_from_stream<'a>(

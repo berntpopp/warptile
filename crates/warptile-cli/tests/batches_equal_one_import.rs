@@ -244,3 +244,53 @@ fn batches_give_the_store_of_one_import() {
         );
     }
 }
+
+/// What stores without capsules tell must not depend on whether a file was imported at once, as those
+/// with many samples are, or one person after the other, as with `--keep-current`.
+#[test]
+fn an_import_at_once_is_one_person_after_the_other() {
+    let mut state = 11;
+    for profile in ["locus-bcf", "locus-gt"] {
+        let lines = records(&mut state);
+        let [at_once, one_by_one] = [(); 2].map(|()| Store::init(&["--plaintext"]));
+        for (from, to) in [(0, 90), (90, 100), (100, 160)] {
+            let text = vcf(&lines, from, to, false);
+            let id = (from + 1).to_string();
+            for (store, single) in [(&at_once, false), (&one_by_one, true)] {
+                let input = store.write("in.vcf", &text);
+                let args = ["--input", &input, "--profile", profile];
+                let ids = ["--subject-id", id.as_str(), "--callset-id", id.as_str()];
+                let single: &[&str] = if single { &["--keep-current"] } else { &[] };
+                let report = store.run("ingest", &[&args[..], &ids, single].concat());
+                let is_at_once = report.get("bulk_load").is_some();
+                assert_eq!(
+                    is_at_once,
+                    !single.contains(&"--keep-current") && to - from > 16
+                );
+                let callsets = report["callsets"].as_array().unwrap();
+                assert_eq!(callsets.len(), to - from, "{report}");
+                assert_eq!(callsets[1]["sample_name"], format!("P{:03}", from + 1));
+                assert_eq!(callsets[1]["callset_id"], from + 2);
+            }
+            let reads = |store: &Store| {
+                let table = store.path("reads.tsv");
+                let few = "count(everyone, noncarrier and ad < 2) >= 1";
+                store.run("query", &["--where", few, "--out", &table]);
+                answers(store) + &fs::read_to_string(table).unwrap()
+            };
+            assert_same(
+                &reads(&at_once),
+                &reads(&one_by_one),
+                &format!("{profile} {to}"),
+            );
+        }
+        for store in [&at_once, &one_by_one] {
+            store.run("compact", &["--force"]);
+        }
+        assert_same(
+            &answers(&at_once),
+            &answers(&one_by_one),
+            &format!("{profile} compacted"),
+        );
+    }
+}

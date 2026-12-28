@@ -238,15 +238,14 @@ pub(crate) fn assemble_tile(
             column.carriers.add_to(&mut bucket.active);
         }
         for SharedFact { fact, subjects } in &columnar.shared {
-            let locals = || subjects.iter().filter_map(|id| u16::try_from(id).ok());
-            locals().for_each(|id| bucket.active.add(id));
+            bucket.active.add_all(subjects);
             match fact {
                 Fact::Run(run) => bucket.shared_runs.push((*run, subjects)),
                 Fact::Phase(p) => {
                     if let Some(kind) = p.kind.stored() {
                         let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
-                        let ids = bucket.phase.runs.entry(run).or_default();
-                        ids.extend(locals());
+                        let (_, sets) = bucket.phase.runs.entry(run).or_default();
+                        sets.or_inplace(subjects);
                     }
                 }
                 _ => {}
@@ -393,7 +392,7 @@ pub(crate) fn assemble_tile(
                     let local = p.subject.local_id().0;
                     bucket.active.add(local);
                     let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
-                    bucket.phase.runs.entry(run).or_default().push(local);
+                    bucket.phase.runs.entry(run).or_default().0.push(local);
                 }
             }
             Fact::Own(own) => {

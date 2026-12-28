@@ -45,7 +45,8 @@ pub(crate) struct ModalityBucket<'a> {
 pub(crate) struct PhaseBuilder {
     pub(crate) first: BTreeMap<u32, Bitmap>,
     pub(crate) star_first: BTreeMap<u32, Vec<u16>>,
-    pub(crate) runs: BTreeMap<(PhaseRunKind, u32, u32), Vec<u16>>,
+    /// Subjects one by one, and those who came as a set.
+    pub(crate) runs: BTreeMap<(PhaseRunKind, u32, u32), (Vec<u16>, Bitmap)>,
 }
 
 impl PhaseBuilder {
@@ -53,11 +54,14 @@ impl PhaseBuilder {
         let star_first = self.star_first.into_iter();
         let mut first = self.first;
         first.retain(|_, ids| !ids.is_empty());
-        let run = |((kind, start, end), ids): (_, Vec<u16>)| PhaseRun {
-            kind,
-            start,
-            end,
-            subjects: bitmap_from_u16s(&ids),
+        let run = |((kind, start, end), (ids, mut subjects)): (_, (Vec<u16>, Bitmap))| {
+            subjects.or_inplace(&bitmap_from_u16s(&ids));
+            PhaseRun {
+                kind,
+                start,
+                end,
+                subjects,
+            }
         };
         PhasePlane {
             first,

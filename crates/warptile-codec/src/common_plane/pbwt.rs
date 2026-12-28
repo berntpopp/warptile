@@ -94,28 +94,34 @@ impl RunCounter {
     }
 }
 
-/// Copies `from` to both `zeros` and `ones`, starting in each behind those before it that belong there,
-/// and returns how many belong to `ones`. What is behind the last of each part is overwritten too.
-/// `mask` gets a bit for each value that belongs to `ones`.
+/// Copies the values of `from` whose bit in `mask` is not set to `zeros` and the others to `ones`, and
+/// returns how many belong to `ones`. What is behind the last of each part is overwritten too.
 ///
-/// The values follow no pattern, so that this does not branch on them.
+/// Neighbours mostly have the same allele. Where they do not, the values follow no pattern, so that
+/// this does not branch on them.
 #[inline(always)]
 #[allow(
     clippy::inline_always,
     reason = "a call would take longer than the work"
 )]
 fn split<const N: usize>(
-    from: [u32; N],
+    from: &[u32; N],
     zeros: &mut [u32; N],
     ones: &mut [u32; N],
-    is_one: impl Fn(u32) -> bool,
-    mask: &mut u64,
+    mask: u64,
 ) -> usize {
+    let count = usize::try_from(mask.count_ones()).unwrap_or(0);
+    if count == 0 {
+        *zeros = *from;
+        return count;
+    }
+    if count == N {
+        *ones = *from;
+        return count;
+    }
     let (mut zero, mut one) = (0_usize, 0_usize);
-    for (at, col) in from.into_iter().enumerate() {
-        let is_one = is_one(col);
-        *mask |= u64::from(is_one) << at;
-        let bit = usize::from(is_one);
+    for (at, &col) in from.iter().enumerate() {
+        let bit = usize::from((mask >> at) & 1 == 1);
         if let Some(slot) = ones.get_mut(one % N) {
             *slot = col;
         }
@@ -125,7 +131,18 @@ fn split<const N: usize>(
         one = one.wrapping_add(bit);
         zero = zero.wrapping_add(1 - bit);
     }
-    one
+    count
+}
+
+/// A bit for each of `cols` for which `is_one` holds.
+#[inline(always)]
+#[allow(
+    clippy::inline_always,
+    reason = "a call would take longer than the work"
+)]
+fn mask_of(cols: &[u32], is_one: impl Fn(u32) -> bool) -> u64 {
+    let cols = cols.iter().zip(0_u32..);
+    cols.fold(0, |mask, (&col, at)| mask | u64::from(is_one(col)) << at)
 }
 
 #[inline]
@@ -263,8 +280,8 @@ impl PbwtState {
             let (Some(to), Some(tail)) = (to, tail) else {
                 break;
             };
-            let mut all = 0_u64;
-            let more = split(from, to, tail, |col| is_one(bits, col), &mut all);
+            let all = mask_of(&from, |col| is_one(bits, col));
+            let more = split(&from, to, tail, all);
             runs_2w.push(all, 32);
             if FIRST {
                 let (of_first, count) = of_first(&from, all, universe);
@@ -334,7 +351,7 @@ impl PbwtState {
             let (Some(to), Some(tail)) = (to, tail) else {
                 break;
             };
-            let more = split(from, to, tail, |col| is_one(bits, col), &mut 0);
+            let more = split(&from, to, tail, mask_of(&from, |col| is_one(bits, col)));
             read += STEP;
             ones += more;
             zeros += STEP - more;
@@ -419,7 +436,7 @@ impl PbwtState {
         for &chunk in chunks {
             let to = self.ones_scratch.get_mut(count..);
             if let Some(to) = to.and_then(<[u32]>::first_chunk_mut::<STEP>) {
-                count += split(chunk, &mut [0; STEP], to, is_first, &mut 0);
+                count += split(&chunk, &mut [0; STEP], to, mask_of(&chunk, is_first));
             }
         }
         for &col in rest.iter().filter(|col| is_first(**col)) {

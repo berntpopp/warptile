@@ -67,12 +67,7 @@ impl ComplementBsiBuilder {
     pub fn new(window: WindowId, scope: &AssayScope, active: Bitmap) -> Result<Self, CoreError> {
         ensure_subject_bound(&active, STRIPE_WIDTH)?;
         let mut is_active = vec![0_u64; 1024];
-        for id in active.iter() {
-            let word = usize::try_from(id >> 6).unwrap_or(usize::MAX);
-            if let Some(word) = is_active.get_mut(word) {
-                *word |= 1 << (id & 63);
-            }
-        }
+        active.word_range_to_bitset(0, &mut is_active);
         Ok(Self {
             window,
             scope_ranges: scope_window_ranges(scope, window)?,

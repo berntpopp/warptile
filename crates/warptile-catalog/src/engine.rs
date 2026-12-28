@@ -46,6 +46,7 @@ use crate::tile_cache::{
 };
 use crate::tile_codec::lookup_allele_plane_in_view;
 use crate::tile_parts::TilePartLimits;
+use crate::window_handover::CountedTiles;
 use crate::window_summary_add::AddedPeople;
 use crate::window_summary_change::DeactivatedPeople;
 
@@ -147,6 +148,7 @@ pub struct WarptileEngine {
     /// What the last bulk import added, until its window summaries are written.
     pub(crate) added_people: Box<AddedPeople>,
     pub(crate) deactivated: Box<DeactivatedPeople>,
+    pub(crate) counted_tiles: Box<CountedTiles>,
     /// Asked before others can see a change.
     pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].

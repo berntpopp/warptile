@@ -161,6 +161,7 @@ mod tile_read_ahead;
 mod tile_writer;
 mod uncompacted_counts;
 mod vector_pages;
+mod window_handover;
 mod window_summary;
 mod window_summary_add;
 mod window_summary_carry;
