@@ -103,6 +103,7 @@ pub(crate) struct CountedTiles {
     allele_bytes: usize,
     max_bytes: usize,
     max_allele_bytes: usize,
+    saturated: bool,
     /// The subjects that were counted.
     vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
 }
@@ -115,6 +116,7 @@ impl Default for CountedTiles {
             allele_bytes: 0,
             max_bytes: MAX_BYTES,
             max_allele_bytes: MAX_ALLELE_BYTES,
+            saturated: false,
             vectors: BTreeMap::new(),
         }
     }
@@ -228,7 +230,7 @@ impl CountedTile {
 impl CountedTiles {
     /// Whether the counts byte budget is already saturated.
     pub(crate) const fn is_full(&self) -> bool {
-        self.bytes >= self.max_bytes
+        self.saturated || self.bytes >= self.max_bytes
     }
 
     /// Notes the counts of the present tile of a window, or that there are none.
@@ -241,10 +243,12 @@ impl CountedTiles {
         if let Some((old, _)) = self.tiles.remove(&(window, stripe)) {
             self.bytes = self.bytes.saturating_sub(old.counts.len());
             self.allele_bytes = self.allele_bytes.saturating_sub(old.allele_byte_size());
+            self.saturated = false;
         }
         let Some(mut tile) = tile else { return };
         let bytes = self.bytes.saturating_add(tile.counts.len());
         if bytes > self.max_bytes {
+            self.saturated = true;
             return;
         }
         let a_bytes = tile.allele_byte_size();

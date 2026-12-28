@@ -331,18 +331,19 @@ impl ReferenceGenome {
         let bytes = std::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
         let index = fai::fs::read(&index_path).map_err(|e| failed(&index_path, &e))?;
         let digest = sha256_hex(&bytes);
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        // Preserve symlink filename/extension so sibling `.fai`/`.gzi` and `.gz` detection match.
+        let open_path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let _ = Builder::default()
             .set_index(index.clone())
-            .build_from_path(&canonical)
+            .build_from_path(&open_path)
             .map_err(|e| failed(path, &e))?;
         let key = CacheKey {
-            path: canonical.clone(),
+            path: open_path.clone(),
             file_len: meta.len(),
             modified: meta.modified().ok(),
             fai_digest: digest.clone(),
         };
-        let cache = shared_cache_for(key, canonical, &index)?;
+        let cache = shared_cache_for(key, open_path, &index)?;
         Ok(Self { digest, cache })
     }
 

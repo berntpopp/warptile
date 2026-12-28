@@ -402,3 +402,24 @@ chr2\t9\t.\tAA\tA\t.\t.\t.
         assert_eq!(aligned, 2);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_fasta_preserves_link_path_for_sibling_index_and_extension() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Content-addressed blob target without `.fa` extension or sibling `.fai`.
+    let blob = dir.path().join("blob_deadbeef");
+    fs::write(&blob, ">chr1\nGGCACACATTTTTTTG\n").unwrap();
+    let link = dir.path().join("ref.fa");
+    symlink(&blob, &link).unwrap();
+    fs::write(dir.path().join("ref.fa.fai"), "chr1\t16\t6\t16\t17\n").unwrap();
+
+    let g1 = ReferenceGenome::open(&link).unwrap();
+    let g2 = ReferenceGenome::open(&link).unwrap();
+    assert!(Arc::ptr_eq(&g1.cache, &g2.cache));
+    let bases = g1.reader().bases("chr1", 0, 16).unwrap();
+    assert_eq!(bases.text, b"GGCACACATTTTTTTG");
+    assert_eq!(g1.block_reads(), 1);
+}
