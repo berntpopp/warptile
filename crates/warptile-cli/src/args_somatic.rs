@@ -37,7 +37,7 @@ pub enum PonCommand {
         #[arg(long, default_value_t = 2)]
         min_alt_reads: u32,
     },
-    /// Inspect a `WPON\x01` file and optionally query a `(contig_id, pos_0based)` site.
+    /// Inspect a `WPON\x01` file and optionally query a `(contig_id, pos_0based[, ref, alt])` site.
     Check {
         /// Path to `WPON\x01` file.
         #[arg(long)]
@@ -48,6 +48,12 @@ pub enum PonCommand {
         /// Optional 0-based position to test.
         #[arg(long)]
         pos: Option<u32>,
+        /// Optional reference bases for allele-exact `PoN` lookup (pair with `--alt`).
+        #[arg(long = "ref")]
+        ref_bases: Option<String>,
+        /// Optional alternate bases for allele-exact `PoN` lookup (pair with `--ref`).
+        #[arg(long = "alt")]
+        alt_bases: Option<String>,
     },
 }
 

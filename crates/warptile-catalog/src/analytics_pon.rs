@@ -132,21 +132,31 @@ impl PanelOfNormals {
             if obs.normal_vaf < config.min_normal_vaf || obs.alt_reads < config.min_alt_reads {
                 continue;
             }
-            let effective_uid = obs.allele_uid.or_else(|| {
-                match (obs.ref_bases.as_deref(), obs.alt_bases.as_deref()) {
-                    (Some(r), Some(a)) if !r.trim().is_empty() && !a.trim().is_empty() => {
-                        Some(canonical_pon_allele_uid(obs.contig, obs.pos_0based, r, a))
-                    }
-                    _ => None,
+            let bases_uid = match (obs.ref_bases.as_deref(), obs.alt_bases.as_deref()) {
+                (Some(r), Some(a)) if !r.trim().is_empty() && !a.trim().is_empty() => {
+                    Some(canonical_pon_allele_uid(obs.contig, obs.pos_0based, r, a))
                 }
-            });
-            if let Some(uid) = effective_uid {
-                by_allele.entry(uid).or_default().insert(obs.subject);
-            } else {
-                by_pos_only
-                    .entry((obs.contig, obs.pos_0based))
-                    .or_default()
-                    .insert(obs.subject);
+                _ => None,
+            };
+            match (obs.allele_uid, bases_uid) {
+                (Some(uid), Some(b_uid)) => {
+                    by_allele.entry(uid).or_default().insert(obs.subject);
+                    if b_uid != uid {
+                        by_allele.entry(b_uid).or_default().insert(obs.subject);
+                    }
+                }
+                (Some(uid), None) => {
+                    by_allele.entry(uid).or_default().insert(obs.subject);
+                }
+                (None, Some(b_uid)) => {
+                    by_allele.entry(b_uid).or_default().insert(obs.subject);
+                }
+                (None, None) => {
+                    by_pos_only
+                        .entry((obs.contig, obs.pos_0based))
+                        .or_default()
+                        .insert(obs.subject);
+                }
             }
         }
 
@@ -408,5 +418,42 @@ mod tests {
         let decoded = PanelOfNormals::decode_wire(&wire).unwrap();
         assert!(decoded.contains_variant(ContigId(1), 1000, Some(&uid_alt_g)));
         assert!(!decoded.contains_variant(ContigId(1), 1000, Some(&uid_alt_t)));
+
+        // Non-GRCh38 (CHM13) UID + bases-only mixed normal observations must accumulate recurrence!
+        let cs_chm13 = CoordSystemDigest::from_descriptor("CHM13");
+        let uid_chm13 = AlleleUid::compute(
+            cs_chm13,
+            &anchor,
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"C".to_vec(),
+            },
+        );
+        let mixed_obs = vec![
+            NormalSiteObservation {
+                contig: ContigId(1),
+                pos_0based: 1000,
+                allele_uid: Some(uid_chm13),
+                ref_bases: Some("A".to_owned()),
+                alt_bases: Some("C".to_owned()),
+                subject: GlobalSubjectId(10),
+                normal_vaf: 0.05,
+                alt_reads: 4,
+            },
+            NormalSiteObservation {
+                contig: ContigId(1),
+                pos_0based: 1000,
+                allele_uid: None,
+                ref_bases: Some("A".to_owned()),
+                alt_bases: Some("C".to_owned()),
+                subject: GlobalSubjectId(11),
+                normal_vaf: 0.04,
+                alt_reads: 3,
+            },
+        ];
+        let mixed_pon = PanelOfNormals::build("CHM13_MIXED", &mixed_obs, PonBuildConfig::default());
+        assert!(mixed_pon.contains_variant_bases(ContigId(1), 1000, "A", "C", None));
+        assert!(mixed_pon.contains_variant_bases(ContigId(1), 1000, "A", "C", Some(&uid_chm13)));
+        assert!(!mixed_pon.contains_variant_bases(ContigId(1), 1000, "A", "T", None));
     }
 }

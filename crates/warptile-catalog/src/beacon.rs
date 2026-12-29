@@ -531,8 +531,8 @@ impl BeaconService {
             if !star_small {
                 freq.insert("alleleNumberNonStar".to_owned(), json!(counts.an_non_star));
                 freq.insert("spanningDeletionCount".to_owned(), json!(counts.star_ac));
+                freq.insert("alleleFrequency".to_owned(), json!(af));
             }
-            freq.insert("alleleFrequency".to_owned(), json!(af));
             let het_carriers = counts.distinct_carriers.saturating_sub(counts.hom_alt);
             let hom_small = k > 0
                 && counts.hom_alt > 0
@@ -604,6 +604,11 @@ impl BeaconService {
         map
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "beacon_tests.rs"]
+mod tests;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct VariantTallies {

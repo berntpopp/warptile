@@ -181,6 +181,43 @@ P\tGRCh38#0#chr1\t1+,2+,4+\t*
 
     let gbz = GbzGraph::from_path(&gbz_path).unwrap();
     assert_eq!(gbz.detect_snarls(), snarls_sr0);
+
+    // Explicit --reference-sample MUST be honored even on SR:i:0 graphs (errors if absent!).
+    assert!(g_sr0.detect_snarls_for_reference(Some("NOPE")).is_err());
+    assert!(g_sr0.detect_snarls_for_reference(Some("HG002")).is_ok());
+
+    // `warptile ingest --reference-sample HG002` ingests a non-human/no-SR0/no-RS graph cleanly!
+    let custom_store = dir.path().join("custom_ref_store");
+    let init_ok = Command::new(warptile_bin())
+        .args([
+            "init",
+            "--store",
+            custom_store.to_str().unwrap(),
+            "--coord-system",
+            "CUSTOM-GRAPH",
+            "--plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_ok.status.success());
+    let ingest_ok = Command::new(warptile_bin())
+        .args([
+            "ingest",
+            "--store",
+            custom_store.to_str().unwrap(),
+            "--input",
+            no_ref_path.to_str().unwrap(),
+            "--reference-sample",
+            "HG002",
+            "--plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ingest_ok.status.success(),
+        "ingest with --reference-sample HG002 failed: {}",
+        String::from_utf8_lossy(&ingest_ok.stderr)
+    );
 }
 
 #[test]

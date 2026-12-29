@@ -218,11 +218,52 @@ pub fn load_duo_tokens(path: &Path) -> Result<BTreeMap<String, AccessRequest>, C
     Ok(out)
 }
 
+/// Official `GRCh38` primary assembly contig lengths (`NC_000001.11`..`NC_012920.1`).
+/// Used to reject mismatched `GRCh37`/`hg19`/`CHM13` `--reference` FASTAs on `GRCh38` stores.
+fn grch38_primary_contig_len(name: &str) -> Option<usize> {
+    let bare = name
+        .strip_prefix("chr")
+        .or_else(|| name.strip_prefix("CHR"))
+        .unwrap_or(name);
+    match bare {
+        "1" => Some(248_956_422),
+        "2" => Some(242_193_529),
+        "3" => Some(198_295_559),
+        "4" => Some(190_214_555),
+        "5" => Some(181_538_259),
+        "6" => Some(170_805_979),
+        "7" => Some(159_345_973),
+        "8" => Some(145_138_636),
+        "9" => Some(138_394_717),
+        "10" => Some(133_797_422),
+        "11" => Some(135_086_622),
+        "12" => Some(133_275_309),
+        "13" => Some(114_364_328),
+        "14" => Some(107_043_718),
+        "15" => Some(101_991_189),
+        "16" => Some(90_338_345),
+        "17" => Some(83_257_441),
+        "18" => Some(80_373_285),
+        "19" => Some(58_617_616),
+        "20" => Some(64_444_167),
+        "21" => Some(46_709_983),
+        "22" => Some(50_818_468),
+        "X" | "x" => Some(156_040_895),
+        "Y" | "y" => Some(57_227_415),
+        "M" | "m" | "MT" | "mt" => Some(16_569),
+        _ => None,
+    }
+}
+
 /// Loads reference FASTA sequences to compute authentic Refget `SQ.*` digests and enable exact
 /// VRS 2.0 indel repeat justification.
 ///
+/// For `GRCh38` Beacons, refuses any primary contig whose FASTA sequence length disagrees with
+/// the official `GRCh38` primary assembly length (preventing `hg19`/`GRCh37` FASTA mismatch).
+///
 /// # Errors
-/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on FASTA I/O or format errors.
+/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on FASTA I/O, assembly-length mismatch,
+/// or zero matching contigs.
 pub fn load_reference_fasta_into_config(
     fasta_path: &Path,
     cfg: &mut BeaconConfig,
@@ -230,12 +271,23 @@ pub fn load_reference_fasta_into_config(
     let file = File::open(fasta_path)
         .map_err(|e| CoreError::Storage(format!("open FASTA {}: {e}", fasta_path.display())))?;
     let reader = BufReader::new(file);
+    let is_grch38 = cfg.assembly_id.eq_ignore_ascii_case("GRCh38")
+        || cfg.assembly_id.eq_ignore_ascii_case("hg38");
     let mut current_name: Option<String> = None;
     let mut current_seq: Vec<u8> = Vec::new();
     let mut matched_contigs = 0_usize;
-    let flush = |name: &str, seq: &[u8], cfg: &mut BeaconConfig| -> bool {
+    let flush = |name: &str, seq: &[u8], cfg: &mut BeaconConfig| -> Result<bool, CoreError> {
         if seq.is_empty() {
-            return false;
+            return Ok(false);
+        }
+        if is_grch38
+            && let Some(expected_len) = grch38_primary_contig_len(name)
+            && seq.len() != expected_len
+        {
+            return Err(CoreError::Codec(format!(
+                "reference FASTA contig {name:?} has length {} bp, expected official GRCh38 length {expected_len} bp (possible GRCh37/hg19 assembly mismatch)",
+                seq.len()
+            )));
         }
         let acc = refget_accession(seq);
         let shared = Arc::new(seq.to_vec());
@@ -248,9 +300,9 @@ pub fn load_reference_fasta_into_config(
                     *other_acc = Some(acc.clone());
                 }
             }
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     };
     for line_res in reader.lines() {
         let line = line_res.map_err(|e| CoreError::Storage(format!("read FASTA line: {e}")))?;
@@ -260,7 +312,7 @@ pub fn load_reference_fasta_into_config(
         }
         if let Some(header) = trimmed.strip_prefix('>') {
             if let Some(prev) = current_name.take() {
-                if flush(&prev, &current_seq, cfg) {
+                if flush(&prev, &current_seq, cfg)? {
                     matched_contigs += 1;
                 }
                 current_seq.clear();
@@ -274,7 +326,7 @@ pub fn load_reference_fasta_into_config(
         }
     }
     if let Some(prev) = current_name
-        && flush(&prev, &current_seq, cfg)
+        && flush(&prev, &current_seq, cfg)?
     {
         matched_contigs += 1;
     }

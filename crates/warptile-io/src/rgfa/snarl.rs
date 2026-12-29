@@ -31,8 +31,9 @@ pub(super) fn detect_graph_snarls_checked(
         }
     }
 
-    if sr0_by_contig.is_empty() {
-        // HPRC GFA v1.1 mode: select reference sample(s) GLOBALLY once in strict priority order
+    if preferred_sample.is_some() || sr0_by_contig.is_empty() {
+        // Honor an explicit preferred_sample override FIRST (even when SR:i:0 tags exist, erroring
+        // if absent!), otherwise select reference sample(s) GLOBALLY once in strict priority order
         // (preserving `RS:Z:` declaration order so the primary reference wins shared anchors!).
         let ref_samples = select_global_reference_samples(graph, preferred_sample)?;
         let mut any_walks = false;

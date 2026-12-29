@@ -171,6 +171,28 @@ async fn beacon_v2_enforces_bearer_auth_k_anonymity_authentic_vrs2_and_under_50m
         "Beacon must refuse startup when --assembly disagrees with store coord_system"
     );
 
+    // 3. Mismatched --reference FASTA length (e.g. hg19/truncated chr1) on GRCh38 MUST refuse!
+    let bad_fasta = dir.path().join("hg19_chr1.fa");
+    fs::write(&bad_fasta, ">chr1\nACGTACGTACGT\n").unwrap();
+    let refuse_bad_fasta = Command::new(warptile_bin())
+        .args([
+            "serve",
+            "--beacon-v2",
+            "--store",
+            store.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{}", free_port()),
+            "--reference",
+            bad_fasta.to_str().unwrap(),
+            "--plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !refuse_bad_fasta.status.success(),
+        "Beacon must refuse GRCh38 startup when --reference primary contig length mismatches GRCh38"
+    );
+
     // Launch properly configured Beacon v2 server (default --min-count 5!).
     let port = free_port();
     let bind = format!("127.0.0.1:{port}");

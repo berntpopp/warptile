@@ -170,6 +170,9 @@ pub struct IngestArgs {
     /// Companion `rGFA` graph path when `--format gaf`.
     #[arg(long)]
     pub rgfa: Option<PathBuf>,
+    /// Optional reference sample name override for `rGFA`/`GFA` walk snarl decomposition.
+    #[arg(long)]
+    pub reference_sample: Option<String>,
     /// Starting `CallsetId` (multi-sample inputs increment sequentially).
     #[arg(long)]
     pub callset_id: Option<u64>,

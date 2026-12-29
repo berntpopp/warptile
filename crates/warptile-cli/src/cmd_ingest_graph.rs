@@ -89,7 +89,8 @@ pub(crate) async fn ingest_rgfa_file(
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
     let graph = RgfaGraph::from_path(args.input_path()?, coord_system_of(engine))?;
-    let (snarls, walk_records) = graph.walks_to_records_checked(None)?;
+    let (snarls, walk_records) =
+        graph.walks_to_records_checked(args.reference_sample.as_deref())?;
     let (records, added_events, committed_seq) =
         ingest_graph_records(engine, meta, cryptor, args, params, "rgfa", walk_records).await?;
     Ok(json!({

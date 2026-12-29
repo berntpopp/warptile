@@ -361,10 +361,60 @@ async fn write_commit_marker(
     Ok(())
 }
 
+async fn write_commit_marker_idempotent(
+    store: &Arc<dyn ObjectStore>,
+    summary: &BatchCommitReceipt,
+) -> Result<(), CoreError> {
+    let marker_json = serde_json::to_vec(summary)
+        .map_err(|e| CoreError::Codec(format!("serialize batch commit marker: {e}")))?;
+    match store
+        .put_opts(
+            &ObjPath::from(summary.commit_marker_key.as_str()),
+            PutPayload::from_bytes(Bytes::from(marker_json)),
+            PutOptions {
+                mode: PutMode::Create,
+                ..PutOptions::default()
+            },
+        )
+        .await
+    {
+        Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+        Err(e) => Err(store_err(&e)),
+    }
+}
+
+fn batch_idempotency_tag(batch_id: &str) -> String {
+    format!("warptile-batch:{batch_id}")
+}
+
+/// Scans committed manifest snapshots (newest first, skipping retired/unreadable snapshots) to
+/// detect whether `batch_id` was already committed by an earlier crashed or racing coordinator.
+async fn find_committed_batch_seq<K: CatalogKvStore>(
+    manifest_mgr: &ManifestManager<K>,
+    batch_id: &str,
+) -> Result<Option<SnapshotSeq>, CoreError> {
+    let tag = batch_idempotency_tag(batch_id);
+    let mut seqs = manifest_mgr.list_snapshots().await?;
+    seqs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    for seq in seqs {
+        if let Ok(snap) = manifest_mgr.load(seq).await
+            && snap.writer_id == tag
+        {
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
 /// Phase 2 + Manifest CAS: validates staged receipts, commits the catalog [`ManifestManager`]
-/// snapshot FIRST under optimistic concurrency control (`commit_with_retry`), and ONLY AFTER the
-/// manifest CAS succeeds writes `stage/{batch_id}/COMMITTED.json` (so a transient CAS failure
-/// never permanently wedges the batch as "already committed").
+/// snapshot FIRST under optimistic concurrency control with an embedded batch idempotency token
+/// (`writer_id = "warptile-batch:<batch_id>"`), and ONLY AFTER the manifest CAS succeeds writes
+/// `stage/{batch_id}/COMMITTED.json`.
+///
+/// If a coordinator crashes between manifest CAS and marker write, or two coordinators race on the
+/// same `batch_id`, the retry/loser detects the already-committed snapshot by its batch token,
+/// skips `apply_to_snapshot` (zero double-apply), ensures `COMMITTED.json` exists, and returns the
+/// original committed [`SnapshotSeq`].
 ///
 /// # Errors
 /// Propagates validation errors or CAS errors from [`ManifestManager`].
@@ -380,16 +430,42 @@ where
     F: Fn(&mut ManifestSnapshot, &BatchCommitReceipt) -> Result<(), CoreError> + Send + Sync,
 {
     let mut receipt = validate_and_summarize_batch(store, batch_id, expected_shards).await?;
-    let committed = manifest_mgr
-        .commit_with_retry(8, |snap| {
-            let mut next = snap.clone();
-            apply_to_snapshot(&mut next, &receipt)?;
-            Ok(next)
-        })
-        .await?;
-    receipt.manifest_seq = Some(committed.seq.0);
-    write_commit_marker(store, &receipt).await?;
-    Ok((receipt, committed.seq))
+    let batch_tag = batch_idempotency_tag(batch_id);
+    let max_retries = 8_u32;
+    let mut last_conflict = CoreError::CasConflict {
+        expected: 0,
+        actual: 0,
+    };
+
+    for attempt in 0..=max_retries {
+        if attempt > 0 {
+            tokio::time::sleep(crate::manifest_manager::jittered_backoff(attempt - 1)).await;
+        }
+        if let Some(existing_seq) = find_committed_batch_seq(manifest_mgr, batch_id).await? {
+            receipt.manifest_seq = Some(existing_seq.0);
+            write_commit_marker_idempotent(store, &receipt).await?;
+            return Ok((receipt, existing_seq));
+        }
+        let base = manifest_mgr
+            .load_latest()
+            .await?
+            .ok_or_else(|| CoreError::NotFound("manifest not bootstrapped".to_owned()))?;
+        let mut next = base.clone();
+        apply_to_snapshot(&mut next, &receipt)?;
+        next.writer_id.clone_from(&batch_tag);
+        match manifest_mgr.commit(base.seq, next).await {
+            Ok(committed) => {
+                receipt.manifest_seq = Some(committed.seq.0);
+                write_commit_marker_idempotent(store, &receipt).await?;
+                return Ok((receipt, committed.seq));
+            }
+            Err(err @ CoreError::CasConflict { .. }) => {
+                last_conflict = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_conflict)
 }
 
 fn validate_shard_id(shard_id: &str) -> Result<(), CoreError> {
@@ -416,116 +492,6 @@ fn validate_stage_token(token: &str, label: &str) -> Result<(), CoreError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::sync::Arc;
-
-    use bytes::Bytes;
-    use object_store::memory::InMemory;
-    use warptile_core::SubjectStripeId;
-
-    use super::{commit_batch, random_blob_pack_id, stage_shard};
-
-    #[tokio::test]
-    async fn parallel_disjoint_shards_commit_atomically_and_reject_overlap() {
-        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let p0 = random_blob_pack_id().unwrap();
-        let p1 = random_blob_pack_id().unwrap();
-        assert_ne!(p0, p1);
-
-        let (r0, r1) = tokio::join!(
-            stage_shard(
-                &store,
-                "wave2_batch",
-                "worker_0",
-                vec![SubjectStripeId(0), SubjectStripeId(1)],
-                vec![p0],
-                vec![(
-                    format!("data/packs/p_{}.blob", p0.0),
-                    Bytes::from_static(b"pack0")
-                )],
-                128,
-            ),
-            stage_shard(
-                &store,
-                "wave2_batch",
-                "worker_1",
-                vec![SubjectStripeId(2), SubjectStripeId(3)],
-                vec![p1],
-                vec![(
-                    format!("data/packs/p_{}.blob", p1.0),
-                    Bytes::from_static(b"pack1")
-                )],
-                256,
-            )
-        );
-        assert!(r0.unwrap().verify_checksum());
-        assert!(r1.unwrap().verify_checksum());
-
-        // Missing expected shard is rejected!
-        assert!(
-            commit_batch(&store, "wave2_batch", &["worker_0", "worker_1", "worker_2"])
-                .await
-                .is_err()
-        );
-
-        let committed = commit_batch(&store, "wave2_batch", &["worker_0", "worker_1"])
-            .await
-            .unwrap();
-        assert_eq!(committed.shard_count, 2);
-        assert_eq!(committed.total_stripes, 4);
-        assert_eq!(committed.total_callsets, 384);
-        assert_eq!(committed.total_objects, 2);
-
-        // Second commit of the same batch is rejected by atomic PutMode::Create CAS.
-        assert!(
-            commit_batch(&store, "wave2_batch", &["worker_0", "worker_1"])
-                .await
-                .is_err()
-        );
-
-        // Late-arriving shard after commit is rejected!
-        assert!(
-            stage_shard(
-                &store,
-                "wave2_batch",
-                "worker_late",
-                vec![SubjectStripeId(9)],
-                vec![random_blob_pack_id().unwrap()],
-                vec![],
-                1,
-            )
-            .await
-            .is_err()
-        );
-
-        // Overlapping stripe batch is rejected cleanly.
-        let _ = stage_shard(
-            &store,
-            "overlap_batch",
-            "w_a",
-            vec![SubjectStripeId(0)],
-            vec![random_blob_pack_id().unwrap()],
-            vec![],
-            1,
-        )
-        .await
-        .unwrap();
-        let _ = stage_shard(
-            &store,
-            "overlap_batch",
-            "w_b",
-            vec![SubjectStripeId(0)],
-            vec![random_blob_pack_id().unwrap()],
-            vec![],
-            1,
-        )
-        .await
-        .unwrap();
-        assert!(
-            commit_batch(&store, "overlap_batch", &["w_a", "w_b"])
-                .await
-                .is_err()
-        );
-    }
-}
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+#[path = "shard_staging_tests.rs"]
+mod tests;

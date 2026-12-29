@@ -101,6 +101,71 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     assert_eq!(check_json["flagged_alleles"], 1);
     assert_eq!(check_json["flagged_loci"], 0);
 
+    // `pon check` with `--contig --pos` WITHOUT `--ref/--alt` must NOT return false for allele-exact PoN!
+    let pon_pos_only = Command::new(warptile_bin())
+        .args([
+            "pon",
+            "check",
+            "--pon",
+            pon_bin_path.to_str().unwrap(),
+            "--contig",
+            "1",
+            "--pos",
+            "5000",
+        ])
+        .output()
+        .unwrap();
+    assert!(pon_pos_only.status.success());
+    let pos_only_json: Value = serde_json::from_slice(&pon_pos_only.stdout).unwrap();
+    assert!(pos_only_json["in_pon"].is_null());
+    assert_eq!(
+        pos_only_json["check_status"],
+        "allele_exact_requires_ref_alt"
+    );
+
+    // `pon check` WITH `--ref/--alt` returns exact true for C>T and exact false for C>A!
+    let pon_hit_exact = Command::new(warptile_bin())
+        .args([
+            "pon",
+            "check",
+            "--pon",
+            pon_bin_path.to_str().unwrap(),
+            "--contig",
+            "1",
+            "--pos",
+            "5000",
+            "--ref",
+            "C",
+            "--alt",
+            "T",
+        ])
+        .output()
+        .unwrap();
+    assert!(pon_hit_exact.status.success());
+    let hit_exact_json: Value = serde_json::from_slice(&pon_hit_exact.stdout).unwrap();
+    assert_eq!(hit_exact_json["in_pon"], true);
+
+    let pon_miss_exact = Command::new(warptile_bin())
+        .args([
+            "pon",
+            "check",
+            "--pon",
+            pon_bin_path.to_str().unwrap(),
+            "--contig",
+            "1",
+            "--pos",
+            "5000",
+            "--ref",
+            "C",
+            "--alt",
+            "A",
+        ])
+        .output()
+        .unwrap();
+    assert!(pon_miss_exact.status.success());
+    let miss_exact_json: Value = serde_json::from_slice(&pon_miss_exact.stdout).unwrap();
+    assert_eq!(miss_exact_json["in_pon"], false);
+
     // 2. Solid tumor-normal filtering + directional binomial OxoG test + callable-territory TMB.
     let base_pass = SomaticCallEvidence {
         contig: ContigId(1),
@@ -244,7 +309,35 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     assert_eq!(sig_json["genome_build"], COSMIC_GENOME_BUILD);
     assert_eq!(sig_json["total_mutations"], 51.0);
     assert_eq!(sig_json["skipped_missing_context"], 0);
+    assert_eq!(sig_json["skipped_invalid_or_non_snv"], 0);
     assert_eq!(sig_json["is_reliable"], true);
+
+    // Indel / N-context / REF-mismatched SNVs only -> tallied SBS96 sum is 0 -> MUST error!
+    let unusable_path = dir.path().join("unusable_sigs.json");
+    let mut bad_indel = base_pass.clone();
+    bad_indel.ref_bases = "AT".to_owned();
+    bad_indel.alt_bases = "A".to_owned();
+    bad_indel.trinuc_context = Some("ATC".to_owned());
+    let mut bad_n = base_pass.clone();
+    bad_n.trinuc_context = Some("NCG".to_owned());
+    fs::write(
+        &unusable_path,
+        serde_json::to_vec(&vec![bad_indel, bad_n]).unwrap(),
+    )
+    .unwrap();
+    let bad_sig_out = Command::new(warptile_bin())
+        .args([
+            "somatic",
+            "signatures",
+            "--input",
+            unusable_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sig_out.status.success(),
+        "somatic signatures must error when tallied SBS96 spectrum sum is 0"
+    );
     let top_two: Vec<&str> = sig_json["exposures"]
         .as_array()
         .unwrap()

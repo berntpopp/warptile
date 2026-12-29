@@ -11,7 +11,7 @@ use warptile_catalog::{
     CnaCallerConfig, CnaMarkerBin, FilteredSomaticCall, PanelOfNormals, SomaticCallEvidence,
     SomaticFilterConfig, builtin_cosmic_sbs96, call_cna_segments, compute_tmb,
     decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, filter_somatic_calls,
-    parse_cosmic_sbs96_tsv, tally_sbs96_spectrum,
+    parse_cosmic_sbs96_tsv, sbs96_channel_index, tally_sbs96_spectrum,
 };
 use warptile_core::{ContigId, CoreError};
 
@@ -109,19 +109,32 @@ pub fn run_somatic(args: &SomaticArgs) -> Result<Value, CoreError> {
             let calls = load_pass_somatic_calls_for_signatures(input)?;
             let mut triples: Vec<(&str, &str, &str)> = Vec::with_capacity(calls.len());
             let mut skipped_missing_context = 0_u64;
+            let mut skipped_invalid_or_non_snv = 0_u64;
             for c in &calls {
                 if let Some(ctx) = c.trinuc_context.as_deref() {
-                    triples.push((c.ref_bases.as_str(), c.alt_bases.as_str(), ctx));
+                    let rb = c.ref_bases.as_bytes();
+                    let ab = c.alt_bases.as_bytes();
+                    let cb = ctx.as_bytes();
+                    let valid = matches!(
+                        (rb, ab, cb),
+                        ([r0], [a0], [c0, c1, c2])
+                            if sbs96_channel_index(*r0, *a0, &[*c0, *c1, *c2]).is_some()
+                    );
+                    if valid {
+                        triples.push((c.ref_bases.as_str(), c.alt_bases.as_str(), ctx));
+                    } else {
+                        skipped_invalid_or_non_snv = skipped_invalid_or_non_snv.saturating_add(1);
+                    }
                 } else {
                     skipped_missing_context = skipped_missing_context.saturating_add(1);
                 }
             }
-            if triples.is_empty() {
+            let spectrum = tally_sbs96_spectrum(triples);
+            if spectrum.iter().sum::<f64>() <= 0.0 {
                 return Err(CoreError::Codec(format!(
-                    "no somatic SNVs with trinucleotide context available for COSMIC SBS96 decomposition (skipped_missing_context={skipped_missing_context})"
+                    "no valid SNVs with matching trinucleotide context available for COSMIC SBS96 decomposition (skipped_missing_context={skipped_missing_context}, skipped_invalid_or_non_snv={skipped_invalid_or_non_snv})"
                 )));
             }
-            let spectrum = tally_sbs96_spectrum(triples);
             let report = match signatures_tsv {
                 Some(path) => {
                     let text = fs::read_to_string(path).map_err(|e| {
@@ -142,6 +155,10 @@ pub fn run_somatic(args: &SomaticArgs) -> Result<Value, CoreError> {
                 obj.insert(
                     "skipped_missing_context".to_owned(),
                     json!(skipped_missing_context),
+                );
+                obj.insert(
+                    "skipped_invalid_or_non_snv".to_owned(),
+                    json!(skipped_invalid_or_non_snv),
                 );
             }
             maybe_write_json(out.as_deref(), &payload)?;
