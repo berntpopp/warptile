@@ -164,6 +164,18 @@ pub struct LocoArgs {
     /// Reuse previously saved Step-1 `--loco` predictions from this file (`#25`).
     #[arg(long, value_name = "FILE", requires = "loco")]
     pub load_loco: Option<PathBuf>,
+    /// Internal: exact `--min-depth` threshold propagated into WLOC `context_digest` (`H2`).
+    #[arg(skip)]
+    pub context_min_depth: Option<u32>,
+    /// Internal: exact `--genotypes` expression propagated into WLOC `context_digest` (`H2`).
+    #[arg(skip)]
+    pub context_genotypes: Option<String>,
+    /// Internal: exact `--define` entries propagated into WLOC `context_digest` (`H2`).
+    #[arg(skip)]
+    pub context_define: Vec<String>,
+    /// Internal: exact `--definitions` file paths propagated into WLOC `context_digest` (`H2`).
+    #[arg(skip)]
+    pub context_definition_files: Vec<PathBuf>,
 }
 
 /// Layout of the result table of `warptile gwas`.

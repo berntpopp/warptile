@@ -15,8 +15,8 @@ using explicit fixed-width wire types (`u8`, `u16`, `u32`, `u64`). Platform-depe
 | `0` | `8` | `[u8; 8]` | `magic` | ASCII `WLOC` followed by `\x01\x00\x00\x00` |
 | `8` | `4` | `u32` | `version` | Format version (`1`) |
 | `12` | `4` | `u32` | `flags` | Reserved bitflags (must be `0`) |
-| `16` | `8` | `u64` | `raw_len` | Exact uncompressed payload byte length (`<= 536_870_912`) |
-| `24` | `32` | `[u8; 32]` | `context_digest` | SHA-256 fingerprint binding phenotypes, covariates, LOCO options, modality, depth filter, and store snapshot |
+| `16` | `8` | `u64` | `raw_len` | Exact uncompressed payload byte length |
+| `24` | `32` | `[u8; 32]` | `context_digest` | SHA-256 fingerprint binding phenotypes, covariates, LOCO options, modality, filters, and store snapshot |
 | `56` | `4` | `u32` | `crc32` | IEEE CRC32 computed over header bytes `[0..56]` concatenated with compressed body `[60..]` |
 | `60` | variable | `[u8]` | `zstd_payload` | Standard Zstd frame decompressing to exactly `raw_len` bytes |
 
@@ -24,9 +24,11 @@ using explicit fixed-width wire types (`u8`, `u16`, `u32`, `u64`). Platform-depe
 
 1. **Header-inclusive CRC32**: Readers MUST compute CRC32 over bytes `[0..56]` followed by
    `[60..]` and reject any mismatch before decompressing.
-2. **Bounded streaming decompression**: Readers MUST reject `raw_len > 536_870_912` (512 MiB)
-   and stream-decompress with a hard byte limit rather than pre-allocating untrusted `raw_len`,
-   verifying that the decompressed byte count equals `raw_len` exactly with zero trailing bytes.
+2. **Dynamic geometry-bounded streaming decompression**: Readers MUST compute the maximum
+   plausible payload length for the expected `(trait_names, subjects)` at up to `1,024` contigs
+   before decompressing, stream-decompress with a hard `raw_len + 1` byte limit, verify
+   `raw_len == exact_expected_bytes(trait_names, n_contigs, n_subjects)`, and confirm zero
+   trailing bytes.
 3. **Atomic private creation**: Writers MUST write to a sibling temporary file with `0600`
    permissions (on Unix), `fsync`, and atomically rename into place.
 
@@ -56,12 +58,27 @@ Sequentially packed with zero padding:
 
 ## Context Binding & GDPR Erasure Invalidation
 
-`context_digest` is the SHA-256 hash of domain tag `warptile-wloc-v1-context`, followed by:
-- Store snapshot sequence (`seq`), `last_lsn`, counts summary, and sorted shredded subject IDs.
-- Modality slot tag, `LocoOptions` (`max_sites`, `min_maf`, `min_call_rate`), and depth filter
-  thresholds (`min_depth`, `min_fraction`, `min_ratio`, `min_gq`).
-- Every trait name and exact per-subject phenotype `Option<f64>` value (`to_bits()`).
-- Every covariate name and exact per-subject covariate `Option<f64>` value (`to_bits()`).
+`context_digest` is the SHA-256 hash of domain tag `warptile-wloc-v1-context`, followed in exact
+order by:
+
+1. Store snapshot & policy identity:
+   - `snap.seq: u64`, `snap.last_lsn: u64`
+   - `shredded_count: u64` + sorted `shredded_subject_id: u64` entries
+   - `effective_query_policy.min_ref_band: u8` (captures `--min-gq` / store policy)
+   - `storage_profile: u8`
+2. LOCO options & modality:
+   - `options.max_sites: u64`, `options.min_maf.to_bits(): u64`, `options.min_call_rate.to_bits(): u64`
+   - `modality: u8` (`0xFF` when `None`, else `ModalitySlot::as_u8()`)
+   - `has_depth_filter: u8` (`0` or `1`)
+3. CLI filter `extra_tag` (`len: u64` + bytes), encoding:
+   - `trait_kind: u8` (`0` = quantitative, `1` = case-control)
+   - `has_min_depth: u8` + `min_depth: u32` (`0` when absent)
+   - `has_genotypes_expr: u8` + (`len: u64` + UTF-8 `--genotypes` expression)
+   - `define_count: u64` + each `--define` entry (`len: u64` + UTF-8 bytes)
+   - `definition_file_count: u64` + each `--definitions` file's raw contents (`len: u64` + bytes)
+4. Named trait columns: `n_traits: u64`, then per trait: `name_len: u64`, UTF-8 `name`,
+   `n_subjects: u64`, then per subject: `0_u8` (`None`) or `1_u8` + `value.to_bits(): u64`.
+5. Named covariate columns: same layout as trait columns.
 
 Because the store snapshot and shredded subject set are bound into `context_digest`, **any
 subsequent store commit or GDPR subject erasure automatically invalidates previously saved

@@ -271,8 +271,10 @@ pub(crate) fn loco_prediction(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -295,5 +297,81 @@ mod tests {
         assert_eq!(without(2), [Some(-1.5), None, Some(5.0)]);
         assert_eq!(without(5), [Some(0.75), None, Some(3.0)]);
         assert_eq!(without(3), [Some(-1.25), None, Some(7.0)]);
+    }
+
+    #[test]
+    fn wloc_v1_golden_header_roundtrip_and_tamper_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("step1.wloc");
+        let loco = LocoPrediction {
+            sites: 42,
+            usable_sites: Some(100),
+            total_usable_sites: 100,
+            block_size: 500,
+            explained: vec![0.125, 0.25],
+            contigs: [1, 2].map(ContigId).to_vec(),
+            parts: vec![
+                vec![vec![0.5, f32::NAN, 1.25], vec![-0.5, f32::NAN, 0.75]],
+                vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]],
+            ],
+        };
+        let traits = vec!["height".to_owned(), "bmi".to_owned()];
+        let subjects = vec![
+            GlobalSubjectId(10),
+            GlobalSubjectId(20),
+            GlobalSubjectId(30),
+        ];
+        let digest = [0xAB_u8; 32];
+        loco.save_to_path(&path, &traits, &subjects, digest)
+            .unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..8], &wire::MAGIC_LOCO_V1);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        assert_eq!(&bytes[24..56], &digest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = LocoPrediction::load_from_path(&path, &traits, &subjects, digest).unwrap();
+        assert_eq!(loaded.sites, 42);
+        assert_eq!(loaded.usable_sites, Some(100));
+        assert_eq!(loaded.total_usable_sites, 100);
+        assert_eq!(loaded.block_size, 500);
+        assert_eq!(loaded.explained, vec![0.125, 0.25]);
+        assert_eq!(loaded.without(ContigId(1), 0), loco.without(ContigId(1), 0));
+        assert_eq!(loaded.without(ContigId(2), 1), loco.without(ContigId(2), 1));
+
+        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects, [0xCD_u8; 32]).is_err());
+
+        let mut tampered_len = bytes.clone();
+        tampered_len[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let bad_len_path = dir.path().join("bad_len.wloc");
+        fs::write(&bad_len_path, &tampered_len).unwrap();
+        assert!(LocoPrediction::load_from_path(&bad_len_path, &traits, &subjects, digest).is_err());
+
+        let mut capped = bytes;
+        let oversized =
+            wire::expected_payload_bytes(&traits, wire::MAX_WLOC_CONTIGS, subjects.len() as u64)
+                .unwrap()
+                + 1;
+        capped[16..24].copy_from_slice(&oversized.to_le_bytes());
+        let mut h = crc32fast::Hasher::new();
+        h.update(&capped[..56]);
+        h.update(&capped[60..]);
+        capped[56..60].copy_from_slice(&h.finalize().to_le_bytes());
+        let capped_path = dir.path().join("capped.wloc");
+        fs::write(&capped_path, &capped).unwrap();
+        assert!(LocoPrediction::load_from_path(&capped_path, &traits, &subjects, digest).is_err());
+
+        assert!(
+            LocoPrediction::load_from_path(&path, &["height".to_owned()], &subjects, digest)
+                .is_err()
+        );
+        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects[..2], digest).is_err());
     }
 }

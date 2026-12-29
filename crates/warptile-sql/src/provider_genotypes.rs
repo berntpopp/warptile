@@ -19,7 +19,9 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use tokio::sync::mpsc::Sender;
 use warptile_catalog::{LocusQuery, WalRecord, allele_linear_locus};
-use warptile_core::{AlleleUid, CapsuleDeltaEvent, ModalitySlot, VariantClass, WINDOW_SIZE_BP};
+use warptile_core::{
+    AlleleUid, CapsuleDeltaEvent, ModalitySlot, SubjectStripeId, VariantClass, WINDOW_SIZE_BP,
+};
 use warptile_io::{DEFAULT_ARROW_BATCH_ROWS, encode_uid_hex};
 
 use crate::pushdown::{ExtractedPredicates, classify_filters};
@@ -141,6 +143,9 @@ async fn stream_genotypes(
         return Ok(());
     }
     let allowed_stripes = preds.allowed_stripes();
+    let allowed_stripe_ids: Option<BTreeSet<SubjectStripeId>> = allowed_stripes
+        .as_ref()
+        .map(|s| s.iter().copied().map(SubjectStripeId).collect());
 
     let mut contig_b = StringBuilder::new();
     let mut pos0_b = UInt32Builder::new();
@@ -166,6 +171,10 @@ async fn stream_genotypes(
                 .fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        let meta_map = store
+            .window_allele_meta(window)
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         let win_start = window.window_idx.saturating_mul(WINDOW_SIZE_BP);
         let win_end = win_start.saturating_add(WINDOW_SIZE_BP);
         let mut loci: BTreeSet<(u32, AlleleUid)> = BTreeSet::new();
@@ -204,9 +213,15 @@ async fn stream_genotypes(
         }
         let chrom = contigs.name_or_fallback(window.contig);
         for (pos, uid) in loci {
-            let q = LocusQuery::at(window.contig, pos, VariantClass::Snv).with_allele(uid);
-            let carriers = engine
-                .query_carriers(&q)
+            // M-7: Use the site's real `VariantClass` (SV/TR/SNV) so multi-modality precedence
+            // matches `variants.ac`. M-5: Restrict carrier resolution strictly to `allowed_stripes`
+            // so pruned stripes decode 0 tiles!
+            let variant_class = meta_map
+                .get(&uid)
+                .map_or(VariantClass::Snv, |s| s.variant_class);
+            let q = LocusQuery::at(window.contig, pos, variant_class).with_allele(uid);
+            let (carriers, _carrier_tiles) = engine
+                .query_carriers_in_stripes(&q, allowed_stripe_ids.as_ref())
                 .map_err(|e| DataFusionError::Execution(e.to_string()))?;
             let uid_hex = encode_uid_hex(&uid);
             for c in carriers {

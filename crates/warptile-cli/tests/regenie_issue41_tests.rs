@@ -324,6 +324,30 @@ fn issue25_issue41_condition_with_related_and_loco_save_load() {
         !bad_cov.status.success(),
         "--load-loco must reject changed covariates"
     );
+
+    // H-2: `--load-loco` must also reject changed `--genotypes` expression!
+    let bad_gt = Command::new(warptile_bin())
+        .args([
+            "gwas",
+            "--store",
+            &store_s,
+            "--plaintext",
+            "--phenotypes",
+            pheno_path.to_str().unwrap(),
+            "--genotypes",
+            "gq >= 30",
+            "--loco",
+            "--loco-sites",
+            "1000",
+            "--load-loco",
+            loco_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_gt.status.success(),
+        "--load-loco must reject changed --genotypes expression"
+    );
 }
 
 #[test]

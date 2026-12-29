@@ -304,6 +304,23 @@ pub async fn migrate_engine_to_v9(
 /// Returns KV, encoding, or CAS commit errors.
 pub async fn rollback_v9_to_flat(engine: &mut WarptileEngine) -> Result<SnapshotSeq, CoreError> {
     engine.ensure_writable()?;
+    // L-1: Refuse rollback while LSM summary deltas are uncompacted (clearing `has_summary_deltas`
+    // while tiles still carry delta refs would orphan delta state on older v0.4 readers).
+    let has_deltas = engine.staged.has_summary_deltas
+        || engine.partitions().super_tiles.values().any(|desc| {
+            desc.stripes.values().any(|sref| {
+                sref.window_summary
+                    .as_ref()
+                    .is_some_and(|ws| !ws.deltas.is_empty())
+            })
+        });
+    if has_deltas {
+        return Err(CoreError::Storage(
+            "cannot roll back V9 manifest to flat format while uncompacted window summary deltas \
+             exist; run `warptile compact --force` first"
+                .to_owned(),
+        ));
+    }
     engine.staged.directory = None;
     engine.staged.meta_catalog = None;
     engine.staged.has_summary_deltas = false;

@@ -144,10 +144,6 @@ impl ExtractedPredicates {
     }
 
     fn apply_expr(&mut self, expr: &Expr) {
-        if let Some(classes) = extract_pure_consequence_or(expr) {
-            intersect_set(&mut self.consequences, classes, &mut self.unsatisfiable);
-            return;
-        }
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
                 Operator::And => {
@@ -203,14 +199,13 @@ impl ExtractedPredicates {
                 }
             }
             "consequence" if op == Operator::Eq => {
+                // H-1: Only push a sound `.wtl.ann` bitmap superset for non-empty canonical
+                // single-class or comma-joined consequence strings; never mark `''` or unknown
+                // literals unsatisfiable here (let DataFusion evaluate plain SQL string equality).
                 if let Some(s) = scalar_as_str(lit)
-                    && let Some(cls) = parse_consequence_name(s)
+                    && let Some(classes) = parse_consequence_superset(s)
                 {
-                    intersect_set(
-                        &mut self.consequences,
-                        BTreeSet::from([cls]),
-                        &mut self.unsatisfiable,
-                    );
+                    intersect_set(&mut self.consequences, classes, &mut self.unsatisfiable);
                 }
             }
             "pos_0based" => {
@@ -257,12 +252,20 @@ impl ExtractedPredicates {
                 }
             }
             "consequence" => {
-                let set: BTreeSet<ConsequenceClass> = lits
-                    .iter()
-                    .filter_map(|v| scalar_as_str(v).and_then(parse_consequence_name))
-                    .collect();
-                if set.len() == lits.len() {
-                    intersect_set(&mut self.consequences, set, &mut self.unsatisfiable);
+                // Push union of canonical classes ONLY if every literal in the IN-list maps to
+                // canonical non-empty class(es), preserving exact superset semantics (H-1).
+                let mut union = BTreeSet::new();
+                let mut all_pushable = !lits.is_empty();
+                for v in lits {
+                    if let Some(classes) = scalar_as_str(v).and_then(parse_consequence_superset) {
+                        union.extend(classes);
+                    } else {
+                        all_pushable = false;
+                        break;
+                    }
+                }
+                if all_pushable {
+                    intersect_set(&mut self.consequences, union, &mut self.unsatisfiable);
                 }
             }
             "subject_id" => {
@@ -349,20 +352,15 @@ impl ExtractedPredicates {
 
 /// Classifies each `DataFusion` filter expression for `supports_filters_pushdown`.
 ///
-/// - Pure `consequence` membership predicates (`=`, `IN`, or pure `OR` of known consequence
-///   names/aliases such as `'lof'`) are classified as `Exact` so `.wtl.ann` bitmap matching
-///   accurately resolves both `'lof'` aliases and multi-class alleles (`M12`).
-/// - Region (`contig`, `pos_0based`, `pos_1based`), `subject_id`, and `stripe_id` filters are
-///   classified as `Inexact` so `DataFusion` passes them for window/stripe pruning while
-///   retaining exact SQL residual evaluation.
+/// Always uses `Inexact` for pushed region (`contig`, `pos_0based`, `pos_1based`), canonical
+/// `consequence` bitmap supersets, `subject_id`, and `stripe_id` filters so `DataFusion` retains
+/// exact, consistent SQL string/predicate evaluation across `=`, `!=`, `IN`, `OR`, `LIKE`, and
+/// `CASE` (`H-1`).
 #[must_use]
 pub fn classify_filters(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
     filters
         .iter()
         .map(|expr| {
-            if is_exact_consequence_filter(expr) {
-                return TableProviderFilterPushDown::Exact;
-            }
             let mut probe = ExtractedPredicates::default();
             probe.apply_expr(expr);
             let pushed = probe.contigs.is_some()
@@ -381,89 +379,26 @@ pub fn classify_filters(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
         .collect()
 }
 
-/// Returns `true` when `expr` is strictly a `consequence` `=`/`IN`/pure-`OR` filter handled
-/// exactly by `.wtl.ann` consequence-bitmap matching (`M12`).
-fn is_exact_consequence_filter(expr: &Expr) -> bool {
-    if extract_pure_consequence_or(expr).is_some() {
-        return true;
+/// Parses a non-empty canonical single or comma-joined consequence string into its constituent
+/// [`ConsequenceClass`]es so `.wtl.ann` bitmap pruning is a guaranteed superset (`H-1`).
+fn parse_consequence_superset(raw: &str) -> Option<BTreeSet<ConsequenceClass>> {
+    if raw.is_empty() {
+        return None;
     }
-    match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq,
-            right,
-        }) => {
-            (extract_col(left) == Some("consequence")
-                && extract_lit(right).and_then(scalar_as_str).is_some())
-                || (extract_col(right) == Some("consequence")
-                    && extract_lit(left).and_then(scalar_as_str).is_some())
-        }
-        Expr::InList(in_list) if !in_list.negated => {
-            extract_col(&in_list.expr) == Some("consequence")
-                && in_list
-                    .list
-                    .iter()
-                    .all(|e| extract_lit(e).and_then(scalar_as_str).is_some())
-        }
-        _ => false,
+    let mut out = BTreeSet::new();
+    for part in raw.split(',') {
+        let cls = parse_consequence_name(part)?;
+        out.insert(cls);
     }
+    (!out.is_empty()).then_some(out)
 }
 
-/// Extracts the union of [`ConsequenceClass`]es from a pure `OR` tree over `consequence = ...`
-/// or `consequence IN (...)` predicates (`M12`).
-fn extract_pure_consequence_or(expr: &Expr) -> Option<BTreeSet<ConsequenceClass>> {
-    match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Or,
-            right,
-        }) => {
-            let mut l = extract_pure_consequence_or(left)?;
-            let r = extract_pure_consequence_or(right)?;
-            l.extend(r);
-            Some(l)
-        }
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq,
-            right,
-        }) => {
-            let lit = if extract_col(left) == Some("consequence") {
-                extract_lit(right).and_then(scalar_as_str)?
-            } else if extract_col(right) == Some("consequence") {
-                extract_lit(left).and_then(scalar_as_str)?
-            } else {
-                return None;
-            };
-            let mut set = BTreeSet::new();
-            if let Some(cls) = parse_consequence_name(lit) {
-                set.insert(cls);
-            }
-            Some(set)
-        }
-        Expr::InList(in_list) if !in_list.negated => {
-            if extract_col(&in_list.expr) != Some("consequence") {
-                return None;
-            }
-            let mut set = BTreeSet::new();
-            for item in &in_list.list {
-                let lit = extract_lit(item).and_then(scalar_as_str)?;
-                if let Some(cls) = parse_consequence_name(lit) {
-                    set.insert(cls);
-                }
-            }
-            Some(set)
-        }
-        _ => None,
-    }
-}
-
-/// Maps a consequence string literal to a [`ConsequenceClass`].
+/// Maps a canonical SQL consequence string literal to a [`ConsequenceClass`] (`H-1`).
 #[must_use]
 pub fn parse_consequence_name(raw: &str) -> Option<ConsequenceClass> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match raw {
         "missense" => Some(ConsequenceClass::Missense),
-        "loss_of_function" | "lof" => Some(ConsequenceClass::LossOfFunction),
+        "loss_of_function" => Some(ConsequenceClass::LossOfFunction),
         "synonymous" => Some(ConsequenceClass::Synonymous),
         "splice" => Some(ConsequenceClass::Splice),
         "intronic" => Some(ConsequenceClass::Intronic),

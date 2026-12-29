@@ -93,17 +93,20 @@ impl LazyBeaconCache {
         Ok(fresh)
     }
 
-    /// Loads or returns cached active subject vectors for the current snapshot (`M2`).
+    /// Loads or returns cached active subject vectors for the exact snapshot of `root` (`M1`/`M2`).
     async fn shared_vectors(
         &self,
         root: &Arc<WarptileEngine>,
     ) -> Result<Arc<BTreeMap<SubjectStripeId, StripeMvccVector>>, CoreError> {
+        let root_seq = root.current_snapshot().seq;
         {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ref vecs) = guard.vectors {
+            if guard.seq == root_seq
+                && let Some(ref vecs) = guard.vectors
+            {
                 return Ok(Arc::clone(vecs));
             }
         }
@@ -112,8 +115,7 @@ impl LazyBeaconCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only store if the root sequence did not advance while loading.
-        if guard.seq == root.current_snapshot().seq {
+        if guard.seq == root_seq {
             guard.vectors = Some(Arc::clone(&loaded));
         }
         Ok(loaded)

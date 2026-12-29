@@ -1,14 +1,14 @@
 //! `warptile migrate --to-v9`: atomic, zero-data-loss V9 catalog upgrade with rollback safety
 //! (`#29`).
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
 use warptile_catalog::{
-    CatalogAlleleRecord, CatalogSampleRecord, MigrationContig, V9MigrationMetadata,
+    CatalogAlleleRecord, CatalogSampleRecord, MigrationContig, V9MigrationMetadata, is_already_v9,
     migrate_engine_to_v9, plan_v9_migration, plan_v9_rollback, rollback_v9_to_flat,
 };
 use warptile_core::{CoreError, GlobalSubjectId};
@@ -65,9 +65,17 @@ fn write_synced_backup(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
             CoreError::Storage(format!("create backup parent {}: {e}", parent.display()))
         })?;
     }
-    let mut f = File::create(path).map_err(|e| {
-        CoreError::Storage(format!("create backup manifest {}: {e}", path.display()))
-    })?;
+    // M-9: Use `create_new(true)` so retries never truncate/overwrite an existing backup manifest.
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| {
+            CoreError::Storage(format!(
+                "create backup manifest {} (refusing to overwrite existing file): {e}",
+                path.display()
+            ))
+        })?;
     f.write_all(bytes).map_err(|e| {
         CoreError::Storage(format!("write backup manifest {}: {e}", path.display()))
     })?;
@@ -80,18 +88,14 @@ async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
     let started = Instant::now();
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
 
-    // M4: Write and fsync `--backup-manifest` strictly BEFORE any CAS commit so a crash or
-    // operator rollback always has an intact pre-change manifest snapshot on disk. When a backup
-    // is requested we skip immediate post-commit cleanup so all L2 pages referenced by the backup
-    // remain intact until an explicit `warptile gc`.
     let pre_snap = engine.current_snapshot();
     let pre_seq = pre_snap.seq.0;
     let pre_bytes = pre_snap.encode()?;
-    if let Some(backup_path) = &args.backup_manifest {
-        write_synced_backup(backup_path, &pre_bytes)?;
-    }
 
     if args.rollback_to_flat {
+        if let Some(backup_path) = &args.backup_manifest {
+            write_synced_backup(backup_path, &pre_bytes)?;
+        }
         let post_seq = rollback_v9_to_flat(&mut engine).await?.0;
         if args.backup_manifest.is_none() {
             cleanup::after_change(&mut engine, &args.access).await;
@@ -108,8 +112,18 @@ async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
     }
 
     let payload = collect_migration_metadata(&engine, &mut meta)?;
+    // M-9: Skip writing backup when the store is already V9 so a retry never overwrites/creates
+    // a V9 manifest where the operator expected a pre-V9 backup.
+    let wrote_backup = if !is_already_v9(&pre_snap, &payload)
+        && let Some(backup_path) = &args.backup_manifest
+    {
+        write_synced_backup(backup_path, &pre_bytes)?;
+        true
+    } else {
+        false
+    };
     let report = migrate_engine_to_v9(&mut engine, payload, !args.no_verify).await?;
-    if !report.already_v9 && args.backup_manifest.is_none() {
+    if !report.already_v9 && !wrote_backup {
         cleanup::after_change(&mut engine, &args.access).await;
     }
     let result = json!({
@@ -123,8 +137,8 @@ async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
         "tile_l1_shards": report.tile_l1_shards,
         "v9_manifest_bytes": report.v9_manifest_bytes,
         "verification": report.verification,
-        "backup_manifest": args.backup_manifest.as_ref().map(|p| p.display().to_string()),
-        "pages_preserved_for_backup": args.backup_manifest.is_some(),
+        "backup_manifest": wrote_backup.then(|| args.backup_manifest.as_ref().map(|p| p.display().to_string())).flatten(),
+        "pages_preserved_for_backup": wrote_backup,
     });
     Ok(finish(result, started, engine.range_fetch_stats()))
 }

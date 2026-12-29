@@ -14,15 +14,59 @@ use super::{LocoOptions, LocoPrediction};
 use crate::analytics_covariates::GwasCovariates;
 
 /// Magic bytes for persisted REGENIE Step-1 LOCO predictions (`--save-loco` / `--load-loco`).
-const MAGIC_LOCO_V1: [u8; 8] = *b"WLOC\x01\x00\x00\x00";
+pub(super) const MAGIC_LOCO_V1: [u8; 8] = *b"WLOC\x01\x00\x00\x00";
 /// Format version recorded in the WLOC v1 header.
 const WLOC_VERSION_1: u32 = 1;
 /// Header length in bytes: `magic(8)` + `version(4)` + `flags(4)` + `raw_len(8)` + `context_digest(32)` + `crc32(4)`.
 const WLOC_HEADER_LEN: usize = 60;
-/// Hard cap on uncompressed WLOC payload size (`512 MiB`) to prevent OOM on corrupt headers (`H3`).
-const MAX_WLOC_RAW_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum plausible contig count per WLOC file (`u16::MAX` contigs).
+pub(super) const MAX_WLOC_CONTIGS: u64 = 1_024;
 /// Monotonic counter for unique sibling temp file names during atomic WLOC writes (`M9`).
 static WLOC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Computes the exact uncompressed payload byte length for a WLOC v1 frame (`M4`).
+pub(super) fn expected_payload_bytes(
+    trait_names: &[String],
+    n_contigs: u64,
+    n_subjects: u64,
+) -> Result<u64, CoreError> {
+    // Fixed scalar header: sites(8) + has_usable(1) + usable(8) + total_usable(8) + block_size(8)
+    // + n_traits(4) + n_contigs(4) + n_subjects(4) = 45 bytes.
+    let mut total = 45_u64;
+    for name in trait_names {
+        let entry = 4_u64
+            .checked_add(name.len() as u64)
+            .and_then(|v| v.checked_add(8))
+            .ok_or(CoreError::IntegerOverflow {
+                context: "WLOC trait descriptor bytes",
+            })?;
+        total = total.checked_add(entry).ok_or(CoreError::IntegerOverflow {
+            context: "WLOC payload bytes",
+        })?;
+    }
+    let contig_bytes = n_contigs.checked_mul(2).ok_or(CoreError::IntegerOverflow {
+        context: "WLOC contig bytes",
+    })?;
+    let subject_bytes = n_subjects
+        .checked_mul(8)
+        .ok_or(CoreError::IntegerOverflow {
+            context: "WLOC subject bytes",
+        })?;
+    let tensor_bytes = (trait_names.len() as u64)
+        .checked_mul(n_contigs)
+        .and_then(|v| v.checked_mul(n_subjects))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(CoreError::IntegerOverflow {
+            context: "WLOC tensor bytes",
+        })?;
+    total
+        .checked_add(contig_bytes)
+        .and_then(|v| v.checked_add(subject_bytes))
+        .and_then(|v| v.checked_add(tensor_bytes))
+        .ok_or(CoreError::IntegerOverflow {
+            context: "WLOC total payload bytes",
+        })
+}
 
 /// Computes a deterministic SHA-256 context digest binding phenotype values, covariate values,
 /// `LocoOptions`, modality, depth filter presence, and store snapshot state (`H2`).
@@ -253,12 +297,13 @@ pub(super) fn save_wloc_v1(
             (raw_len, body_crc.hasher)
         };
 
-        let mut header_prefix = [0_u8; 56];
-        header_prefix[..8].copy_from_slice(&MAGIC_LOCO_V1);
-        header_prefix[8..12].copy_from_slice(&WLOC_VERSION_1.to_le_bytes());
-        header_prefix[12..16].copy_from_slice(&0_u32.to_le_bytes());
-        header_prefix[16..24].copy_from_slice(&raw_len.to_le_bytes());
-        header_prefix[24..56].copy_from_slice(&context_digest);
+        // L-6: Build header prefix without panicking range slicing.
+        let mut header_prefix = Vec::with_capacity(56);
+        header_prefix.extend_from_slice(&MAGIC_LOCO_V1);
+        header_prefix.extend_from_slice(&WLOC_VERSION_1.to_le_bytes());
+        header_prefix.extend_from_slice(&0_u32.to_le_bytes());
+        header_prefix.extend_from_slice(&raw_len.to_le_bytes());
+        header_prefix.extend_from_slice(&context_digest);
         let mut full_crc = crc32fast::Hasher::new();
         full_crc.update(&header_prefix);
         full_crc.combine(&body_hasher);
@@ -329,10 +374,20 @@ pub(super) fn load_wloc_v1(
             .and_then(|s| s.try_into().ok())
             .unwrap_or([0; 8]),
     );
-    if raw_len > MAX_WLOC_RAW_BYTES {
+    // M4: Bound `raw_len` dynamically by the expected cohort/trait geometry (matching save_wloc_v1)
+    // so legitimate biobank cohorts (e.g. 500k x 13 traits) work while corrupt headers still fail.
+    let max_expected_raw = expected_payload_bytes(
+        expected_traits,
+        MAX_WLOC_CONTIGS,
+        expected_subjects.len() as u64,
+    )?;
+    if raw_len > max_expected_raw {
         return Err(CoreError::Codec(format!(
-            "{}: WLOC raw_len ({raw_len} bytes) exceeds limit ({MAX_WLOC_RAW_BYTES} bytes)",
-            path.display()
+            "{}: WLOC raw_len ({raw_len} bytes) exceeds maximum expected size ({max_expected_raw} \
+             bytes) for {} traits and {} subjects",
+            path.display(),
+            expected_traits.len(),
+            expected_subjects.len(),
         )));
     }
     let mut stored_digest = [0_u8; 32];
@@ -412,17 +467,15 @@ pub(super) fn load_wloc_v1(
             expected_subjects.len()
         )));
     }
-    let expected_part_bytes = (n_traits as u64)
-        .checked_mul(n_contigs as u64)
-        .and_then(|v| v.checked_mul(n_subjects as u64))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or(CoreError::IntegerOverflow {
-            context: "WLOC tensor bytes",
-        })?;
-    if expected_part_bytes > raw_len {
+    let exact_expected = expected_payload_bytes(
+        expected_traits,
+        n_contigs as u64,
+        expected_subjects.len() as u64,
+    )?;
+    if raw_len != exact_expected {
         return Err(CoreError::Codec(format!(
-            "WLOC header dimensions ({n_traits}x{n_contigs}x{n_subjects}) exceed raw_len \
-             ({raw_len})"
+            "WLOC header raw_len ({raw_len}) does not match exact expected payload length \
+             ({exact_expected}) for {n_traits}x{n_contigs}x{n_subjects}"
         )));
     }
 
@@ -526,86 +579,4 @@ pub(super) fn load_wloc_v1(
         contigs,
         parts,
     })
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-
-    fn sample_loco() -> LocoPrediction {
-        LocoPrediction {
-            sites: 42,
-            usable_sites: Some(100),
-            total_usable_sites: 100,
-            block_size: 500,
-            explained: vec![0.125, 0.25],
-            contigs: [1, 2].map(ContigId).to_vec(),
-            parts: vec![
-                vec![vec![0.5, f32::NAN, 1.25], vec![-0.5, f32::NAN, 0.75]],
-                vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]],
-            ],
-        }
-    }
-
-    #[test]
-    fn wloc_v1_golden_header_roundtrip_and_tamper_rejection() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("step1.wloc");
-        let loco = sample_loco();
-        let traits = vec!["height".to_owned(), "bmi".to_owned()];
-        let subjects = vec![
-            GlobalSubjectId(10),
-            GlobalSubjectId(20),
-            GlobalSubjectId(30),
-        ];
-        let digest = [0xAB_u8; 32];
-        loco.save_to_path(&path, &traits, &subjects, digest)
-            .unwrap();
-
-        let bytes = fs::read(&path).unwrap();
-        assert_eq!(&bytes[0..8], &MAGIC_LOCO_V1);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
-        assert_eq!(&bytes[24..56], &digest);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        let loaded = LocoPrediction::load_from_path(&path, &traits, &subjects, digest).unwrap();
-        assert_eq!(loaded.sites, 42);
-        assert_eq!(loaded.usable_sites, Some(100));
-        assert_eq!(loaded.total_usable_sites, 100);
-        assert_eq!(loaded.block_size, 500);
-        assert_eq!(loaded.explained, vec![0.125, 0.25]);
-        assert_eq!(loaded.without(ContigId(1), 0), loco.without(ContigId(1), 0));
-        assert_eq!(loaded.without(ContigId(2), 1), loco.without(ContigId(2), 1));
-
-        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects, [0xCD_u8; 32]).is_err());
-
-        let mut tampered_len = bytes.clone();
-        tampered_len[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-        let bad_len_path = dir.path().join("bad_len.wloc");
-        fs::write(&bad_len_path, &tampered_len).unwrap();
-        assert!(LocoPrediction::load_from_path(&bad_len_path, &traits, &subjects, digest).is_err());
-
-        let mut capped = bytes;
-        capped[16..24].copy_from_slice(&(MAX_WLOC_RAW_BYTES + 1).to_le_bytes());
-        let mut h = crc32fast::Hasher::new();
-        h.update(&capped[..56]);
-        h.update(&capped[60..]);
-        capped[56..60].copy_from_slice(&h.finalize().to_le_bytes());
-        let capped_path = dir.path().join("capped.wloc");
-        fs::write(&capped_path, &capped).unwrap();
-        assert!(LocoPrediction::load_from_path(&capped_path, &traits, &subjects, digest).is_err());
-
-        assert!(
-            LocoPrediction::load_from_path(&path, &["height".to_owned()], &subjects, digest)
-                .is_err()
-        );
-        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects[..2], digest).is_err());
-    }
 }

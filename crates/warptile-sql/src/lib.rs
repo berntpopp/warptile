@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::prelude::{SQLOptions, SessionContext};
 use warptile_core::CoreError;
 
@@ -44,6 +45,27 @@ fn readonly_sql_options() -> SQLOptions {
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false)
+}
+
+/// Streaming cursor over `DataFusion` SQL output [`RecordBatch`]es (`M-8`).
+pub struct SqlBatchStream {
+    schema: SchemaRef,
+    inner: SendableRecordBatchStream,
+}
+
+impl SqlBatchStream {
+    /// Output Arrow schema of the SQL query (available even if the query yields 0 rows).
+    #[must_use]
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    /// Pulls the next bounded [`RecordBatch`] from the stream without buffering the whole result.
+    pub async fn next_batch(&mut self) -> Option<Result<RecordBatch, CoreError>> {
+        std::future::poll_fn(|cx| futures_core::Stream::poll_next(self.inner.as_mut(), cx))
+            .await
+            .map(|res| res.map_err(|e| CoreError::Codec(format!("SQL stream error: {e}"))))
+    }
 }
 
 /// `DataFusion` SQL query session backed by an opened Warptile store.
@@ -92,6 +114,27 @@ impl WarptileSqlSession {
             Arc::new(GenotypesTableProvider::new(Arc::clone(&store))),
         )?;
         Ok(Self { ctx, store })
+    }
+
+    /// Executes a read-only SQL query and returns a lazy [`SqlBatchStream`] (constant RAM for
+    /// streaming Parquet, Arrow IPC, and TSV `--out` exports, `M-8`).
+    ///
+    /// Rejects DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements (`H8`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning errors.
+    pub async fn execute_sql_stream(&self, sql: &str) -> Result<SqlBatchStream, CoreError> {
+        let df = self
+            .ctx
+            .sql_with_options(sql, readonly_sql_options())
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL planning failed: {e}")))?;
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let inner = df
+            .execute_stream()
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
+        Ok(SqlBatchStream { schema, inner })
     }
 
     /// Executes a read-only SQL query against the registered Warptile tables and returns the
@@ -154,16 +197,9 @@ impl WarptileSqlSession {
     }
 }
 
-/// Formats Arrow [`RecordBatch`]es as tab-separated values with a header row (`NA` for nulls),
-/// preserving column headers even when `batches` is empty (`schema` is used).
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
-pub fn format_batches_tsv(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-) -> Result<String, CoreError> {
-    use arrow_array::array::Array as _;
+/// Formats only the TSV header line for `schema`.
+#[must_use]
+pub fn format_tsv_header(schema: &SchemaRef) -> String {
     let mut out = String::new();
     for (idx, field) in schema.fields().iter().enumerate() {
         if idx > 0 {
@@ -174,24 +210,47 @@ pub fn format_batches_tsv(
     if !schema.fields().is_empty() {
         out.push('\n');
     }
-    for batch in batches {
-        for row in 0..batch.num_rows() {
-            for col in 0..batch.num_columns() {
-                if col > 0 {
-                    out.push('\t');
-                }
-                let arr = batch.column(col);
-                if arr.is_null(row) {
-                    out.push_str("NA");
-                } else {
-                    let text =
-                        datafusion::arrow::util::display::array_value_to_string(arr.as_ref(), row)
-                            .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
-                    out.push_str(&text);
-                }
+    out
+}
+
+/// Appends TSV data rows for a single [`RecordBatch`] into `out` (`M-8` streaming TSV writer).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
+pub fn append_batch_tsv_rows(batch: &RecordBatch, out: &mut String) -> Result<(), CoreError> {
+    use arrow_array::array::Array as _;
+    for row in 0..batch.num_rows() {
+        for col in 0..batch.num_columns() {
+            if col > 0 {
+                out.push('\t');
             }
-            out.push('\n');
+            let arr = batch.column(col);
+            if arr.is_null(row) {
+                out.push_str("NA");
+            } else {
+                let text =
+                    datafusion::arrow::util::display::array_value_to_string(arr.as_ref(), row)
+                        .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
+                out.push_str(&text);
+            }
         }
+        out.push('\n');
+    }
+    Ok(())
+}
+
+/// Formats Arrow [`RecordBatch`]es as tab-separated values with a header row (`NA` for nulls),
+/// preserving column headers even when `batches` is empty (`schema` is used).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
+pub fn format_batches_tsv(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<String, CoreError> {
+    let mut out = format_tsv_header(schema);
+    for batch in batches {
+        append_batch_tsv_rows(batch, &mut out)?;
     }
     Ok(out)
 }

@@ -1,9 +1,11 @@
 //! `warptile sql`: Apache `DataFusion` SQL query runner over `variants`, `annotations`, `subjects`,
 //! and `genotypes` with window/region and `.wtl.ann` consequence-bitmap pushdown (`#31`).
 //!
-//! Opens stores through `open_store_for_query` (enforcing reader locks, remote shared-state sync,
-//! and pending GDPR erasure checks, `H11`) and preloads legacy `.wmeta` metadata once per session
-//! on pre-V9 stores (`H10`).
+//! - Opens stores through `open_store_for_query` (reader locks, remote shared-state sync,
+//!   and pending GDPR erasure checks, `H11`).
+//! - Preloads legacy `.wmeta` metadata once per session on pre-V9 stores (`H10`).
+//! - Streams batches lazily via `execute_sql_stream` directly into Parquet, Arrow IPC, and TSV
+//!   `--out` writers without buffering the full query output in RAM (`M-8`).
 
 #[cfg(feature = "sql")]
 use std::collections::BTreeMap;
@@ -15,15 +17,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(feature = "sql")]
-use arrow_array::RecordBatch;
+use arrow_ipc::writer::FileWriter as ArrowIpcFileWriter;
+#[cfg(feature = "sql")]
+use parquet::arrow::ArrowWriter;
+#[cfg(feature = "sql")]
+use parquet::basic::{Compression, ZstdLevel};
+#[cfg(feature = "sql")]
+use parquet::file::properties::WriterProperties;
 use serde_json::Value;
 #[cfg(feature = "sql")]
 use serde_json::json;
 use warptile_core::CoreError;
 #[cfg(feature = "sql")]
 use warptile_core::{GlobalSubjectId, WindowId};
-#[cfg(feature = "sql")]
-use warptile_io::{ParquetExportOptions, write_arrow_ipc_batches, write_parquet_batches};
 
 use crate::args_sql::SqlArgs;
 #[cfg(feature = "sql")]
@@ -44,11 +50,8 @@ use crate::store_open::open_store_for_query;
 #[allow(clippy::too_many_lines)]
 pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
-    // H11: Open through guarded `open_store_for_query` (reader lock + shared files + erasure).
     let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
 
-    // H10: On pre-V9 stores lacking WALP/WCSP, preload binary `alleles.wmeta` & `SampleTable`
-    // once per session so SQL returns real REF/ALT bases and sample names.
     let (legacy_sites, legacy_samples) = if engine.has_catalog_metadata() {
         (None, None)
     } else {
@@ -78,62 +81,120 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
     )
     .await?;
     let session = warptile_sql::WarptileSqlSession::from_context(Arc::new(ctx))?;
-    let (schema, batches) = session.execute_sql_with_schema(&args.query).await?;
-    let metrics = session.metrics();
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut stream = session.execute_sql_stream(&args.query).await?;
+    let schema = stream.schema();
 
     match args.format {
-        SqlFormatArg::Parquet | SqlFormatArg::ArrowIpc => {
+        SqlFormatArg::Parquet => {
             let out_path = args.out.as_deref().ok_or_else(|| {
-                CoreError::Codec(
-                    "--format parquet and --format arrow-ipc require --out <FILE>".to_owned(),
-                )
+                CoreError::Codec("--format parquet requires --out <FILE>".to_owned())
             })?;
             let mut out = OutputFile::create(out_path)?;
-            let iter = batches.into_iter().map(Ok);
-            if args.format == SqlFormatArg::Parquet {
-                write_parquet_batches(&mut out, schema, iter, ParquetExportOptions::default())?;
-            } else {
-                write_arrow_ipc_batches(&mut out, &schema, iter)?;
+            let props = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .build();
+            let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props))
+                .map_err(|e| CoreError::Codec(format!("init Parquet writer: {e}")))?;
+            let mut total_rows = 0_usize;
+            while let Some(batch) = stream.next_batch().await {
+                let batch = batch?;
+                total_rows = total_rows.saturating_add(batch.num_rows());
+                writer
+                    .write(&batch)
+                    .map_err(|e| CoreError::Codec(format!("write Parquet batch: {e}")))?;
             }
+            writer
+                .close()
+                .map_err(|e| CoreError::Codec(format!("close Parquet writer: {e}")))?;
             out.commit()?;
             let status = json!({
                 "status": "ok",
-                "format": if args.format == SqlFormatArg::Parquet { "parquet" } else { "arrow-ipc" },
+                "format": "parquet",
                 "rows": total_rows,
                 "out": out_path.display().to_string(),
-                "pushdown": metrics,
+                "pushdown": session.metrics(),
+            });
+            Ok(finish(status, started, (0, 0)))
+        }
+        SqlFormatArg::ArrowIpc => {
+            let out_path = args.out.as_deref().ok_or_else(|| {
+                CoreError::Codec("--format arrow-ipc requires --out <FILE>".to_owned())
+            })?;
+            let mut out = OutputFile::create(out_path)?;
+            let mut writer = ArrowIpcFileWriter::try_new(&mut out, &schema)
+                .map_err(|e| CoreError::Codec(format!("init Arrow IPC writer: {e}")))?;
+            let mut total_rows = 0_usize;
+            while let Some(batch) = stream.next_batch().await {
+                let batch = batch?;
+                total_rows = total_rows.saturating_add(batch.num_rows());
+                writer
+                    .write(&batch)
+                    .map_err(|e| CoreError::Codec(format!("write Arrow IPC batch: {e}")))?;
+            }
+            writer
+                .finish()
+                .map_err(|e| CoreError::Codec(format!("finish Arrow IPC writer: {e}")))?;
+            drop(writer);
+            out.commit()?;
+            let status = json!({
+                "status": "ok",
+                "format": "arrow-ipc",
+                "rows": total_rows,
+                "out": out_path.display().to_string(),
+                "pushdown": session.metrics(),
             });
             Ok(finish(status, started, (0, 0)))
         }
         SqlFormatArg::Tsv => {
-            let tsv = warptile_sql::format_batches_tsv(&schema, &batches)?;
+            let header = warptile_sql::format_tsv_header(&schema);
             if let Some(out_path) = &args.out {
                 let mut out = OutputFile::create(out_path)?;
-                out.write_all(tsv.as_bytes()).map_err(|e| {
+                out.write_all(header.as_bytes()).map_err(|e| {
                     CoreError::Storage(format!("write {}: {e}", out_path.display()))
                 })?;
+                let mut total_rows = 0_usize;
+                let mut buf = String::new();
+                while let Some(batch) = stream.next_batch().await {
+                    let batch = batch?;
+                    total_rows = total_rows.saturating_add(batch.num_rows());
+                    buf.clear();
+                    warptile_sql::append_batch_tsv_rows(&batch, &mut buf)?;
+                    out.write_all(buf.as_bytes()).map_err(|e| {
+                        CoreError::Storage(format!("write {}: {e}", out_path.display()))
+                    })?;
+                }
                 out.commit()?;
                 let status = json!({
                     "status": "ok",
                     "format": "tsv",
                     "rows": total_rows,
                     "out": out_path.display().to_string(),
-                    "pushdown": metrics,
+                    "pushdown": session.metrics(),
                 });
                 Ok(finish(status, started, (0, 0)))
             } else {
-                Ok(Value::String(tsv))
+                let mut out = header;
+                while let Some(batch) = stream.next_batch().await {
+                    let batch = batch?;
+                    warptile_sql::append_batch_tsv_rows(&batch, &mut out)?;
+                }
+                Ok(Value::String(out))
             }
         }
         SqlFormatArg::Json => {
-            let rows = warptile_sql::format_batches_json(&batches)?;
+            let mut rows = Vec::new();
+            let mut total_rows = 0_usize;
+            while let Some(batch) = stream.next_batch().await {
+                let batch = batch?;
+                total_rows = total_rows.saturating_add(batch.num_rows());
+                rows.extend(warptile_sql::format_batches_json(&[batch])?);
+            }
             let result = json!({
                 "status": "ok",
                 "format": "json",
                 "row_count": total_rows,
                 "rows": rows,
-                "pushdown": metrics,
+                "pushdown": session.metrics(),
             });
             if let Some(out_path) = &args.out {
                 let text = serde_json::to_string_pretty(&result)
@@ -148,7 +209,7 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
                     "format": "json",
                     "rows": total_rows,
                     "out": out_path.display().to_string(),
-                    "pushdown": metrics,
+                    "pushdown": session.metrics(),
                 });
                 Ok(finish(status, started, (0, 0)))
             } else {

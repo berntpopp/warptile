@@ -41,10 +41,7 @@ impl<'a> LocoTraits<'a> {
                 memory: args.loco_memory.map(bytes),
                 ..LocoOptions::default()
             };
-            let kind_tag = [match traits.kind {
-                TraitKind::Quantitative => 0_u8,
-                TraitKind::CaseControl => 1_u8,
-            }];
+            let extra_tag = build_loco_extra_tag(traits.kind, args)?;
             let context_digest = LocoPrediction::context_digest(
                 engine,
                 &traits.names,
@@ -53,7 +50,7 @@ impl<'a> LocoTraits<'a> {
                 &options,
                 modality,
                 depth.is_some(),
-                &kind_tag,
+                &extra_tag,
             );
             let pred = if let Some(load_path) = &args.load_loco {
                 let live = engine.live_subjects(modality)?;
@@ -127,4 +124,45 @@ impl<'a> LocoTraits<'a> {
 )]
 fn bytes(gigabytes: f64) -> u64 {
     (gigabytes * 1e9) as u64
+}
+
+/// Encodes trait kind, exact `--min-depth`, `--genotypes` expression, `--define` entries, and
+/// `--definitions` file contents verbatim per `docs/spec/wloc-v1.md` (`H2`).
+fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    out.push(match kind {
+        TraitKind::Quantitative => 0_u8,
+        TraitKind::CaseControl => 1_u8,
+    });
+    if let Some(min_depth) = args.context_min_depth {
+        out.push(1_u8);
+        out.extend_from_slice(&min_depth.to_le_bytes());
+    } else {
+        out.push(0_u8);
+        out.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    if let Some(ref expr) = args.context_genotypes {
+        out.push(1_u8);
+        out.extend_from_slice(&(expr.len() as u64).to_le_bytes());
+        out.extend_from_slice(expr.as_bytes());
+    } else {
+        out.push(0_u8);
+    }
+    out.extend_from_slice(&(args.context_define.len() as u64).to_le_bytes());
+    for def in &args.context_define {
+        out.extend_from_slice(&(def.len() as u64).to_le_bytes());
+        out.extend_from_slice(def.as_bytes());
+    }
+    out.extend_from_slice(&(args.context_definition_files.len() as u64).to_le_bytes());
+    for path in &args.context_definition_files {
+        let bytes = std::fs::read(path).map_err(|e| {
+            CoreError::Storage(format!(
+                "read --definitions file {} for LOCO context digest: {e}",
+                path.display()
+            ))
+        })?;
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
 }

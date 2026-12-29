@@ -149,59 +149,70 @@ pub(crate) async fn try_run_v9_lazy_region_export(
         ExportFormatArg::ArrowJson | ExportFormatArg::Parquet | ExportFormatArg::ArrowIpc
     );
 
-    // Step 1: Open a zero-tile-read lazy V9 root under full reader + erasure guards (B2) so we
-    // can resolve exact overlapping sites & anchor windows (B1) before hydrating any `.wtl` tiles.
-    let Some((root_engine, mut root_meta, _root_kr)) =
-        open_v9_lazy_root_guarded(&args.access).await?
-    else {
-        return Ok(None);
-    };
-    if !is_arrow && !root_engine.has_catalog_metadata() {
-        return Ok(None);
-    }
+    // M-2: Retry if a concurrent commit/erasure advances the manifest sequence between resolving
+    // sites on the lazy root and opening the window-scoped engine (prevents split-snapshot export).
+    let (mut engine, mut meta, keyring, selected_sites) = {
+        let mut attempt = 0_u32;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let Some((root_engine, mut root_meta, _root_kr)) =
+                open_v9_lazy_root_guarded(&args.access).await?
+            else {
+                return Ok(None);
+            };
+            if !is_arrow && !root_engine.has_catalog_metadata() {
+                return Ok(None);
+            }
+            let root_seq = root_engine.current_snapshot().seq;
 
-    let parsed_regions: Vec<(ContigId, u32, u32)> = args
-        .regions
-        .iter()
-        .map(|r| parse_region_spec(r.trim(), &root_meta.contigs))
-        .collect::<Result<_, _>>()?;
+            let parsed_regions: Vec<(ContigId, u32, u32)> = args
+                .regions
+                .iter()
+                .map(|r| parse_region_spec(r.trim(), &root_meta.contigs))
+                .collect::<Result<_, _>>()?;
 
-    let mut needed_windows: BTreeSet<WindowId> = BTreeSet::new();
-    for &(contig, start, end) in &parsed_regions {
-        let last = end.saturating_sub(1).max(start);
-        let first_w = WindowId::from_linear_pos(contig, start).0;
-        let last_w = WindowId::from_linear_pos(contig, last).0;
-        for w_idx in first_w.window_idx..=last_w.window_idx {
-            needed_windows.insert(WindowId {
-                contig,
-                window_idx: w_idx,
-            });
+            let mut needed_windows: BTreeSet<WindowId> = BTreeSet::new();
+            for &(contig, start, end) in &parsed_regions {
+                let last = end.saturating_sub(1).max(start);
+                let first_w = WindowId::from_linear_pos(contig, start).0;
+                let last_w = WindowId::from_linear_pos(contig, last).0;
+                for w_idx in first_w.window_idx..=last_w.window_idx {
+                    needed_windows.insert(WindowId {
+                        contig,
+                        window_idx: w_idx,
+                    });
+                }
+            }
+
+            let selected_sites: Option<Vec<CohortVariantSite>> = if is_arrow {
+                root_meta.ensure_alleles_loaded()?;
+                let sites = select_sites(&root_meta, &args.regions, None)?;
+                for s in sites.iter() {
+                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
+                }
+                None
+            } else {
+                let sites = collect_overlapping_walp_sites(&root_engine, &parsed_regions).await?;
+                for s in &sites {
+                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
+                }
+                Some(sites)
+            };
+            drop(root_engine);
+
+            let window_ranges = coalesce_windows(&needed_windows);
+            let Some((engine, meta, keyring, _stats)) =
+                open_v9_lazy_windows_guarded(&args.access, |_| Ok(window_ranges.clone())).await?
+            else {
+                return Ok(None);
+            };
+            if engine.current_snapshot().seq == root_seq {
+                break (engine, meta, keyring, selected_sites);
+            }
+            if attempt >= LAZY_GUARDED_ATTEMPTS {
+                return Err(busy());
+            }
         }
-    }
-
-    // B1: Discover every site overlapping `--regions` (including deletions/MNVs anchored before
-    // region start or in earlier 64 kb windows!) and include every anchor window in hydration.
-    let selected_sites: Option<Vec<CohortVariantSite>> = if is_arrow {
-        root_meta.ensure_alleles_loaded()?;
-        let sites = select_sites(&root_meta, &args.regions, None)?;
-        for s in sites.iter() {
-            needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
-        }
-        None
-    } else {
-        let sites = collect_overlapping_walp_sites(&root_engine, &parsed_regions).await?;
-        for s in &sites {
-            needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
-        }
-        Some(sites)
-    };
-    drop(root_engine);
-
-    let window_ranges = coalesce_windows(&needed_windows);
-    let Some((mut engine, mut meta, keyring, _stats)) =
-        open_v9_lazy_windows_guarded(&args.access, |_| Ok(window_ranges.clone())).await?
-    else {
-        return Ok(None);
     };
 
     count_every_call(&mut engine);
@@ -295,6 +306,11 @@ async fn build_v9_region_scope(
     sites: Vec<CohortVariantSite>,
 ) -> Result<CohortScope<'static>, CoreError> {
     let live = engine.live_subjects(None)?;
+    if live.is_empty() {
+        return Err(CoreError::NotFound(
+            "the store has no active germline samples to export".to_owned(),
+        ));
+    }
     let mut samples = Vec::with_capacity(live.len());
     let mut by_stripe: BTreeMap<_, _> = BTreeMap::new();
     for stripe in engine.known_stripes() {
@@ -322,10 +338,24 @@ async fn build_v9_region_scope(
             karyotype,
         });
     }
+    // M-3: Match `cohort_names::make_names_unique` so duplicate sample names get `.S<id>` suffixes.
+    make_names_unique_v9(&mut samples);
     Ok(CohortScope {
         sites: Cow::Owned(sites),
         samples,
     })
+}
+
+fn make_names_unique_v9(samples: &mut [ScopeSample]) {
+    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
+    for sample in samples.iter() {
+        *uses.entry(sample.name.clone()).or_default() += 1;
+    }
+    for sample in samples {
+        if uses.get(&sample.name).is_some_and(|&n| n > 1) {
+            sample.name = format!("{}.S{}", sample.name, sample.subject.0);
+        }
+    }
 }
 
 /// Parses `chr`, `chr:pos`, or `chr:start-end` (1-based inclusive) into a 0-based half-open range,

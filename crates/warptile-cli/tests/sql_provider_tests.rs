@@ -233,16 +233,46 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(em.windows_total, 0);
     assert_eq!(em.tiles_decoded, 0);
 
-    // 7. M12: `'lof'` alias matches `LossOfFunction` accurately via Exact bitmap pushdown!
+    // 7. H-1: Plain string semantics for `consequence` across `=`, `!=`, `OR`, and `CASE`!
     session.reset_metrics();
-    let lof_alias = session
-        .execute_sql("SELECT contig, pos_1based FROM variants WHERE consequence = 'lof'")
+    let lof_eq = session
+        .execute_sql(
+            "SELECT contig, pos_1based FROM variants WHERE consequence = 'loss_of_function'",
+        )
         .await
         .unwrap();
-    let lof_rows = warptile_sql::format_batches_json(&lof_alias).unwrap();
+    let lof_rows = warptile_sql::format_batches_json(&lof_eq).unwrap();
     assert_eq!(lof_rows.len(), 1);
     assert_eq!(lof_rows[0]["pos_1based"], 200_001);
     assert_eq!(session.metrics().tiles_decoded, 1);
+
+    let neq = session
+        .execute_sql(
+            "SELECT pos_1based FROM variants WHERE consequence != 'missense' ORDER BY pos_1based",
+        )
+        .await
+        .unwrap();
+    assert_eq!(warptile_sql::format_batches_json(&neq).unwrap().len(), 2);
+
+    let or_mix = session
+        .execute_sql(
+            "SELECT pos_1based FROM variants WHERE consequence = 'missense' OR ac >= 2 ORDER BY pos_1based",
+        )
+        .await
+        .unwrap();
+    assert!(warptile_sql::format_batches_json(&or_mix).unwrap().len() >= 2);
+
+    let case_q = session
+        .execute_sql(
+            "SELECT SUM(CASE WHEN consequence = 'loss_of_function' THEN 1 ELSE 0 END) AS n_lof \
+             FROM variants",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        warptile_sql::format_batches_json(&case_q).unwrap()[0]["n_lof"],
+        1
+    );
 
     // 8. LOW: Empty SQL result preserves schema headers!
     let (empty_schema, empty_batches) = session
@@ -375,12 +405,38 @@ async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_
     assert_eq!(pre_v9_subjs["rows"][0]["sample_name"], "ALICE_PRE");
     assert_eq!(pre_v9_subjs["rows"][1]["sample_name"], "BOB_STRIPE1");
 
-    // M12: Multi-class allele matches BOTH `'lof'` AND `'missense'` in variants & annotations!
+    // H-1: Plain string semantics on `variants.consequence` (`''` for unannotated, exact
+    // comma-joined `'missense,loss_of_function'`, `!=`, `OR` mix, `CASE`) AND normalized
+    // per-class rows on `annotations`!
+    let unann = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT contig, pos_1based FROM variants WHERE consequence = ''",
+    ]);
+    assert_eq!(unann["row_count"], 1);
+    assert_eq!(unann["rows"][0]["contig"], "chrCustom");
+
+    let joined_eq = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT pos_1based FROM variants WHERE consequence = 'missense,loss_of_function'",
+    ]);
+    assert_eq!(joined_eq["row_count"], 1);
+    assert_eq!(joined_eq["rows"][0]["pos_1based"], 501);
+
     for q in [
-        "SELECT pos_1based FROM variants WHERE consequence = 'lof'",
-        "SELECT pos_1based FROM variants WHERE consequence = 'missense'",
-        "SELECT pos_1based FROM annotations WHERE consequence = 'lof'",
+        "SELECT pos_1based FROM annotations WHERE consequence = 'loss_of_function'",
         "SELECT pos_1based FROM annotations WHERE consequence = 'missense'",
+        "SELECT v.pos_1based FROM variants v JOIN annotations a ON v.allele_uid = a.allele_uid \
+         WHERE a.consequence = 'loss_of_function'",
     ] {
         let r = run_json(&[
             "sql",
@@ -398,7 +454,7 @@ async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_
         assert_eq!(r["rows"][0]["pos_1based"], 501);
     }
 
-    // M11: Stripe pushdown in `genotypes` prunes untouched stripe BEFORE decoding tiles!
+    // M-5 + M-11: Stripe pushdown in `genotypes` prunes untouched stripe BEFORE decoding tiles!
     let pruned_gt = run_json(&[
         "sql",
         "--store",
@@ -406,7 +462,7 @@ async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_
         "--plaintext",
         "--format",
         "json",
-        "SELECT subject_id, stripe_id, dosage FROM genotypes WHERE contig = 'chr1' AND stripe_id = 1",
+        "SELECT subject_id, stripe_id, dosage FROM genotypes WHERE contig = 'chr1' AND pos_1based = 501 AND stripe_id = 1",
     ]);
     assert_eq!(pruned_gt["row_count"], 1);
     assert_eq!(pruned_gt["rows"][0]["subject_id"], 65537);
@@ -414,7 +470,7 @@ async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_
     assert_eq!(pruned_gt["pushdown"]["stripes_pruned"], 1);
     assert_eq!(pruned_gt["pushdown"]["tiles_decoded"], 1);
 
-    // M10: Retract ALICE_PRE's callset -> her private `chrCustom:701` allele (`ac == 0`) MUST NOT
+    // M-10: Retract ALICE_PRE's callset -> her private `chrCustom:701` allele (`ac == 0`) MUST NOT
     // appear in SQL `variants`!
     run_json(&[
         "delete",
@@ -436,6 +492,66 @@ async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_
     assert_eq!(after_del["row_count"], 1);
     assert_eq!(after_del["rows"][0]["contig"], "chr1");
     assert_eq!(after_del["rows"][0]["ac"], 2);
+
+    // M-7: Multi-modality SV precedence parity between `variants` and `genotypes`!
+    let sv_hifi = dir.path().join("sv_hifi.vcf");
+    let sv_srs = dir.path().join("sv_srs.vcf");
+    let sv_header = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##contig=<ID=chr1,length=248956422>\n",
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SVTYPE\">\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"END\">\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
+        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE_PRE\n",
+    );
+    fs::write(
+        &sv_hifi,
+        format!("{sv_header}chr1\t2001\t.\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=2500\tGT:GQ:DP\t1/1:50:30\n"),
+    )
+    .unwrap();
+    fs::write(
+        &sv_srs,
+        format!("{sv_header}chr1\t2001\t.\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=2500\tGT:GQ:DP\t0/1:50:30\n"),
+    )
+    .unwrap();
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "1",
+        "--modality",
+        "srs-wgs",
+        "--input",
+        sv_srs.to_str().unwrap(),
+    ]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "1",
+        "--modality",
+        "hifi-wgs",
+        "--input",
+        sv_hifi.to_str().unwrap(),
+    ]);
+    let sv_gt = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT subject_id, dosage, modality FROM genotypes WHERE contig = 'chr1' AND pos_1based = 2001",
+    ]);
+    assert_eq!(sv_gt["row_count"], 1);
+    assert_eq!(sv_gt["rows"][0]["dosage"], 2);
+    assert_eq!(sv_gt["rows"][0]["modality"], "hifi-wgs");
 }
 
 #[test]

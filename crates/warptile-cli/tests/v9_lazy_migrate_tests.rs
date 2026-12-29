@@ -188,11 +188,22 @@ async fn migrate_to_v9_and_lazy_read_paths_preserve_exact_parity() {
     assert!(backup.exists() && fs::metadata(&backup).unwrap().len() > 0);
     assert!(!fs::read(&backup).unwrap().starts_with(&MAGIC_MANIFEST_V9));
 
-    // 4. Second migrate --to-v9 must be a safe no-op (`already_v9`).
-    let again = run_json(&["migrate", "--store", store_s, "--plaintext", "--to-v9"]);
+    // 4. Second migrate --to-v9 must be a safe no-op (`already_v9`) and M-9: MUST NOT overwrite
+    //    the existing pre-V9 `--backup-manifest` file!
+    let backup_before_retry = fs::read(&backup).unwrap();
+    let again = run_json(&[
+        "migrate",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--to-v9",
+        "--backup-manifest",
+        backup.to_str().unwrap(),
+    ]);
     assert_eq!(again["status"], "already_v9");
     assert_eq!(again["pre_seq"], mig["post_seq"]);
     assert_eq!(again["post_seq"], mig["post_seq"]);
+    assert_eq!(fs::read(&backup).unwrap(), backup_before_retry);
 
     // 5. Hot read path #1: `warptile an` uses V9 lazy directory + WALP with exact AC/AN parity.
     let an_after = run_json(&[
@@ -508,4 +519,81 @@ async fn migrate_to_v9_and_lazy_read_paths_preserve_exact_parity() {
     ]);
     assert_eq!(an_rb["ac"], 1);
     assert_eq!(an_rb["an_non_star"], 6);
+}
+
+#[test]
+fn v9_lazy_export_disambiguates_duplicate_sample_names_like_eager() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("dup_store");
+    let store_s = store.to_str().unwrap();
+    let vcf = dir.path().join("dup.vcf");
+    fs::write(
+        &vcf,
+        concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=248956422>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tDUP\n",
+            "chr1\t501\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+        ),
+    )
+    .unwrap();
+    run_json(&["init", "--store", store_s, "--plaintext"]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "1",
+        "--input",
+        vcf.to_str().unwrap(),
+    ]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "2",
+        "--input",
+        vcf.to_str().unwrap(),
+    ]);
+    run_json(&["compact", "--store", store_s, "--plaintext", "--force"]);
+
+    let eager_vcf = dir.path().join("eager.vcf");
+    run_json(&[
+        "export",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "vcf",
+        "--regions",
+        "chr1:400-600",
+        "--output",
+        eager_vcf.to_str().unwrap(),
+    ]);
+    run_json(&["migrate", "--store", store_s, "--plaintext", "--to-v9"]);
+
+    let lazy_vcf = dir.path().join("lazy.vcf");
+    let st = run_json(&[
+        "export",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "vcf",
+        "--regions",
+        "chr1:400-600",
+        "--output",
+        lazy_vcf.to_str().unwrap(),
+    ]);
+    assert_eq!(st["v9_lazy_directory"], true);
+    let lazy_text = fs::read_to_string(&lazy_vcf).unwrap();
+    assert!(lazy_text.contains("DUP.S1\tDUP.S2"), "{lazy_text}");
+    assert_eq!(
+        vcf_data_lines(&lazy_text),
+        vcf_data_lines(&fs::read_to_string(&eager_vcf).unwrap())
+    );
 }

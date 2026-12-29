@@ -226,6 +226,46 @@ impl WarptileEngine {
         Ok(count_active_in_vectors(&vectors))
     }
 
+    /// Resolves germline carriers of `query` strictly within `allowed_stripes` (skipping all
+    /// untouched stripes BEFORE any `.wtl` tile decode, `M5`), returning `(carriers, tiles_loaded)`.
+    ///
+    /// # Errors
+    /// Propagates [`crate::QueryContext::carriers`] errors.
+    pub fn query_carriers_in_stripes(
+        &self,
+        query: &crate::model::LocusQuery,
+        allowed_stripes: Option<&BTreeSet<SubjectStripeId>>,
+    ) -> Result<(Vec<crate::model::CarrierCall>, u64), CoreError> {
+        let (window, _) = WindowId::from_linear_pos(query.contig, query.pos_0based);
+        let Some(allowed) = allowed_stripes else {
+            let ctx = self.query_context();
+            let touched = ctx
+                .stripes_in_window(window)
+                .into_iter()
+                .filter(|&st| self.partitions.tile_stripe_ref(window, st).is_some())
+                .count();
+            let carriers = ctx.carriers(query)?;
+            return Ok((carriers, u64::try_from(touched).unwrap_or(u64::MAX)));
+        };
+        let filtered_vectors: BTreeMap<SubjectStripeId, StripeMvccVector> = self
+            .vectors
+            .iter()
+            .filter(|(st, _)| allowed.contains(st))
+            .map(|(&st, v)| (st, v.clone()))
+            .collect();
+        if filtered_vectors.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut ctx = self.query_context();
+        ctx.vectors = &filtered_vectors;
+        let touched = filtered_vectors
+            .keys()
+            .filter(|&&st| self.partitions.tile_stripe_ref(window, st).is_some())
+            .count();
+        let carriers = ctx.carriers(query)?;
+        Ok((carriers, u64::try_from(touched).unwrap_or(u64::MAX)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn hydrate_v9_windows(
         store: &Arc<dyn ObjectStore>,

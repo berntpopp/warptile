@@ -308,7 +308,17 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
-        Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
+        Command::Gwas(mut args) => {
+            args.loco.context_min_depth = args.traits.min_depth;
+            args.loco
+                .context_genotypes
+                .clone_from(&args.traits.genotypes);
+            args.loco.context_define.clone_from(&args.filter.define);
+            args.loco
+                .context_definition_files
+                .clone_from(&args.filter.definitions);
+            cmd_analytics::run_gwas(&args).await
+        }
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Callsets(args) => Box::pin(cmd_callsets::run_callsets(&args)).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
@@ -319,7 +329,17 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Pca(args) => cmd_pca::run_pca(&args).await,
         Command::Ancestry(args) => cmd_ancestry::run_ancestry(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
-        Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::GeneTest(mut args) => {
+            args.loco.context_min_depth = args.traits.min_depth;
+            args.loco
+                .context_genotypes
+                .clone_from(&args.traits.genotypes);
+            args.loco.context_define.clone_from(&args.filter.define);
+            args.loco
+                .context_definition_files
+                .clone_from(&args.filter.definitions);
+            cmd_gene_test::run_gene_test(&args).await
+        }
         Command::MetaGene(args) => cmd_meta::run_meta_gene(&args),
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,

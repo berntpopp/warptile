@@ -217,20 +217,30 @@ impl SqlStoreContext {
         Self::from_opened(engine, sidecar_contigs, legacy_sites, None).await
     }
 
-    /// Lists all `64 kb` windows currently populated in compacted `.wtl` tiles or live WAL.
+    /// Lists all linear `64 kb` windows currently populated in compacted `.wtl` tiles or live WAL.
+    ///
+    /// Explicitly excludes non-linear pangenome graph windows (`GRAPH_CONTIG`) so unfiltered
+    /// linear SQL queries over `variants`, `annotations`, and `genotypes` never fail on stores
+    /// containing graph alleles (`M-6`).
     #[must_use]
     pub fn all_windows(&self) -> Vec<WindowId> {
         let mut windows: BTreeSet<WindowId> = BTreeSet::new();
         for tile_id in self.engine.partitions().super_tiles.keys() {
-            windows.insert(tile_id.window);
+            if tile_id.window.contig != warptile_capsule::GRAPH_CONTIG {
+                windows.insert(tile_id.window);
+            }
         }
         for &w in self.engine.partitions().annotations.keys() {
-            windows.insert(w);
+            if w.contig != warptile_capsule::GRAPH_CONTIG {
+                windows.insert(w);
+            }
         }
         let wal = self.engine.memwal().view();
         for stripe in self.engine.known_stripes() {
             for w in wal.windows_of_stripe(stripe) {
-                windows.insert(w);
+                if w.contig != warptile_capsule::GRAPH_CONTIG {
+                    windows.insert(w);
+                }
             }
         }
         windows.into_iter().collect()
