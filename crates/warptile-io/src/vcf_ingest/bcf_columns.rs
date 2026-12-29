@@ -207,6 +207,57 @@ impl BcfColumns {
         };
         parse_values(format, notes, values)
     }
+
+    /// Formats all sample columns as tab-separated VCF text (`\tsample0\tsample1...`) so a BCF
+    /// reference block can be clipped by `--region` (including per-sample `FORMAT/LEN`) without
+    /// losing sample columns.
+    pub(super) fn append_sample_text(&self, out: &mut String) {
+        for sample in 0..self.samples {
+            out.push('\t');
+            for field in 0..self.columns.len() {
+                if field > 0 {
+                    out.push(':');
+                }
+                let Some((kind, cell)) = self.cell(sample, field) else {
+                    out.push('.');
+                    continue;
+                };
+                match kind {
+                    Kind::Genotype => out.push_str(&genotype_text(cell)),
+                    Kind::Int8 | Kind::Int16 | Kind::Int32 => {
+                        let mut any = false;
+                        for v in integers(kind, cell) {
+                            if any {
+                                out.push(',');
+                            }
+                            any = true;
+                            match v {
+                                Some(n) => {
+                                    let _ = write!(out, "{n}");
+                                }
+                                None => out.push('.'),
+                            }
+                        }
+                        if !any {
+                            out.push('.');
+                        }
+                    }
+                    Kind::Float => {
+                        let s = float_text(cell);
+                        out.push_str(if s.is_empty() { "." } else { &s });
+                    }
+                    Kind::Text => {
+                        let raw = text_bytes(cell);
+                        if raw.is_empty() {
+                            out.push('.');
+                        } else {
+                            out.push_str(&String::from_utf8_lossy(raw));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Reads name, type and place of all fields, and checks the values.

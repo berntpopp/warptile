@@ -17,9 +17,10 @@ use super::fixed::decode_pgen_variant_with_state;
 use super::{PgenGenotype, PgenSample, PgenSiteMeta, parse_pgen_header};
 use crate::bgen_ingest::{
     DEFAULT_RESIDUAL_THRESHOLD, ImputedAllele, ImputedIngestOutput, MAX_IMPUTED_CALLS,
-    VariantInfoSummary, init_capsules, mach_info_r2, make_imputed_record, normalize_imputed_chrom,
-    parse_sample_sex, rounded_i32, seal_capsules,
+    VariantInfoSummary, init_capsules, mach_info_r2, normalize_imputed_chrom, parse_sample_sex,
+    rounded_i32, seal_capsules,
 };
+use crate::bgen_write::push_imputed_call;
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 use crate::vcf_ingest::{AlleleDosages, DOSAGE_UNITS, VcfIngestOptions, ploidy_exception};
@@ -233,14 +234,17 @@ pub fn pgen_to_dosage_column(
 /// # Errors
 /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on missing companion files, header/row
 /// mismatches, or malformed records.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_pgen_fileset(
     pgen_path: &Path,
     options: &VcfIngestOptions,
     sex_overrides: Option<&BTreeMap<String, SexKaryotype>>,
+    default_karyotype: SexKaryotype,
     header_store: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<ImputedIngestOutput, CoreError> {
+    check_pgen_header_budget(pgen_path)?;
     let bytes = std::fs::read(pgen_path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", pgen_path.display())))?;
     let header = parse_pgen_header(&bytes)?;
@@ -289,7 +293,12 @@ pub fn ingest_pgen_fileset(
         .map(|s| {
             sex_overrides
                 .and_then(|m| m.get(&s.iid).copied())
-                .unwrap_or(s.karyotype)
+                .filter(|&k| k != SexKaryotype::Unknown)
+                .unwrap_or(if s.karyotype == SexKaryotype::Unknown {
+                    default_karyotype
+                } else {
+                    s.karyotype
+                })
         })
         .collect();
     let header_text = synthetic_pgen_vcf_header(&metas);
@@ -372,8 +381,8 @@ fn ingest_pgen_variant(
             .get(s_idx)
             .copied()
             .unwrap_or(PgenGenotype::Missing);
-        let called = ds_opt.is_some();
         let (eff_ds, gt, hard_i) = resolve_pgen_sample_call(exp_ploidy, raw_hc, ds_opt);
+        let called = gt.called_ploidy() > 0;
         eff_dosages.push(eff_ds);
         ploidies.push(if called { exp_ploidy } else { 0 });
         let ploidy_override = if called {
@@ -381,12 +390,15 @@ fn ingest_pgen_variant(
         } else {
             None
         };
-        cap.records.push(make_imputed_record(
+        push_imputed_call(
+            cap,
             &imputed_allele,
+            contig,
+            norm_pos,
             options.partition,
             gt,
             ploidy_override,
-        ));
+        );
         if let Some(ds) = eff_ds {
             record_pgen_residual(
                 ds,
@@ -493,17 +505,21 @@ fn resolve_pgen_sample_call(
     ds_opt: Option<f64>,
 ) -> (Option<f64>, GenotypeCall, i32) {
     if exp_ploidy == 1 {
+        // Male/haploid het (0/1) or missing hardcall on non-PAR chrX is invalid -> missing.
+        if matches!(raw_hc, PgenGenotype::Missing | PgenGenotype::Het) {
+            return (None, GenotypeCall::haploid(None), 0);
+        }
         // PLINK 2 encodes haploid dosages on the 0..2 scale; halve to 0..1.
         let ds_hap = ds_opt.map(|d| (d * 0.5).clamp(0.0, 1.0));
         let h = ds_hap.map(|d| u8::from(d >= 0.5));
         let gt = GenotypeCall::haploid(h.map(u16::from));
         return (ds_hap, gt, i32::from(h.unwrap_or(0)));
     }
-    let hc = if raw_hc == PgenGenotype::Missing && ds_opt.is_none() {
-        PgenGenotype::Missing
-    } else {
-        dosage_to_hardcall(ds_opt)
-    };
+    // Preserve explicit PGEN Missing hardcall even when a dosage track value is present.
+    if raw_hc == PgenGenotype::Missing {
+        return (ds_opt, GenotypeCall::diploid(None, None, false), 0);
+    }
+    let hc = dosage_to_hardcall(ds_opt);
     let gt = match hc {
         PgenGenotype::HomRef => GenotypeCall::hom_ref(false),
         PgenGenotype::Het => GenotypeCall::diploid(Some(0), Some(1), false),
@@ -511,6 +527,27 @@ fn resolve_pgen_sample_call(
         PgenGenotype::Missing => GenotypeCall::diploid(None, None, false),
     };
     (ds_opt, gt, i32::from(hc.dosage().unwrap_or(0)))
+}
+
+fn check_pgen_header_budget(path: &Path) -> Result<(), CoreError> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
+    let mut prefix = [0_u8; 11];
+    if f.read_exact(&mut prefix).is_err() {
+        return Ok(());
+    }
+    let v_ct = u32::from_le_bytes([prefix[3], prefix[4], prefix[5], prefix[6]]);
+    let s_ct = u32::from_le_bytes([prefix[7], prefix[8], prefix[9], prefix[10]]);
+    let total = u64::from(v_ct).saturating_mul(u64::from(s_ct));
+    if total > MAX_IMPUTED_CALLS {
+        return Err(CoreError::Codec(format!(
+            "PGEN file {} declares {total} calls ({v_ct} variants x {s_ct} samples), exceeding the \
+             in-memory cap of {MAX_IMPUTED_CALLS}; split by chromosome or region",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn find_companion(pgen_path: &Path, suffixes: &[&str]) -> Result<PathBuf, CoreError> {

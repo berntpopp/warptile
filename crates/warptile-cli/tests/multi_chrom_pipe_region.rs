@@ -143,8 +143,51 @@ fn per_chromosome_ingest_matches_single_joined_file_and_rejects_overlap() {
         ],
     );
     let list_cs1_text = fs::read_to_string(&list_cs1).unwrap();
+    assert!(list_cs1_text.contains("##INFO=<ID=CUSTOM_TAG,"));
     assert!(list_cs1_text.contains("CUSTOM_TAG=keep_chr1"));
     assert!(list_cs1_text.contains("CUSTOM_TAG=keep_chr2"));
+
+    // Per-chromosome ingest with `--region chr1:50-200` validates against union of headers
+    // (does not fail on chr2.vcf which lacks chr1!).
+    let reg_chrom_store = Store::init(&["--plaintext"]);
+    let rc_map = reg_chrom_store.write("samples.tsv", SAMPLES_MAP);
+    let rc_chr1 = reg_chrom_store.write(
+        "only_chr1.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr1\t100\trs1\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\t1/1\n",
+    );
+    let rc_chr2 = reg_chrom_store.write(
+        "only_chr2.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr2,length=242193529>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr2\t200\trs2\tG\tA\t50\tPASS\t.\tGT\t1/1\t0/1\t0/0\n",
+    );
+    reg_chrom_store.run(
+        "ingest",
+        &[
+            "--input",
+            &rc_chr1,
+            "--input",
+            &rc_chr2,
+            "--samples",
+            &rc_map,
+            "--region",
+            "chr1:50-200",
+        ],
+    );
+    assert_eq!(
+        reg_chrom_store.run("an", &["--contig", "chr1", "--pos", "99"])["an_non_star"],
+        6
+    );
+    assert_eq!(
+        reg_chrom_store.run("an", &["--contig", "chr2", "--pos", "199"])["an_non_star"],
+        0
+    );
 
     // Mode B: repeated `--input` flags in one call.
     let multi_store = Store::init(&["--plaintext"]);
@@ -324,6 +367,7 @@ fn stdin_pipe_supports_plain_vcf_bgzf_and_bcf() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn region_slicing_filters_variants_and_clips_non_ref_blocks() {
     let gvcf = "\
 ##fileformat=VCFv4.2
@@ -432,6 +476,40 @@ chr2\t500\trs_chr2_out\tG\tT,<NON_REF>\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30
     assert!(
         reg_err.contains("chr99"),
         "expected unknown contig error, got: {reg_err}"
+    );
+
+    // B-B1: Clipping a BCF reference block preserves all sample columns and clips END bounds.
+    let bcf_src_store = Store::init(&["--plaintext"]);
+    let gvcf_src = bcf_src_store.write("src.g.vcf", gvcf);
+    bcf_src_store.run("ingest", &["--input", &gvcf_src]);
+    let exported_bcf = bcf_src_store.path("src.g.bcf");
+    bcf_src_store.run(
+        "export",
+        &[
+            "--format",
+            "bcf",
+            "--callset-id",
+            "1",
+            "--output",
+            &exported_bcf,
+        ],
+    );
+    let bcf_clip_store = Store::init(&["--plaintext"]);
+    bcf_clip_store.run(
+        "ingest",
+        &["--input", &exported_bcf, "--region", "chr1:200-350"],
+    );
+    assert_eq!(
+        bcf_clip_store.run("an", &["--contig", "chr1", "--pos", "249"])["an_non_star"],
+        2
+    );
+    assert_eq!(
+        bcf_clip_store.run("an", &["--contig", "chr1", "--pos", "210"])["an_non_star"],
+        2
+    );
+    assert_eq!(
+        bcf_clip_store.run("an", &["--contig", "chr1", "--pos", "149"])["an_non_star"],
+        0
     );
 }
 

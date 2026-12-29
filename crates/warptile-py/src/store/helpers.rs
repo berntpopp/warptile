@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, VariantClass};
+use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError};
 use warptile_io::{ArrowColumn, ArrowProjectionConfig, CohortVariantSite, ContigRegistry};
 use warptile_stripe::AlleleAnnotationTable;
 
@@ -24,31 +24,32 @@ pub(super) fn ensure_no_pending_erasure(meta_dir: &Path) -> Result<(), CoreError
 
 pub(super) fn insert_site(
     map: &mut BTreeMap<(ContigId, u32, AlleleUid), (CohortVariantSite, bool)>,
-    contig: ContigId,
-    pos_0based: u32,
-    uid: AlleleUid,
+    site: CohortVariantSite,
     wal_only: bool,
 ) {
-    map.entry((contig, pos_0based, uid))
-        .and_modify(|(_, is_wal)| {
+    let key = (site.contig, site.pos_0based, site.allele_uid);
+    map.entry(key)
+        .and_modify(|(existing, is_wal)| {
             if !wal_only {
                 *is_wal = false;
             }
+            if existing.ref_bases.is_empty() && !site.ref_bases.is_empty() {
+                existing.ref_bases.clone_from(&site.ref_bases);
+                existing.alt_bases.clone_from(&site.alt_bases);
+                existing.variant_class = site.variant_class;
+                existing.record_id.clone_from(&site.record_id);
+            }
         })
-        .or_insert_with(|| {
-            (
-                CohortVariantSite {
-                    contig,
-                    pos_0based,
-                    record_id: None,
-                    ref_bases: Vec::new(),
-                    alt_bases: Vec::new(),
-                    allele_uid: uid,
-                    variant_class: VariantClass::Snv,
-                },
-                wal_only,
-            )
-        });
+        .or_insert((site, wal_only));
+}
+
+pub(super) fn site_overlaps_region(site: &CohortVariantSite, region: RegionSpec) -> bool {
+    if site.contig != region.contig {
+        return false;
+    }
+    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);
+    let end_excl = site.pos_0based.saturating_add(ref_len);
+    site.pos_0based < region.end_0based_excl && end_excl > region.start_0based
 }
 
 pub(super) fn linear_pos_from_uid(uid: &AlleleUid) -> Option<u32> {

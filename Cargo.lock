@@ -3042,6 +3042,7 @@ dependencies = [
  "tokio",
  "warptile-capsule",
  "warptile-catalog",
+ "warptile-codec",
  "warptile-core",
  "warptile-io",
  "warptile-stripe",

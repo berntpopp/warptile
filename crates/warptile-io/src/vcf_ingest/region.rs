@@ -103,7 +103,12 @@ impl IngestRegion {
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] naming the unknown contig.
-pub(super) fn validate_regions_against_header(
+/// Verifies that every requested region's contig matches at least one declared `##contig` header
+/// when the VCF/BCF header declares contigs.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] when a region targets a contig absent from `header_contigs`.
+pub fn validate_regions_against_header(
     regions: &[IngestRegion],
     header_contigs: &[String],
 ) -> Result<(), CoreError> {
@@ -193,13 +198,126 @@ pub(super) fn filter_and_clip_line<'a>(
                     out.push(Cow::Borrowed(line));
                 } else {
                     out.push(Cow::Owned(rewrite_ref_block_bounds(
-                        line, c_start, c_end, len_idx,
+                        line, start_0, c_start, c_end, len_idx,
                     )));
                 }
             }
         }
     }
     out
+}
+
+/// Returns `true` when `line` has a pure reference-block `ALT` (`.`, `<NON_REF>`, `<*>`) that
+/// could need sample-level `FORMAT/LEN` inspection or bound rewriting under `--region`.
+pub(super) fn is_ref_block_line_candidate(line: &str) -> bool {
+    line.split('\t').nth(4).is_some_and(is_pure_ref_block_alt)
+}
+
+/// Stateful per-stream `--region` clipper that:
+/// 1. Preserves BCF sample columns when clipping BCF reference blocks (`B-B1`).
+/// 2. Rewrites per-sample `FORMAT/LEN` without extending shorter-`LEN` samples (`B-H1`).
+/// 3. Buffers extra fragments from disjoint regions on the same contig so the emitted stream stays
+///    in strictly non-decreasing genomic coordinate order across batch boundaries.
+#[derive(Default)]
+pub(super) struct RegionClipper {
+    /// Extra clipped fragments `(chrom, pos_1based, line_number, text)` awaiting emission.
+    deferred: Vec<(String, u32, u64, String)>,
+}
+
+impl RegionClipper {
+    /// Filters and clips one input line, appending ready lines in genomic coordinate order to
+    /// `out`.
+    pub(super) fn push_line(
+        &mut self,
+        number: u64,
+        text: &str,
+        mut columns: Option<super::bcf_columns::BcfColumns>,
+        regions: &[IngestRegion],
+        out: &mut Vec<super::source::NumberedLine<'static>>,
+    ) {
+        if let Some((chrom, pos)) = line_chrom_pos(text) {
+            self.drain_ready(Some((chrom, pos)), out);
+        }
+        // For BCF reference blocks (`columns.is_some()`), materialize sample text before clipping
+        // so `filter_and_clip_line` sees `FORMAT/LEN` and preserves every sample column on rewrite.
+        let materialized: Option<String> = if columns.is_some() && is_ref_block_line_candidate(text)
+        {
+            let mut full = text.to_owned();
+            if let Some(ref cols) = columns {
+                cols.append_sample_text(&mut full);
+            }
+            Some(full)
+        } else {
+            None
+        };
+        let input_str = materialized.as_deref().unwrap_or(text);
+        let fragments = filter_and_clip_line(input_str, regions);
+        for (idx, frag) in fragments.into_iter().enumerate() {
+            let unmodified = matches!(frag, Cow::Borrowed(_));
+            if idx == 0 {
+                let (line_text, line_cols) = if unmodified && columns.is_some() {
+                    (Cow::Owned(text.to_owned()), columns.take())
+                } else {
+                    (Cow::Owned(frag.into_owned()), None)
+                };
+                out.push(super::source::NumberedLine {
+                    number,
+                    text: line_text,
+                    columns: line_cols,
+                });
+            } else {
+                let owned = frag.into_owned();
+                if let Some((c, p)) = line_chrom_pos(&owned) {
+                    let c_owned = c.to_owned();
+                    let insert_at = self
+                        .deferred
+                        .iter()
+                        .position(|(dc, dp, _, _)| dc == &c_owned && *dp > p)
+                        .unwrap_or(self.deferred.len());
+                    self.deferred.insert(insert_at, (c_owned, p, number, owned));
+                }
+            }
+        }
+    }
+
+    /// Flushes all remaining deferred fragments at EOF in genomic order.
+    pub(super) fn finish(&mut self, out: &mut Vec<super::source::NumberedLine<'static>>) {
+        self.drain_ready(None, out);
+    }
+
+    fn drain_ready(
+        &mut self,
+        current: Option<(&str, u32)>,
+        out: &mut Vec<super::source::NumberedLine<'static>>,
+    ) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for item in self.deferred.drain(..) {
+            let ready = match current {
+                None => true,
+                Some((chrom, pos)) => item.0 != chrom || item.1 <= pos,
+            };
+            if ready {
+                out.push(super::source::NumberedLine {
+                    number: item.2,
+                    text: Cow::Owned(item.3),
+                    columns: None,
+                });
+            } else {
+                keep.push(item);
+            }
+        }
+        self.deferred = keep;
+    }
+}
+
+fn line_chrom_pos(line: &str) -> Option<(&str, u32)> {
+    let mut cols = line.split('\t');
+    let chrom = cols.next()?;
+    let pos = cols.next()?.parse::<u32>().ok()?;
+    Some((chrom, pos))
 }
 
 fn merged_contig_intervals(chrom: &str, regions: &[IngestRegion]) -> Vec<(u32, u32)> {
@@ -241,6 +359,7 @@ fn parse_info_end(info: &str) -> Option<u32> {
 
 fn rewrite_ref_block_bounds(
     line: &str,
+    orig_start_0: u32,
     new_start_0: u32,
     new_end_0_excl: u32,
     len_idx: Option<usize>,
@@ -263,15 +382,42 @@ fn rewrite_ref_block_bounds(
         *info_slot = updated.join(";");
     }
     if let Some(idx) = len_idx {
-        let new_len = new_end_0_excl.saturating_sub(new_start_0).to_string();
+        let gt_idx = parts
+            .get(8)
+            .and_then(|fmt| fmt.split(':').position(|k| k == "GT"));
         for cell in parts.iter_mut().skip(9) {
             let mut sub: Vec<String> = cell.split(':').map(ToOwned::to_owned).collect();
-            if let Some(slot) = sub.get_mut(idx)
-                && slot.parse::<u32>().is_ok()
-            {
-                slot.clone_from(&new_len);
-                *cell = sub.join(":");
+            let Some(sample_len) = sub
+                .get(idx)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&l| l > 0)
+            else {
+                continue;
+            };
+            let sample_end_excl = orig_start_0.saturating_add(sample_len);
+            if sample_end_excl <= new_start_0 {
+                // Sample's own reference block ended before clip start: turn into no-call.
+                if let Some(gi) = gt_idx
+                    && let Some(gt_slot) = sub.get_mut(gi)
+                {
+                    *gt_slot = if gt_slot.contains('|') {
+                        ".|.".to_owned()
+                    } else if gt_slot.contains('/') {
+                        "./.".to_owned()
+                    } else {
+                        ".".to_owned()
+                    };
+                }
+                if let Some(len_slot) = sub.get_mut(idx) {
+                    ".".clone_into(len_slot);
+                }
+            } else if let Some(len_slot) = sub.get_mut(idx) {
+                let clipped_len = sample_end_excl
+                    .min(new_end_0_excl)
+                    .saturating_sub(new_start_0);
+                *len_slot = clipped_len.to_string();
             }
+            *cell = sub.join(":");
         }
     }
     parts.join("\t")
@@ -464,80 +610,5 @@ fn append_ext(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use std::io::Write as _;
-
-    use super::*;
-
-    #[test]
-    fn region_parsing_disjoint_clipping_format_len_and_header_validation() {
-        let r1 = IngestRegion::parse("chr1:100-200").unwrap();
-        let r2 = IngestRegion::parse("chr1:300-400").unwrap();
-        assert_eq!((r1.start_0based, r1.end_0based_excl), (99, 200));
-        assert!(r1.matches_contig("1"));
-        assert!(!r1.matches_contig("chr2"));
-
-        // Variant inside region passes unchanged.
-        let var = "1\t150\t.\tA\tG\t.\tPASS\t.\tGT\t0/1";
-        assert_eq!(filter_and_clip_line(var, std::slice::from_ref(&r1)), [var]);
-        let outside = "1\t201\t.\tA\tG\t.\tPASS\t.\tGT\t0/1";
-        assert_eq!(
-            filter_and_clip_line(outside, std::slice::from_ref(&r1)),
-            Vec::<Cow<'_, str>>::new()
-        );
-
-        // <NON_REF> ref block spanning 50..=500 across TWO disjoint regions emits TWO clipped
-        // lines and never marks the gap 201..299 callable.
-        let blk = "chr1\t50\t.\tA\t<NON_REF>\t.\t.\tEND=500\tGT:GQ\t0/0:40";
-        let clipped = filter_and_clip_line(blk, &[r2.clone(), r1.clone()]);
-        assert_eq!(
-            clipped,
-            [
-                "chr1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=200\tGT:GQ\t0/0:40",
-                "chr1\t300\t.\tA\t<NON_REF>\t.\t.\tEND=400\tGT:GQ\t0/0:40",
-            ]
-        );
-
-        // FORMAT/LEN block is clipped in POS, INFO/END, and FORMAT/LEN.
-        let len_blk = "chr1\t50\t.\tA\t<*>\t.\t.\t.\tGT:LEN:GQ\t0/0:451:40";
-        let len_clipped = filter_and_clip_line(len_blk, std::slice::from_ref(&r1));
-        assert_eq!(
-            len_clipped,
-            ["chr1\t100\t.\tA\t<*>\t.\t.\t.\tGT:LEN:GQ\t0/0:101:40"]
-        );
-
-        // Missing region contig fails header validation cleanly.
-        assert!(validate_regions_against_header(&[r1], &["chr2".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn indexed_bgzf_body_strictly_stops_at_chunk_end_offset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunked.vcf.gz");
-        let mut vpos_starts = Vec::new();
-        {
-            let file = File::create(&path).unwrap();
-            let mut w = bgzf::io::Writer::new(file);
-            for line in ["A_FIRST_RECORD\n", "B_SECOND_RECORD\n", "C_THIRD_RECORD\n"] {
-                vpos_starts.push(w.virtual_position());
-                w.write_all(line.as_bytes()).unwrap();
-            }
-            vpos_starts.push(w.virtual_position());
-            w.finish().unwrap();
-        }
-        // Two non-adjacent chunks inside the SAME BGZF block: [0..1] and [2..3], skipping B!
-        let mut body = IndexedBgzfBody {
-            reader: bgzf::io::Reader::new(File::open(&path).unwrap()),
-            chunks: vec![
-                (vpos_starts[0], vpos_starts[1]),
-                (vpos_starts[2], vpos_starts[3]),
-            ],
-            chunk_idx: 0,
-            positioned: false,
-        };
-        let mut got = String::new();
-        body.read_to_string(&mut got).unwrap();
-        assert_eq!(got, "A_FIRST_RECORD\nC_THIRD_RECORD\n");
-    }
-}
+#[path = "region_tests.rs"]
+mod tests;

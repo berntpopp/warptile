@@ -8,9 +8,11 @@ use warptile_catalog::{CallsetStatus, CallsetSubmission, WarptileEngine};
 use warptile_core::{
     CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind,
 };
-use warptile_io::{CohortVariantSite, IngestedCallset, SpooledCallsets};
+use warptile_io::{CohortVariantSite, SpooledCallsets};
 
-use super::{collect_capsule_contigs, merge_capsule_data, sort_capsule_by_contig};
+use super::{
+    collect_capsule_contigs, merge_capsule_data, merge_header_templates, sort_capsule_by_contig,
+};
 use crate::args::IngestArgs;
 use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
 use crate::cmd_write::{
@@ -81,10 +83,6 @@ pub(crate) async fn try_append_disjoint_chromosomes(
         existing_slots.push((name.clone(), subject, active_cid));
     }
 
-    let mut incoming_items = Vec::with_capacity(existing_slots.len());
-    while let Some(item) = callsets.next_callset(None)? {
-        incoming_items.push(item);
-    }
     let (changes, new_planned, touched_subjects, per_callset) = build_appended_changes(
         engine,
         meta,
@@ -92,7 +90,7 @@ pub(crate) async fn try_append_disjoint_chromosomes(
         args,
         params,
         &existing_slots,
-        incoming_items,
+        callsets,
     )
     .await?;
 
@@ -130,14 +128,15 @@ type AppendedChanges = (
     Vec<Value>,
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn build_appended_changes(
     engine: &WarptileEngine,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
     existing_slots: &[(String, GlobalSubjectId, CallsetId)],
-    incoming_items: Vec<IngestedCallset>,
+    callsets: &mut SpooledCallsets,
 ) -> Result<AppendedChanges, CoreError> {
     let mut next_cid = args.callset_id.unwrap_or_else(|| next_callset_id(engine));
     let mut changes = Vec::with_capacity(existing_slots.len());
@@ -145,7 +144,14 @@ async fn build_appended_changes(
     let mut per_callset = Vec::with_capacity(existing_slots.len());
     let mut touched_subjects = Vec::with_capacity(existing_slots.len());
 
-    for ((sample_name, subject, old_cid), incoming) in existing_slots.iter().zip(incoming_items) {
+    // Stream incoming spooled callsets one sample at a time so old+new decoded capsules are never
+    // held simultaneously for the whole cohort; `change_callsets` + `flush` commits atomically.
+    for (sample_name, subject, old_cid) in existing_slots {
+        let Some(incoming) = callsets.next_callset(None)? else {
+            return Err(CoreError::Codec(format!(
+                "spooled callset stream ended early before sample {sample_name}"
+            )));
+        };
         let old_bytes = engine.read_callset_capsule(*old_cid).await?;
         let mut merged = WarpCapsuleReader::open(&old_bytes, cap_cryptor)?.read_all()?;
         if merged.site_calls.is_some() || merged.ref_blocks.iter().any(|b| b.attrs.sites_only) {
@@ -175,6 +181,15 @@ async fn build_appended_changes(
                 params.modality,
                 meta.contigs.name_or_fallback(overlap)
             )));
+        }
+        if let Some(sha) = merge_header_templates(
+            &mut meta.headers,
+            &[
+                merged.header_template_sha256,
+                incoming_data.header_template_sha256,
+            ],
+        )? {
+            merged.header_template_sha256 = sha;
         }
         merge_capsule_data(&mut merged, incoming_data);
         sort_capsule_by_contig(&mut merged);

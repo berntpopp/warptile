@@ -17,7 +17,7 @@ use super::bcf_records::{line_of_record, split_records};
 use super::bulk_parse::STRUCTURAL_INFO;
 use super::io_helpers::{read_bcf_header_with_raw, read_bounded_header_string};
 use super::pieces::{Buffer, Pieces};
-use super::region::{IngestRegion, filter_and_clip_line};
+use super::region::{IngestRegion, RegionClipper};
 use super::source_open::open_path_with_regions;
 use crate::vcf_header::parse_header;
 
@@ -96,51 +96,31 @@ impl LineBatch {
         parse(&lines.into_iter().collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Passes lines overlapping `regions` (clipping `<NON_REF>` `END=` blocks to region bounds).
+    /// Passes lines overlapping `regions`, using `clipper` to preserve BCF sample columns on
+    /// clipped reference blocks and maintain strict genomic order across disjoint regions.
     ///
     /// # Errors
     /// Same as [`Self::with_lines`].
     pub(super) fn with_filtered_lines<T>(
         &mut self,
         regions: &[IngestRegion],
+        clipper: &mut RegionClipper,
         parse: impl FnOnce(&[NumberedLine<'_>]) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         if regions.is_empty() {
             return self.with_lines(parse);
         }
+        let mut kept: Vec<NumberedLine<'static>> = Vec::new();
         if self.places.is_empty() {
-            let mut kept = Vec::new();
             for line in std::mem::take(&mut self.records) {
-                let mut cols = line.columns;
-                let number = line.number;
-                let emitted: Vec<(bool, String)> = filter_and_clip_line(&line.text, regions)
-                    .into_iter()
-                    .map(|c| (matches!(c, Cow::Borrowed(_)), c.into_owned()))
-                    .collect();
-                for (unmodified, text) in emitted {
-                    kept.push(NumberedLine {
-                        number,
-                        text: Cow::Owned(text),
-                        columns: if unmodified { cols.take() } else { None },
-                    });
-                }
+                clipper.push_line(line.number, &line.text, line.columns, regions, &mut kept);
             }
             return parse(&kept);
         }
         self.with_lines(|lines| {
-            let kept: Vec<NumberedLine<'_>> = lines
-                .iter()
-                .flat_map(|line| {
-                    let number = line.number;
-                    filter_and_clip_line(&line.text, regions)
-                        .into_iter()
-                        .map(move |text| NumberedLine {
-                            number,
-                            text,
-                            columns: None,
-                        })
-                })
-                .collect();
+            for line in lines {
+                clipper.push_line(line.number, &line.text, None, regions, &mut kept);
+            }
             parse(&kept)
         })
     }

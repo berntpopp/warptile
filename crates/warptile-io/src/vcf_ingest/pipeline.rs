@@ -50,9 +50,10 @@ pub(super) fn for_each_batch(
                 }
             }
         });
+        let mut clipper = super::region::RegionClipper::default();
         for item in full_rx {
             let mut batch = item?;
-            batch.with_filtered_lines(&options.regions, |lines| {
+            batch.with_filtered_lines(&options.regions, &mut clipper, |lines| {
                 if lines.is_empty() {
                     Ok(())
                 } else {
@@ -61,6 +62,13 @@ pub(super) fn for_each_batch(
             })?;
             // Without a reader there is nobody to reuse the buffers.
             let _ = used_tx.send(batch);
+        }
+        if !options.regions.is_empty() {
+            let mut tail = Vec::new();
+            clipper.finish(&mut tail);
+            if !tail.is_empty() {
+                parse(&tail)?;
+            }
         }
         Ok(())
     })

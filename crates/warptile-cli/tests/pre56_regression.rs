@@ -23,12 +23,14 @@ use common::{HEADER, Store};
 use warptile_capsule::{
     CapsuleDiffer, CapsuleMode, HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter,
 };
-use warptile_catalog::{CallsetSubmission, EngineConfig, LocusQuery, QueryPolicy, WarptileEngine};
+use warptile_catalog::{
+    CallsetSubmission, CompactionOptions, EngineConfig, LocusQuery, QueryPolicy, WarptileEngine,
+};
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocusAnchor, MissingQuality,
     ModalitySlot, PartitionKind, PhaseInfo, RefBlockAttrs, ReferenceBlockInterval,
-    SpanningDeletionInterval, VariantClass,
+    SpanningDeletionInterval, SubjectStripeId, VariantClass,
 };
 use warptile_io::{
     ContigRegistry, VcfIngestOptions, ingest_vcf_str_collapsing, into_callset_submission,
@@ -494,6 +496,25 @@ async fn pre56_uncoalesced_capsule_replace_delete_shred_has_exact_parity() {
         &probes,
         &alleles,
         "after modified replace + delete uncoalesced bob",
+    );
+
+    // 3b. Compact stripe 0 into binary .wtl Super-Tiles and verify exact parity post-compaction!
+    let compact_opts = CompactionOptions { force: true };
+    pre56_engine
+        .compact_stripe(SubjectStripeId(0), compact_opts)
+        .await
+        .unwrap();
+    fresh_after_del
+        .compact_stripe(SubjectStripeId(0), compact_opts)
+        .await
+        .unwrap();
+    assert_engine_parity(
+        &mut pre56_engine,
+        &mut fresh_after_del,
+        chr1,
+        &probes,
+        &alleles,
+        "after force-compacting stripe 0 into .wtl Super-Tiles",
     );
 
     // 4. Shred alice (subject 1) -> every probe across min_gq=0 must be AN=0, AC=0, STAR=0.

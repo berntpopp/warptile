@@ -104,8 +104,8 @@ pub use vcf_ingest::{
     to_callset_submission, wave_file_limit,
 };
 pub use vcf_ingest::{
-    IngestRegion, SymbolicSvInput, is_stdin_path, normalize_alt_bytes, open_text, sample_count,
-    sample_names, symbolic_span, unusual_source,
+    IngestRegion, SymbolicSvInput, header_contigs, is_stdin_path, normalize_alt_bytes, open_text,
+    sample_count, sample_names, symbolic_span, unusual_source, validate_regions_against_header,
 };
 pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,

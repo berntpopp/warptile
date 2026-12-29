@@ -24,7 +24,7 @@ use super::notes::IngestNotes;
 use super::open_facts::{OpenFacts, ParsedChunk, finish_chunks};
 use super::own_calls::collect_own_facts;
 use super::reference::ReferenceGenome;
-use super::region::filter_and_clip_line;
+use super::region::RegionClipper;
 use super::site::IngestStreamState;
 use super::site_index::{SiteIndex, dedup_sites, merge_site_indices_parallel};
 use super::source::{LineBatch, NumberedLine, VariantSource};
@@ -63,6 +63,7 @@ pub(super) struct FileCursor<'g> {
     source: VariantSource<'static>,
     aligner: Option<Aligner<'g>>,
     batch_buf: LineBatch,
+    clipper: RegionClipper,
     lookahead: VecDeque<NumberedLine<'static>>,
     eof: bool,
     header: HeaderInfo,
@@ -126,6 +127,7 @@ impl<'g> FileCursor<'g> {
             source,
             aligner,
             batch_buf: LineBatch::default(),
+            clipper: RegionClipper::default(),
             lookahead: VecDeque::new(),
             eof: false,
             header,
@@ -150,7 +152,12 @@ impl<'g> FileCursor<'g> {
             .map_err(|e| with_ctx(&self.path, e))?;
             if !got {
                 self.eof = true;
-                return Ok(false);
+                if !self.options.regions.is_empty() {
+                    let mut tail = Vec::new();
+                    self.clipper.finish(&mut tail);
+                    self.lookahead.extend(tail);
+                }
+                return Ok(!self.lookahead.is_empty());
             }
             let lines = self
                 .batch_buf
@@ -159,22 +166,17 @@ impl<'g> FileCursor<'g> {
             if self.options.regions.is_empty() {
                 self.lookahead.extend(lines);
             } else {
+                let mut emitted = Vec::new();
                 for line in lines {
-                    let mut cols = line.columns;
-                    let number = line.number;
-                    let emitted: Vec<(bool, String)> =
-                        filter_and_clip_line(&line.text, &self.options.regions)
-                            .into_iter()
-                            .map(|c| (matches!(c, std::borrow::Cow::Borrowed(_)), c.into_owned()))
-                            .collect();
-                    for (unmodified, text) in emitted {
-                        self.lookahead.push_back(NumberedLine {
-                            number,
-                            text: std::borrow::Cow::Owned(text),
-                            columns: if unmodified { cols.take() } else { None },
-                        });
-                    }
+                    self.clipper.push_line(
+                        line.number,
+                        &line.text,
+                        line.columns,
+                        &self.options.regions,
+                        &mut emitted,
+                    );
                 }
+                self.lookahead.extend(emitted);
             }
         }
         Ok(!self.lookahead.is_empty())

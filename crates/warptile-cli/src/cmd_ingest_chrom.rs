@@ -15,14 +15,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use warptile_capsule::{WarpCapsuleData, WarpCapsuleWriter};
+use warptile_capsule::{
+    HeaderTemplateStore, VcfHeaderTemplate, WarpCapsuleData, WarpCapsuleWriter,
+};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{
     CallsetId, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId, LocusAnchor,
 };
 use warptile_io::{
-    CohortVariantSite, IngestedCallset, SpooledCallsets, VcfIngestOptions, into_callset_submission,
-    is_stdin_path, sample_names, spool_vcf_or_bcf_path,
+    CohortVariantSite, IngestRegion, IngestedCallset, SpooledCallsets, VcfIngestOptions,
+    header_contigs, into_callset_submission, is_stdin_path, sample_names, spool_vcf_or_bcf_path,
+    validate_regions_against_header,
 };
 
 pub(crate) use self::append::try_append_disjoint_chromosomes;
@@ -109,7 +112,7 @@ pub(crate) async fn ingest_per_chrom_files(
     values: Option<&ImportValues>,
 ) -> Result<Value, CoreError> {
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
-    let (mut spooled_files, all_sites, imports, sample_order, same_order) =
+    let (mut spooled_files, all_sites, imports, sample_order, same_order, header_shas) =
         spool_chrom_files(paths, meta, args, params, options)?;
 
     let first_path = paths
@@ -141,7 +144,7 @@ pub(crate) async fn ingest_per_chrom_files(
         .iter()
         .any(|p| !engine.callsets_for_subject(p.subject).is_empty());
     let touched = stripes_of(planned.iter().map(|p| p.subject));
-    let merged_header_sha = register_union_contig_header(meta, &all_sites)?;
+    let merged_header_sha = merge_header_templates(&mut meta.headers, &header_shas)?;
     meta.index_sites(all_sites);
     register_samples(engine, meta, sample_map, params.karyotype, &planned)?;
     let all_cids: Vec<CallsetId> = planned.iter().map(|p| p.callset).collect();
@@ -187,6 +190,7 @@ type SpooledChromSet = (
     Vec<ImportRecord>,
     Vec<String>,
     bool,
+    Vec<[u8; 32]>,
 );
 
 fn spool_chrom_files(
@@ -198,26 +202,57 @@ fn spool_chrom_files(
 ) -> Result<SpooledChromSet, CoreError> {
     let collapse =
         args.collapse_hom_ref || args.bulk_load || params.storage_profile.is_locus_only();
+    let per_file_contigs: Vec<Vec<String>> = paths
+        .iter()
+        .map(|p| header_contigs(p))
+        .collect::<Result<_, _>>()?;
+    if !options.regions.is_empty() {
+        let union_contigs: Vec<String> = per_file_contigs.iter().flatten().cloned().collect();
+        validate_regions_against_header(&options.regions, &union_contigs)?;
+    }
+
     let mut spooled_files = Vec::with_capacity(paths.len());
     let mut seen_contigs: BTreeSet<ContigId> = BTreeSet::new();
     let mut all_sites: Vec<CohortVariantSite> = Vec::new();
     let mut imports = Vec::with_capacity(paths.len());
     let mut sample_order: Vec<String> = Vec::new();
     let mut same_order = true;
+    let mut header_shas: Vec<[u8; 32]> = Vec::with_capacity(paths.len());
 
-    for path in paths {
+    for (path, declared) in paths.iter().zip(&per_file_contigs) {
+        let file_opts = if options.regions.is_empty() || declared.is_empty() {
+            options.clone()
+        } else {
+            let matched: Vec<IngestRegion> = options
+                .regions
+                .iter()
+                .filter(|r| declared.iter().any(|c| r.matches_contig(c)))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            VcfIngestOptions {
+                regions: matched,
+                ..options.clone()
+            }
+        };
         let import =
             ImportedFile::new(path, args.label.as_deref()).aligned_to(options.reference.as_deref());
         // Preserve INFO tags in lossless capsules (never call without_info_in_rows here).
         let mut spooled = spool_vcf_or_bcf_path(
             path,
-            options,
+            &file_opts,
             collapse,
             &mut meta.headers,
             &mut meta.contigs,
         )?;
+        if let Some(sha) = spooled.header_template_sha256() {
+            header_shas.push(sha);
+        }
         let file_sites = spooled.take_sites();
-        let file_contigs: BTreeSet<ContigId> = file_sites.iter().map(|s| s.contig).collect();
+        let mut file_contigs: BTreeSet<ContigId> = file_sites.iter().map(|s| s.contig).collect();
+        file_contigs.extend(spooled.first_sample_contigs());
         for &cid in &file_contigs {
             if !seen_contigs.insert(cid) {
                 return Err(CoreError::Codec(format!(
@@ -245,7 +280,14 @@ fn spool_chrom_files(
             sample_order.len()
         )));
     }
-    Ok((spooled_files, all_sites, imports, sample_order, same_order))
+    Ok((
+        spooled_files,
+        all_sites,
+        imports,
+        sample_order,
+        same_order,
+        header_shas,
+    ))
 }
 
 fn assign_planned_ids(
@@ -421,24 +463,33 @@ async fn submit_merged_sample(
     }))
 }
 
-fn register_union_contig_header(
-    meta: &mut StoreMeta,
-    sites: &[CohortVariantSite],
+/// Merges actual source VCF header templates (preserving `##fileformat`, `##reference`,
+/// `##contig`, `##INFO`, `##FORMAT`, `##FILTER`, `##ALT`, etc.) in stable deduplicated order.
+pub(super) fn merge_header_templates(
+    headers: &mut HeaderTemplateStore,
+    shas: &[[u8; 32]],
 ) -> Result<Option<[u8; 32]>, CoreError> {
-    let contigs: BTreeSet<ContigId> = sites.iter().map(|s| s.contig).collect();
-    if contigs.is_empty() {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut meta_lines: Vec<String> = Vec::new();
+    let mut fixed_columns: Option<Vec<String>> = None;
+    for sha in shas {
+        let Some(tpl) = headers.get(sha) else {
+            continue;
+        };
+        if fixed_columns.is_none() {
+            fixed_columns = Some(tpl.fixed_columns().to_vec());
+        }
+        for line in tpl.meta_lines() {
+            if seen.insert(line.clone()) {
+                meta_lines.push(line.clone());
+            }
+        }
+    }
+    let Some(fixed) = fixed_columns else {
         return Ok(None);
-    }
-    let mut header = String::from("##fileformat=VCFv4.2\n");
-    for cid in contigs {
-        header.push_str("##contig=<ID=");
-        header.push_str(&meta.contigs.name_or_fallback(cid));
-        header.push_str(">\n");
-    }
-    header.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
-    header.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n");
-    let (sha, _) = meta.headers.ingest_vcf_header(&header)?;
-    Ok(Some(sha))
+    };
+    let merged = VcfHeaderTemplate::new(meta_lines, fixed)?;
+    Ok(Some(headers.register(merged)))
 }
 
 pub(super) fn collect_capsule_contigs(data: &WarpCapsuleData, out: &mut BTreeSet<ContigId>) {

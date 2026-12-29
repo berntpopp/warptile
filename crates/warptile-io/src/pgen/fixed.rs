@@ -237,7 +237,7 @@ pub fn write_pgen_dosage_0x10<W: Write>(
 
         let vrtype = if sparse_deltas.is_empty() {
             base_vrtype
-        } else if sparse_deltas.len().saturating_mul(4) < n_usize {
+        } else if sparse_deltas.len() <= n_usize / 8 {
             let ids: Vec<u32> = sparse_deltas.iter().map(|&(id, _)| id).collect();
             let mut dw = WireWriter::new();
             encode_difflist_sample_ids(&mut dw, sample_ct, &ids)?;
@@ -398,14 +398,28 @@ fn decode_hardcall_prefix<'a>(
             Ok((out, cur))
         }
         1 => {
+            let cat = cur.read_u8()?;
+            let (low_g, high_g) = match cat {
+                1 => (PgenGenotype::HomRef, PgenGenotype::Het),
+                2 => (PgenGenotype::HomRef, PgenGenotype::HomAlt),
+                3 => (PgenGenotype::HomRef, PgenGenotype::Missing),
+                5 => (PgenGenotype::Het, PgenGenotype::HomAlt),
+                6 => (PgenGenotype::Het, PgenGenotype::Missing),
+                9 => (PgenGenotype::HomAlt, PgenGenotype::Missing),
+                other => {
+                    return Err(CoreError::Codec(format!(
+                        "invalid PGEN vrtype 1 category byte {other} (expected 1, 2, 3, 5, 6, or 9)"
+                    )));
+                }
+            };
             let bits = cur.read_slice(n.div_ceil(8))?;
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let b = bits.get(i / 8).copied().unwrap_or(0);
                 let g = if ((b >> (i % 8)) & 1) == 0 {
-                    PgenGenotype::HomRef
+                    low_g
                 } else {
-                    PgenGenotype::HomAlt
+                    high_g
                 };
                 out.push(g);
             }
@@ -424,17 +438,9 @@ fn decode_hardcall_prefix<'a>(
             let prev = prev_non_ld.ok_or_else(|| {
                 CoreError::Codec("PGEN LD-compressed record missing reference genotypes".to_owned())
             })?;
-            let mut out: Vec<PgenGenotype> = if base_vrtype == 3 {
-                prev.iter()
-                    .map(|&g| match g {
-                        PgenGenotype::HomRef => PgenGenotype::HomAlt,
-                        PgenGenotype::HomAlt => PgenGenotype::HomRef,
-                        other => other,
-                    })
-                    .collect()
-            } else {
-                prev.to_vec()
-            };
+            // Per upstream pgen_spec.tex / pgenlib: patch difflist entries onto prev_non_ld FIRST,
+            // then invert HomRef (0) <-> HomAlt (2) for vrtype 3 AFTER patching.
+            let mut out = prev.to_vec();
             let exc_len = usize::try_from(cur.read_varint_u64()?).map_err(|_| {
                 CoreError::IntegerOverflow {
                     context: "PGEN LD difflist length",
@@ -444,8 +450,18 @@ fn decode_hardcall_prefix<'a>(
                 let excs = decode_difflist_entries(&mut cur, sample_ct, exc_len, None, true)?;
                 apply_geno_exceptions(&mut out, &excs, sample_ct)?;
             }
+            if base_vrtype == 3 {
+                for g in &mut out {
+                    *g = match *g {
+                        PgenGenotype::HomRef => PgenGenotype::HomAlt,
+                        PgenGenotype::HomAlt => PgenGenotype::HomRef,
+                        other => other,
+                    };
+                }
+            }
             Ok((out, cur))
         }
+        5 => Ok((vec![PgenGenotype::HomRef; n], cur)),
         4 | 6 | 7 => {
             let maj = PgenGenotype::from_code(base_vrtype.saturating_sub(4));
             let exc_len = usize::try_from(cur.read_varint_u64()?).map_err(|_| {

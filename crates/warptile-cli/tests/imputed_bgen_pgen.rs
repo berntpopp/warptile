@@ -508,6 +508,28 @@ fn pgen_chrx_male_haploid_ukb_chrom_normalization_and_validation() {
     let x_an = store.run("an", &["--contig", "chrX", "--pos", "49999999"]);
     assert_eq!(x_an["an_non_star"], 6);
 
+    // A-H4: Imputed callset Arrow/Parquet export emits null `gq` and `dp`, never fabricated 0!
+    let cs_json_path = store.path("cs1.arrow.json");
+    store.run(
+        "export",
+        &[
+            "--format",
+            "arrow-json",
+            "--callset-id",
+            "1",
+            "--fields",
+            "contig,pos,gt,gq,dp",
+            "--output",
+            &cs_json_path,
+        ],
+    );
+    let cs_rows: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cs_json_path).unwrap()).unwrap();
+    for row in cs_rows.as_array().unwrap() {
+        assert!(row["gq"].is_null(), "imputed gq must be null, got {row}");
+        assert!(row["dp"].is_null(), "imputed dp must be null, got {row}");
+    }
+
     // Multiallelic `.pvar` must be rejected with a clear error rather than corrupting allele UIDs.
     let bad_store = Store::init(&["--plaintext"]);
     let bad_pgen = bad_store.path("multi.pgen");

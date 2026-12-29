@@ -242,6 +242,44 @@ impl SpooledCallsets {
         std::mem::take(&mut self.sites)
     }
 
+    /// Header template SHA-256 shared by the spooled callsets of this file, if non-empty.
+    #[must_use]
+    pub fn header_template_sha256(&self) -> Option<[u8; 32]> {
+        self.pending
+            .front()
+            .map(|s| s.data.header_template_sha256)
+            .or_else(|| self.ready.front().map(|c| c.header_template_sha256))
+    }
+
+    /// Contigs observed in records, reference blocks, spanning deletions, or sealed chunks of the
+    /// first spooled sample (used for early overlap validation on ref-block-only chromosome files).
+    #[must_use]
+    pub fn first_sample_contigs(&self) -> std::collections::BTreeSet<ContigId> {
+        let mut out = std::collections::BTreeSet::new();
+        if let Some(s) = self.pending.front() {
+            for &c in s.next_chunk_ord.keys() {
+                out.insert(c);
+            }
+            for b in &s.data.ref_blocks {
+                out.insert(b.contig);
+            }
+            for d in &s.data.spanning_deletions {
+                out.insert(d.contig);
+            }
+            for w in &s.data.witnesses {
+                out.insert(w.contig);
+            }
+            for r in &s.data.records {
+                if let warptile_core::LocusAnchor::Linear { contig, .. }
+                | warptile_core::LocusAnchor::RegionRepeat { contig, .. } = r.anchor
+                {
+                    out.insert(contig);
+                }
+            }
+        }
+        out
+    }
+
     /// Number of callsets not taken yet.
     #[must_use]
     pub fn len(&self) -> usize {

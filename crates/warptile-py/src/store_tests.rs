@@ -153,4 +153,36 @@ fn store_handle_scans_uncompacted_wal_and_compacted_tiles_lazily() {
     assert_eq!(cap_batches.len(), 2);
     let cap_rows: usize = cap_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(cap_rows, 3);
+
+    // A-H3: A long-lived open handle refreshes automatically when a post-open erasure commits!
+    rt.block_on(async {
+        let mut engine = WarptileEngine::open_local(&store_path, EngineConfig::default())
+            .await
+            .unwrap();
+        engine
+            .shred_and_scrub_subject(GlobalSubjectId(1))
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+    });
+    assert_eq!(
+        handle.summary().callset_count,
+        1,
+        "long-lived handle must see post-open erasure without reopening"
+    );
+    let after_shred_ac: u64 = handle
+        .scan(&req)
+        .unwrap()
+        .map(|b| {
+            let batch = b.unwrap();
+            let col = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (0..col.len()).map(|i| col.value(i)).sum::<u64>()
+        })
+        .sum();
+    // Subject 1 (1/1 at chr1:70000) was shredded -> only subject 2 (0/1) remains => AC = 1.
+    assert_eq!(after_shred_ac, 1);
 }

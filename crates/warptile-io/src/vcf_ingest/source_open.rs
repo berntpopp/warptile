@@ -203,6 +203,19 @@ pub fn sample_names(path: &Path) -> Result<Vec<String>, CoreError> {
         .collect())
 }
 
+/// Contig names declared in `##contig` headers of `path`, in header order.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a malformed header.
+pub fn header_contigs(path: &Path) -> Result<Vec<String>, CoreError> {
+    Ok(VariantSource::open(path)?
+        .header
+        .contigs()
+        .keys()
+        .cloned()
+        .collect())
+}
+
 /// What is unusual about the variant file `path` as a source of genotypes, for a warning.
 ///
 /// # Errors

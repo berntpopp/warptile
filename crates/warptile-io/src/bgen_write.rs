@@ -1,18 +1,24 @@
 //! `BGEN v1.2` (`Layout = 2`, 8-bit unphased) binary stream writer supporting uncompressed (`0`),
 //! UK Biobank `zlib` (`1`), and `Zstd` (`2`) SNP probability blocks.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::path::Path;
 
 use flate2::Compression as ZlibCompression;
 use flate2::write::ZlibEncoder;
-use warptile_core::CoreError;
+use warptile_capsule::WarpCapsuleData;
 use warptile_core::wire::WireWriter;
+use warptile_core::{
+    CallabilityBand, ContigId, CoreError, GenotypeCall, MissingQuality, PartitionKind,
+    PloidyException, RefBlockAttrs, ReferenceBlockInterval,
+};
 use warptile_stripe::encode_gp;
 
 use crate::bgen::{
     BGEN_FLAG_LAYOUT_2, BGEN_FLAG_SAMPLE_IDS, BGEN_FLAG_ZLIB, BGEN_FLAG_ZSTD, BGEN_HEADER_LEN,
     BGEN_MAGIC, BGEN_MAX_BLOCK_BYTES, BgenGenotypeProb, BgenVariantRecord,
 };
+use crate::bgen_ingest::{ImputedAllele, MAX_IMPUTED_CALLS, make_imputed_record};
 
 /// Compression codec for `BGEN v1.2` SNP probability blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +308,71 @@ pub(crate) fn rounded_i32(value: f64) -> i32 {
         }
     }
     out
+}
+
+pub(crate) fn push_imputed_call(
+    cap: &mut WarpCapsuleData,
+    allele: &ImputedAllele,
+    contig: ContigId,
+    pos_0based: u32,
+    partition: PartitionKind,
+    gt: GenotypeCall,
+    ploidy_override: Option<PloidyException>,
+) {
+    if partition == PartitionKind::GermlineDiploid && gt.is_called_ref_only() {
+        let end_0based_excl = pos_0based.saturating_add(1);
+        let attrs = RefBlockAttrs {
+            missing: MissingQuality::of(None, None),
+            ploidy: ploidy_override,
+            sites_only: false,
+            listed: false,
+            phased: gt.phased,
+            called_first: gt.is_written_first(0),
+            one_copy: gt.one_copy(),
+        };
+        let band = CallabilityBand::from_call(None, None, 0);
+        if let Some(prev) = cap.ref_blocks.last_mut()
+            && prev.contig == contig
+            && prev.band == band
+            && prev.attrs == attrs
+            && prev.end_0based_excl == pos_0based
+        {
+            prev.end_0based_excl = end_0based_excl;
+            return;
+        }
+        cap.ref_blocks.push(ReferenceBlockInterval {
+            contig,
+            start_0based: pos_0based,
+            end_0based_excl,
+            band,
+            min_dp: 0,
+            min_gq: 0,
+            attrs,
+        });
+        return;
+    }
+    cap.records
+        .push(make_imputed_record(allele, partition, gt, ploidy_override));
+}
+
+pub(crate) fn check_bgen_header_budget(path: &Path) -> Result<(), CoreError> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
+    let mut prefix = [0_u8; 16];
+    if f.read_exact(&mut prefix).is_err() {
+        return Ok(());
+    }
+    let m = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]);
+    let n = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]);
+    let total = u64::from(m).saturating_mul(u64::from(n));
+    if total > MAX_IMPUTED_CALLS {
+        return Err(CoreError::Codec(format!(
+            "BGEN file {} declares {total} calls ({m} variants x {n} samples), exceeding the \
+             in-memory cap of {MAX_IMPUTED_CALLS}; split by chromosome or region",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

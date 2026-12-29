@@ -229,8 +229,8 @@ pub(super) fn append_capsule_record_to_accs(
                 let pass = rec.filter.is_empty() || rec.filter.iter().all(|f| f == "PASS");
                 b.append_value(pass);
             }
-            ColumnAcc::Gq(b) => b.append_value(rec.gq),
-            ColumnAcc::Dp(b) => b.append_value(rec.dp),
+            ColumnAcc::Gq(b) => b.append_option(rec.gq_opt()),
+            ColumnAcc::Dp(b) => b.append_option(rec.dp_opt()),
             ColumnAcc::Vaf(b) => {
                 let vaf = rec
                     .somatic_vaf

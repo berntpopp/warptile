@@ -76,6 +76,7 @@ pub(crate) async fn ingest_imputed_file(
                 input_path,
                 &options,
                 sex_overrides.as_ref(),
+                params.karyotype,
                 &mut meta.headers,
                 &mut meta.contigs,
                 cap_cryptor,

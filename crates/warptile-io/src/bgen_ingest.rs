@@ -15,7 +15,10 @@ use warptile_stripe::{DosageColumn, DosageEntry, encode_ds, encode_gp};
 
 use crate::bgen::{BgenGenotypeProb, BgenVariantRecord, read_bgen_v12};
 pub use crate::bgen_write::{BgenCompression, write_bgen_v12_with_compression};
-pub(crate) use crate::bgen_write::{normalize_imputed_chrom, parse_sample_sex, rounded_i32};
+pub(crate) use crate::bgen_write::{
+    check_bgen_header_budget, normalize_imputed_chrom, parse_sample_sex, push_imputed_call,
+    rounded_i32,
+};
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 use crate::vcf_ingest::{
@@ -228,6 +231,7 @@ pub fn ingest_bgen_file(
     contigs: &mut ContigRegistry,
     cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<ImputedIngestOutput, CoreError> {
+    check_bgen_header_budget(bgen_path)?;
     let bytes = std::fs::read(bgen_path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", bgen_path.display())))?;
     let bgen = read_bgen_v12(&bytes)?;
@@ -346,12 +350,15 @@ fn ingest_bgen_variant(
             None
         };
         if ds_opt.is_some() || ploidy > 0 {
-            cap.records.push(make_imputed_record(
+            push_imputed_call(
+                cap,
                 &imputed_allele,
+                contig,
+                norm_pos,
                 options.partition,
                 gt,
                 ploidy_override,
-            ));
+            );
         }
         if let Some(ds) = ds_opt {
             record_dosage_diff(
@@ -573,8 +580,7 @@ pub(crate) fn seal_capsules(
 ) -> Result<Vec<IngestedCallset>, CoreError> {
     let skip_caps = options.storage_profile.is_locus_only();
     let mut out = Vec::with_capacity(capsules.len());
-    for (sample_name, mut data) in capsules {
-        let _ = crate::vcf_ingest::collapse_hom_ref_blocks(&mut data, 0);
+    for (sample_name, data) in capsules {
         let header_template_sha256 = data.header_template_sha256;
         let provenance = data.provenance.clone();
         let capsule_bytes = if skip_caps {
