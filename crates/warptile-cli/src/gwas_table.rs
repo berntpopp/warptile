@@ -1,5 +1,6 @@
 //! Result table of `warptile gwas`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -19,8 +20,12 @@ use crate::store_sites::SiteBlock;
 
 const HEADER: &str =
     "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tT_STAT\tP\tXTY\n";
+const HEADER_NO_UID: &str = "CHROM\tPOS\tREF\tALT\tTRAIT\tN\tAC\tAN\tBETA\tSE\tT_STAT\tP\tXTY\n";
 
 const CASE_CONTROL_HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tAN\tBETA\tSE\tZ\tP\t\
+     TEST\tN_CASES\tAC_CASES\tAN_CASES\tMISSING_CASES\tN_CONTROLS\tAC_CONTROLS\tAN_CONTROLS\t\
+     MISSING_CONTROLS\tP_MISSING\n";
+const CASE_CONTROL_HEADER_NO_UID: &str = "CHROM\tPOS\tREF\tALT\tTRAIT\tN\tAC\tAN\tBETA\tSE\tZ\tP\t\
      TEST\tN_CASES\tAC_CASES\tAN_CASES\tMISSING_CASES\tN_CONTROLS\tAC_CONTROLS\tAN_CONTROLS\t\
      MISSING_CONTROLS\tP_MISSING\n";
 
@@ -44,11 +49,13 @@ pub enum Layout {
 }
 
 impl Layout {
-    const fn header(self) -> &'static str {
-        match self {
-            Self::Quantitative => HEADER,
-            Self::CaseControl => CASE_CONTROL_HEADER,
-            Self::Ssf => SSF_HEADER,
+    const fn header(self, include_allele_uid: bool) -> &'static str {
+        match (self, include_allele_uid) {
+            (Self::Quantitative, true) => HEADER,
+            (Self::Quantitative, false) => HEADER_NO_UID,
+            (Self::CaseControl, true) => CASE_CONTROL_HEADER,
+            (Self::CaseControl, false) => CASE_CONTROL_HEADER_NO_UID,
+            (Self::Ssf, _) => SSF_HEADER,
         }
     }
 }
@@ -62,6 +69,8 @@ pub struct Results<'a> {
     pub summary: Option<&'a TestSummary<'a>>,
     /// Adds the columns [`DOSAGE_COLUMNS`].
     pub has_dosages: bool,
+    /// Includes the 128-char hex `ALLELE_UID` column in TSV output (`true` by default; `#41`).
+    pub include_allele_uid: bool,
 }
 
 /// Sites returned as JSON when no file is written.
@@ -83,6 +92,8 @@ pub struct GwasOutput {
     pub written: usize,
     /// The first alleles, if no file was written.
     pub preview: Vec<serde_json::Value>,
+    /// Traits skipped with explicit reasons (e.g. covariate separation in multi-trait batch; `#41`).
+    pub skipped_traits: BTreeMap<String, String>,
 }
 
 /// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `results.out_path`,
@@ -108,6 +119,7 @@ pub fn test_region(
         layout,
         summary,
         has_dosages,
+        include_allele_uid,
     } = results;
     let mut file = out_path
         .map(|path| Ok::<_, CoreError>((path, TableFile::create(path)?)))
@@ -120,10 +132,10 @@ pub fn test_region(
     };
     // GWAS-SSF has a column for the frequency.
     if has_dosages && layout != Layout::Ssf {
-        write(layout.header().trim_end())?;
+        write(layout.header(include_allele_uid).trim_end())?;
         write(DOSAGE_COLUMNS)?;
     } else {
-        write(layout.header())?;
+        write(layout.header(include_allele_uid))?;
     }
     let contigs = meta.contigs.clone();
     // Loads the index if its format cannot be read window by window.
@@ -138,6 +150,7 @@ pub fn test_region(
         layout,
         to_file: out_path.is_some(),
         summary,
+        include_allele_uid,
     };
     let by_contig = matches!(plans, Plans::ByContig(_));
     let together = |a: &WindowId, b: &WindowId| !by_contig || a.contig == b.contig;
@@ -167,6 +180,7 @@ pub fn test_region(
                 output.written = output.written.saturating_add(part.written);
                 output.preview.append(&mut part.preview);
                 output.preview.truncate(PREVIEW_LIMIT);
+                output.skipped_traits.extend(part.skipped_traits);
                 write(&part.text)
             },
         )?;
@@ -182,6 +196,7 @@ struct Format<'a> {
     layout: Layout,
     to_file: bool,
     summary: Option<&'a TestSummary<'a>>,
+    include_allele_uid: bool,
 }
 
 impl Format<'_> {
@@ -203,6 +218,7 @@ struct Part {
     written: usize,
     text: String,
     preview: Vec<serde_json::Value>,
+    skipped_traits: BTreeMap<String, String>,
 }
 
 impl Part {
@@ -217,6 +233,13 @@ impl Part {
             sites: sites.len(),
             ..Self::default()
         };
+        if let Some(first) = sites.first() {
+            for (name, cc) in traits.iter().zip(&first.case_control) {
+                if let Some(desc) = cc.skip_reason_description() {
+                    part.skipped_traits.insert(name.clone(), desc.to_owned());
+                }
+            }
+        }
         if let Some(summary) = format.summary {
             summary.add(sites);
             if !sites.iter().any(|site| format.has_line(site)) {
@@ -262,8 +285,12 @@ impl Part {
     ) {
         let pos = u64::from(site.pos_0based) + 1;
         let [reference, alt] = alleles.map(String::from_utf8_lossy);
-        let uid = encode_uid_hex(&site.allele_uid);
-        let allele = format!("{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t");
+        let allele = if format.include_allele_uid {
+            let uid = encode_uid_hex(&site.allele_uid);
+            format!("{chrom}\t{pos}\t{reference}\t{alt}\t{uid}\t")
+        } else {
+            format!("{chrom}\t{pos}\t{reference}\t{alt}\t")
+        };
         for (i, (name, r)) in traits.iter().zip(&site.traits).enumerate() {
             if !format.is_written(r.p_value) {
                 continue;
@@ -274,22 +301,28 @@ impl Part {
             self.text.push_str(name);
             // Formatting into a `String` cannot fail.
             let _ = write!(self.text, "\t{}\t{}\t{}", r.n, r.ac, r.an);
-            let statistics = [r.beta, r.se, r.t_stat, r.p_value];
-            let last = groups.is_none().then_some(Some(r.xty));
-            for value in statistics.into_iter().chain(last) {
+            for (col_idx, value) in [r.beta, r.se, r.t_stat, r.p_value].into_iter().enumerate() {
                 self.text.push('\t');
                 match value {
+                    Some(v) if col_idx == 3 => push_p_value(&mut self.text, v),
                     Some(v) => push_float(&mut self.text, v),
                     None => self.text.push_str("NA"),
                 }
             }
+            if groups.is_none() {
+                self.text.push('\t');
+                push_float(&mut self.text, r.xty);
+            }
             if let Some(groups) = groups {
-                let _ = write!(self.text, "\t{}", test_name(groups.test));
+                let label = groups
+                    .skip_reason_label()
+                    .unwrap_or_else(|| test_name(groups.test));
+                let _ = write!(self.text, "\t{label}");
                 for g in [groups.cases, groups.controls] {
                     let _ = write!(self.text, "\t{}\t{}\t{}\t{}", g.n, g.ac, g.an, g.missing);
                 }
                 self.text.push('\t');
-                push_float(&mut self.text, groups.missing_p);
+                push_p_value(&mut self.text, groups.missing_p);
             }
             for value in r.dosage.iter().flat_map(|d| [d.frequency, d.r2]) {
                 self.text.push('\t');
@@ -336,9 +369,13 @@ impl Part {
         let of_copies = r.ac as f64 / r.an as f64;
         let of_dosages = r.dosage.and_then(|d| d.frequency);
         let frequency = of_dosages.unwrap_or(of_copies);
-        for value in [beta, se, frequency, p] {
+        for (idx, value) in [beta, se, frequency, p].into_iter().enumerate() {
             self.text.push('\t');
-            push_float(&mut self.text, value);
+            if idx == 3 {
+                push_p_value(&mut self.text, value);
+            } else {
+                push_float(&mut self.text, value);
+            }
         }
         // The other allele is that of the reference genome.
         let _ = writeln!(self.text, "\t{}\tOA", r.n);
@@ -353,6 +390,22 @@ const fn test_name(test: CaseControlTest) -> &'static str {
         CaseControlTest::Firth => "FIRTH",
         CaseControlTest::ApproximateFirth => "FIRTH_APPROX",
         CaseControlTest::Spa => "SPA",
+    }
+}
+
+/// Appends a p-value in scientific notation (e.g. `1.23e-12`) when `0 < value < 1e-4` so tiny
+/// p-values never emit long leading-zero decimals (`#41`).
+fn push_p_value(out: &mut String, value: f64) {
+    if value.is_finite() && value > 0.0 && value < 1e-4 {
+        let mut buffer = zmij::Buffer::new();
+        let short = buffer.format(value);
+        if short.contains('e') {
+            out.push_str(short);
+        } else {
+            let _ = write!(out, "{value:e}");
+        }
+    } else {
+        push_float(out, value);
     }
 }
 
@@ -426,7 +479,13 @@ fn site_json(
                 let group = |g: GroupCounts| {
                     json!({ "n": g.n, "ac": g.ac, "an": g.an, "missing": g.missing })
                 };
-                map.insert("test".to_owned(), json!(test_name(groups.test)));
+                let label = groups
+                    .skip_reason_label()
+                    .unwrap_or_else(|| test_name(groups.test));
+                map.insert("test".to_owned(), json!(label));
+                if let Some(reason) = groups.skip_reason_description() {
+                    map.insert("skip_reason".to_owned(), json!(reason));
+                }
                 map.insert("cases".to_owned(), group(groups.cases));
                 map.insert("controls".to_owned(), group(groups.controls));
                 map.insert("p_missing".to_owned(), json!(groups.missing_p));

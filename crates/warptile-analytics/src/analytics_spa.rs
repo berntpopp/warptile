@@ -292,17 +292,53 @@ pub(crate) fn saddlepoint_tail(
         let z = target.abs() / v_total.sqrt();
         0.5 * chi_square_1_tail(z * z)
     };
-    // When v0 == 0, check whether target lies outside the exact discrete support of T.
+    // When v0 == 0, check whether target lies at or beyond the exact discrete support of T.
     if v0 == 0.0 {
         let bound: f64 = if upper {
             terms.iter().map(|&(_, mu, g)| g.max(0.0) - mu * g).sum()
         } else {
             terms.iter().map(|&(_, mu, g)| g.min(0.0) - mu * g).sum()
         };
-        if (upper && target >= bound - 1e-12 * bound.abs().max(1.0))
-            || (!upper && target <= bound + 1e-12 * bound.abs().max(1.0))
-        {
-            return 0.0;
+        let tol = 1e-12 * bound.abs().max(1.0);
+        if upper {
+            if target > bound + tol {
+                return 0.0;
+            }
+            if target >= bound - tol {
+                // Exact discrete boundary probability:
+                // P(T = T_max) = prod_{g_i > 0} mu_i * prod_{g_i < 0} (1 - mu_i),
+                // evaluated in log-space via softplus for numerical stability (#67.3).
+                let log_p: f64 = terms
+                    .iter()
+                    .map(|&(eta, _, g)| {
+                        if g > 0.0 {
+                            -softplus(-eta)
+                        } else {
+                            -softplus(eta)
+                        }
+                    })
+                    .sum();
+                return log_p.exp().clamp(0.0, 1.0);
+            }
+        } else {
+            if target < bound - tol {
+                return 0.0;
+            }
+            if target <= bound + tol {
+                // Exact discrete lower boundary probability:
+                // P(T = T_min) = prod_{g_i > 0} (1 - mu_i) * prod_{g_i < 0} mu_i (#67.3).
+                let log_p: f64 = terms
+                    .iter()
+                    .map(|&(eta, _, g)| {
+                        if g > 0.0 {
+                            -softplus(eta)
+                        } else {
+                            -softplus(-eta)
+                        }
+                    })
+                    .sum();
+                return log_p.exp().clamp(0.0, 1.0);
+            }
         }
     }
 

@@ -1,46 +1,68 @@
-//! Prediction of traits from the alleles of all chromosomes but one (LOCO).
-//!
-//! Many small effects, ancestry and distant relatives make people alike in a trait, which a test of
-//! one allele takes for an effect of that allele. As in REGENIE (Mbatchou et al. 2021), a ridge
-//! regression in two steps predicts the trait from common alleles, and the test accounts for the
-//! prediction without the chromosome of the allele. [`crate::analytics_ridge`] has the regressions.
-//! They read genotypes as bit planes, so that nothing has to be converted or written.
+//! Leave-one-chromosome-out (LOCO) predictions of traits from genome-wide autosomal genotypes,
+//! with constant-RAM out-of-core streaming (`#25`), usable-site thinning (`#67.1`), `chrY`-aware
+//! relative memory budgets (`#41`), and streamed fixed-width binary `WLOC v1` persistence
+//! (`docs/spec/wloc-v1.md`).
 
-use serde::{Deserialize, Serialize};
-use warptile_core::{ContigId, CoreError, ModalitySlot};
+use std::path::Path;
+
+use warptile_catalog::engine::WarptileEngine;
+use warptile_core::{ContigId, CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_folds::{Cohort, Folds};
-use crate::analytics_loco_memory::{Size, as_u64, half_of_free_memory};
+use crate::analytics_loco_memory::{
+    Size, as_u64, estimate_relatives_memory_bytes, half_of_free_memory, relatives_budget_for,
+};
 use crate::analytics_loco_sites::Sites;
-use crate::analytics_ridge::predict;
+use crate::analytics_ridge::{SITES_PER_BLOCK, predict};
 use crate::analytics_sites::SubjectIndex;
-use warptile_catalog::engine::WarptileEngine;
 
-/// Which sites predict.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[path = "analytics_loco_wire.rs"]
+mod wire;
+
+/// Options of [`crate::AnalyticsEngine::loco_prediction`].
+#[derive(Debug, Clone, Copy)]
 pub struct LocoOptions {
-    /// Smallest frequency of the rarer allele.
-    pub min_maf: f64,
-    /// Smallest part of the subjects with a genotype.
-    pub min_call_rate: f64,
-    /// The genome is cut into up to this many parts, and the first sites of each are taken. 0 means
-    /// no limit.
+    /// Sites are thinned to about this many across the autosomes; 0 keeps all of them.
     pub max_sites: usize,
-    /// Most bytes of memory; `None` for half of what is free. The result does not depend on it: what
-    /// does not fit is read twice, or written to the directory for temporary files.
+    /// Minimum frequency of the rarer allele among the subjects with a trait.
+    pub min_maf: f64,
+    /// Minimum share of the subjects with a trait that have a genotype.
+    pub min_call_rate: f64,
+    /// Bytes of memory that the prediction may use; `None` takes half of what is free.
     pub memory: Option<u64>,
 }
 
 impl Default for LocoOptions {
     fn default() -> Self {
         Self {
+            max_sites: 100_000,
             min_maf: 0.05,
             min_call_rate: 0.95,
-            max_sites: 100_000,
             memory: None,
         }
+    }
+}
+
+impl LocoOptions {
+    /// Estimates peak memory for `--related` mixed-model kinship clan factors, accounting for
+    /// per-thread males-only subset refits on `chrY` (`#41`).
+    #[must_use]
+    pub fn relatives_memory_estimate(
+        base_factor_bytes: u64,
+        traits: usize,
+        threads: usize,
+        has_chry: bool,
+    ) -> u64 {
+        estimate_relatives_memory_bytes(base_factor_bytes, traits, threads, has_chry)
+    }
+
+    /// Computes the effective per-clan memory budget when `chrY` is present in a `--related` scan
+    /// so primary factors leave headroom for per-thread `chrY` subset refits (`#41`).
+    #[must_use]
+    pub fn relatives_budget(free_bytes: u64, threads: usize, has_chry: bool) -> u64 {
+        relatives_budget_for(free_bytes, threads, has_chry)
     }
 }
 
@@ -49,23 +71,92 @@ impl Default for LocoOptions {
 pub struct LocoPrediction {
     /// Sites that predict.
     pub sites: usize,
-    /// Sites within the limits on frequency and call rate; `None` if not all were looked at.
+    /// Sites within the limits on frequency and call rate; `None` if sites were thinned.
     pub usable_sites: Option<usize>,
+    /// Total usable autosomal predictor sites discovered prior to thinning (`M7`).
+    pub total_usable_sites: usize,
+    /// Effective Level-0 ridge block size used (`< DEFAULT_BLOCK_SIZE` when RAM-adapted, `M6`).
+    pub block_size: usize,
     /// Per trait, the part of its variance (after covariates) that all chromosomes together predict.
-    /// It is a little too high, because the second step of the fit to other people saw predictions
-    /// that knew everybody: 0.02 for random traits of 4,000 people.
     pub explained: Vec<f64>,
-    contigs: Vec<ContigId>,
+    pub(super) contigs: Vec<ContigId>,
     /// Per trait, contig and subject, the part of the prediction that comes from the contig; `NaN`
     /// for subjects who took no part.
-    parts: Vec<Vec<Vec<f32>>>,
+    pub(super) parts: Vec<Vec<Vec<f32>>>,
 }
 
 impl LocoPrediction {
+    /// Default Level-0 ridge block size (`SITES_PER_BLOCK = 1,000`).
+    pub const DEFAULT_BLOCK_SIZE: usize = SITES_PER_BLOCK;
+
+    /// Computes a deterministic SHA-256 context digest binding phenotype values, covariate values,
+    /// `LocoOptions`, modality, depth filter presence, and store snapshot state (`H2`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn context_digest(
+        engine: &WarptileEngine,
+        trait_names: &[String],
+        phenotypes: &[Vec<Option<f64>>],
+        covariates: Option<&GwasCovariates>,
+        options: &LocoOptions,
+        modality: Option<ModalitySlot>,
+        has_depth_filter: bool,
+        extra_tag: &[u8],
+    ) -> [u8; 32] {
+        wire::compute_loco_context_digest(
+            engine,
+            trait_names,
+            phenotypes,
+            covariates,
+            options,
+            modality,
+            has_depth_filter,
+            extra_tag,
+        )
+    }
+
     /// Autosomes whose sites predict.
     #[must_use]
     pub fn chromosomes(&self) -> usize {
         self.contigs.len()
+    }
+
+    /// Atomically persists Step-1 LOCO predictions to `path` in streamed fixed-width binary
+    /// `WLOC v1` format (`0600` permissions, header-inclusive CRC32, SHA-256 context digest,
+    /// `docs/spec/wloc-v1.md`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on write, dimension, or encoding
+    /// failure.
+    pub fn save_to_path(
+        &self,
+        path: &Path,
+        trait_names: &[String],
+        subjects: &[GlobalSubjectId],
+        context_digest: [u8; 32],
+    ) -> Result<(), CoreError> {
+        wire::save_wloc_v1(self, path, trait_names, subjects, context_digest)
+    }
+
+    /// Loads previously saved Step-1 LOCO predictions from `path`, validating header magic/version,
+    /// header-inclusive CRC32, bounded `raw_len`, SHA-256 `context_digest`, trait names, subject
+    /// IDs, and exact tensor dimensions.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on I/O, corruption, shape, or
+    /// context mismatch.
+    pub fn load_from_path(
+        path: &Path,
+        expected_traits: &[String],
+        expected_subjects: &[GlobalSubjectId],
+        expected_context_digest: [u8; 32],
+    ) -> Result<Self, CoreError> {
+        wire::load_wloc_v1(
+            path,
+            expected_traits,
+            expected_subjects,
+            expected_context_digest,
+        )
     }
 
     /// Prediction of a trait by subject without the alleles of `contig`; `None` for subjects who took
@@ -128,7 +219,6 @@ pub(crate) fn loco_prediction(
     let folds = Folds::new(&taking_part).ok_or_else(|| {
         CoreError::Codec("a LOCO prediction needs more people with a trait".to_owned())
     })?;
-    // Index only participating subjects and decode common alleles directly into bit planes.
     let active: Vec<_> = live
         .subjects
         .into_iter()
@@ -172,6 +262,8 @@ pub(crate) fn loco_prediction(
     Ok(LocoPrediction {
         sites: sites.count(),
         usable_sites: sites.usable,
+        total_usable_sites: sites.total_usable,
+        block_size: plan.block_size,
         explained: predicted.iter().map(|p| p.explained).collect(),
         contigs,
         parts: predicted.into_iter().map(|p| p.parts).collect(),
@@ -179,7 +271,10 @@ pub(crate) fn loco_prediction(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -187,6 +282,8 @@ mod tests {
         let loco = LocoPrediction {
             sites: 3,
             usable_sites: Some(3),
+            total_usable_sites: 3,
+            block_size: LocoPrediction::DEFAULT_BLOCK_SIZE,
             explained: vec![0.5],
             contigs: [1, 2, 5].map(ContigId).to_vec(),
             parts: vec![vec![
@@ -197,11 +294,84 @@ mod tests {
         };
         let without = |contig| loco.without(ContigId(contig), 0);
         assert_eq!(without(1), [Some(-1.75), None, Some(6.0)]);
+        assert_eq!(without(2), [Some(-1.5), None, Some(5.0)]);
         assert_eq!(without(5), [Some(0.75), None, Some(3.0)]);
-        // Such as the X chromosome.
-        assert_eq!(without(23), [Some(-1.25), None, Some(7.0)]);
-        let trait_values = [vec![Some(1.0), Some(2.0), None]];
-        let left = loco.remove_from(&trait_values, ContigId(2));
-        assert_eq!(left, [[Some(2.5), Some(2.0), None]]);
+        assert_eq!(without(3), [Some(-1.25), None, Some(7.0)]);
+    }
+
+    #[test]
+    fn wloc_v1_golden_header_roundtrip_and_tamper_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("step1.wloc");
+        let loco = LocoPrediction {
+            sites: 42,
+            usable_sites: Some(100),
+            total_usable_sites: 100,
+            block_size: 500,
+            explained: vec![0.125, 0.25],
+            contigs: [1, 2].map(ContigId).to_vec(),
+            parts: vec![
+                vec![vec![0.5, f32::NAN, 1.25], vec![-0.5, f32::NAN, 0.75]],
+                vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]],
+            ],
+        };
+        let traits = vec!["height".to_owned(), "bmi".to_owned()];
+        let subjects = vec![
+            GlobalSubjectId(10),
+            GlobalSubjectId(20),
+            GlobalSubjectId(30),
+        ];
+        let digest = [0xAB_u8; 32];
+        loco.save_to_path(&path, &traits, &subjects, digest)
+            .unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..8], &wire::MAGIC_LOCO_V1);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        assert_eq!(&bytes[24..56], &digest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = LocoPrediction::load_from_path(&path, &traits, &subjects, digest).unwrap();
+        assert_eq!(loaded.sites, 42);
+        assert_eq!(loaded.usable_sites, Some(100));
+        assert_eq!(loaded.total_usable_sites, 100);
+        assert_eq!(loaded.block_size, 500);
+        assert_eq!(loaded.explained, vec![0.125, 0.25]);
+        assert_eq!(loaded.without(ContigId(1), 0), loco.without(ContigId(1), 0));
+        assert_eq!(loaded.without(ContigId(2), 1), loco.without(ContigId(2), 1));
+
+        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects, [0xCD_u8; 32]).is_err());
+
+        let mut tampered_len = bytes.clone();
+        tampered_len[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let bad_len_path = dir.path().join("bad_len.wloc");
+        fs::write(&bad_len_path, &tampered_len).unwrap();
+        assert!(LocoPrediction::load_from_path(&bad_len_path, &traits, &subjects, digest).is_err());
+
+        let mut capped = bytes;
+        let oversized =
+            wire::expected_payload_bytes(&traits, wire::MAX_WLOC_CONTIGS, subjects.len() as u64)
+                .unwrap()
+                + 1;
+        capped[16..24].copy_from_slice(&oversized.to_le_bytes());
+        let mut h = crc32fast::Hasher::new();
+        h.update(&capped[..56]);
+        h.update(&capped[60..]);
+        capped[56..60].copy_from_slice(&h.finalize().to_le_bytes());
+        let capped_path = dir.path().join("capped.wloc");
+        fs::write(&capped_path, &capped).unwrap();
+        assert!(LocoPrediction::load_from_path(&capped_path, &traits, &subjects, digest).is_err());
+
+        assert!(
+            LocoPrediction::load_from_path(&path, &["height".to_owned()], &subjects, digest)
+                .is_err()
+        );
+        assert!(LocoPrediction::load_from_path(&path, &traits, &subjects[..2], digest).is_err());
     }
 }

@@ -8,9 +8,14 @@ use warptile_analytics::AnalyticsEngine;
 
 use clap::ValueEnum;
 use serde_json::json;
-use warptile_analytics::{BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions};
+use warptile_analytics::{
+    BatchPrsOutput, DepthFilter, DosageSource, FirthAccuracy, GeneticModel, GwasPlan, GwasRegion,
+    LocoOptions, PrsOptions, RelativesReport, TraitKind, relatives_memory_budget,
+};
 use warptile_catalog::{WarptileEngine, allele_linear_locus};
-use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_core::{
+    AlleleUid, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot,
+};
 
 use crate::analytics_input::{named_alleles, parse_prs_weights_tsv};
 use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg, PrsArgs};
@@ -195,6 +200,7 @@ fn describe_tests(
 /// # Errors
 /// Returns [`CoreError::NotFound`] on unknown `--contig`, [`CoreError::Codec`] on malformed
 /// phenotype or covariate TSV input or collinear covariates, or propagates engine/output write errors.
+#[allow(clippy::too_many_lines)]
 pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (mut engine, mut meta, _keyring) =
@@ -244,40 +250,116 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     }
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
-    let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
+    // H5 (#41): Detect `chrY` presence in the GWAS region and apply the `chrY`-aware per-thread
+    // subset-refit relatives memory budget so mixed-model scans on cohorts with `chrY` never OOM.
+    let has_chry = region_includes_chry(&engine, region);
+    let chry_budget = (traits.related.is_some() && has_chry).then(|| {
+        let threads = rayon::current_num_threads().max(1);
+        LocoOptions::relatives_budget(relatives_memory_budget(), threads, true)
+    });
+    let mut models_opt = if chry_budget.is_none() {
+        Some(Models::new(
+            &engine,
+            args,
+            &traits,
+            modality,
+            filters.clone(),
+            firth,
+        )?)
+    } else {
+        None
+    };
+    let chry_loco_opt = if chry_budget.is_some() {
+        Some(crate::loco_traits::LocoTraits::new(
+            &engine,
+            &args.loco,
+            &traits,
+            modality,
+            filters.0.as_ref(),
+        )?)
+    } else {
+        None
+    };
     if let Some(call_filter) = &call_filter
         && (args.loco.loco || !args.condition.is_empty())
     {
         call_filter.reset_for_region(&mut engine, region)?;
     }
-    let one;
-    let mut by_contig;
-    let mut plans = if args.loco.loco {
-        by_contig = |contig| models.plan(&engine, Some(contig));
-        Plans::ByContig(&mut by_contig)
-    } else {
-        one = models.plan(&engine, None)?;
-        Plans::One(&one)
-    };
+    let mut chry_described: Option<crate::gwas_models::Described> = None;
     let summary = args
         .max_p
         .map(|max_p| TestSummary::new(&traits.names, max_p));
-    let output = test_region(
-        &engine,
-        &mut meta,
-        &mut plans,
-        (region, selected.as_ref()),
-        &traits.names,
-        Results {
-            out_path: args.out.as_deref(),
-            layout,
-            summary: summary.as_ref(),
-            has_dosages: dosages.source.is_some(),
-        },
-    )?;
+    let output = {
+        let one;
+        let mut by_contig_chry;
+        let mut by_contig_std;
+        let chry_budget_val = chry_budget.unwrap_or(0);
+        let mut plans = if let Some(loco) = chry_loco_opt.as_ref() {
+            if args.loco.loco {
+                by_contig_chry = |contig| {
+                    build_chry_budgeted_plan(
+                        &engine,
+                        &traits,
+                        loco,
+                        Some(contig),
+                        modality,
+                        &filters,
+                        firth,
+                        args,
+                        chry_budget_val,
+                        &mut chry_described,
+                    )
+                };
+                Plans::ByContig(&mut by_contig_chry)
+            } else {
+                one = build_chry_budgeted_plan(
+                    &engine,
+                    &traits,
+                    loco,
+                    None,
+                    modality,
+                    &filters,
+                    firth,
+                    args,
+                    chry_budget_val,
+                    &mut chry_described,
+                )?;
+                Plans::One(&one)
+            }
+        } else {
+            let models = models_opt
+                .as_mut()
+                .ok_or_else(|| CoreError::Codec("missing GWAS models".to_owned()))?;
+            if args.loco.loco {
+                by_contig_std = |contig| models.plan(&engine, Some(contig));
+                Plans::ByContig(&mut by_contig_std)
+            } else {
+                one = models.plan(&engine, None)?;
+                Plans::One(&one)
+            }
+        };
+        test_region(
+            &engine,
+            &mut meta,
+            &mut plans,
+            (region, selected.as_ref()),
+            &traits.names,
+            Results {
+                out_path: args.out.as_deref(),
+                layout,
+                summary: summary.as_ref(),
+                has_dosages: dosages.source.is_some(),
+                include_allele_uid: !args.no_allele_uid,
+            },
+        )?
+    };
     let all_tests = summary.map(|s| s.describe());
-    let (described, loco) = models.describe();
-    Ok(finalize_gwas_result(
+    let (described, loco) = if let Some(models) = models_opt {
+        models.describe()
+    } else {
+        (chry_described, chry_loco_opt.and_then(|l| l.describe()))
+    };
+    let mut final_json = finalize_gwas_result(
         args,
         &engine,
         &mut traits,
@@ -289,7 +371,73 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         &output,
         all_tests,
         started,
-    ))
+    );
+    if let Some(budget) = chry_budget {
+        set(
+            &mut final_json,
+            "relatives_chry_budget_bytes",
+            json!(budget),
+        );
+    }
+    Ok(final_json)
+}
+
+fn region_includes_chry(engine: &WarptileEngine, region: GwasRegion) -> bool {
+    let snap = engine.current_snapshot();
+    if let Some(contig) = region.contig {
+        return snap.contig_kind(contig) == ContigPloidyKind::ChrY;
+    }
+    engine
+        .gwas_windows(GwasRegion::default())
+        .into_iter()
+        .any(|w| snap.contig_kind(w.contig) == ContigPloidyKind::ChrY)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chry_budgeted_plan(
+    engine: &WarptileEngine,
+    traits: &Traits,
+    loco: &crate::loco_traits::LocoTraits<'_>,
+    contig: Option<ContigId>,
+    modality: Option<ModalitySlot>,
+    (depth, dosages): &(Option<DepthFilter>, Option<DosageSource>),
+    firth: FirthAccuracy,
+    args: &GwasArgs,
+    relatives_budget: u64,
+    first: &mut Option<crate::gwas_models::Described>,
+) -> Result<GwasPlan, CoreError> {
+    let covariates = traits.covariates.as_ref();
+    let (columns, own) = loco.of(contig);
+    let mut plan = if traits.kind == TraitKind::CaseControl {
+        engine.case_control_plan_with(&columns, covariates, &own, modality)?
+    } else if traits.related.is_some() {
+        engine.related_plan(&columns, covariates, modality)?
+    } else {
+        engine.gwas_plan(&columns, covariates, modality)?
+    };
+    let reports: Option<Vec<RelativesReport>> = traits
+        .related
+        .as_ref()
+        .map(|pairs| plan.correct_for_relatives_with_budget(pairs, relatives_budget))
+        .transpose()?;
+    let constant = || plan.constant_covariates().to_vec();
+    first.get_or_insert_with(|| (reports, constant()));
+    if let Some(dosages) = dosages {
+        plan.use_dosages(dosages.clone())?;
+    }
+    if let Some(depth) = depth {
+        plan.require_depth(depth.clone());
+    }
+    plan.set_firth(firth);
+    plan.set_firth_p_threshold(args.firth_p_threshold);
+    plan.set_genetic_model(match args.model {
+        GeneticModelArg::Additive => GeneticModel::Additive,
+        GeneticModelArg::Dominant => GeneticModel::Dominant,
+        GeneticModelArg::Recessive => GeneticModel::Recessive,
+        GeneticModelArg::Hetonly => GeneticModel::HetOnly,
+        GeneticModelArg::Genotypic => GeneticModel::Genotypic,
+    });
+    Ok(plan)
 }
 
 fn setup_gwas_call_filter(
@@ -339,6 +487,16 @@ fn finalize_gwas_result(
             allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
+    }
+    if !output.skipped_traits.is_empty() {
+        for (trait_name, reason) in &output.skipped_traits {
+            tracing::warn!(
+                trait_name = %trait_name,
+                reason = %reason,
+                "emitting NA for trait in multi-trait batch and continuing"
+            );
+        }
+        set(&mut result, "skipped_traits", json!(output.skipped_traits));
     }
     describe_rejected(&mut result, engine);
     traits.describe(&mut result);

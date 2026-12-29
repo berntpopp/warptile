@@ -1,0 +1,320 @@
+//! Apache `DataFusion` SQL `TableProvider` for Warptile (`#31`).
+//!
+//! Registers four read-only logical SQL tables over any Warptile store (V9 `WMDR`/`WALP`/`WCSP`
+//! or legacy v0.2–v0.4):
+//! - `variants`: cohort variant summaries with `(contig, pos_0based, pos_1based)` window pruning
+//!   and `consequence` `.wtl.ann` bitmap pushdown (`0` `.wtl` tile decodes on pruned windows).
+//! - `annotations`: normalized per-`(allele, consequence)` annotations directly from `.wtl.ann`
+//!   (`0` `.wtl` tile decodes).
+//! - `subjects`: registered cohort subjects from V9 `WCSP` sample pages / preloaded legacy
+//!   metadata with `subject_id` and `stripe_id` pushdown.
+//! - `genotypes`: per-carrier genotype calls with `(contig, pos_0based, pos_1based, subject_id,
+//!   stripe_id)` window & stripe pushdown.
+//!
+//! Security contract (`H8`): DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements are
+//! strictly disabled via `SQLOptions`.
+#![forbid(unsafe_code)]
+
+mod provider_genotypes;
+mod provider_tables;
+mod provider_variants;
+mod pushdown;
+mod store_ctx;
+mod stream_exec;
+
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::prelude::{SQLOptions, SessionContext};
+use warptile_core::CoreError;
+
+pub use provider_genotypes::GenotypesTableProvider;
+pub use provider_tables::{AnnotationsTableProvider, SubjectsTableProvider};
+pub use provider_variants::VariantsTableProvider;
+pub use pushdown::{ExtractedPredicates, parse_consequence_name};
+pub use store_ctx::{
+    LegacySampleNames, LegacyWindowSites, SqlOpenOptions, SqlScanMetrics, SqlScanSnapshot,
+    SqlStoreContext,
+};
+
+/// Strict read-only `DataFusion` SQL execution options disabling DDL, DML, `COPY`, and statements.
+fn readonly_sql_options() -> SQLOptions {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+}
+
+/// Streaming cursor over `DataFusion` SQL output [`RecordBatch`]es (`M-8`).
+pub struct SqlBatchStream {
+    schema: SchemaRef,
+    inner: SendableRecordBatchStream,
+}
+
+impl SqlBatchStream {
+    /// Output Arrow schema of the SQL query (available even if the query yields 0 rows).
+    #[must_use]
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    /// Pulls the next bounded [`RecordBatch`] from the stream without buffering the whole result.
+    pub async fn next_batch(&mut self) -> Option<Result<RecordBatch, CoreError>> {
+        std::future::poll_fn(|cx| futures_core::Stream::poll_next(self.inner.as_mut(), cx))
+            .await
+            .map(|res| res.map_err(|e| CoreError::Codec(format!("SQL stream error: {e}"))))
+    }
+}
+
+/// `DataFusion` SQL query session backed by an opened Warptile store.
+pub struct WarptileSqlSession {
+    ctx: SessionContext,
+    store: Arc<SqlStoreContext>,
+}
+
+impl WarptileSqlSession {
+    /// Opens an existing Warptile store and registers `variants`, `annotations`, `subjects`, and
+    /// `genotypes` in a read-only `DataFusion` [`SessionContext`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the store does not exist, has a pending GDPR erasure, or fails
+    /// catalog initialization.
+    pub async fn open(store_uri: &str, options: SqlOpenOptions) -> Result<Self, CoreError> {
+        let store = Arc::new(SqlStoreContext::open(store_uri, options).await?);
+        Self::from_context(store)
+    }
+
+    /// Wraps an already-opened [`SqlStoreContext`] into a `DataFusion` SQL session.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if table registration fails.
+    pub fn from_context(store: Arc<SqlStoreContext>) -> Result<Self, CoreError> {
+        let ctx = SessionContext::new();
+        let register = |name: &str, provider: Arc<dyn datafusion::catalog::TableProvider>| {
+            ctx.register_table(name, provider)
+                .map_err(|e| CoreError::Codec(format!("register SQL table {name}: {e}")))?;
+            Ok::<(), CoreError>(())
+        };
+        register(
+            "variants",
+            Arc::new(VariantsTableProvider::new(Arc::clone(&store))),
+        )?;
+        register(
+            "annotations",
+            Arc::new(AnnotationsTableProvider::new(Arc::clone(&store))),
+        )?;
+        register(
+            "subjects",
+            Arc::new(SubjectsTableProvider::new(Arc::clone(&store))),
+        )?;
+        register(
+            "genotypes",
+            Arc::new(GenotypesTableProvider::new(Arc::clone(&store))),
+        )?;
+        Ok(Self { ctx, store })
+    }
+
+    /// Executes a read-only SQL query and returns a lazy [`SqlBatchStream`] (constant RAM for
+    /// streaming Parquet, Arrow IPC, and TSV `--out` exports, `M-8`).
+    ///
+    /// Rejects DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements (`H8`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning errors.
+    pub async fn execute_sql_stream(&self, sql: &str) -> Result<SqlBatchStream, CoreError> {
+        let df = self
+            .ctx
+            .sql_with_options(sql, readonly_sql_options())
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL planning failed: {e}")))?;
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let inner = df
+            .execute_stream()
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
+        Ok(SqlBatchStream { schema, inner })
+    }
+
+    /// Executes a read-only SQL query against the registered Warptile tables and returns the
+    /// output Arrow [`SchemaRef`] alongside all collected [`RecordBatch`]es (preserving schema
+    /// even when 0 rows match).
+    ///
+    /// Rejects DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements (`H8`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning/execution
+    /// errors.
+    pub async fn execute_sql_with_schema(
+        &self,
+        sql: &str,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), CoreError> {
+        let df = self
+            .ctx
+            .sql_with_options(sql, readonly_sql_options())
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL planning failed: {e}")))?;
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let batches = df
+            .collect()
+            .await
+            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
+        Ok((schema, batches))
+    }
+
+    /// Executes a read-only SQL query against the registered Warptile tables and collects the
+    /// resulting Arrow [`RecordBatch`]es.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning/execution
+    /// errors.
+    pub async fn execute_sql(&self, sql: &str) -> Result<Vec<RecordBatch>, CoreError> {
+        Ok(self.execute_sql_with_schema(sql).await?.1)
+    }
+
+    /// Returns cumulative pushdown & tile-decode telemetry for this session.
+    #[must_use]
+    pub fn metrics(&self) -> SqlScanSnapshot {
+        self.store.metrics.snapshot()
+    }
+
+    /// Resets cumulative pushdown telemetry counters to zero.
+    pub fn reset_metrics(&self) {
+        self.store.metrics.reset();
+    }
+
+    /// Returns the underlying `DataFusion` [`SessionContext`] for advanced library embedders.
+    #[must_use]
+    pub const fn session_context(&self) -> &SessionContext {
+        &self.ctx
+    }
+
+    /// Returns the underlying [`SqlStoreContext`].
+    #[must_use]
+    pub const fn store_context(&self) -> &Arc<SqlStoreContext> {
+        &self.store
+    }
+}
+
+/// Formats only the TSV header line for `schema`.
+#[must_use]
+pub fn format_tsv_header(schema: &SchemaRef) -> String {
+    let mut out = String::new();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        if idx > 0 {
+            out.push('\t');
+        }
+        out.push_str(field.name());
+    }
+    if !schema.fields().is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Appends TSV data rows for a single [`RecordBatch`] into `out` (`M-8` streaming TSV writer).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
+pub fn append_batch_tsv_rows(batch: &RecordBatch, out: &mut String) -> Result<(), CoreError> {
+    use arrow_array::array::Array as _;
+    for row in 0..batch.num_rows() {
+        for col in 0..batch.num_columns() {
+            if col > 0 {
+                out.push('\t');
+            }
+            let arr = batch.column(col);
+            if arr.is_null(row) {
+                out.push_str("NA");
+            } else {
+                let text =
+                    datafusion::arrow::util::display::array_value_to_string(arr.as_ref(), row)
+                        .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
+                out.push_str(&text);
+            }
+        }
+        out.push('\n');
+    }
+    Ok(())
+}
+
+/// Formats Arrow [`RecordBatch`]es as tab-separated values with a header row (`NA` for nulls),
+/// preserving column headers even when `batches` is empty (`schema` is used).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
+pub fn format_batches_tsv(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<String, CoreError> {
+    let mut out = format_tsv_header(schema);
+    for batch in batches {
+        append_batch_tsv_rows(batch, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Formats Arrow [`RecordBatch`]es as JSON objects (one per row).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if an Arrow cell cannot be converted.
+pub fn format_batches_json(batches: &[RecordBatch]) -> Result<Vec<serde_json::Value>, CoreError> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let schema = batch.schema();
+        for row in 0..batch.num_rows() {
+            let mut obj = serde_json::Map::new();
+            for (col, field) in schema.fields().iter().enumerate() {
+                let arr = batch.column(col);
+                obj.insert(field.name().clone(), cell_to_json(arr.as_ref(), row)?);
+            }
+            rows.push(serde_json::Value::Object(obj));
+        }
+    }
+    Ok(rows)
+}
+
+fn cell_to_json(arr: &dyn arrow_array::Array, row: usize) -> Result<serde_json::Value, CoreError> {
+    use arrow_array::{
+        BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, UInt8Array,
+        UInt16Array, UInt32Array, UInt64Array,
+    };
+    use serde_json::json;
+    if arr.is_null(row) {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<UInt64Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<UInt32Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<UInt16Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<UInt8Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Int32Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
+        return Ok(json!(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<BooleanArray>() {
+        return Ok(json!(a.value(row)));
+    }
+    let text = datafusion::arrow::util::display::array_value_to_string(arr, row)
+        .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
+    Ok(serde_json::Value::String(text))
+}

@@ -47,10 +47,6 @@ const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// # Errors
 /// Returns [`CoreError`] on misconfiguration (e.g. `--duo-registry` without `--duo-tokens`,
 /// mismatched `--assembly`), store/FASTA load failure, or socket bind failure.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Beacon v2 startup: disk-cached or local store open, FASTA/DUO wiring, TCP bind"
-)]
 pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     if !args.beacon_v2 {
         return Err(CoreError::Codec(
@@ -64,46 +60,7 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     }
 
     let uri = StoreUri::parse(&args.access.store)?;
-    let (engine, store_contigs) = if uri.is_remote() && args.disk_cache_dir.is_some() {
-        let cache_dir = args
-            .disk_cache_dir
-            .clone()
-            .ok_or_else(|| CoreError::Codec("missing disk_cache_dir".to_owned()))?;
-        let shared = crate::shared_read::before_reading(&args.access).await?;
-        let state_root = args.access.local_state_root()?;
-        let meta = crate::store_meta::StoreMeta::load_minimal(&state_root)?;
-        let opts = StoreUriOptions {
-            disk_cache: Some(DiskCacheConfig::new(cache_dir, args.disk_cache_max_bytes)),
-            ..StoreUriOptions::default()
-        };
-        let (store, kv) = uri.build_existing_with_options(&opts)?;
-        let cfg = EngineConfig {
-            contig_kinds: meta.contigs.ploidy_kind_map(),
-            ..EngineConfig::default()
-        };
-        let eng = WarptileEngine::open_existing_with(store, kv, cfg).await?;
-        crate::erasure::ensure_none_pending(&state_root, &eng)?;
-        if !shared.covers(&eng).await? {
-            return Err(CoreError::Storage(
-                "remote store changed while initializing disk-cached Beacon; retry startup"
-                    .to_owned(),
-            ));
-        }
-        let contigs: Vec<(warptile_core::ContigId, String)> = meta
-            .contigs
-            .iter()
-            .map(|(id, n)| (id, n.to_owned()))
-            .collect();
-        (eng, contigs)
-    } else {
-        let (eng, meta, _keyring) = open_store_for_query(&args.access).await?;
-        let contigs: Vec<(warptile_core::ContigId, String)> = meta
-            .contigs
-            .iter()
-            .map(|(id, n)| (id, n.to_owned()))
-            .collect();
-        (eng, contigs)
-    };
+    let (engine, store_contigs) = open_beacon_engine(args, &uri).await?;
 
     let assembly = resolve_beacon_assembly(engine.coord_system(), args.assembly.as_deref())?;
     let is_grch38 = is_grch38_assembly(&assembly);
@@ -481,7 +438,8 @@ pub async fn handle_connection(
 
     let resp = dispatch_http(
         &service, method, path, &params, body_bytes, bearer, header_duo,
-    );
+    )
+    .await;
     write_http_json(
         &mut stream,
         deadline,
@@ -492,7 +450,76 @@ pub async fn handle_connection(
     .await
 }
 
-fn dispatch_http(
+/// Opens the Beacon v2 engine using V9 `lazy_directory: true` (0 L1 shard GETs on startup, `< 10 ms`
+/// cold open at 1M+ samples, `#29`) through full reader + shared-file + pending-erasure guards
+/// (`B2`), falling back to standard read-only query open for legacy stores or active WALs.
+async fn open_beacon_engine(
+    args: &ServeArgs,
+    uri: &StoreUri,
+) -> Result<(WarptileEngine, Vec<(warptile_core::ContigId, String)>), CoreError> {
+    if uri.is_remote() && args.disk_cache_dir.is_some() {
+        let cache_dir = args
+            .disk_cache_dir
+            .clone()
+            .ok_or_else(|| CoreError::Codec("missing disk_cache_dir".to_owned()))?;
+        let shared = crate::shared_read::before_reading(&args.access).await?;
+        let reader = crate::cleanup::announce_reader(&args.access)?;
+        let state_root = args.access.local_state_root()?;
+        let meta = crate::store_meta::StoreMeta::load_minimal(&state_root)?;
+        let opts = StoreUriOptions {
+            disk_cache: Some(DiskCacheConfig::new(cache_dir, args.disk_cache_max_bytes)),
+            ..StoreUriOptions::default()
+        };
+        let (store, kv) = uri.build_existing_with_options(&opts)?;
+        let cfg = EngineConfig {
+            contig_kinds: meta.contigs.ploidy_kind_map(),
+            lazy_directory: true,
+            ..EngineConfig::default()
+        };
+        let mut eng = WarptileEngine::open_existing_with(store, kv, cfg).await?;
+        eng.hold(Box::new(reader));
+        crate::erasure::ensure_none_pending(&state_root, &eng)?;
+        if !shared.covers(&eng).await? {
+            return Err(CoreError::Storage(
+                "remote store changed while initializing disk-cached Beacon; retry startup"
+                    .to_owned(),
+            ));
+        }
+        let contigs = beacon_contigs(&eng, &meta).await?;
+        return Ok((eng, contigs));
+    }
+    if let Some((eng, meta, _keyring)) =
+        crate::cmd_migrate_export::open_v9_lazy_root_guarded(&args.access).await?
+    {
+        let contigs = beacon_contigs(&eng, &meta).await?;
+        return Ok((eng, contigs));
+    }
+    let (eng, meta, _keyring) = open_store_for_query(&args.access).await?;
+    let contigs = beacon_contigs(&eng, &meta).await?;
+    Ok((eng, contigs))
+}
+
+async fn beacon_contigs(
+    eng: &WarptileEngine,
+    meta: &crate::store_meta::StoreMeta,
+) -> Result<Vec<(warptile_core::ContigId, String)>, CoreError> {
+    if let Some(reg) = eng.catalog_contigs_opt().await?
+        && !reg.entries.is_empty()
+    {
+        return Ok(reg
+            .entries
+            .into_iter()
+            .map(|(id, e)| (id, e.name))
+            .collect());
+    }
+    Ok(meta
+        .contigs
+        .iter()
+        .map(|(id, n)| (id, n.to_owned()))
+        .collect())
+}
+
+async fn dispatch_http(
     service: &BeaconService,
     method: &str,
     path: &str,
@@ -514,7 +541,7 @@ fn dispatch_http(
             let gran = params
                 .get("requestedGranularity")
                 .and_then(|s| parse_granularity(s));
-            service.handle_individuals(bearer, duo, gran)
+            service.handle_individuals_async(bearer, duo, gran).await
         }
         ("POST", "/api/individuals") => {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -528,14 +555,14 @@ fn dispatch_http(
                 .or_else(|| parsed.get("requestedGranularity"))
                 .and_then(Value::as_str)
                 .and_then(parse_granularity);
-            service.handle_individuals(bearer, duo, gran)
+            service.handle_individuals_async(bearer, duo, gran).await
         }
         ("GET", "/api/g_variants") => match parse_variant_query_params(params, header_duo) {
-            Ok(q) => service.handle_g_variants(&q, bearer),
+            Ok(q) => service.handle_g_variants_async(&q, bearer).await,
             Err(msg) => http_err(service.beacon_id(), 400, &msg),
         },
         ("POST", "/api/g_variants") => match parse_variant_query_body(body, header_duo) {
-            Ok(q) => service.handle_g_variants(&q, bearer),
+            Ok(q) => service.handle_g_variants_async(&q, bearer).await,
             Err(msg) => http_err(service.beacon_id(), 400, &msg),
         },
         _ => http_err(

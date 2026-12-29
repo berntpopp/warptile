@@ -1,0 +1,29 @@
+[package]
+name = "warptile-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Apache DataFusion SQL TableProvider for Warptile with window/region and consequence-bitmap pushdown."
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait = "0.1"
+datafusion = { version = "56.1.0", default-features = false, features = ["sql", "unicode_expressions", "regex_expressions"] }
+futures-core = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+warptile-capsule.workspace = true
+warptile-catalog.workspace = true
+warptile-core.workspace = true
+warptile-io.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

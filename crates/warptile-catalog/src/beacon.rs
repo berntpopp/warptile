@@ -20,7 +20,7 @@ use warptile_core::duo::AccessRequest;
 use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
-    ModalitySlot, SubjectStripeId, VariantClass, normalize_linear_allele,
+    ModalitySlot, SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
 };
 use warptile_stripe::StripeBitset;
 
@@ -31,12 +31,25 @@ pub use crate::beacon_types::{
 use crate::engine::WarptileEngine;
 use crate::model::LocusQuery;
 
+#[path = "beacon_lazy.rs"]
+mod lazy;
+use lazy::LazyBeaconCache;
+
+struct ValidatedVariantRequest {
+    contig: ContigId,
+    accession: Option<String>,
+    norm_pos: u32,
+    norm_ref: Vec<u8>,
+    norm_alt: Vec<u8>,
+}
+
 /// Stateless, read-only GA4GH Beacon v2 service backed by [`WarptileEngine`].
 pub struct BeaconService {
     engine: Arc<WarptileEngine>,
     config: BeaconConfig,
     coord_digest: CoordSystemDigest,
     readonly_keyring: Option<Arc<ReadOnlyStripeKeyring>>,
+    lazy_cache: LazyBeaconCache,
 }
 
 impl std::fmt::Debug for BeaconService {
@@ -63,12 +76,20 @@ impl BeaconService {
             .unwrap_or(&config.assembly_id)
             .to_owned();
         let coord_digest = CoordSystemDigest::from_descriptor(&asm);
+        let lazy_cache = LazyBeaconCache::new(Arc::clone(&engine));
         Self {
             engine,
             config,
             coord_digest,
             readonly_keyring,
+            lazy_cache,
         }
+    }
+
+    /// Number of lazily hydrated V9 single-window engines currently cached in RAM.
+    #[must_use]
+    pub fn cached_lazy_windows(&self) -> usize {
+        self.lazy_cache.cached_window_count()
     }
 
     /// Returns `true` if a lock-free read-only keyring snapshot is attached.
@@ -244,6 +265,49 @@ impl BeaconService {
         }
     }
 
+    fn build_individuals_response(
+        &self,
+        gran: BeaconGranularity,
+        authorized_subjects: u64,
+        t0: Instant,
+    ) -> BeaconHttpResponse {
+        let exists =
+            authorized_subjects > 0 && authorized_subjects >= self.config.min_count_threshold;
+        let mut response_summary = Map::new();
+        response_summary.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            response_summary.insert(
+                "numTotalResults".to_owned(),
+                json!(if exists { authorized_subjects } else { 0 }),
+            );
+        }
+        let mut result_set = Map::new();
+        result_set.insert("id".to_owned(), json!("warptile-cohort"));
+        result_set.insert("setType".to_owned(), json!("dataset"));
+        result_set.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            result_set.insert(
+                "resultsCount".to_owned(),
+                json!(if exists { authorized_subjects } else { 0 }),
+            );
+        }
+        result_set.insert("results".to_owned(), json!([]));
+        let body = json!({
+            "meta": {
+                "beaconId": self.config.beacon_id,
+                "apiVersion": "v2.0.0",
+                "returnedGranularity": gran,
+            },
+            "responseSummary": Value::Object(response_summary),
+            "response": { "resultSets": [Value::Object(result_set)] }
+        });
+        BeaconHttpResponse {
+            status: 200,
+            body,
+            latency_us: elapsed_us(t0),
+        }
+    }
+
     /// Handles `GET` / `POST /api/individuals` returning strictly aggregate/boolean/count cohort
     /// availability under the caller's DUO RBAC policy (ZERO individual IDs or phenotypes).
     #[must_use]
@@ -266,108 +330,161 @@ impl BeaconService {
             }
             None => self.total_active_subjects(),
         };
-        let exists =
-            authorized_subjects > 0 && authorized_subjects >= self.config.min_count_threshold;
-        let mut response_summary = Map::new();
-        response_summary.insert("exists".to_owned(), json!(exists));
-        if gran != BeaconGranularity::Boolean {
-            response_summary.insert(
-                "numTotalResults".to_owned(),
-                json!(if exists { authorized_subjects } else { 0 }),
-            );
-        }
-        let mut result_set = Map::new();
-        result_set.insert("id".to_owned(), json!("warptile-cohort"));
-        result_set.insert("setType".to_owned(), json!("dataset"));
-        result_set.insert("exists".to_owned(), json!(exists));
-        if gran != BeaconGranularity::Boolean {
-            result_set.insert(
-                "resultsCount".to_owned(),
-                json!(if exists { authorized_subjects } else { 0 }),
-            );
-        }
-        result_set.insert("results".to_owned(), json!([]));
-
-        let body = json!({
-            "meta": {
-                "beaconId": self.config.beacon_id,
-                "apiVersion": "v2.0.0",
-                "returnedGranularity": gran,
-            },
-            "responseSummary": Value::Object(response_summary),
-            "response": {
-                "resultSets": [Value::Object(result_set)]
-            }
-        });
-        BeaconHttpResponse {
-            status: 200,
-            body,
-            latency_us: elapsed_us(t0),
-        }
+        self.build_individuals_response(gran, authorized_subjects, t0)
     }
 
-    /// Handles `GET` / `POST /api/g_variants` evaluating Axis-3 `AN`/`AC`/`AF`/`homAlt` with
-    /// authenticated DUO RBAC cohort masking, k-anonymity + complement/small-cell protection, and
-    /// authentic GA4GH VRS 2.0 allele representations.
-    #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "full Beacon v2 g_variants query & DUO Axis-3 dispatch"
-    )]
-    pub fn handle_g_variants(
+    /// Async version of [`Self::handle_individuals`] supporting V9 `lazy_directory: true` engines
+    /// with automatic manifest-change invalidation and zero tile/callset/pack shard reads (`#29`).
+    pub async fn handle_individuals_async(
+        &self,
+        bearer_token: Option<&str>,
+        duo_codes: Option<&str>,
+        requested_granularity: Option<BeaconGranularity>,
+    ) -> BeaconHttpResponse {
+        if !self.engine.is_lazy_readonly() || self.config.consent_registry.is_some() {
+            return self.handle_individuals(bearer_token, duo_codes, requested_granularity);
+        }
+        let t0 = Instant::now();
+        // M1: enforce auth/access BEFORE any catalog I/O.
+        if let Err(resp) = self.resolve_access(bearer_token, duo_codes) {
+            return resp;
+        }
+        let gran = self.effective_granularity(requested_granularity);
+        let authorized_subjects = match self.lazy_cache.count_active_subjects().await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(error = %e, "lazy V9 Beacon individual count failed");
+                return self.err_response(500, "internal query error");
+            }
+        };
+        self.build_individuals_response(gran, authorized_subjects, t0)
+    }
+
+    /// Validates assembly, contig, and allele bases before any window I/O or LRU cache access.
+    fn validate_variant_request(
         &self,
         query: &BeaconVariantQuery,
-        bearer_token: Option<&str>,
-    ) -> BeaconHttpResponse {
-        let t0 = Instant::now();
-        let access = match self.resolve_access(bearer_token, query.duo_codes.as_deref()) {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
+    ) -> Result<ValidatedVariantRequest, BeaconHttpResponse> {
         if let Some(ref asm) = query.assembly_id {
             let alias_match = asm.eq_ignore_ascii_case(&self.config.assembly_id)
                 || warptile_core::assembly_names(&self.config.assembly_id)
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(asm));
             if !alias_match {
-                return self.err_response(
+                return Err(self.err_response(
                     400,
                     &format!(
                         "assembly mismatch: requested {asm}, beacon serves {}",
                         self.config.assembly_id
                     ),
-                );
+                ));
             }
         }
         let Some((contig, accession_opt)) = self.config.contigs.get(&query.reference_name) else {
-            return self.err_response(
+            return Err(self.err_response(
                 400,
                 &format!("unknown referenceName {:?}", query.reference_name),
-            );
+            ));
         };
         let ref_upper = query.reference_bases.trim().to_ascii_uppercase();
         let alt_upper = query.alternate_bases.trim().to_ascii_uppercase();
         if ref_upper.is_empty() || alt_upper.is_empty() {
-            return self.err_response(400, "referenceBases and alternateBases must be non-empty");
+            return Err(
+                self.err_response(400, "referenceBases and alternateBases must be non-empty")
+            );
         }
-
         let (norm_pos, norm_ref, norm_alt) =
             normalize_linear_allele(query.start, ref_upper.as_bytes(), alt_upper.as_bytes());
+        Ok(ValidatedVariantRequest {
+            contig: *contig,
+            accession: accession_opt.clone(),
+            norm_pos,
+            norm_ref,
+            norm_alt,
+        })
+    }
+
+    /// Async version of [`Self::handle_g_variants`] that validates auth/assembly FIRST (`M1`),
+    /// refreshes automatically on manifest commit/erase/cleanup (`H6`), and lazily hydrates ONLY
+    /// the single queried `64 kb` window via shared-cache single-flight LRU (`M2`/`M3`).
+    pub async fn handle_g_variants_async(
+        &self,
+        query: &BeaconVariantQuery,
+        bearer_token: Option<&str>,
+    ) -> BeaconHttpResponse {
+        if !self.engine.is_lazy_readonly() {
+            return self.handle_g_variants(query, bearer_token);
+        }
+        // M1: enforce auth/access and validate assembly/contig/bases BEFORE touching cache or I/O!
+        let access = match self.resolve_access(bearer_token, query.duo_codes.as_deref()) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        let req = match self.validate_variant_request(query) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let window = WindowId::from_linear_pos(req.contig, req.norm_pos).0;
+        let hydrated = match self.lazy_cache.get_or_hydrate_window(window).await {
+            Ok(eng) => eng,
+            Err(e) => {
+                tracing::error!(error = %e, "lazy V9 Beacon window hydration failed");
+                return self.err_response(500, "internal query error");
+            }
+        };
+        self.execute_g_variants_validated(&hydrated, query, &access, &req)
+    }
+
+    /// Handles `GET` / `POST /api/g_variants` evaluating Axis-3 `AN`/`AC`/`AF`/`homAlt` with
+    /// authenticated DUO RBAC cohort masking, k-anonymity + complement/small-cell protection, and
+    /// authentic GA4GH VRS 2.0 allele representations.
+    #[must_use]
+    pub fn handle_g_variants(
+        &self,
+        query: &BeaconVariantQuery,
+        bearer_token: Option<&str>,
+    ) -> BeaconHttpResponse {
+        let access = match self.resolve_access(bearer_token, query.duo_codes.as_deref()) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        let req = match self.validate_variant_request(query) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        self.execute_g_variants_validated(&self.engine, query, &access, &req)
+    }
+
+    fn execute_g_variants_validated(
+        &self,
+        engine: &WarptileEngine,
+        query: &BeaconVariantQuery,
+        access: &AccessRequest,
+        req: &ValidatedVariantRequest,
+    ) -> BeaconHttpResponse {
+        let t0 = Instant::now();
+        let (contig, accession_opt, norm_pos, norm_ref, norm_alt) = (
+            req.contig,
+            req.accession.as_deref(),
+            req.norm_pos,
+            req.norm_ref.as_slice(),
+            req.norm_alt.as_slice(),
+        );
         let ref_len = u32::try_from(norm_ref.len()).unwrap_or(1);
         let anchor = LocusAnchor::Linear {
-            contig: *contig,
+            contig,
             pos_0based: norm_pos,
             ref_len,
         };
         let payload = AllelePayload::LinearAlt {
-            ref_bases: norm_ref.clone(),
-            alt_bases: norm_alt.clone(),
+            ref_bases: norm_ref.to_vec(),
+            alt_bases: norm_alt.to_vec(),
         };
         let allele_uid = AlleleUid::compute(self.coord_digest, &anchor, &payload);
 
         let (cohort_masks, duo_restricted) = match &self.config.consent_registry {
             Some(reg) => {
-                let mask = reg.authorize(&access);
+                let mask = reg.authorize(access);
                 let mut map: BTreeMap<SubjectStripeId, StripeBitset> = BTreeMap::new();
                 for (stripe, locals) in &mask.by_stripe {
                     let mut bs = StripeBitset::new();
@@ -382,10 +499,10 @@ impl BeaconService {
         };
 
         let locus_query =
-            LocusQuery::at(*contig, norm_pos, VariantClass::Snv).with_allele(allele_uid);
+            LocusQuery::at(contig, norm_pos, VariantClass::Snv).with_allele(allele_uid);
 
         let counts = match &cohort_masks {
-            None => match self.engine.query_locus_an(&locus_query) {
+            None => match engine.query_locus_an(&locus_query) {
                 Ok(r) => VariantTallies {
                     ac: r.ac,
                     an: r.an.an_total_with_star,
@@ -402,7 +519,7 @@ impl BeaconService {
                 }
             },
             Some(masks) if masks.is_empty() => VariantTallies::default(),
-            Some(masks) => match self.engine.query_context().resolve(&locus_query) {
+            Some(masks) => match engine.query_context().resolve(&locus_query) {
                 Ok(res) => {
                     let mut t = VariantTallies::default();
                     for subj in res.resolved {
@@ -441,14 +558,8 @@ impl BeaconService {
             },
         };
 
-        let variation_json = self.build_variation_json(
-            query,
-            *contig,
-            accession_opt.as_deref(),
-            norm_pos,
-            &norm_ref,
-            &norm_alt,
-        );
+        let variation_json =
+            self.build_variation_json(query, contig, accession_opt, norm_pos, norm_ref, norm_alt);
         self.build_variant_response(query, &variation_json, counts, duo_restricted, t0)
     }
 

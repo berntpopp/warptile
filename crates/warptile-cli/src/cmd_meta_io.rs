@@ -6,10 +6,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use warptile_analytics::{AnnotationScale, CovEntry, GeneSummary, TraitKind, VariantSummary};
+use warptile_analytics::{AnnotationScale, GeneSummary, TraitKind, VariantSummary};
 use warptile_core::CoreError;
 
 use super::GroupKey;
+use super::cov::read_covariance_file;
 use crate::filter::plain_chrom;
 
 /// Cohort-level trait sample/allele count parsed from `#COHORT_TRAIT` comment headers (`#51 B-H3 & #65 H5`).
@@ -551,52 +552,5 @@ fn parse_sumstats_row(
         excess_4,
         annotations,
     });
-    Ok(())
-}
-
-fn read_covariance_file(
-    cov_path: &Path,
-    groups: &mut BTreeMap<GroupKey, GeneSummary>,
-) -> Result<(), CoreError> {
-    let cov_text = fs::read_to_string(cov_path)
-        .map_err(|e| CoreError::Storage(format!("{}: {e}", cov_path.display())))?;
-    let mut cov_lines = cov_text.trim_start_matches('\u{feff}').lines();
-    let _header = cov_lines.next();
-    for (line_idx, line) in cov_lines.enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let line_no = line_idx.saturating_add(2);
-        let cells: Vec<&str> = trimmed.split('\t').collect();
-        let [gene, _gid, mask, trait_name, var1, var2, cov_s] = cells.as_slice() else {
-            return Err(CoreError::Codec(format!(
-                "{}:{line_no}: expected 7 columns in covariance TSV",
-                cov_path.display()
-            )));
-        };
-        let cov: f64 = cov_s.parse().map_err(|_| {
-            CoreError::Codec(format!(
-                "{}:{line_no}: invalid COV value",
-                cov_path.display()
-            ))
-        })?;
-        let key = (
-            (*gene).to_owned(),
-            (*mask).to_owned(),
-            (*trait_name).to_owned(),
-        );
-        let Some(summary) = groups.get_mut(&key) else {
-            return Err(CoreError::Codec(format!(
-                "{}:{line_no}: covariance row for ({gene}, {mask}, {trait_name}) has no matching summary block",
-                cov_path.display()
-            )));
-        };
-        summary.covariance.push(CovEntry {
-            var1: (*var1).to_owned(),
-            var2: (*var2).to_owned(),
-            cov,
-        });
-    }
     Ok(())
 }

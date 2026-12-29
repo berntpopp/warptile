@@ -1,10 +1,15 @@
 //! The second step of [`crate::analytics_ridge`]: combines the predictions of all blocks.
+//!
+//! Supports both in-memory execution and constant-RAM out-of-core streaming (`#25`):
+//! - Level-0 predictions spool in `SLOTS_AT_ONCE` (`16,384`-slot) Zstd-compressed chunks.
+//! - Level-1 Gram matrices (`Sigma_{W,f}`) stream one fold at a time into a compact Zstd temp
+//!   spool when `plan.spill_grams` is enabled so peak Level-1 RAM is bounded by 2 matrices
+//!   (`Sigma_W` + working factor) independently of `N`.
 
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::sync::Mutex;
 
 use rayon::prelude::*;
 use warptile_core::CoreError;
@@ -14,10 +19,13 @@ use crate::analytics_blocks::vectorised;
 use crate::analytics_dense::{Matrix, dot, dot_wide, factorise, single, solve, to_single};
 use crate::analytics_folds::Cohort;
 use crate::analytics_loco_memory::{Plan, as_u64};
-use crate::analytics_ridge::{SHARES, shrinkages};
+use crate::analytics_ridge::shrinkages;
 
-/// Slots that are read at once.
-pub(crate) const SLOTS_AT_ONCE: usize = 16_384;
+#[path = "analytics_ridge_spool.rs"]
+mod spool;
+pub(crate) use spool::{Predictions, SLOTS_AT_ONCE};
+use spool::{SPOOL_ZSTD_LEVEL, failed};
+
 /// Slots of all predictors that stay in the cache while products are added.
 const SLOTS_IN_CACHE: usize = 1_024;
 
@@ -26,120 +34,6 @@ pub(crate) struct Predicted {
     pub(crate) explained: f64,
     /// By contig and subject.
     pub(crate) parts: Vec<Vec<f32>>,
-}
-
-/// Predictions of the first step. A block has a column for each trait and shrinkage, with a value for
-/// each slot.
-pub(crate) struct Predictions {
-    slots: usize,
-    /// By block, its contig.
-    contigs: Vec<usize>,
-    values: Values,
-}
-
-enum Values {
-    Memory(Vec<Vec<f32>>),
-    /// One block after the other.
-    File(Mutex<File>),
-}
-
-fn failed(error: &std::io::Error) -> CoreError {
-    CoreError::Codec(format!(
-        "predictions of the blocks do not go through a file in {}: {error}",
-        std::env::temp_dir().display()
-    ))
-}
-
-impl Predictions {
-    pub(crate) fn new(slots: usize, to_file: bool) -> Result<Self, CoreError> {
-        let values = if to_file {
-            // It has no name and goes away with the process.
-            let file = tempfile::tempfile().map_err(|e| failed(&e))?;
-            Values::File(Mutex::new(file))
-        } else {
-            Values::Memory(Vec::new())
-        };
-        Ok(Self {
-            slots,
-            contigs: Vec::new(),
-            values,
-        })
-    }
-
-    /// Adds the columns of a block of sites.
-    pub(crate) fn push(&mut self, contig: usize, columns: Vec<f32>) -> Result<(), CoreError> {
-        self.contigs.push(contig);
-        match &mut self.values {
-            Values::Memory(blocks) => blocks.push(columns),
-            Values::File(file) => {
-                let file = file.get_mut().map_err(|_| poisoned())?;
-                let mut bytes = Vec::with_capacity(SLOTS_AT_ONCE.saturating_mul(4));
-                for values in columns.chunks(SLOTS_AT_ONCE) {
-                    bytes.clear();
-                    bytes.extend(values.iter().flat_map(|x| x.to_le_bytes()));
-                    file.write_all(&bytes).map_err(|e| failed(&e))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn in_file(&self) -> bool {
-        matches!(self.values, Values::File(_))
-    }
-
-    /// Contigs of the predictors of a trait.
-    fn predictors(&self) -> Vec<usize> {
-        let contigs = self.contigs.iter();
-        contigs.flat_map(|c| SHARES.map(|_| *c)).collect()
-    }
-
-    /// Slots `range` of the predictors of a trait. `traits` is the number of all.
-    fn read(
-        &self,
-        (nth, traits): (usize, usize),
-        range: &Range<usize>,
-    ) -> Result<Vec<Cow<'_, [f32]>>, CoreError> {
-        let shares = SHARES.len();
-        let starts = (0..shares).map(|share| {
-            let column = nth.saturating_mul(shares).saturating_add(share);
-            column
-                .saturating_mul(self.slots)
-                .saturating_add(range.start)
-        });
-        let mut out = Vec::with_capacity(self.contigs.len().saturating_mul(shares));
-        match &self.values {
-            Values::Memory(blocks) => {
-                for block in blocks {
-                    out.extend(starts.clone().map(|start| {
-                        let values = block.get(start..start.saturating_add(range.len()));
-                        Cow::Borrowed(values.unwrap_or_default())
-                    }));
-                }
-            }
-            Values::File(file) => {
-                let mut file = file.lock().map_err(|_| poisoned())?;
-                let block = traits.saturating_mul(shares).saturating_mul(self.slots);
-                let mut bytes = vec![0_u8; range.len().saturating_mul(4)];
-                for before in 0..self.contigs.len() {
-                    for start in starts.clone() {
-                        let at = before.saturating_mul(block).saturating_add(start);
-                        let at = SeekFrom::Start(as_u64(at).saturating_mul(4));
-                        file.seek(at).map_err(|e| failed(&e))?;
-                        file.read_exact(&mut bytes).map_err(|e| failed(&e))?;
-                        let (values, _) = bytes.as_chunks::<4>();
-                        let values = values.iter().map(|x| f32::from_le_bytes(*x));
-                        out.push(Cow::Owned(values.collect()));
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn poisoned() -> CoreError {
-    CoreError::Codec("another thread stopped while it read predictions".to_owned())
 }
 
 /// Pieces of `range` that are read at once.
@@ -162,10 +56,13 @@ pub(crate) fn second_step(
 ) -> Result<Predicted, CoreError> {
     let folds = &cohort.folds;
     let slots = folds.n_slots();
-    let of = (nth, cohort.scales.len());
     let y = cohort.trait_values(nth);
     let known = cohort.known.get(nth).map_or(&[][..], Vec::as_slice);
-    let effects = combine(cohort, predictions, nth, &y, plan.fits)?;
+    let effects = if plan.spill_grams {
+        combine_spilled(cohort, predictions, nth, &y)?
+    } else {
+        combine_in_ram(cohort, predictions, nth, &y, plan.fits)?
+    };
 
     let ranges: Vec<Range<usize>> = folds.ranges().collect();
     let min_len = if predictions.in_file() {
@@ -173,7 +70,7 @@ pub(crate) fn second_step(
     } else {
         1
     };
-    let left = unexplained(predictions, of, &y, known, &effects, &ranges)?;
+    let left = unexplained(predictions, nth, &y, known, &effects, &ranges)?;
     let best = left.iter().zip(&effects);
     let best = best.min_by(|a, b| a.0.total_cmp(b.0));
     let (left, effects) = best.map_or((0.0, &[][..]), |(left, e)| (*left, e.as_slice()));
@@ -187,7 +84,7 @@ pub(crate) fn second_step(
         .map(|(effects, range)| {
             let mut fold_out = vec![vec![0_f32; range.len()]; contigs];
             for piece in pieces(range) {
-                let columns = predictions.read(of, &piece)?;
+                let columns = predictions.read(nth, &piece)?;
                 let mut sums = vec![vec![0.0_f64; piece.len()]; contigs];
                 for ((contig, column), effect) in of_contig.iter().zip(&columns).zip(effects) {
                     let sums = sums.get_mut(*contig).into_iter().flatten();
@@ -233,7 +130,7 @@ pub(crate) fn second_step(
 /// What each amount of shrinkage leaves unexplained (per piece, summed in order for bit-exactness).
 fn unexplained(
     predictions: &Predictions,
-    of: (usize, usize),
+    nth: usize,
     y: &[f64],
     known: &[bool],
     effects: &[Vec<Vec<f64>>],
@@ -251,7 +148,7 @@ fn unexplained(
         .map(|(fold, range)| {
             let mut per_shrinkage = vec![Vec::new(); effects.len()];
             for piece in pieces(range) {
-                let columns = predictions.read(of, &piece)?;
+                let columns = predictions.read(nth, &piece)?;
                 let values = y.get(piece.clone()).unwrap_or_default();
                 let known = known.get(piece.clone()).unwrap_or_default();
                 for (out, effects) in per_shrinkage.iter_mut().zip(effects) {
@@ -282,8 +179,60 @@ fn unexplained(
     Ok(left)
 }
 
-/// Effects of the predictors on a trait, fitted to the other folds.
-fn combine(
+/// Computes the `(P+1) x (P+1)` lower-triangular Gram matrix of one fold by streaming `pieces`.
+fn fold_gram_matrix(
+    predictions: &Predictions,
+    nth: usize,
+    y_single: &[f32],
+    width: usize,
+    range: &Range<usize>,
+) -> Result<Matrix, CoreError> {
+    let mut out = Matrix::new(width, width);
+    for piece in pieces(range) {
+        let mut columns = predictions.read(nth, &piece)?;
+        columns.push(Cow::Borrowed(
+            y_single.get(piece.clone()).unwrap_or_default(),
+        ));
+        for start in (0..piece.len()).step_by(SLOTS_IN_CACHE) {
+            let end = start.saturating_add(SLOTS_IN_CACHE).min(piece.len());
+            let some = columns
+                .iter()
+                .map(|x| x.get(start..end).unwrap_or_default());
+            add_products(&some.collect::<Vec<_>>(), &mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// Solves `(sum - own + shrinkage) x = right` for one fold and shrinkage.
+fn solve_level1(
+    sum: &Matrix,
+    own: &Matrix,
+    scales: &[f64],
+    predictors: usize,
+    shrinkage: f64,
+) -> Vec<f64> {
+    let mut lower = sum.minus(own);
+    let mut right = lower.row(predictors).to_vec();
+    right.truncate(predictors);
+    lower.truncate(predictors);
+    lower.add_to_diagonal(shrinkage);
+    vectorised(
+        #[inline(always)]
+        || {
+            factorise(lower.values_mut(), predictors);
+            solve(lower.values(), &mut right);
+        },
+    );
+    right
+        .iter()
+        .zip(scales)
+        .map(|(x, scale)| x * scale)
+        .collect()
+}
+
+/// Effects of the predictors on a trait when all fold Grams fit in RAM.
+fn combine_in_ram(
     cohort: &Cohort,
     predictions: &Predictions,
     nth: usize,
@@ -291,34 +240,17 @@ fn combine(
     fits: usize,
 ) -> Result<Effects, CoreError> {
     let y = to_single(y);
-    let of = (nth, cohort.scales.len());
     let predictors = predictions.predictors().len();
     let width = predictors.saturating_add(1);
     let ranges: Vec<Range<usize>> = cohort.folds.ranges().collect();
-    // Per fold, the products of the predictors and, in the last row, of the trait.
     let products = ranges
         .par_iter()
-        // Only one fold at a time has values from a file in memory.
         .with_min_len(if predictions.in_file() {
             ranges.len()
         } else {
             1
         })
-        .map(|range| {
-            let mut out = Matrix::new(width, width);
-            for piece in pieces(range) {
-                let mut columns = predictions.read(of, &piece)?;
-                columns.push(Cow::Borrowed(y.get(piece.clone()).unwrap_or_default()));
-                for start in (0..piece.len()).step_by(SLOTS_IN_CACHE) {
-                    let end = start.saturating_add(SLOTS_IN_CACHE).min(piece.len());
-                    let some = columns
-                        .iter()
-                        .map(|x| x.get(start..end).unwrap_or_default());
-                    add_products(&some.collect::<Vec<_>>(), &mut out);
-                }
-            }
-            Ok(out)
-        });
+        .map(|range| fold_gram_matrix(predictions, nth, &y, width, range));
     let mut products: Vec<Matrix> = products.collect::<Result<_, CoreError>>()?;
     let n = usize_to_f64(cohort.folds.subjects);
     let scale = |i| {
@@ -339,32 +271,126 @@ fn combine(
             }
         }
     }
-    let fit = |(shrinkage, own): (f64, &Matrix)| -> Vec<f64> {
-        let mut lower = sum.minus(own);
-        let mut right = lower.row(predictors).to_vec();
-        right.truncate(predictors);
-        lower.truncate(predictors);
-        lower.add_to_diagonal(shrinkage);
-        vectorised(
-            #[inline(always)]
-            || {
-                factorise(lower.values_mut(), predictors);
-                solve(lower.values(), &mut right);
-            },
-        );
-        let effects = right.iter().zip(&scales);
-        effects.map(|(x, scale)| x * scale).collect()
-    };
-    let all = shrinkages(predictors).into_iter();
-    let all: Vec<(f64, &Matrix)> = all
+    let all: Vec<(f64, &Matrix)> = shrinkages(predictors)
+        .into_iter()
         .flat_map(|s| products.iter().map(move |p| (s, p)))
         .collect();
     let mut effects = Vec::with_capacity(all.len());
     for some in all.chunks(fits.max(1)) {
-        effects.par_extend(some.par_iter().map(|one| fit(*one)));
+        effects.par_extend(
+            some.par_iter()
+                .map(|&(s, own)| solve_level1(&sum, own, &scales, predictors, s)),
+        );
     }
     let effects = effects.chunks(products.len().max(1));
     Ok(effects.map(<[_]>::to_vec).collect())
+}
+
+/// Out-of-core Level-1 Gram combiner (`#25`): spills per-fold lower-triangular Gram matrices
+/// (`Sigma_{W,f}`) to a Zstd temporary file so at most 2 matrices (`sum` + working buffer) live in
+/// RAM at any point, keeping Level-1 memory independent of `N` and `3x` smaller in `RJ`.
+fn combine_spilled(
+    cohort: &Cohort,
+    predictions: &Predictions,
+    nth: usize,
+    y: &[f64],
+) -> Result<Effects, CoreError> {
+    let y = to_single(y);
+    let predictors = predictions.predictors().len();
+    let width = predictors.saturating_add(1);
+    let ranges: Vec<Range<usize>> = cohort.folds.ranges().collect();
+    let mut spool = tempfile::tempfile().map_err(|e| failed(&e))?;
+    let mut fold_slices: Vec<(u64, usize, usize)> = Vec::with_capacity(ranges.len());
+    let mut diag_sum = vec![0.0_f64; width];
+    let mut offset = 0_u64;
+    for range in &ranges {
+        let fold = fold_gram_matrix(predictions, nth, &y, width, range)?;
+        for (i, d) in diag_sum.iter_mut().enumerate() {
+            *d += fold.get(i, i);
+        }
+        let raw = pack_lower_triangle(&fold, width);
+        let compressed = zstd::bulk::compress(&raw, SPOOL_ZSTD_LEVEL).map_err(|e| failed(&e))?;
+        spool.write_all(&compressed).map_err(|e| failed(&e))?;
+        fold_slices.push((offset, compressed.len(), raw.len()));
+        offset = offset.saturating_add(as_u64(compressed.len()));
+    }
+    let n = usize_to_f64(cohort.folds.subjects);
+    let scales: Vec<f64> = (0..predictors)
+        .map(|i| {
+            let variance = diag_sum.get(i).copied().unwrap_or(0.0) / n;
+            if variance > 0.0 {
+                variance.sqrt().recip()
+            } else {
+                0.0
+            }
+        })
+        .chain([1.0])
+        .collect();
+    // Pass 1: accumulate bit-exact scaled sum Sigma_W = sum_f (S * Sigma_{W,f} * S).
+    let mut sum = Matrix::new(width, width);
+    for &(off, c_len, r_len) in &fold_slices {
+        let mut fold = read_lower_triangle(&mut spool, off, c_len, r_len, width)?;
+        for ((row, sums), scale) in fold.rows_mut().zip(sum.rows_mut()).zip(&scales) {
+            for ((x, s), other) in row.iter_mut().zip(sums).zip(&scales) {
+                *x *= scale * other;
+                *s += *x;
+            }
+        }
+    }
+    // Pass 2: reload one fold at a time and solve all J shrinkages for that fold.
+    let all_shrinkages = shrinkages(predictors);
+    let mut by_shrinkage: Effects = vec![vec![Vec::new(); ranges.len()]; all_shrinkages.len()];
+    for (fold_idx, &(off, c_len, r_len)) in fold_slices.iter().enumerate() {
+        let mut fold = read_lower_triangle(&mut spool, off, c_len, r_len, width)?;
+        for (row, scale) in fold.rows_mut().zip(&scales) {
+            for (x, other) in row.iter_mut().zip(&scales) {
+                *x *= scale * other;
+            }
+        }
+        for (s_idx, &shrinkage) in all_shrinkages.iter().enumerate() {
+            let solved = solve_level1(&sum, &fold, &scales, predictors, shrinkage);
+            if let Some(slot) = by_shrinkage
+                .get_mut(s_idx)
+                .and_then(|v| v.get_mut(fold_idx))
+            {
+                *slot = solved;
+            }
+        }
+    }
+    Ok(by_shrinkage)
+}
+
+fn pack_lower_triangle(mat: &Matrix, width: usize) -> Vec<u8> {
+    let entries = width.saturating_mul(width.saturating_add(1)) / 2;
+    let mut raw = Vec::with_capacity(entries.saturating_mul(8));
+    for (i, row) in mat.rows().enumerate() {
+        for &val in row.iter().take(i.saturating_add(1)) {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    raw
+}
+
+fn read_lower_triangle(
+    file: &mut File,
+    offset: u64,
+    comp_len: usize,
+    raw_len: usize,
+    width: usize,
+) -> Result<Matrix, CoreError> {
+    file.seek(SeekFrom::Start(offset)).map_err(|e| failed(&e))?;
+    let mut comp = vec![0_u8; comp_len];
+    file.read_exact(&mut comp).map_err(|e| failed(&e))?;
+    let raw = zstd::bulk::decompress(&comp, raw_len).map_err(|e| failed(&e))?;
+    let (chunks, _) = raw.as_chunks::<8>();
+    let mut iter = chunks.iter().map(|b| f64::from_le_bytes(*b));
+    let mut mat = Matrix::new(width, width);
+    for (i, row) in mat.rows_mut().enumerate() {
+        for dst in row.iter_mut().take(i.saturating_add(1)) {
+            *dst = iter.next().unwrap_or(0.0);
+        }
+    }
+    Ok(mat)
 }
 
 /// Adds the products of the columns with each other; the lower half.

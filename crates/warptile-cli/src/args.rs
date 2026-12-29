@@ -113,6 +113,10 @@ pub enum Command {
     Stats(crate::args_stats::StatsArgs),
     /// Single-pass cohort, sample, site, sex-check, `F_ROH`, kinship, ancestry, and trio Mendelian QC.
     Qc(crate::args_qc::QcArgs),
+    /// Atomically upgrade a store to V9 (`WMDR` 2-level directory + `WALP`/`WCSP` metadata).
+    Migrate(crate::args_migrate::MigrateArgs),
+    /// Execute Apache `DataFusion` SQL queries with window/region and consequence-bitmap pushdown.
+    Sql(crate::args_sql::SqlArgs),
 }
 
 /// Arguments for `warptile init`.

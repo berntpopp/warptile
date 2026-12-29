@@ -125,17 +125,24 @@ fn predictions_equal_those_of_dense_matrices() {
         blocks: 1,
         traits: 1,
         fits: 1,
+        block_size: SITES_PER_BLOCK,
+        spill_grams: false,
     };
     let from_file = calculate(plan);
+    let mut spilled_plan = plan;
+    spilled_plan.spill_grams = true;
+    let from_spilled = calculate(spilled_plan);
     (plan.to_file, plan.blocks, plan.traits, plan.fits) = (false, 9, 2, 7);
     let found = calculate(plan);
-    for (a, b) in found.iter().zip(&from_file) {
+    for (a, (b, c)) in found.iter().zip(from_file.iter().zip(&from_spilled)) {
         assert_eq!(a.explained.to_bits(), b.explained.to_bits());
+        assert_eq!(a.explained.to_bits(), c.explained.to_bits());
         let bits = |p: &Predicted| -> Vec<u32> {
             let values = p.parts.iter().flatten();
             values.map(|x| x.to_bits()).collect()
         };
         assert_eq!(bits(a), bits(b));
+        assert_eq!(bits(a), bits(c));
     }
 
     // The same with a dense matrix of everybody who takes part.

@@ -2,14 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path;
 use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use tracing::warn;
 use warptile_analytics::{DepthFilter, LocoOptions, LocoPrediction, TraitKind};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
 use crate::args_analytics::LocoArgs;
+use crate::coverage_layer::Coverage;
 use crate::traits::Traits;
 
 /// One value per subject, for each trait.
@@ -22,10 +26,11 @@ pub struct LocoTraits<'a> {
 }
 
 impl<'a> LocoTraits<'a> {
-    /// Fits the prediction if `args` ask for one.
+    /// Fits or loads the Step-1 LOCO prediction if `args` ask for one (`#25`, `H2`, `M6`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if there are too few people or sites for it, and query errors.
+    /// Returns [`CoreError::Codec`] if there are too few people or sites for it, if a loaded
+    /// `.wloc` file does not match the current context digest, and query errors.
     pub fn new(
         engine: &WarptileEngine,
         args: &LocoArgs,
@@ -33,15 +38,52 @@ impl<'a> LocoTraits<'a> {
         modality: Option<ModalitySlot>,
         depth: Option<&DepthFilter>,
     ) -> Result<Self, CoreError> {
-        let options = LocoOptions {
-            max_sites: args.loco_sites,
-            memory: args.loco_memory.map(bytes),
-            ..LocoOptions::default()
+        let loco = if args.loco {
+            let options = LocoOptions {
+                max_sites: args.loco_sites,
+                memory: args.loco_memory.map(bytes),
+                ..LocoOptions::default()
+            };
+            let extra_tag = build_loco_extra_tag(traits.kind, args)?;
+            let context_digest = LocoPrediction::context_digest(
+                engine,
+                &traits.names,
+                &traits.columns,
+                traits.covariates.as_ref(),
+                &options,
+                modality,
+                depth.is_some(),
+                &extra_tag,
+            );
+            let pred = if let Some(load_path) = &args.load_loco {
+                let live = engine.live_subjects(modality)?;
+                LocoPrediction::load_from_path(load_path, &traits.names, &live, context_digest)?
+            } else {
+                let (columns, covariates) = (&traits.columns, traits.covariates.as_ref());
+                let pred = engine.loco_prediction(
+                    columns,
+                    covariates,
+                    &options,
+                    modality,
+                    depth.cloned(),
+                )?;
+                if let Some(save_path) = &args.save_loco {
+                    let live = engine.live_subjects(modality)?;
+                    pred.save_to_path(save_path, &traits.names, &live, context_digest)?;
+                }
+                pred
+            };
+            if pred.block_size < LocoPrediction::DEFAULT_BLOCK_SIZE {
+                warn!(
+                    block_size = pred.block_size,
+                    default_block_size = LocoPrediction::DEFAULT_BLOCK_SIZE,
+                    "LOCO Level-0 block size was reduced automatically to fit memory budget"
+                );
+            }
+            Some(pred)
+        } else {
+            None
         };
-        let (columns, covariates) = (&traits.columns, traits.covariates.as_ref());
-        let predict =
-            || engine.loco_prediction(columns, covariates, &options, modality, depth.cloned());
-        let loco = args.loco.then(predict).transpose()?;
         Ok(Self { traits, loco })
     }
 
@@ -69,6 +111,8 @@ impl<'a> LocoTraits<'a> {
         Some(json!({
             "sites": loco.sites,
             "usable_sites": loco.usable_sites,
+            "total_usable_sites": loco.total_usable_sites,
+            "block_size": loco.block_size,
             "chromosomes": loco.chromosomes(),
             "explained_variance": explained,
         }))
@@ -83,4 +127,78 @@ impl<'a> LocoTraits<'a> {
 )]
 fn bytes(gigabytes: f64) -> u64 {
     (gigabytes * 1e9) as u64
+}
+
+/// Encodes trait kind, exact `--min-depth` + coverage sidecar digest, `--genotypes` expression,
+/// `--define` entries, and `--definitions` file contents verbatim per `docs/spec/wloc-v1.md`
+/// (`H2`, `M-1`).
+fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    out.push(match kind {
+        TraitKind::Quantitative => 0_u8,
+        TraitKind::CaseControl => 1_u8,
+    });
+    if let Some(min_depth) = args.context_min_depth {
+        out.push(1_u8);
+        out.extend_from_slice(&min_depth.to_le_bytes());
+        let cov_dir = args.context_coverage_dir.as_deref().ok_or_else(|| {
+            CoreError::Codec(
+                "missing coverage directory for --min-depth LOCO context digest".to_owned(),
+            )
+        })?;
+        out.extend_from_slice(&coverage_sidecar_digest(cov_dir)?);
+    } else {
+        out.push(0_u8);
+        out.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    if let Some(ref expr) = args.context_genotypes {
+        out.push(1_u8);
+        out.extend_from_slice(&(expr.len() as u64).to_le_bytes());
+        out.extend_from_slice(expr.as_bytes());
+    } else {
+        out.push(0_u8);
+    }
+    out.extend_from_slice(&(args.context_define.len() as u64).to_le_bytes());
+    for def in &args.context_define {
+        out.extend_from_slice(&(def.len() as u64).to_le_bytes());
+        out.extend_from_slice(def.as_bytes());
+    }
+    out.extend_from_slice(&(args.context_definition_files.len() as u64).to_le_bytes());
+    for path in &args.context_definition_files {
+        let bytes = std::fs::read(path).map_err(|e| {
+            CoreError::Storage(format!(
+                "read --definitions file {} for LOCO context digest: {e}",
+                path.display()
+            ))
+        })?;
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+/// SHA-256 fingerprint of the active coverage sidecar mapping (subject -> track SHA-256, target
+/// flag, depth levels, and per-level covered base counts) so replacing a sample's coverage track
+/// without a manifest commit invalidates persisted `.wloc` files (`M-1`).
+fn coverage_sidecar_digest(cov_dir: &Path) -> Result<[u8; 32], CoreError> {
+    let coverage = Coverage::open(cov_dir)?;
+    let subjects = coverage.subjects();
+    let mut h = Sha256::new();
+    h.update(b"warptile-wloc-v1-coverage");
+    h.update((subjects.len() as u64).to_le_bytes());
+    for (subject, cov) in subjects {
+        h.update(subject.0.to_le_bytes());
+        h.update((cov.track.sha256.len() as u64).to_le_bytes());
+        h.update(cov.track.sha256.as_bytes());
+        h.update([u8::from(cov.track.targets)]);
+        h.update((cov.levels.len() as u64).to_le_bytes());
+        for &level in cov.levels {
+            h.update(level.to_le_bytes());
+        }
+        h.update((cov.track.bases.len() as u64).to_le_bytes());
+        for &bases in &cov.track.bases {
+            h.update(bases.to_le_bytes());
+        }
+    }
+    Ok(h.finalize().into())
 }

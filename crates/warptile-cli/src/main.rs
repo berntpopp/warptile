@@ -25,6 +25,7 @@ mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_migrate;
 mod args_pca;
 mod args_qc;
 mod args_relatedness;
@@ -33,6 +34,7 @@ mod args_samples;
 mod args_serve;
 mod args_sex;
 mod args_somatic;
+mod args_sql;
 mod args_stats;
 mod args_store;
 mod args_trios;
@@ -68,6 +70,8 @@ mod cmd_ingest_multi;
 mod cmd_ld;
 mod cmd_meta;
 mod cmd_meth;
+mod cmd_migrate;
+mod cmd_migrate_export;
 mod cmd_paf;
 mod cmd_pca;
 mod cmd_pon;
@@ -81,6 +85,7 @@ mod cmd_samples;
 mod cmd_serve;
 mod cmd_sex;
 mod cmd_somatic;
+mod cmd_sql;
 mod cmd_stats;
 mod cmd_stats_io;
 mod cmd_tr;
@@ -268,6 +273,7 @@ async fn async_main() -> ExitCode {
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Sql(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
     };
 
@@ -321,7 +327,21 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Inspect(args) => cmd_read::run_inspect(&args).await,
         Command::Bench(args) => cmd_read::run_bench(&args).await,
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
-        Command::Gwas(args) => cmd_analytics::run_gwas(&args).await,
+        Command::Gwas(mut args) => {
+            args.loco.context_min_depth = args.traits.min_depth;
+            args.loco.context_coverage_dir = args.access.local_state_root().ok().map(|root| {
+                root.join(store_lock::META_DIR)
+                    .join(store_meta::COVERAGE_DIR)
+            });
+            args.loco
+                .context_genotypes
+                .clone_from(&args.traits.genotypes);
+            args.loco.context_define.clone_from(&args.filter.define);
+            args.loco
+                .context_definition_files
+                .clone_from(&args.filter.definitions);
+            cmd_analytics::run_gwas(&args).await
+        }
         Command::Samples(args) => cmd_samples::run_samples(&args).await,
         Command::Callsets(args) => Box::pin(cmd_callsets::run_callsets(&args)).await,
         Command::Coverage(args) => cmd_coverage::run_coverage(&args).await,
@@ -332,7 +352,21 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Pca(args) => cmd_pca::run_pca(&args).await,
         Command::Ancestry(args) => cmd_ancestry::run_ancestry(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
-        Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::GeneTest(mut args) => {
+            args.loco.context_min_depth = args.traits.min_depth;
+            args.loco.context_coverage_dir = args.access.local_state_root().ok().map(|root| {
+                root.join(store_lock::META_DIR)
+                    .join(store_meta::COVERAGE_DIR)
+            });
+            args.loco
+                .context_genotypes
+                .clone_from(&args.traits.genotypes);
+            args.loco.context_define.clone_from(&args.filter.define);
+            args.loco
+                .context_definition_files
+                .clone_from(&args.filter.definitions);
+            cmd_gene_test::run_gene_test(&args).await
+        }
         Command::MetaGene(args) => cmd_meta::run_meta_gene(&args),
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,
@@ -348,6 +382,8 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Somatic(args) => cmd_somatic::run_somatic(&args),
         Command::Stats(args) => cmd_stats::run_stats(&args).await,
         Command::Qc(args) => cmd_qc::run_qc(&args).await,
+        Command::Migrate(args) => cmd_migrate::run_migrate(&args).await,
+        Command::Sql(args) => cmd_sql::run_sql(&args).await,
     }
 }
 
