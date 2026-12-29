@@ -101,26 +101,26 @@ pub(crate) const fn subject_ac_an(state: u8) -> (u64, u64) {
     }
 }
 
-/// Per-window lazy cache of exact `*/*` (`star_two`) subject indices by genomic position.
+/// Per-window lazy cache of exact `*/*` (`star_two`) subject indices keyed per `AlleleUid`.
 ///
 /// Loads `WindowScan::load_stripes` **at most once per window**, and only when a site in that
 /// window contains an ambiguous zero-dosage diploid `GT_STAR` subject (zero overhead on windows
-/// without `*` calls, and O(1) lookup across all star sites in the window).
+/// without `*` calls, and exact per-allele `star_two` lookup across split-line multiallelic sites).
 #[derive(Default)]
 pub(crate) struct WindowStarTwoCache {
     loaded: bool,
-    by_pos: HashMap<u32, Vec<usize>>,
+    by_uid: HashMap<AlleleUid, Vec<usize>>,
 }
 
 impl WindowStarTwoCache {
-    /// Marks exact per-subject `*/*` (`GT_STAR_TWO`) bits in `gt_buf` at `pos` for `window`.
+    /// Marks exact per-subject `*/*` (`GT_STAR_TWO`) bits in `gt_buf` for `uid` in `window`.
     pub(crate) fn resolve(
         &mut self,
         ctx: QueryContext<'_>,
         subjects: &[GlobalSubjectId],
         window: WindowId,
         request: &RegionRequest<'_>,
-        pos: u32,
+        uid: AlleleUid,
         gt_buf: &mut [u8],
     ) -> Result<(), CoreError> {
         let has_ambiguous = gt_buf.iter().any(|&s| {
@@ -134,7 +134,7 @@ impl WindowStarTwoCache {
         if !self.loaded {
             self.load_window(ctx, subjects, window, request)?;
         }
-        if let Some(indices) = self.by_pos.get(&pos) {
+        if let Some(indices) = self.by_uid.get(&uid) {
             for &sidx in indices {
                 if let Some(slot) = gt_buf.get_mut(sidx)
                     && (*slot & (GT_ABSENT | GT_MISSING | GT_HAPLOID)) == 0
@@ -165,18 +165,16 @@ impl WindowStarTwoCache {
         let wanted_stripes: HashSet<SubjectStripeId> = by_stripe.keys().copied().collect();
         let mut ws =
             WindowScan::load_stripes(ctx, window, request, |st| wanted_stripes.contains(&st))?;
-        let site_pos: Vec<u32> = ws.sites.iter().map(|&(p, _)| p).collect();
-        let mut seen_stripe_pos: HashSet<(SubjectStripeId, u32)> = HashSet::new();
+        let site_uids: Vec<AlleleUid> = ws.sites.iter().map(|&(_, uid)| uid).collect();
         ws.visit(|visit| {
             if let Visit::Stripe { site, scan, .. } = visit
                 && scan.state.has_star
-                && let Some(&pos) = site_pos.get(site)
-                && seen_stripe_pos.insert((scan.stripe, pos))
+                && let Some(&uid) = site_uids.get(site)
                 && let Some(members) = by_stripe.get(&scan.stripe)
             {
                 for &(local, sidx) in members {
                     if scan.state.star_two.contains(local) {
-                        self.by_pos.entry(pos).or_default().push(sidx);
+                        self.by_uid.entry(uid).or_default().push(sidx);
                     }
                 }
             }

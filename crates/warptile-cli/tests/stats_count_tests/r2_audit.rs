@@ -28,6 +28,10 @@ fn stats_exact_star_subsets_unified_precedence_and_multiallelic_gq_rejection() {
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 chr1\t100\t.\tATG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40
 chr1\t101\t.\tT\tC,*\t50\tPASS\t.\tGT:DP:GQ\t0/2:30:40
+chr1\t150\t.\tATGCG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:40
+chr1\t152\t.\tG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:40
+chr1\t152\t.\tG\tT\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:40
+chr1\t152\t.\tG\tC,*\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:40
 chr1\t300\t.\tA\t<NON_REF>\t.\tPASS\tEND=310\tGT:DP:GQ:MIN_DP\t0/0:30:40:30
 chr1\t350\t.\tC\tG\t50\tPASS\t.\tGT:DP:GQ\t0/0:30:40
 chr1\t400\t.\tC\tA,T\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:10
@@ -41,6 +45,10 @@ chr1\t400\t.\tC\tA,T\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:10
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\tS3
 chr1\t100\t.\tATG\tA\t50\tPASS\t.\tGT:DP:GQ\t1/1:30:40\t0/1:30:40
 chr1\t101\t.\tT\tC,*\t50\tPASS\t.\tGT:DP:GQ\t2/2:30:40\t1/2:30:40
+chr1\t150\t.\tATGCG\tA\t50\tPASS\t.\tGT:DP:GQ\t1/1:30:40\t0/0:30:40
+chr1\t152\t.\tG\tA\t50\tPASS\t.\tGT:DP:GQ\t./.:0:0\t0/0:30:40
+chr1\t152\t.\tG\tT\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40\t0/0:30:40
+chr1\t152\t.\tG\tC,*\t50\tPASS\t.\tGT:DP:GQ\t2/2:30:40\t0/1:30:40
 chr1\t305\t.\tG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40\t0/0:30:40
 chr1\t350\t.\tC\tG\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40\t0/0:30:40
 chr1\t400\t.\tC\tA,T\t50\tPASS\t.\tGT:DP:GQ\t0/2:30:40\t0/0:30:40
@@ -131,6 +139,57 @@ chr1\t345\t.\tA\t<NON_REF>\t.\tPASS\tEND=355\tGT:DP:GQ:MIN_DP\t0/0:3:5:3
     assert_eq!(
         sub_hom["cohort"]["total_an"], 1,
         "*/* + 1/* => AN=1: {sub_hom}"
+    );
+
+    // #90 M-1: split-line multiallelic position under a spanning deletion (chr1:152):
+    // S2 has `1/1` spanning del at chr1:150 (`ATGCG->A`), `./.` on `G->A` (own-missing clears
+    // `star_two` on A), `0/1` on `G->T` (carrier clears `star_two` on T), and `2/2` (`*/*`) on `G->C,*`.
+    // Per-allele `WindowStarTwoCache` keyed by `AlleleUid` keeps S2 `AN=0` on `G->C`!
+    let split_s2 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:152",
+        "--class",
+        "snv",
+        "--samples",
+        "S2",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    assert_eq!(
+        split_s2["cohort"]["records"], 1,
+        "only G->T has AN>0 for S2: {split_s2}"
+    );
+    assert_eq!(
+        split_s2["cohort"]["total_ac"], 1,
+        "S2 carries G->T: {split_s2}"
+    );
+    assert_eq!(
+        split_s2["cohort"]["total_an"], 1,
+        "S2 has AN=0 on G->A (./.) and G->C (*/*), AN=1 on G->T (1/*): {split_s2}"
+    );
+    let split_s23 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:152",
+        "--class",
+        "snv",
+        "--samples",
+        "S2,S3",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    assert_eq!(split_s23["cohort"]["records"], 3, "split_s23={split_s23}");
+    assert_eq!(split_s23["cohort"]["total_ac"], 2, "split_s23={split_s23}");
+    assert_eq!(
+        split_s23["cohort"]["total_an"], 7,
+        "A(AN=2) + T(AN=3) + C(AN=2, NOT 3!): {split_s23}"
     );
 
     // H-3 dir 1 & 2: passing WGS hom-ref block (305) & passing WGS 0/0 record (350) beat failing WES.

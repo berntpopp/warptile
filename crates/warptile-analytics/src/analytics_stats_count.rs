@@ -262,7 +262,7 @@ pub(crate) fn compute_stats_counts(
                             &index.subjects,
                             win.window,
                             &request,
-                            site.pos,
+                            uid,
                             &mut gt_buf,
                         )?;
                         if ctx.manifest.contig_kind(win.window.contig) == ContigPloidyKind::ChrY

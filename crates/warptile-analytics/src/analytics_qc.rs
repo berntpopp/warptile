@@ -184,7 +184,7 @@ pub(crate) fn run_single_pass_qc(
                         &index.subjects,
                         window,
                         &request,
-                        site.pos,
+                        uid,
                         &mut gt_buf,
                     )?;
                     if kind == ContigPloidyKind::ChrY && !par.is_y_par(site.pos) {
