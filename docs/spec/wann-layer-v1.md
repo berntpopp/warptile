@@ -56,7 +56,8 @@ windows. Windows without an annotated allele are left out.
    - `version`: `u8` (`1`)
    - `n_num_cols`: `varint` count of gene-level numeric columns (`<= 1024`), each:
      - `str` column name (non-empty, unique, must not collide with variant-level columns)
-     - `genes.len()` IEEE-754 little-endian `f32` values (`NaN` = missing), indexed by `GeneId`
+     - `genes.len()` IEEE-754 little-endian `f32` values (finite numbers or `NaN` = missing;
+       `+/-Inf` is rejected on decode), indexed by `GeneId`
    - `n_text_cols`: `varint` count of gene-level text columns (`<= 1024`), each:
      - `str` column name (non-empty, unique, must not collide with variant-level or numeric columns)
      - `dict_len`: `varint` count of dictionary values (`<= 1,048,576`), followed by `dict_len` `str`
@@ -213,6 +214,12 @@ for numbers of version 1. The rules of versions 1 and 2 are those of the names.
 `warptile annotate --merge --name NAME --input FILE... --fields ... [--text-fields ...]` merges new
 or updated variant-level numeric/text columns onto an existing `.wann` layer window-by-window in
 bounded streaming RAM without altering existing transcripts, consequences, genes, untouched variant
-columns, gene-level columns (`GFLD`), or VEP provenance (`origin.vep`). Merged provenance entries are
-appended to `origin.merged`, and the replacement `.wann` file is committed atomically via temp file +
-`fsync` + rename.
+columns, gene-level columns (`GFLD`), or VEP provenance (`origin.vep`). Overwriting an existing
+column preserves existing values at sites absent from the merge input or with missing incoming
+values. Variant text dictionaries follow the same shared-vs-per-window threshold (`<= 4096` distinct
+values and `<= 256 KiB`). Legacy v1 (`has_united_numbers`) and v2 (`ignores_rules`) layers must be
+refreshed via `annotate --refresh` before merging. Alleles added to the store after the base
+annotation import are not indexed in the target `.wann` layer and are reported via
+`skipped_unindexed_alleles` (re-import or `--refresh` first to include them). Merged provenance
+entries are appended to `origin.merged`, and the replacement `.wann` file is committed atomically
+via temp file + `fsync` + rename while preserving file permissions.

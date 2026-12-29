@@ -161,6 +161,25 @@ impl RunRecord {
                             out.inputs.extend(describe(Path::new(file))?);
                         }
                         text = without_directory(&text);
+                    } else if id == "genes" {
+                        let mut redacted = Vec::new();
+                        for part in text.split(',') {
+                            let trimmed = part.trim();
+                            if let Some(file) = trimmed.strip_prefix('@') {
+                                let p = Path::new(file);
+                                out.inputs.extend(describe(p)?);
+                                redacted.push(format!("@{}", name_of(p)));
+                            } else {
+                                redacted.push(part.to_owned());
+                            }
+                        }
+                        text = redacted.join(",");
+                    } else if id == "gene_priors" {
+                        let p = Path::new(text.trim());
+                        if p.is_file() {
+                            out.inputs.extend(describe(p)?);
+                            text = name_of(p);
+                        }
                     }
                     shown.push(text);
                     continue;

@@ -20,9 +20,7 @@ use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::gene_alleles::TestedAlleles;
-use crate::gene_priors::{
-    BufferedGeneRow, GenePriors, expand_genes_arg, load_priors, write_rows_with_fdr,
-};
+use crate::gene_priors::{GenePriors, GeneRowSpool, expand_genes_arg, load_priors};
 use crate::gene_sets::Pick;
 use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
@@ -185,7 +183,7 @@ fn run_gene_table(
             exp.write_trait_metadata(engine, p, table.traits, region.contig, &meta.contigs)?;
         }
     }
-    let mut buffered: Option<Vec<BufferedGeneRow>> = priors.map(|_| Vec::new());
+    let mut spool: Option<GeneRowSpool> = priors.map(|_| GeneRowSpool::new()).transpose()?;
     let mut tested_sets = 0_usize;
     for picks in all_picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
@@ -202,14 +200,14 @@ fn run_gene_table(
                 name,
                 allele_labels,
                 exporter.as_deref_mut(),
-                buffered.as_mut(),
+                spool.as_mut(),
                 &mut write,
             )?;
             tested_sets = tested_sets.saturating_add(sets);
         }
     }
-    if let (Some(priors), Some(rows)) = (priors, buffered.as_deref()) {
-        write_rows_with_fdr(&mut write, rows, priors)?;
+    if let (Some(priors), Some(spool)) = (priors, spool) {
+        spool.write_with_fdr(&mut write, priors)?;
     }
     file.commit()?;
     Ok(tested_sets)

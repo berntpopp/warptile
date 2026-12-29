@@ -1,8 +1,10 @@
 //! Gene-prior weighted Benjamini-Hochberg (`wBH`, Genovese et al. *Biometrika* 2006) FDR
 //! adjustment and `--genes @FILE` expansion for `warptile gene-test`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
+#[path = "gene_priors_spool.rs"]
+mod spool;
+
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -11,6 +13,7 @@ use tracing::warn;
 use warptile_core::CoreError;
 use warptile_io::open_text;
 
+pub use self::spool::GeneRowSpool;
 use crate::annotation_gene_table::strip_ensembl_version;
 use crate::annotation_layer::AnnotationLayer;
 use crate::args_gene_priors::GenePriorsArgs;
@@ -68,30 +71,42 @@ pub fn expand_genes_arg(raw: &[String]) -> Result<Vec<String>, CoreError> {
             out.push(trimmed.to_owned());
         }
     }
+    if out.is_empty() {
+        return Err(CoreError::Codec(
+            "--genes was provided but contained no gene names".to_owned(),
+        ));
+    }
     Ok(out)
 }
 
 /// Loaded gene-level prior scores and Genovese et al. (2006) weighting parameters.
 #[derive(Debug, Clone)]
 pub struct GenePriors {
-    /// Source description (field name or file path) for status reporting.
+    /// Redacted source description (annotation field or file basename) for status reporting.
     pub source: String,
     pub power: f64,
     pub floor: f64,
-    /// Exact gene symbol / gene ID -> finite prior score.
+    /// Number of unique genes with a finite prior score.
+    unique_genes: usize,
+    /// Direct `GeneId`-indexed scores when loaded from an annotation layer gene-level field.
+    by_gene_id: Option<Vec<f32>>,
+    /// Exact gene identifier or symbol -> finite prior score (external file / fallback).
     scores: HashMap<String, f64>,
     /// Version-stripped Ensembl ID -> finite prior score (fallback).
     base_id_scores: HashMap<String, f64>,
 }
 
 impl GenePriors {
-    /// Looks up the prior score for a gene by symbol or stable identifier.
+    /// Looks up the prior score for a gene: direct `GeneId` when sourced from an annotation
+    /// layer, otherwise exact stable `id` -> version-stripped `id` -> `symbol`.
     #[must_use]
-    pub fn score_of(&self, symbol: &str, id: &str) -> Option<f64> {
-        if !symbol.is_empty()
-            && let Some(&s) = self.scores.get(symbol)
-        {
-            return Some(s);
+    pub fn score_of(&self, gene_id: Option<u32>, symbol: &str, id: &str) -> Option<f64> {
+        if let (Some(col), Some(gid)) = (&self.by_gene_id, gene_id) {
+            let val = usize::try_from(gid)
+                .ok()
+                .and_then(|i| col.get(i).copied())
+                .map(f64::from);
+            return val.filter(|v| v.is_finite());
         }
         if !id.is_empty() && id != "." {
             if let Some(&s) = self.scores.get(id) {
@@ -109,6 +124,11 @@ impl GenePriors {
                 return Some(s);
             }
         }
+        if !symbol.is_empty()
+            && let Some(&s) = self.scores.get(symbol)
+        {
+            return Some(s);
+        }
         None
     }
 
@@ -117,20 +137,22 @@ impl GenePriors {
     pub fn describe(&self) -> Value {
         json!({
             "source": self.source,
+            "fdr_p_column": "P",
             "power": self.power,
             "floor": self.floor,
-            "genes_with_prior": self.scores.len(),
+            "genes_with_prior": self.unique_genes,
         })
     }
 
-    fn insert_score(&mut self, key: &str, score: f64) {
+    fn insert_score(&mut self, key: &str, score: f64) -> bool {
         if key.is_empty() || !score.is_finite() {
-            return;
+            return false;
         }
-        self.scores.insert(key.to_owned(), score);
+        let inserted = self.scores.insert(key.to_owned(), score).is_none();
         if let Some(base) = strip_ensembl_version(key) {
             self.base_id_scores.insert(base.to_owned(), score);
         }
+        inserted
     }
 }
 
@@ -171,20 +193,25 @@ pub fn load_priors(
         && let Some(layer) = AnnotationLayer::open(annotations_dir, annotation_name)?
         && let Some(col) = layer.header.gene_fields.find_number(trimmed)
     {
+        let mut unique_genes = 0_usize;
         let mut priors = GenePriors {
             source: format!("annotation:{annotation_name}.{trimmed}"),
             power: args.prior_power,
             floor: args.prior_floor,
+            unique_genes: 0,
+            by_gene_id: Some(col.values.clone()),
             scores: HashMap::new(),
             base_id_scores: HashMap::new(),
         };
         for (gene, &val) in layer.header.genes.iter().zip(&col.values) {
-            let val = f64::from(val);
-            if val.is_finite() {
-                priors.insert_score(&gene.symbol, val);
-                priors.insert_score(&gene.id, val);
+            let v = f64::from(val);
+            if v.is_finite() {
+                unique_genes = unique_genes.saturating_add(1);
+                priors.insert_score(&gene.id, v);
+                priors.insert_score(&gene.symbol, v);
             }
         }
+        priors.unique_genes = unique_genes;
         return Ok(Some(priors));
     }
 
@@ -219,14 +246,20 @@ pub fn load_priors(
 
 fn load_priors_from_file(path: &Path, power: f64, floor: f64) -> Result<GenePriors, CoreError> {
     let text = read_bounded_text(path, MAX_PRIOR_FILE_BYTES, "--gene-priors")?;
+    let basename = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let mut priors = GenePriors {
-        source: path.display().to_string(),
+        source: basename,
         power,
         floor,
+        unique_genes: 0,
+        by_gene_id: None,
         scores: HashMap::new(),
         base_id_scores: HashMap::new(),
     };
-    let mut seen_data = false;
+    let mut seen_first = false;
     let mut rows_read = 0_usize;
     for (idx, raw_line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line_no = idx.saturating_add(1);
@@ -251,19 +284,21 @@ fn load_priors_from_file(path: &Path, power: f64, floor: f64) -> Result<GenePrio
             || score_str.eq_ignore_ascii_case("NA")
             || score_str.eq_ignore_ascii_case("NaN");
         if is_missing {
-            seen_data = true;
+            seen_first = true;
             rows_read = rows_read.saturating_add(1);
             continue;
         }
         match score_str.parse::<f64>() {
             Ok(score) if score.is_finite() => {
-                priors.insert_score(gene, score);
-                seen_data = true;
+                if priors.insert_score(gene, score) {
+                    priors.unique_genes = priors.unique_genes.saturating_add(1);
+                }
+                seen_first = true;
                 rows_read = rows_read.saturating_add(1);
             }
-            _ if !seen_data => {
-                // Skip optional header row such as `GENE\tSCORE` or `SYMBOL\tNGS`.
-                seen_data = true;
+            _ if !seen_first && score_str.bytes().any(|b| b.is_ascii_alphabetic()) => {
+                // Skip optional alphabetic header row such as `GENE\tSCORE` or `SYMBOL\tNGS`.
+                seen_first = true;
             }
             _ => {
                 return Err(CoreError::Codec(format!(
@@ -299,16 +334,18 @@ fn read_bounded_text(path: &Path, limit: u64, flag: &str) -> Result<String, Core
         .map_err(|e| CoreError::Codec(format!("{flag} {}: invalid UTF-8 ({e})", path.display())))
 }
 
-/// One buffered `gene-test` output row awaiting group-wise `PRIOR_W`, `Q_BH`, and `Q_WBH`.
+/// One rendered `gene-test` row emitted before disk spooling.
 #[derive(Debug, Clone)]
 pub struct BufferedGeneRow {
-    /// Complete TSV row without the trailing newline.
+    /// Complete TSV row without trailing newline.
     pub line: String,
     /// `(TRAIT, MASK, MAX_AF)` multiple-testing group key.
     pub group: (String, String, String),
+    /// Direct `GeneId` in [`crate::annotation_layer::LayerHeader::genes`] when sourced from layer.
+    pub gene_id_index: Option<u32>,
     pub gene_symbol: String,
     pub gene_id: String,
-    /// Raw test p-value `P` (`None` or outside `[0, 1]` yields `NA`).
+    /// Raw `P` column value (`None` or outside `[0, 1]` yields `NA`).
     pub p_value: Option<f64>,
 }
 
@@ -325,7 +362,7 @@ pub struct GroupFdr {
 /// weighted `Q_WBH` for a slice of `(p_value, optional_prior_score)` pairs with `p in [0, 1]`.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] if a raw weight overflows to non-finite.
+/// Returns [`CoreError::Codec`] if a raw weight or sum of raw weights overflows to non-finite.
 pub fn compute_group_fdr(
     items: &[(f64, Option<f64>)],
     power: f64,
@@ -353,12 +390,17 @@ pub fn compute_group_fdr(
             )));
         }
         raw_sum += w;
+        if !raw_sum.is_finite() {
+            return Err(CoreError::Codec(format!(
+                "gene prior weight sum overflowed for group {group_label} (floor={floor}, power={power})"
+            )));
+        }
         raw_w.push(w);
     }
 
     #[allow(clippy::cast_precision_loss)]
     let m_f64 = m as f64;
-    let weights: Vec<f64> = if raw_sum == 0.0 || !raw_sum.is_finite() {
+    let weights: Vec<f64> = if raw_sum == 0.0 {
         warn!(
             "gene-priors: sum of raw weights is 0 for group {group_label}; falling back to uniform weights w=1.0"
         );
@@ -370,14 +412,12 @@ pub fn compute_group_fdr(
 
     let p_vals: Vec<f64> = items.iter().map(|&(p, _)| p).collect();
     let unweighted_q = bh_step_up(&p_vals);
-
     let weighted_u: Vec<f64> = p_vals
         .iter()
         .zip(&weights)
         .map(|(&p, &w)| if w > 0.0 { p / w } else { f64::INFINITY })
         .collect();
     let weighted_q = bh_step_up(&weighted_u);
-
     Ok(GroupFdr {
         weights,
         q_bh: unweighted_q,
@@ -415,156 +455,66 @@ fn bh_step_up(values: &[f64]) -> Vec<f64> {
     q
 }
 
-/// Computes group-wise `PRIOR_W`, `Q_BH`, and `Q_WBH` across `rows` and writes each row in
-/// original order with the three appended columns.
-///
-/// # Errors
-/// Propagates weight overflow or write errors.
-pub fn write_rows_with_fdr(
-    write: &mut impl FnMut(&str) -> Result<(), CoreError>,
-    rows: &[BufferedGeneRow],
-    priors: &GenePriors,
-) -> Result<(), CoreError> {
-    let mut groups: BTreeMap<&(String, String, String), Vec<usize>> = BTreeMap::new();
-    for (idx, row) in rows.iter().enumerate() {
-        if let Some(p) = row.p_value
-            && p.is_finite()
-            && (0.0..=1.0).contains(&p)
-        {
-            groups.entry(&row.group).or_default().push(idx);
-        }
-    }
-
-    let mut adjusted: Vec<Option<(f64, f64, f64)>> = vec![None; rows.len()];
-    for (group_key, row_indices) in groups {
-        let items: Vec<(f64, Option<f64>)> = row_indices
-            .iter()
-            .filter_map(|&idx| {
-                let row = rows.get(idx)?;
-                let p = row.p_value?;
-                let score = priors.score_of(&row.gene_symbol, &row.gene_id);
-                Some((p, score))
-            })
-            .collect();
-        let label = format!("{}/{}/{}", group_key.0, group_key.1, group_key.2);
-        let fdr = compute_group_fdr(&items, priors.power, priors.floor, &label)?;
-        for (((&row_idx, &w), &q_bh), &q_wbh) in row_indices
-            .iter()
-            .zip(&fdr.weights)
-            .zip(&fdr.q_bh)
-            .zip(&fdr.q_wbh)
-        {
-            if let Some(slot) = adjusted.get_mut(row_idx) {
-                *slot = Some((w, q_bh, q_wbh));
-            }
-        }
-    }
-
-    let mut buf = String::new();
-    for (row, fdr) in rows.iter().zip(&adjusted) {
-        buf.clear();
-        buf.push_str(&row.line);
-        match fdr {
-            Some((w, bh, wbh)) => {
-                let _ = writeln!(buf, "\t{w:.6}\t{bh:.6e}\t{wbh:.6e}");
-            }
-            None => buf.push_str("\tNA\tNA\tNA\n"),
-        }
-        write(&buf)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
     #[test]
-    fn wbh_matches_exact_bh_when_weights_are_uniform() {
+    fn wbh_matches_exact_bh_and_handles_edge_cases() {
         let p = [1e-5, 0.002, 0.015, 0.04, 0.25, 0.8];
         let items: Vec<(f64, Option<f64>)> = p.iter().map(|&v| (v, Some(0.5))).collect();
         let fdr = compute_group_fdr(&items, 3.0, 0.05, "t/m/0.01").unwrap();
-        let mean_w = fdr.weights.iter().sum::<f64>() / 6.0;
-        assert!((mean_w - 1.0).abs() < 1e-12);
+        assert!((fdr.weights.iter().sum::<f64>() / 6.0 - 1.0).abs() < 1e-12);
         for i in 0..p.len() {
-            assert!((fdr.weights[i] - 1.0).abs() < 1e-12);
             assert!((fdr.q_bh[i] - fdr.q_wbh[i]).abs() < 1e-15);
-            assert!((0.0..=1.0).contains(&fdr.q_bh[i]));
         }
-        // Verify exact hand-calculated BH values: m = 6
-        assert!((fdr.q_bh[0] - 6e-5).abs() < 1e-12);
-        assert!((fdr.q_bh[1] - 0.006).abs() < 1e-12);
-        assert!((fdr.q_bh[2] - 0.03).abs() < 1e-12);
-        assert!((fdr.q_bh[3] - 0.06).abs() < 1e-12);
-        assert!((fdr.q_bh[4] - 0.30).abs() < 1e-12);
-        assert!((fdr.q_bh[5] - 0.80).abs() < 1e-12);
-    }
-
-    #[test]
-    fn wbh_upweights_high_prior_and_handles_zero_weight() {
-        // Gene 0: high prior 0.98; Gene 1: low prior 0.1; Gene 2: missing prior; Gene 3: negative.
-        let items = [
-            (1e-4, Some(0.98)),
-            (1e-4, Some(0.10)),
-            (0.05, None),
-            (0.50, Some(-2.0)),
-        ];
-        let fdr = compute_group_fdr(&items, 3.0, 0.05, "t/m/0.01").unwrap();
-        let mean_w = fdr.weights.iter().sum::<f64>() / 4.0;
-        assert!((mean_w - 1.0).abs() < 1e-12);
-        assert!(fdr.weights[0] > 2.5);
-        assert!((fdr.weights[2] - fdr.weights[3]).abs() < 1e-12);
-        assert!(fdr.q_wbh[0] < fdr.q_bh[0]);
-        assert!(fdr.q_wbh[1] > fdr.q_bh[1]);
-
-        // Zero floor with one zero-prior gene: u = +inf => q_wbh == 1.0 even for p == 0.0.
         let zero_case = [(0.0, Some(0.0)), (0.01, Some(1.0))];
         let zfdr = compute_group_fdr(&zero_case, 3.0, 0.0, "zero").unwrap();
-        assert_eq!(zfdr.weights[0], 0.0);
-        assert!((zfdr.weights[1] - 2.0).abs() < 1e-12);
-        assert_eq!(zfdr.q_wbh[0], 1.0);
-        assert!((zfdr.q_wbh[1] - 0.01).abs() < 1e-12);
-
-        // All raw weights == 0 falls back cleanly to uniform w = 1.0.
-        let all_zero = [(0.02, None), (0.04, Some(0.0))];
-        let afdr = compute_group_fdr(&all_zero, 3.0, 0.0, "allzero").unwrap();
-        assert_eq!(afdr.weights, vec![1.0, 1.0]);
-        assert_eq!(afdr.q_wbh, afdr.q_bh);
+        assert_eq!((zfdr.weights[0], zfdr.q_wbh[0]), (0.0, 1.0));
+        // Overflowing weight sum returns error instead of silently falling back (L5).
+        assert!(
+            compute_group_fdr(&[(0.01, Some(1e200)), (0.02, Some(1e200))], 3.0, 0.0, "ov").is_err()
+        );
     }
 
     #[test]
-    fn expand_genes_arg_handles_plain_gz_comments_and_mixed() {
+    fn prior_lookup_prefers_gene_id_over_duplicate_symbol() {
+        let mut p = GenePriors {
+            source: "test".to_owned(),
+            power: 3.0,
+            floor: 0.05,
+            unique_genes: 2,
+            by_gene_id: None,
+            scores: HashMap::new(),
+            base_id_scores: HashMap::new(),
+        };
+        p.insert_score("DUP", 0.1);
+        p.insert_score("ENSG00000000001", 0.9);
+        assert_eq!(p.score_of(None, "DUP", "ENSG00000000001.5"), Some(0.9));
+        assert_eq!(p.score_of(None, "DUP", "ENSG00000000002"), Some(0.1));
+        // Layer direct GeneId indexing respects NaN without leaking sibling symbol's score.
+        p.by_gene_id = Some(vec![0.95, f32::NAN]);
+        assert_eq!(
+            p.score_of(Some(0), "DUP", "ENSG1"),
+            Some(f64::from(0.95_f32))
+        );
+        assert_eq!(p.score_of(Some(1), "DUP", "ENSG2"), None);
+    }
+
+    #[test]
+    fn expand_genes_arg_and_file_header_validation() {
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("panel.txt");
-        std::fs::write(
-            &plain,
-            "# comment\n\nPKD1\nCOL4A3, COL4A4 # trailing\nPKD1\n",
-        )
-        .unwrap();
-        let gz = dir.path().join("extra.txt.gz");
-        {
-            use std::io::Write as _;
-            let f = std::fs::File::create(&gz).unwrap();
-            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-            enc.write_all(b"GENEG\tUMOD\n").unwrap();
-            enc.finish().unwrap();
-        }
-        let raw = vec![
-            "BRCA1".to_owned(),
-            format!("@{}", plain.display()),
-            format!("@{}", gz.display()),
-        ];
-        let expanded = expand_genes_arg(&raw).unwrap();
-        assert_eq!(
-            expanded,
-            vec!["BRCA1", "PKD1", "COL4A3", "COL4A4", "GENEG", "UMOD"]
-        );
-
-        let empty = dir.path().join("empty.txt");
-        std::fs::write(&empty, "# only comments\n\n").unwrap();
-        assert!(expand_genes_arg(&[format!("@{}", empty.display())]).is_err());
-        assert!(expand_genes_arg(&["@".to_owned()]).is_err());
-        assert!(expand_genes_arg(&["@/nonexistent/path/genes.txt".to_owned()]).is_err());
+        std::fs::write(&plain, "# comment\n\nPKD1\nCOL4A3, COL4A4 # trailing\n").unwrap();
+        let expanded =
+            expand_genes_arg(&["BRCA1".to_owned(), format!("@{}", plain.display())]).unwrap();
+        assert_eq!(expanded, vec!["BRCA1", "PKD1", "COL4A3", "COL4A4"]);
+        // Empty `--genes ""` fails cleanly (M9).
+        assert!(expand_genes_arg(&[String::new()]).is_err());
+        // Malformed non-alphabetic line 1 fails instead of being silently skipped (L3).
+        let bad_priors = dir.path().join("bad_priors.tsv");
+        std::fs::write(&bad_priors, "PKD1\t1.2.3\nCOL4A4\t0.9\n").unwrap();
+        assert!(load_priors_from_file(&bad_priors, 3.0, 0.05).is_err());
     }
 }

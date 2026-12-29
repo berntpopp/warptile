@@ -1,22 +1,77 @@
-//! Bounded-RAM disk spool and `WindowText` rebuilding helpers for `warptile annotate --merge`.
+//! Bounded-RAM site Bloom filter and compacted disk spool for `warptile annotate --merge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-use std::sync::Arc;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{ContigId, CoreError, WindowId};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput};
-use crate::annotation_layer::{Gene, GeneEffect};
-use crate::annotation_text::{TextDraft, TextField, WindowText, find_text};
+use crate::annotation_layer::Gene;
 
 /// Maximum buffered incoming alleles held in memory before spilling a sorted chunk to disk.
-const SPOOL_ALLELE_LIMIT: usize = 250_000;
+const SPOOL_ALLELE_LIMIT: usize = 100_000;
+/// Maximum open spill files before compacting into one sorted spill file (bounds FDs).
+const MAX_OPEN_SPILLS: usize = 16;
+/// Fixed 2 MiB Bloom filter (`16,777,216` bits) to drop non-layer alleles before spooling.
+const BLOOM_WORDS: usize = 1 << 18;
+const BLOOM_MASK: u64 = (BLOOM_WORDS as u64 * 64) - 1;
 
 /// Text entry for one incoming record: `(new_text_idx, optional (symbol, gene_id), value)`.
 pub(super) type MergeTextEntry = (usize, Option<(String, String)>, String);
+
+/// Fixed-size 2 MiB Bloom filter over `(WindowId, pos_0based, ref, alt)` with zero false negatives.
+pub(super) struct SiteBloom {
+    words: Vec<u64>,
+}
+
+impl SiteBloom {
+    pub(super) fn new() -> Self {
+        Self {
+            words: vec![0_u64; BLOOM_WORDS],
+        }
+    }
+
+    pub(super) fn insert(&mut self, win: WindowId, pos: u32, r: &[u8], a: &[u8]) {
+        let (h1, h2) = site_hashes(win, pos, r, a);
+        for b in [h1 & BLOOM_MASK, h2 & BLOOM_MASK] {
+            let word = usize::try_from(b >> 6).unwrap_or(0);
+            if let Some(slot) = self.words.get_mut(word) {
+                *slot |= 1_u64 << (b & 63);
+            }
+        }
+    }
+
+    pub(super) fn may_contain(&self, win: WindowId, pos: u32, r: &[u8], a: &[u8]) -> bool {
+        let (h1, h2) = site_hashes(win, pos, r, a);
+        [h1 & BLOOM_MASK, h2 & BLOOM_MASK].iter().all(|&b| {
+            let word = usize::try_from(b >> 6).unwrap_or(0);
+            self.words
+                .get(word)
+                .is_some_and(|slot| (slot >> (b & 63)) & 1 == 1)
+        })
+    }
+}
+
+fn site_hashes(win: WindowId, pos: u32, r: &[u8], a: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64;
+    let mut h2 = 0x1000_0000_01b3_u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b).wrapping_add(0x517c_c1b7);
+        }
+    };
+    mix(&win.contig.0.to_le_bytes());
+    mix(&win.window_idx.to_le_bytes());
+    mix(&pos.to_le_bytes());
+    mix(r);
+    mix(&[0xff]);
+    mix(a);
+    (h1, h2 ^ (h2 >> 33))
+}
 
 /// A single incoming record normalized for merging against an existing `.wann` window.
 pub(super) struct MergeRecord {
@@ -24,11 +79,8 @@ pub(super) struct MergeRecord {
     pub(super) ref_bases: Vec<u8>,
     pub(super) alt_bases: Vec<u8>,
     pub(super) span: Option<u32>,
-    /// Allele-level numeric values (`len == n_new_num`).
     pub(super) of_allele: Vec<f32>,
-    /// Gene-level numeric entries: `(symbol, gene_id, values[n_new_num])`.
     pub(super) of_genes: Vec<(String, String, Vec<f32>)>,
-    /// Text entries for this allele or its genes.
     pub(super) texts: Vec<MergeTextEntry>,
 }
 
@@ -53,7 +105,15 @@ impl MergeRecord {
                 }
             }
             if vals.iter().any(|v| !v.is_nan()) {
-                of_genes.push((gene.symbol.clone(), gene.id.clone(), vals));
+                if gene.symbol.is_empty() && gene.id.is_empty() {
+                    for (slot, &v) in of_allele.iter_mut().zip(&vals) {
+                        if !v.is_nan() {
+                            *slot = v;
+                        }
+                    }
+                } else {
+                    of_genes.push((gene.symbol.clone(), gene.id.clone(), vals));
+                }
             }
         }
         let texts = allele
@@ -62,7 +122,11 @@ impl MergeRecord {
             .map(|t| {
                 let g_key = t.gene.and_then(|gid| {
                     let g = usize::try_from(gid).ok().and_then(|i| genes.get(i))?;
-                    Some((g.symbol.clone(), g.id.clone()))
+                    if g.symbol.is_empty() && g.id.is_empty() {
+                        None
+                    } else {
+                        Some((g.symbol.clone(), g.id.clone()))
+                    }
                 });
                 (t.field, g_key, (*t.value).to_owned())
             })
@@ -164,9 +228,10 @@ impl MergeRecord {
     }
 }
 
-/// Bounded-memory collector for incoming merge records, spilling sorted chunks when large.
+/// Bounded-memory, bounded-FD collector for incoming merge records pre-filtered by [`SiteBloom`].
 pub(super) struct MergeSpool {
     valid_windows: BTreeSet<WindowId>,
+    bloom: SiteBloom,
     n_fields: usize,
     pending: BTreeMap<WindowId, Vec<MergeRecord>>,
     pending_count: usize,
@@ -174,9 +239,14 @@ pub(super) struct MergeSpool {
 }
 
 impl MergeSpool {
-    pub(super) fn new(valid_windows: BTreeSet<WindowId>, n_fields: usize) -> Self {
+    pub(super) fn new(
+        valid_windows: BTreeSet<WindowId>,
+        bloom: SiteBloom,
+        n_fields: usize,
+    ) -> Self {
         Self {
             valid_windows,
+            bloom,
             n_fields,
             pending: BTreeMap::new(),
             pending_count: 0,
@@ -191,14 +261,27 @@ impl MergeSpool {
             if !self.valid_windows.contains(&win_id) {
                 continue;
             }
-            let entry = self.pending.entry(win_id).or_default();
             for allele in &alleles {
-                entry.push(MergeRecord::from_allele(allele, genes, self.n_fields));
+                if !self.bloom.may_contain(
+                    win_id,
+                    allele.pos_0based,
+                    &allele.ref_bases,
+                    &allele.alt_bases,
+                ) {
+                    continue;
+                }
+                self.pending
+                    .entry(win_id)
+                    .or_default()
+                    .push(MergeRecord::from_allele(allele, genes, self.n_fields));
                 self.pending_count = self.pending_count.saturating_add(1);
             }
         }
         if self.pending_count >= SPOOL_ALLELE_LIMIT {
             self.flush_spill()?;
+            if self.spills.len() >= MAX_OPEN_SPILLS {
+                self.compact_spills()?;
+            }
         }
         Ok(())
     }
@@ -211,20 +294,7 @@ impl MergeSpool {
             .map_err(|e| CoreError::Storage(format!("create merge spill file: {e}")))?;
         let mut writer = BufWriter::new(file);
         for (win_id, recs) in std::mem::take(&mut self.pending) {
-            let mut w = WireWriter::new();
-            w.write_u16(win_id.contig.0);
-            w.write_u32(win_id.window_idx);
-            w.write_varint_u64(u64::try_from(recs.len()).unwrap_or(u64::MAX));
-            for rec in &recs {
-                rec.encode(&mut w)?;
-            }
-            let len = u32::try_from(w.len()).map_err(|_| CoreError::IntegerOverflow {
-                context: "merge spill window bytes",
-            })?;
-            writer
-                .write_all(&len.to_le_bytes())
-                .and_then(|()| writer.write_all(w.as_slice()))
-                .map_err(|e| CoreError::Storage(format!("write merge spill: {e}")))?;
+            write_spill_window(&mut writer, win_id, &recs)?;
         }
         let mut file = writer
             .into_inner()
@@ -233,6 +303,42 @@ impl MergeSpool {
             .map_err(|e| CoreError::Storage(format!("rewind merge spill: {e}")))?;
         self.spills.push(file);
         self.pending_count = 0;
+        Ok(())
+    }
+
+    fn compact_spills(&mut self) -> Result<(), CoreError> {
+        let old = std::mem::take(&mut self.spills);
+        let mut cursors = Vec::with_capacity(old.len());
+        for f in old {
+            cursors.push(ChunkCursor::new(f)?);
+        }
+        let out = tempfile::tempfile()
+            .map_err(|e| CoreError::Storage(format!("create compacted spill: {e}")))?;
+        let mut writer = BufWriter::new(out);
+        while let Some(min_win) = cursors
+            .iter()
+            .filter_map(|c| c.next.as_ref().map(|(w, _)| *w))
+            .min()
+        {
+            let mut merged = Vec::new();
+            for c in &mut cursors {
+                if c.next.as_ref().is_some_and(|(w, _)| *w == min_win) {
+                    if let Some((_, mut recs)) = c.next.take() {
+                        merged.append(&mut recs);
+                    }
+                    c.advance()?;
+                }
+            }
+            if !merged.is_empty() {
+                write_spill_window(&mut writer, min_win, &merged)?;
+            }
+        }
+        let mut file = writer
+            .into_inner()
+            .map_err(|e| CoreError::Storage(format!("flush compacted spill: {e}")))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| CoreError::Storage(format!("rewind compacted spill: {e}")))?;
+        self.spills.push(file);
         Ok(())
     }
 
@@ -249,6 +355,27 @@ impl MergeSpool {
             spills: readers,
         })
     }
+}
+
+fn write_spill_window(
+    writer: &mut BufWriter<File>,
+    win_id: WindowId,
+    recs: &[MergeRecord],
+) -> Result<(), CoreError> {
+    let mut w = WireWriter::new();
+    w.write_u16(win_id.contig.0);
+    w.write_u32(win_id.window_idx);
+    w.write_varint_u64(u64::try_from(recs.len()).unwrap_or(u64::MAX));
+    for rec in recs {
+        rec.encode(&mut w)?;
+    }
+    let len = u32::try_from(w.len()).map_err(|_| CoreError::IntegerOverflow {
+        context: "merge spill window bytes",
+    })?;
+    writer
+        .write_all(&len.to_le_bytes())
+        .and_then(|()| writer.write_all(w.as_slice()))
+        .map_err(|e| CoreError::Storage(format!("write merge spill: {e}")))
 }
 
 struct ChunkCursor {
@@ -303,7 +430,6 @@ pub(super) struct SpoolReader {
 }
 
 impl SpoolReader {
-    /// Returns all incoming merge records for `window` (must be called in ascending `WindowId` order).
     pub(super) fn take_window(&mut self, window: WindowId) -> Result<Vec<MergeRecord>, CoreError> {
         let mut out = self.in_memory.remove(&window).unwrap_or_default();
         for spill in &mut self.spills {
@@ -321,127 +447,5 @@ impl SpoolReader {
             }
         }
         Ok(out)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn rebuild_merged_window_text(
-    old_text: &WindowText,
-    old_rows: &[Option<Vec<GeneEffect>>],
-    new_rows: &[Option<Vec<GeneEffect>>],
-    old_var_texts: &[TextField],
-    merged_var_texts: &[TextField],
-    new_drafts: Vec<TextDraft>,
-    txt_targets: &[usize],
-    replaces_existing: bool,
-) -> Result<WindowText, CoreError> {
-    let keep = vec![true; old_rows.len()];
-    let mut drafts = old_text.draft(old_rows, old_var_texts, &keep)?;
-    drafts.resize_with(merged_var_texts.len(), TextDraft::default);
-    for (draft, &target_idx) in new_drafts.into_iter().zip(txt_targets) {
-        if let Some(slot) = drafts.get_mut(target_idx) {
-            *slot = draft;
-        }
-    }
-    let built = WindowText::build(new_rows, drafts)?;
-    if replaces_existing || merged_var_texts.iter().all(|f| f.known_values().is_none()) {
-        return Ok(built);
-    }
-    let mut w = WireWriter::new();
-    for (col_idx, field) in merged_var_texts.iter().enumerate() {
-        let own_dict = built.dictionary(&[], col_idx);
-        if let Some(shared) = field.known_values() {
-            encode_remapped_column(&built, col_idx, own_dict, shared, new_rows, &mut w)?;
-        } else {
-            encode_per_window_column(&built, col_idx, own_dict, new_rows, &mut w);
-        }
-    }
-    let mut cur = WireCursor::new(w.as_slice());
-    WindowText::decode(&mut cur, new_rows, merged_var_texts)
-}
-
-fn encode_remapped_column(
-    built: &WindowText,
-    col_idx: usize,
-    own_dict: &[Arc<str>],
-    shared_dict: &[Arc<str>],
-    rows: &[Option<Vec<GeneEffect>>],
-    w: &mut WireWriter,
-) -> Result<(), CoreError> {
-    let mut remap = Vec::with_capacity(own_dict.len());
-    for entry in own_dict {
-        let idx = find_text(shared_dict, entry).ok_or_else(|| {
-            CoreError::Codec(format!(
-                "merge text remap: value {:?} missing from shared dictionary",
-                &**entry
-            ))
-        })?;
-        remap.push(idx);
-    }
-    let mut slot_values: Vec<Vec<u32>> = Vec::new();
-    for (site, row) in rows.iter().enumerate() {
-        let Some(row) = row else { continue };
-        let mut allele_sorted: Vec<u32> = built
-            .indices(col_idx, site, None)
-            .filter_map(|i| usize::try_from(i).ok().and_then(|u| remap.get(u).copied()))
-            .collect();
-        allele_sorted.sort_unstable();
-        allele_sorted.dedup();
-        slot_values.push(allele_sorted.clone());
-        for g_pos in 0..row.len() {
-            let mut gene_vals: Vec<u32> = built
-                .indices(col_idx, site, Some(g_pos))
-                .filter_map(|i| usize::try_from(i).ok().and_then(|u| remap.get(u).copied()))
-                .filter(|v| allele_sorted.binary_search(v).is_err())
-                .collect();
-            gene_vals.sort_unstable();
-            gene_vals.dedup();
-            slot_values.push(gene_vals);
-        }
-    }
-    write_slots(&slot_values, w);
-    Ok(())
-}
-
-fn encode_per_window_column(
-    built: &WindowText,
-    col_idx: usize,
-    own_dict: &[Arc<str>],
-    rows: &[Option<Vec<GeneEffect>>],
-    w: &mut WireWriter,
-) {
-    w.write_varint_u64(u64::try_from(own_dict.len()).unwrap_or(u64::MAX));
-    for entry in own_dict {
-        w.write_varint_u64(u64::try_from(entry.len()).unwrap_or(u64::MAX));
-        w.write_raw(entry.as_bytes());
-    }
-    let mut slot_values: Vec<Vec<u32>> = Vec::new();
-    for (site, row) in rows.iter().enumerate() {
-        let Some(row) = row else { continue };
-        let mut allele_vals: Vec<u32> = built.indices(col_idx, site, None).collect();
-        allele_vals.sort_unstable();
-        allele_vals.dedup();
-        slot_values.push(allele_vals.clone());
-        for g_pos in 0..row.len() {
-            let mut gene_vals: Vec<u32> = built
-                .indices(col_idx, site, Some(g_pos))
-                .filter(|v| allele_vals.binary_search(v).is_err())
-                .collect();
-            gene_vals.sort_unstable();
-            gene_vals.dedup();
-            slot_values.push(gene_vals);
-        }
-    }
-    write_slots(&slot_values, w);
-}
-
-fn write_slots(slot_values: &[Vec<u32>], w: &mut WireWriter) {
-    for vals in slot_values {
-        w.write_varint_u64(u64::try_from(vals.len()).unwrap_or(u64::MAX));
-    }
-    for vals in slot_values {
-        for &idx in vals {
-            w.write_varint_u64(u64::from(idx));
-        }
     }
 }

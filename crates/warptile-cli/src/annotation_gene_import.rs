@@ -1,16 +1,15 @@
 //! TSV/gzip parsing and in-place `.wann` header attachment for `warptile annotate --gene-table`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::BufRead as _;
+use std::io::{BufRead, Read};
 use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tracing::warn;
 use warptile_core::CoreError;
 use warptile_io::open_text;
 
-use super::{GeneNumberField, GeneTextField, MAX_GENE_DICT};
+use super::{GeneNumberField, GeneTextField, MAX_GENE_DICT, MAX_GENE_FIELDS};
 use crate::annotation_layer::{AnnotationLayer, Gene, LayerHeader, layer_path};
 use crate::annotation_source::file_entry;
 use crate::args_annotate::AnnotateArgs;
@@ -26,6 +25,10 @@ const AUTO_GENE_KEYS: [&str; 5] = [
     "GENE_ID",
     "ENSEMBL_GENE_ID",
 ];
+/// Hard cap on one line of a gene table (16 MiB) to guard against newline-less gzip bombs.
+const MAX_LINE_BYTES: u64 = 16 << 20;
+/// Maximum encoded `.wann` header length accepted by `layer_file::open_any` (1 GiB).
+const MAX_HEADER_BYTES: usize = 1 << 30;
 
 /// Joins a gene-level annotation table onto an existing `.wann` layer in place without rewriting
 /// per-window allele payloads.
@@ -83,6 +86,11 @@ pub async fn run_gene_table(args: &AnnotateArgs) -> Result<Value, CoreError> {
         updated.texts.retain(|c| c.name != txt_col.name);
         updated.texts.push(txt_col);
     }
+    if updated.numbers.len() > MAX_GENE_FIELDS || updated.texts.len() > MAX_GENE_FIELDS {
+        return Err(CoreError::Codec(format!(
+            "gene-table exceeds limit of {MAX_GENE_FIELDS} numeric or text gene columns"
+        )));
+    }
     header.set_gene_fields(updated)?;
 
     let digest = sha256_of(table_path)?;
@@ -96,6 +104,12 @@ pub async fn run_gene_table(args: &AnnotateArgs) -> Result<Value, CoreError> {
     record_gene_table_origin(&mut header.origin, entry);
 
     let encoded_header = header.encode()?;
+    if encoded_header.len() > MAX_HEADER_BYTES {
+        return Err(CoreError::Codec(format!(
+            "encoded annotation header ({} bytes) exceeds maximum limit ({MAX_HEADER_BYTES} bytes)",
+            encoded_header.len()
+        )));
+    }
     let path = layer_path(&dir, &args.name)?;
     layer_file::change_header(&path, |_| Ok(Some(encoded_header)))?;
 
@@ -223,6 +237,35 @@ fn is_missing_cell(raw: &str) -> bool {
     raw.is_empty() || raw == "." || raw == "-" || raw.eq_ignore_ascii_case("NA")
 }
 
+fn read_line_bounded(
+    reader: &mut dyn BufRead,
+    buf: &mut String,
+    path: &Path,
+    line_no: u64,
+) -> Result<usize, CoreError> {
+    buf.clear();
+    let mut raw = Vec::new();
+    let n = Read::take(reader, MAX_LINE_BYTES.saturating_add(1))
+        .read_until(b'\n', &mut raw)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    if u64::try_from(n).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
+        return Err(CoreError::Codec(format!(
+            "{} line {}: line exceeds maximum length ({MAX_LINE_BYTES} bytes)",
+            path.display(),
+            line_no.saturating_add(1)
+        )));
+    }
+    let text = String::from_utf8(raw).map_err(|e| {
+        CoreError::Codec(format!(
+            "{} line {}: invalid UTF-8 ({e})",
+            path.display(),
+            line_no.saturating_add(1)
+        ))
+    })?;
+    *buf = text;
+    Ok(n)
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_gene_table(
     path: &Path,
@@ -235,10 +278,7 @@ fn parse_gene_table(
     let mut line = String::new();
     let mut line_no = 0_u64;
     let header_line = loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+        let n = read_line_bounded(&mut *reader, &mut line, path, line_no)?;
         if n == 0 {
             return Err(CoreError::Codec(format!("{} is empty", path.display())));
         }
@@ -265,13 +305,9 @@ fn parse_gene_table(
     let mut txt_raw: Vec<Vec<Option<String>>> = vec![vec![None; n_genes]; text_fields.len()];
     let mut matched_mask = vec![false; n_genes];
     let mut table_rows = 0_u64;
-    let mut duplicates = 0_u64;
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+        let n = read_line_bounded(&mut *reader, &mut line, path, line_no)?;
         if n == 0 {
             break;
         }
@@ -296,32 +332,44 @@ fn parse_gene_table(
         };
         for &gene_idx in targets {
             if let Some(seen_flag) = matched_mask.get_mut(gene_idx) {
-                if *seen_flag {
-                    duplicates = duplicates.saturating_add(1);
-                }
                 *seen_flag = true;
             }
             for (slot, (&col_idx, name)) in num_indices.iter().zip(num_fields).enumerate() {
                 let raw = cells.get(col_idx).copied().unwrap_or("");
                 let value = parse_gene_number(path, line_no, name, raw)?;
+                if value.is_nan() {
+                    continue;
+                }
                 if let Some(dst) = num_cols.get_mut(slot).and_then(|v| v.get_mut(gene_idx)) {
+                    if !dst.is_nan() && dst.to_bits() != value.to_bits() {
+                        return Err(CoreError::Codec(format!(
+                            "{} line {line_no}: conflicting duplicate value for gene {key:?} in \
+                             column {name:?} ({dst} vs {value})",
+                            path.display()
+                        )));
+                    }
                     *dst = value;
                 }
             }
-            for (slot, &col_idx) in txt_indices.iter().enumerate() {
+            for (slot, (&col_idx, name)) in txt_indices.iter().zip(text_fields).enumerate() {
                 let raw = cells.get(col_idx).copied().unwrap_or("");
-                let val = (!is_missing_cell(raw)).then(|| raw.to_owned());
+                if is_missing_cell(raw) {
+                    continue;
+                }
                 if let Some(dst) = txt_raw.get_mut(slot).and_then(|v| v.get_mut(gene_idx)) {
-                    *dst = val;
+                    if let Some(prev) = dst.as_deref()
+                        && prev != raw
+                    {
+                        return Err(CoreError::Codec(format!(
+                            "{} line {line_no}: conflicting duplicate value for gene {key:?} in \
+                             column {name:?} ({prev:?} vs {raw:?})",
+                            path.display()
+                        )));
+                    }
+                    *dst = Some(raw.to_owned());
                 }
             }
         }
-    }
-    if duplicates > 0 {
-        warn!(
-            "{}: {duplicates} duplicate gene entries overwritten by later rows",
-            path.display()
-        );
     }
 
     let numbers: Vec<GeneNumberField> = num_fields

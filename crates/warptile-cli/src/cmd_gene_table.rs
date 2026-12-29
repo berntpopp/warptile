@@ -13,7 +13,7 @@ use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use super::Gathered;
 use crate::cmd_gene_extra::{ExtraGeneData, SummaryExporter};
-use crate::gene_priors::BufferedGeneRow;
+use crate::gene_priors::{BufferedGeneRow, GeneRowSpool};
 use crate::gene_sets::{Pick, Sets, batch_size};
 
 pub(super) struct Table<'a> {
@@ -66,7 +66,7 @@ impl Table<'_> {
         contig_name: impl Fn(WindowId) -> String + Sync,
         allele_labels: Option<&crate::store_meta::WindowAlleles<'_>>,
         mut exporter: Option<&mut SummaryExporter>,
-        mut buffered: Option<&mut Vec<BufferedGeneRow>>,
+        mut spool: Option<&mut GeneRowSpool>,
         write: &mut impl FnMut(&str) -> Result<(), CoreError>,
     ) -> Result<usize, CoreError> {
         let mut last_window = HashMap::new();
@@ -127,7 +127,7 @@ impl Table<'_> {
                 .into_iter()
                 .filter_map(|(id, key)| Some((id, key, unfinished.remove(&key)?)))
                 .collect();
-            if let Some(buf) = buffered.as_deref_mut() {
+            if let Some(spool) = spool.as_deref_mut() {
                 let rows: Vec<Vec<BufferedGeneRow>> = complete
                     .par_iter()
                     .map(|(id, gene, gathered)| {
@@ -135,7 +135,7 @@ impl Table<'_> {
                     })
                     .collect();
                 for group in rows {
-                    buf.extend(group);
+                    spool.push_batch(group)?;
                 }
             } else {
                 let lines: Vec<String> = complete
@@ -274,6 +274,10 @@ impl Table<'_> {
         let Some((name, id)) = self.sets.name(gene) else {
             return;
         };
+        let gene_id_index = match &self.sets {
+            Sets::Genes(header, _) if header.gene(gene).is_some() => Some(gene),
+            _ => None,
+        };
         let place = format!(
             "{contig}\t{}\t{}\t{}\t{id}",
             u64::from(first.pos_0based).saturating_add(1),
@@ -310,6 +314,7 @@ impl Table<'_> {
                 emit(BufferedGeneRow {
                     line,
                     group: (trait_name.clone(), (**mask).to_owned(), format!("{max_af}")),
+                    gene_id_index,
                     gene_symbol: name.to_owned(),
                     gene_id: id.to_owned(),
                     p_value: result.p,
@@ -341,6 +346,7 @@ impl Table<'_> {
                 emit(BufferedGeneRow {
                     line,
                     group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
+                    gene_id_index,
                     gene_symbol: name.to_owned(),
                     gene_id: id.to_owned(),
                     p_value: p,

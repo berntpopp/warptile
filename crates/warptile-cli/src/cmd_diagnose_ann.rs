@@ -96,11 +96,13 @@ fn merge_wann_window(
     out: &mut AlleleUidHashMap<DiagnoseAlleleAnnotation>,
 ) -> Result<(), CoreError> {
     let alleles = win.sites.alleles()?;
-    let am_idx = find_alphamissense_idx(&header.fields);
-    let sai_indices = find_spliceai_ds_indices(&header.fields);
-    let cadd_idx = find_cadd_idx(&header.fields);
-    let gnomad_indices = find_gnomad_af_indices(&header.fields);
-    let clnsig_idx = header.text_fields.iter().position(|f| {
+    let var_fields = header.variant_fields();
+    let var_texts = header.variant_text_fields();
+    let am_idx = find_alphamissense_idx(var_fields);
+    let sai_indices = find_spliceai_ds_indices(var_fields);
+    let cadd_idx = find_cadd_idx(var_fields);
+    let gnomad_indices = find_gnomad_af_indices(var_fields);
+    let clnsig_idx = var_texts.iter().position(|f| {
         let low = f.name.to_ascii_lowercase();
         !low.contains("conf")
             && (low == "clnsig"
@@ -110,11 +112,11 @@ fn merge_wann_window(
                 || low.ends_with("_clnsig")
                 || low.ends_with("_clin_sig"))
     });
-    let revstat_text_idx = header.text_fields.iter().position(|f| {
+    let revstat_text_idx = var_texts.iter().position(|f| {
         let low = f.name.to_ascii_lowercase();
         low.contains("clnrevstat") || low.contains("clinvar_review") || low == "clinvar_stars"
     });
-    let revstat_num_idx = header.fields.iter().position(|f| {
+    let revstat_num_idx = var_fields.iter().position(|f| {
         let low = f.to_ascii_lowercase();
         low == "clinvar_stars" || low == "clinvar_review_stars"
     });

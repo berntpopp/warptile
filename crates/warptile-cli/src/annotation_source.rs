@@ -135,9 +135,9 @@ pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
     out
 }
 
-/// The rules of the numeric fields; those of their names if the layer is older than rules.
+/// The rules of the variant-level numeric fields; those of their names if the layer is older than rules.
 fn rules(header: &LayerHeader) -> Vec<NumberRule> {
-    let fields = header.fields.iter().enumerate();
+    let fields = header.variant_fields().iter().enumerate();
     let rule = |(i, name): (usize, &String)| {
         if header.ignores_rules {
             NumberRule::of_name(name)
@@ -160,7 +160,7 @@ pub fn outdated(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> 
     if header.ignores_rules {
         let largest = |name: &&String| NumberRule::of_name(name) != NumberRule::Largest;
         let fields: Vec<&str> = header
-            .fields
+            .variant_fields()
             .iter()
             .filter(largest)
             .map(String::as_str)
@@ -202,6 +202,12 @@ pub fn plan_refresh(
     if let Some(command) = program_command(dir, name, header) {
         return Err(CoreError::Codec(format!(
             "annotation {name:?} was made by a program and not from files. Run it again with `{command}`"
+        )));
+    }
+    if header.origin.get("merged").is_some() {
+        return Err(CoreError::Codec(format!(
+            "annotation {name:?} contains variant columns attached via `annotate --merge`; \
+             re-import the base annotation with `--input` and re-apply `--merge` instead of `--refresh`"
         )));
     }
     let files = files(header);
@@ -250,26 +256,38 @@ pub fn plan_refresh(
     let text = |key: &str| header.origin.get(key)?.as_str().map(str::to_owned);
     Ok(ImportPlan {
         inputs,
-        fields: header.fields.clone(),
+        fields: header.variant_fields().to_vec(),
         rules: rules(header),
-        text_fields: header.text_fields.iter().map(|f| f.name.clone()).collect(),
+        text_fields: header
+            .variant_text_fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect(),
         transcripts_with: text("transcripts_with"),
         digests: files.into_iter().map(|file| file.sha256).collect(),
     })
 }
 
-/// The options for the fields of a layer, each after a space.
+/// The options for the variant-level fields of a layer, each after a space.
 fn field_options(header: &LayerHeader) -> String {
     let mut options = String::new();
-    let texts: Vec<&str> = header.text_fields.iter().map(|f| f.name.as_str()).collect();
+    let texts: Vec<&str> = header
+        .variant_text_fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
     let rules = rules(header).into_iter();
-    let numbers = header.fields.iter().zip(rules).map(|(name, rule)| {
-        if NumberRule::split(name) == (name.as_str(), rule) {
-            name.clone()
-        } else {
-            format!("{name}:{}", rule.name())
-        }
-    });
+    let numbers = header
+        .variant_fields()
+        .iter()
+        .zip(rules)
+        .map(|(name, rule)| {
+            if NumberRule::split(name) == (name.as_str(), rule) {
+                name.clone()
+            } else {
+                format!("{name}:{}", rule.name())
+            }
+        });
     let numbers: Vec<String> = numbers.collect();
     let numbers = numbers.iter().map(String::as_str).collect();
     let transcripts = header.origin.get("transcripts_with");

@@ -84,9 +84,23 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 }
 
 /// Joins the alleles of files with those of the store and writes a layer.
+#[allow(clippy::too_many_lines)]
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
+    let preserved_gene_fields = if args.refresh || args.vep.is_some() {
+        AnnotationLayer::open(&dir, &args.name)?
+            .filter(|l| !l.header.gene_fields.is_empty())
+            .map(|l| {
+                (
+                    l.header.genes,
+                    (*l.header.gene_fields).clone(),
+                    l.header.origin.get("gene_tables").cloned(),
+                )
+            })
+    } else {
+        None
+    };
     let plan = plan(args, &dir)?;
     check_text_fields(&plan)?;
     let options = InputOptions {
@@ -159,7 +173,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     if let Some(vep) = &vep {
         set_value(&mut origin, "vep", vep.describe());
     }
-    let header = LayerHeader {
+    let mut header = LayerHeader {
         origin: origin.clone(),
         genes: input.genes.values,
         effects: input.effects.values,
@@ -170,6 +184,22 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         ignores_rules: false,
         ..LayerHeader::default()
     };
+    if let Some((old_genes, old_gf, old_gt_origin)) = preserved_gene_fields {
+        let reserved: BTreeSet<&str> = header
+            .fields
+            .iter()
+            .map(String::as_str)
+            .chain(header.text_fields.iter().map(|t| t.name.as_str()))
+            .collect();
+        let remapped = old_gf.remap_genes(&old_genes, &header.genes, &reserved);
+        if !remapped.is_empty() {
+            header.set_gene_fields(remapped)?;
+            if let Some(gt) = old_gt_origin {
+                set_value(&mut origin, "gene_tables", gt);
+                header.origin = origin.clone();
+            }
+        }
+    }
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(build_import_report(
         &args.name,
@@ -221,8 +251,7 @@ fn build_import_report(
 fn plan(args: &AnnotateArgs, dir: &Path) -> Result<ImportPlan, CoreError> {
     if args.refresh {
         let layer = AnnotationLayer::require_any(dir, &args.name)?;
-        let header = layer.header.without_gene_fields();
-        return plan_refresh(dir, &args.name, &header, &args.input, sha256_of);
+        return plan_refresh(dir, &args.name, &layer.header, &args.input, sha256_of);
     }
     let names = args.fields.iter().map(|f| NumberRule::split(f));
     let rules = names.clone().map(|(_, rule)| rule);

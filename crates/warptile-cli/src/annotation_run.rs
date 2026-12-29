@@ -158,19 +158,21 @@ fn is_incremental_vep_compatible(
     plan: &ImportPlan,
     vep: &VepCommand,
 ) -> bool {
-    if existing.has_united_numbers || existing.ignores_rules {
+    if existing.has_united_numbers
+        || existing.ignores_rules
+        || existing.origin.get("merged").is_some()
+    {
         return false;
     }
+    let var_fields = existing.variant_fields();
     let existing_text_names: Vec<&str> = existing
-        .text_fields
+        .variant_text_fields()
         .iter()
         .map(|f| f.name.as_str())
         .collect();
     let plan_text_names: Vec<&str> = plan.text_fields.iter().map(String::as_str).collect();
-    let existing_rules: Vec<_> = (0..existing.fields.len())
-        .map(|i| existing.rule(i))
-        .collect();
-    if existing.fields != plan.fields
+    let existing_rules: Vec<_> = (0..var_fields.len()).map(|i| existing.rule(i)).collect();
+    if var_fields != plan.fields
         || existing_rules != plan.rules
         || existing_text_names != plan_text_names
     {
@@ -241,8 +243,10 @@ fn replay_retained_site(
     row: &[GeneEffect],
     input: &mut AnnotationInput,
 ) -> Result<AnnotatedAllele, CoreError> {
-    let n_fields = hdr.fields.len();
-    let n_texts = hdr.text_fields.len();
+    let n_fields = hdr.variant_field_count();
+    let var_texts = hdr.variant_text_fields();
+    let n_texts = var_texts.len();
+    let var_nums = lw.numbers.get(..n_fields).unwrap_or(&lw.numbers);
     let mut effects = Vec::with_capacity(row.len());
     for ge in row {
         let g_idx = usize::try_from(ge.gene).unwrap_or(usize::MAX);
@@ -257,7 +261,7 @@ fn replay_retained_site(
     }
     let mut numbers = Vec::with_capacity(n_fields.saturating_mul(effects.len() + 1));
     if effects.is_empty() {
-        for col in &lw.numbers {
+        for col in var_nums {
             numbers.push(col.get(site_idx, None));
         }
     } else {
@@ -265,14 +269,14 @@ fn replay_retained_site(
         // preserves each gene's distinct score instead of overwriting all genes with max.
         numbers.extend(std::iter::repeat_n(f32::NAN, n_fields));
         for gene_pos in 0..effects.len() {
-            for col in &lw.numbers {
+            for col in var_nums {
                 numbers.push(col.get(site_idx, Some(gene_pos)));
             }
         }
     }
     let mut texts = Vec::new();
     for field_idx in 0..n_texts {
-        let dict = lw.text.dictionary(&hdr.text_fields, field_idx);
+        let dict = lw.text.dictionary(var_texts, field_idx);
         for idx in lw.text.indices(field_idx, site_idx, None) {
             if let Some(val) = usize::try_from(idx).ok().and_then(|i| dict.get(i)) {
                 texts.push(AlleleText {

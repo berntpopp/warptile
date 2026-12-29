@@ -26,7 +26,7 @@ const GENE_FIELDS_MAGIC: [u8; 4] = *b"GFLD";
 /// Current wire format version of the gene-field header block.
 const GENE_FIELDS_VERSION: u8 = 1;
 /// Hard cap on gene-level columns per layer to bound decode allocations.
-const MAX_GENE_FIELDS: usize = 1024;
+pub(super) const MAX_GENE_FIELDS: usize = 1024;
 /// Hard cap on distinct dictionary values per gene-level text column.
 pub(super) const MAX_GENE_DICT: usize = 1 << 20;
 
@@ -146,6 +146,7 @@ impl GeneFields {
     /// # Errors
     /// Returns [`CoreError::Codec`] on bad magic, unsupported version, truncated payloads, invalid
     /// dictionary indices, or field-name collisions.
+    #[allow(clippy::too_many_lines)]
     pub fn decode(
         cur: &mut WireCursor<'_>,
         n_genes: usize,
@@ -192,7 +193,13 @@ impl GeneFields {
             }
             let mut values = Vec::with_capacity(n_genes);
             for _ in 0..n_genes {
-                values.push(cur.read_f32()?);
+                let val = cur.read_f32()?;
+                if val.is_infinite() {
+                    return Err(CoreError::Codec(format!(
+                        "annotation layer: infinite value in gene numeric field {name:?}"
+                    )));
+                }
+                values.push(val);
             }
             numbers.push(GeneNumberField { name, values });
         }
@@ -341,6 +348,99 @@ impl GeneFields {
         let mut combined_cur = WireCursor::new(combined.as_slice());
         WindowText::decode(&mut combined_cur, rows, all_texts)
     }
+
+    /// Remaps all gene-level numeric and text columns from `old_genes` onto `new_genes` by gene
+    /// identity (exact `(symbol, id)` -> exact `id` -> unversioned `id` -> exact `symbol`),
+    /// skipping any column whose name collides with `reserved_names`.
+    #[must_use]
+    pub fn remap_genes(
+        &self,
+        old_genes: &[crate::annotation_layer::Gene],
+        new_genes: &[crate::annotation_layer::Gene],
+        reserved_names: &BTreeSet<&str>,
+    ) -> Self {
+        use std::collections::HashMap;
+        if self.is_empty() {
+            return Self::default();
+        }
+        let mut by_pair: HashMap<(&str, &str), usize> = HashMap::with_capacity(old_genes.len());
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(old_genes.len());
+        let mut by_base: HashMap<&str, usize> = HashMap::new();
+        let mut by_sym: HashMap<&str, usize> = HashMap::with_capacity(old_genes.len());
+        for (i, g) in old_genes.iter().enumerate() {
+            by_pair
+                .entry((g.symbol.as_str(), g.id.as_str()))
+                .or_insert(i);
+            if !g.id.is_empty() {
+                by_id.entry(g.id.as_str()).or_insert(i);
+                if let Some(base) = strip_ensembl_version(&g.id) {
+                    by_base.entry(base).or_insert(i);
+                }
+            }
+            if !g.symbol.is_empty() {
+                by_sym.entry(g.symbol.as_str()).or_insert(i);
+            }
+        }
+        let mapping: Vec<Option<usize>> = new_genes
+            .iter()
+            .map(|g| {
+                if g.symbol.is_empty() && g.id.is_empty() {
+                    return None;
+                }
+                by_pair
+                    .get(&(g.symbol.as_str(), g.id.as_str()))
+                    .or_else(|| {
+                        (!g.id.is_empty())
+                            .then(|| by_id.get(g.id.as_str()))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        strip_ensembl_version(&g.id)
+                            .and_then(|b| by_id.get(b).or_else(|| by_base.get(b)))
+                    })
+                    .or_else(|| {
+                        (!g.id.is_empty())
+                            .then(|| by_base.get(g.id.as_str()))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        (!g.symbol.is_empty())
+                            .then(|| by_sym.get(g.symbol.as_str()))
+                            .flatten()
+                    })
+                    .copied()
+            })
+            .collect();
+        let numbers = self
+            .numbers
+            .iter()
+            .filter(|c| !reserved_names.contains(c.name.as_str()))
+            .map(|c| GeneNumberField {
+                name: c.name.clone(),
+                values: mapping
+                    .iter()
+                    .map(|old| {
+                        old.and_then(|i| c.values.get(i).copied())
+                            .unwrap_or(f32::NAN)
+                    })
+                    .collect(),
+            })
+            .collect();
+        let texts = self
+            .texts
+            .iter()
+            .filter(|c| !reserved_names.contains(c.name.as_str()))
+            .map(|c| GeneTextField {
+                name: c.name.clone(),
+                dictionary: c.dictionary.clone(),
+                ids: mapping
+                    .iter()
+                    .map(|old| old.and_then(|i| c.ids.get(i).copied()).unwrap_or(u32::MAX))
+                    .collect(),
+            })
+            .collect();
+        Self { numbers, texts }
+    }
 }
 
 impl LayerHeader {
@@ -402,14 +502,6 @@ impl LayerHeader {
         self.gene_fields = Arc::default();
         saved
     }
-
-    /// Clone of this header stripped of gene-level columns (for `--refresh` planning).
-    #[must_use]
-    pub fn without_gene_fields(&self) -> Self {
-        let mut out = self.clone();
-        let _ = out.detach_gene_fields();
-        out
-    }
 }
 
 #[cfg(test)]
@@ -460,5 +552,17 @@ mod tests {
         let mut bad_ver = bytes;
         bad_ver[4] = 99;
         assert!(GeneFields::decode(&mut WireCursor::new(&bad_ver), 3, &[], &[]).is_err());
+
+        // Infinite float values are rejected on decode (L7).
+        let inf_gf = GeneFields {
+            numbers: vec![GeneNumberField {
+                name: "bad".to_owned(),
+                values: vec![f32::INFINITY],
+            }],
+            texts: Vec::new(),
+        };
+        let mut w_inf = WireWriter::new();
+        inf_gf.encode(1, &mut w_inf).unwrap();
+        assert!(GeneFields::decode(&mut WireCursor::new(w_inf.as_slice()), 1, &[], &[]).is_err());
     }
 }
