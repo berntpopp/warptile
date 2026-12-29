@@ -1,0 +1,329 @@
+//! Specialised `warptile gwas` runners: HC3 `GxE` interaction (`--interaction`) and `SPACox`
+//! survival analysis (`--survival-time` / `--survival-event`), with strict flag validation and
+//! chunked streaming output (`#35 BLOCKER 3 & A-H5`).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use rayon::prelude::*;
+use serde_json::json;
+use warptile_catalog::{CoxNullModel, GwasRegion, WarptileEngine};
+use warptile_core::{AlleleUid, CoreError, ModalitySlot};
+use warptile_io::encode_uid_hex;
+
+use super::{finish, write_error};
+use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg};
+use crate::output::TableFile;
+use crate::selection::SelectedAlleles;
+use crate::store_meta::StoreMeta;
+use crate::traits::{Traits, code_event_column};
+
+fn validate_special_gwas_flags<'a>(
+    args: &'a GwasArgs,
+    mode: &str,
+    has_dosages: bool,
+    is_survival: bool,
+) -> Result<&'a Path, CoreError> {
+    if args.traits.related.is_some() {
+        return Err(CoreError::Codec(format!(
+            "--related is not supported with {mode}"
+        )));
+    }
+    if args.loco.loco {
+        return Err(CoreError::Codec(format!(
+            "--loco is not supported with {mode}"
+        )));
+    }
+    if !args.condition.is_empty() {
+        return Err(CoreError::Codec(format!(
+            "--condition is not supported with {mode}"
+        )));
+    }
+    if args.model != GeneticModelArg::Additive {
+        return Err(CoreError::Codec(format!(
+            "--model is not supported with {mode}"
+        )));
+    }
+    if args.max_p.is_some() {
+        return Err(CoreError::Codec(format!(
+            "--max-p is not supported with {mode}"
+        )));
+    }
+    if args.format != GwasFormatArg::Tsv {
+        return Err(CoreError::Codec(format!(
+            "--format gwas-ssf is not supported with {mode}"
+        )));
+    }
+    if args.traits.min_depth.is_some() {
+        return Err(CoreError::Codec(format!(
+            "--min-depth is not supported with {mode}"
+        )));
+    }
+    if has_dosages && !args.hard_calls {
+        return Err(CoreError::Codec(format!(
+            "imputed dosages are not supported with {mode}; pass --hard-calls to test hard calls"
+        )));
+    }
+    if is_survival && args.traits.rank_normalize {
+        return Err(CoreError::Codec(
+            "--rank-normalize is not supported with --survival-time / --survival-event".to_owned(),
+        ));
+    }
+    args.out
+        .as_deref()
+        .ok_or_else(|| CoreError::Codec(format!("{mode} requires --out <FILE>")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_run_special_gwas(
+    args: &GwasArgs,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    has_dosages: bool,
+    started: Instant,
+) -> Option<Result<serde_json::Value, CoreError>> {
+    if let Some(env_name) = args.interaction.as_deref() {
+        let out_path = match validate_special_gwas_flags(args, "--interaction", has_dosages, false)
+        {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(run_gwas_interaction(
+            out_path, env_name, engine, meta, traits, region, selected, modality, started,
+        ));
+    }
+    if let (Some(t_col), Some(e_col)) = (
+        args.survival_time.as_deref(),
+        args.survival_event.as_deref(),
+    ) {
+        let out_path = match validate_special_gwas_flags(args, "--survival-time", has_dosages, true)
+        {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(run_gwas_survival(
+            out_path,
+            (t_col, e_col),
+            engine,
+            meta,
+            traits,
+            region,
+            selected,
+            modality,
+            started,
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gwas_interaction(
+    out_path: &Path,
+    env_name: &str,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    started: Instant,
+) -> Result<serde_json::Value, CoreError> {
+    let covs = traits.covariates.as_ref().ok_or_else(|| {
+        CoreError::Codec(format!(
+            "--interaction {env_name:?} requires --covariates or --covar-names containing {env_name:?}"
+        ))
+    })?;
+    let env_idx = covs
+        .names
+        .iter()
+        .position(|n| n == env_name)
+        .ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "interaction covariate {env_name:?} (available: {})",
+                covs.names.join(", ")
+            ))
+        })?;
+    let env_col = covs
+        .columns
+        .get(env_idx)
+        .ok_or_else(|| CoreError::NotFound(env_name.to_owned()))?;
+    let plan = engine.interaction_plan(&traits.columns, Some(covs), env_col, modality)?;
+    meta.region_sites()?;
+    let labels = meta.window_alleles()?;
+    let mut file = TableFile::create(out_path)?;
+    file.write_all(
+        b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE\n",
+    )
+    .map_err(|e| write_error(out_path, &e))?;
+    let windows = engine.gwas_windows(region);
+    let mut sites_count = 0_usize;
+    for chunk in windows.chunks(16) {
+        let batch: Vec<(String, usize)> = chunk
+            .par_iter()
+            .map(|&window| {
+                let alleles = selected.and_then(|s| s.in_window(window));
+                let sites = engine.gwas_interaction_window(&plan, region, window, alleles)?;
+                let chrom = meta.contigs.name_or_fallback(window.contig);
+                let by_uid = window_ref_alt(&labels, window)?;
+                let mut buf = String::new();
+                for site in &sites {
+                    let (ref_a, alt_a) = by_uid
+                        .get(&site.allele_uid)
+                        .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+                    let uid = encode_uid_hex(&site.allele_uid);
+                    let pos = u64::from(site.pos_0based).saturating_add(1);
+                    for (t_idx, (name, res)) in traits.names.iter().zip(&site.traits).enumerate() {
+                        let (t_n, t_ac) = site
+                            .trait_counts
+                            .get(t_idx)
+                            .copied()
+                            .unwrap_or((site.n, site.ac));
+                        let _ = write!(
+                            buf,
+                            "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{t_n}\t{t_ac}"
+                        );
+                        match res {
+                            Some(r) => {
+                                let _ = writeln!(
+                                    buf,
+                                    "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6e}",
+                                    r.beta_g, r.se_g, r.beta_gxe, r.se_gxe, r.z_gxe, r.p_gxe
+                                );
+                            }
+                            None => buf.push_str("\tNA\tNA\tNA\tNA\tNA\tNA\n"),
+                        }
+                    }
+                }
+                Ok((buf, sites.len()))
+            })
+            .collect::<Result<_, CoreError>>()?;
+        for (buf, count) in batch {
+            sites_count = sites_count.saturating_add(count);
+            file.write_all(buf.as_bytes())
+                .map_err(|e| write_error(out_path, &e))?;
+        }
+    }
+    file.commit()?;
+    let result = json!({
+        "model": "interaction_hc3",
+        "interaction": env_name,
+        "sites": sites_count,
+        "out": out_path.display().to_string(),
+    });
+    Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+fn window_ref_alt(
+    labels: &crate::store_meta::WindowAlleles<'_>,
+    window: warptile_core::WindowId,
+) -> Result<BTreeMap<AlleleUid, (String, String)>, CoreError> {
+    let block = labels.labels_of(window)?;
+    Ok(block
+        .sites()?
+        .into_iter()
+        .map(|s| {
+            (
+                s.allele_uid,
+                (
+                    String::from_utf8_lossy(&s.ref_bases).into_owned(),
+                    String::from_utf8_lossy(&s.alt_bases).into_owned(),
+                ),
+            )
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gwas_survival(
+    out_path: &Path,
+    (time_col, event_col): (&str, &str),
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    traits: &Traits,
+    region: GwasRegion,
+    selected: Option<&SelectedAlleles>,
+    modality: Option<ModalitySlot>,
+    started: Instant,
+) -> Result<serde_json::Value, CoreError> {
+    let find_trait = |name: &str| -> Result<&Vec<Option<f64>>, CoreError> {
+        let idx = traits.names.iter().position(|n| n == name).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "survival column {name:?} in --phenotypes/--traits (available: {})",
+                traits.names.join(", ")
+            ))
+        })?;
+        traits
+            .columns
+            .get(idx)
+            .ok_or_else(|| CoreError::NotFound(name.to_owned()))
+    };
+    let time = find_trait(time_col)?;
+    let event = code_event_column(event_col, find_trait(event_col)?)?;
+    let cov_cols = traits
+        .covariates
+        .as_ref()
+        .map_or(&[][..], |c| c.columns.as_slice());
+    let cox_null = CoxNullModel::fit(time, &event, cov_cols).ok_or_else(|| {
+        CoreError::Codec(
+            "failed to fit Cox proportional-hazards null model (need >= 2 events and non-collinear covariates)"
+                .to_owned(),
+        )
+    })?;
+    meta.region_sites()?;
+    let labels = meta.window_alleles()?;
+    let mut file = TableFile::create(out_path)?;
+    file.write_all(b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tN\tAC\tSCORE\tVAR\tZ\tP\tTEST\n")
+        .map_err(|e| write_error(out_path, &e))?;
+    let windows = engine.gwas_windows(region);
+    let mut sites_count = 0_usize;
+    for chunk in windows.chunks(16) {
+        let batch: Vec<(String, usize)> = chunk
+            .par_iter()
+            .map(|&window| {
+                let alleles = selected.and_then(|s| s.in_window(window));
+                let sites =
+                    engine.gwas_survival_window(&cox_null, region, window, alleles, modality)?;
+                let chrom = meta.contigs.name_or_fallback(window.contig);
+                let by_uid = window_ref_alt(&labels, window)?;
+                let mut buf = String::new();
+                for site in &sites {
+                    let (ref_a, alt_a) = by_uid
+                        .get(&site.allele_uid)
+                        .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+                    let uid = encode_uid_hex(&site.allele_uid);
+                    let pos = u64::from(site.pos_0based).saturating_add(1);
+                    let test_label = if site.used_spa { "SPACOX" } else { "SCORE" };
+                    let _ = writeln!(
+                        buf,
+                        "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
+                        site.n, site.ac, site.score, site.variance, site.z, site.p_value
+                    );
+                }
+                Ok((buf, sites.len()))
+            })
+            .collect::<Result<_, CoreError>>()?;
+        for (buf, count) in batch {
+            sites_count = sites_count.saturating_add(count);
+            file.write_all(buf.as_bytes())
+                .map_err(|e| write_error(out_path, &e))?;
+        }
+    }
+    file.commit()?;
+    let result = json!({
+        "model": "spacox",
+        "survival_time": time_col,
+        "survival_event": event_col,
+        "n_subjects": cox_null.n_subjects,
+        "n_events": cox_null.n_events,
+        "sites": sites_count,
+        "out": out_path.display().to_string(),
+    });
+    Ok(finish(result, started, engine.range_fetch_stats()))
+}

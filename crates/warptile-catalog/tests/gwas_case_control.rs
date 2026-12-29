@@ -198,7 +198,7 @@ async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize)
             assert_eq!(counts, expected_counts, "{table:?}");
             let (beta, z) = match expected {
                 CaseControlTest::Firth | CaseControlTest::ApproximateFirth => firth(table),
-                CaseControlTest::Score => score(table),
+                CaseControlTest::Score | CaseControlTest::Spa => score(table),
                 CaseControlTest::Undefined => {
                     assert_eq!((r.beta, r.p_value), (None, None));
                     continue;

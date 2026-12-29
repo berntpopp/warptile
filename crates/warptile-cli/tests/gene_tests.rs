@@ -468,17 +468,14 @@ fn unusable_files_of_regenie_are_refused() {
     let twice = "AAA 1 9 1:1000:A:G\nAAA 1 9 1:1:A:G";
     let (absent, of_absent) = ("AAA 1 9 1:1:A:G", "1:1:A:G AAA LoF");
     let several = "1:1000:A:G AAA LoF\n1:1000:A:G AAA low";
-    let domain = "1:1000:A:G AAA domain LoF";
+    let bad_extra = "1:1000:A:G AAA domain LoF extra_bad";
     let of_rs = "\"rs12\" is not chr:pos:ref:alt";
     for (texts, message) in [
         ([twice, annotation, masks], "line 2: the set \"AAA\""),
         (["AAA 1 1:1:A:G", annotation, masks], "line 1: not a set"),
         (["AAA 1 9 rs12", "rs12 AAA LoF", masks], of_rs),
         ([absent, of_absent, masks], "any of the 1 alleles"),
-        (
-            [sets, domain, masks],
-            "line 1: a fourth column with domains",
-        ),
+        ([sets, bad_extra, masks], "line 1: unexpected extra columns"),
         ([sets, "1:1000:A:G AAA", masks], "line 1: not an allele"),
         ([sets, several, masks], "several categories"),
         ([sets, annotation, "m stop"], "which has LoF, missense"),

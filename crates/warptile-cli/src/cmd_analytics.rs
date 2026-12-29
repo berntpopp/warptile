@@ -8,7 +8,7 @@ use std::time::Instant;
 use clap::ValueEnum;
 use serde_json::json;
 use warptile_catalog::{
-    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, allele_linear_locus,
+    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine, allele_linear_locus,
 };
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 
@@ -23,6 +23,10 @@ use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
 use crate::selection::{SelectedAlleles, chosen_samples, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
 use crate::traits::Traits;
+
+#[path = "cmd_analytics_special.rs"]
+mod special;
+use self::special::maybe_run_special_gwas;
 
 /// Executes `warptile prs`: one score per subject and trait, the sum of `weight * dosage`.
 ///
@@ -129,7 +133,22 @@ fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
 }
 
 fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, CoreError> {
+    if args.model == GeneticModelArg::Genotypic && (args.spa || args.exact_firth || args.fast_firth)
+    {
+        return Err(CoreError::Codec(
+            "--model genotypic uses a 2-df score test and cannot be combined with --spa, --exact-firth, or --fast-firth"
+                .to_owned(),
+        ));
+    }
     let is_ssf = layout == Layout::Ssf;
+    if args.spa {
+        if is_ssf {
+            return Err(CoreError::Codec(
+                "--spa cannot be used with --format gwas-ssf".to_owned(),
+            ));
+        }
+        return Ok(FirthAccuracy::Spa);
+    }
     match (args.fast_firth, args.exact_firth || is_ssf) {
         (true, true) => Err(CoreError::Codec(
             "--fast-firth cannot be used with --format gwas-ssf, which has no column to mark approximations"
@@ -184,25 +203,16 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     let modality = args.modality.map(ModalitySlot::from);
     let groups = &args.filter.group;
-    let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
+    let mut traits = Traits::load_with_event(
+        &args.traits,
+        groups,
+        args.survival_event.as_deref(),
+        &engine,
+        &mut meta,
+        modality,
+    )?;
     let region = region((&args.contig, args.start, args.end), &meta)?;
-    let call_filter = if let Some(text) = &args.traits.genotypes {
-        // A prediction uses alleles of all chromosomes, and a condition can name any.
-        let read = if args.loco.loco || !args.condition.is_empty() {
-            None
-        } else {
-            Some(region)
-        };
-        Some(reject_genotypes(
-            text,
-            &args.filter,
-            read.unwrap_or_default(),
-            &mut engine,
-            &mut meta,
-        )?)
-    } else {
-        None
-    };
+    let call_filter = setup_gwas_call_filter(args, region, &mut engine, &mut meta)?;
     let depth = traits.depth_filter(&args.traits, &engine, &meta, modality)?;
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let filters = (depth, dosages.source.clone());
@@ -219,14 +229,25 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         &engine,
         &mut meta,
     )?;
+    if let Some(special) = maybe_run_special_gwas(
+        args,
+        &engine,
+        &mut meta,
+        &traits,
+        region,
+        selected.as_ref(),
+        modality,
+        dosages.source.is_some(),
+        started,
+    ) {
+        return special;
+    }
     let layout = layout(args, &traits)?;
     let firth = firth_accuracy(args, layout)?;
     let mut models = Models::new(&engine, args, &traits, modality, filters, firth)?;
     if let Some(call_filter) = &call_filter
         && (args.loco.loco || !args.condition.is_empty())
     {
-        // Scope `calls_set_missing` reporting to the tested region, excluding whole-genome LOCO /
-        // conditioning scans.
         call_filter.reset_for_region(&mut engine, region)?;
     }
     let one;
@@ -254,8 +275,54 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             has_dosages: dosages.source.is_some(),
         },
     )?;
-    let all_tests = summary.map(|summary| summary.describe());
+    let all_tests = summary.map(|s| s.describe());
     let (described, loco) = models.describe();
+    Ok(finalize_gwas_result(
+        args,
+        &engine,
+        &mut traits,
+        described,
+        loco,
+        &dosages,
+        selected.as_ref(),
+        region,
+        &output,
+        all_tests,
+        started,
+    ))
+}
+
+fn setup_gwas_call_filter(
+    args: &GwasArgs,
+    region: GwasRegion,
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<Option<crate::selection::CallFilterScope>, CoreError> {
+    let Some(text) = &args.traits.genotypes else {
+        return Ok(None);
+    };
+    let read = if args.loco.loco || !args.condition.is_empty() {
+        GwasRegion::default()
+    } else {
+        region
+    };
+    reject_genotypes(text, &args.filter, read, engine, meta).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_gwas_result(
+    args: &GwasArgs,
+    engine: &WarptileEngine,
+    traits: &mut Traits,
+    described: Option<crate::gwas_models::Described>,
+    loco: Option<serde_json::Value>,
+    dosages: &UsedDosages,
+    selected: Option<&SelectedAlleles>,
+    region: GwasRegion,
+    output: &GwasOutput,
+    all_tests: Option<serde_json::Value>,
+    started: Instant,
+) -> serde_json::Value {
     if let Some((relatives, constant)) = described {
         if let Some(relatives) = relatives {
             traits.report_relatives(&relatives);
@@ -267,17 +334,17 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     if let Some(loco) = loco {
         set(&mut result, "loco", loco);
     }
-    if let Some(selected) = &selected {
+    if let Some(selected) = selected {
         let is_here = |uid: &&AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
     }
-    describe_rejected(&mut result, &engine);
+    describe_rejected(&mut result, engine);
     traits.describe(&mut result);
-    describe_tests(&mut result, args, &output, all_tests);
-    state_basis(&engine, &mut result);
-    Ok(finish(result, started, engine.range_fetch_stats()))
+    describe_tests(&mut result, args, output, all_tests);
+    state_basis(engine, &mut result);
+    finish(result, started, engine.range_fetch_stats())
 }
 
 pub fn set(object: &mut serde_json::Value, key: &str, value: serde_json::Value) {
@@ -298,7 +365,7 @@ pub fn finish(
     result
 }
 
-fn write_error(path: &Path, error: &std::io::Error) -> CoreError {
+pub(super) fn write_error(path: &Path, error: &std::io::Error) -> CoreError {
     CoreError::Storage(format!("write {}: {error}", path.display()))
 }
 

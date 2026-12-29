@@ -195,6 +195,15 @@ impl Factor {
         Self::new(self.columns.iter().map(product).collect())
     }
 
+    /// Maximum variance inflation factor among the fitted covariates (`1.0` with no covariates).
+    pub(crate) fn max_vif(&self) -> f64 {
+        self.inverse
+            .iter()
+            .zip(&self.squares)
+            .map(|(row, &squares)| squares * dot(row, row))
+            .fold(1.0_f64, f64::max)
+    }
+
     /// Whether a genotype passes the collinearity checks together with the covariates. `along` is
     /// its projection onto the basis without the intercept, `total` its centred sum of squares
     /// and `left` what the covariates leave of it.

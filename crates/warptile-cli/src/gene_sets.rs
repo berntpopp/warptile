@@ -39,23 +39,33 @@ pub struct NamedRegions {
 
 /// What the alleles are tested for.
 pub enum Sets<'a> {
-    Genes(&'a LayerHeader),
+    Genes(&'a LayerHeader, &'a [(u32, String)]),
     /// Regions or sets of a file, by name.
-    Named(&'a [String]),
+    Named(&'a [String], &'a [(u32, String)]),
 }
 
 impl Sets<'_> {
     /// Name and identifier.
     pub fn name(&self, set: u32) -> Option<(&str, &str)> {
+        fn find_extra(extra: &[(u32, String)], set: u32) -> Option<(&str, &str)> {
+            extra
+                .iter()
+                .find(|(id, _)| *id == set)
+                .map(|(_, name)| (name.as_str(), "."))
+        }
         match self {
-            Self::Genes(header) => {
-                let gene = header.gene(set)?;
-                let id = if gene.id.is_empty() { "." } else { &gene.id };
-                Some((&gene.symbol, id))
+            Self::Genes(header, extra) => {
+                if let Some(gene) = header.gene(set) {
+                    let id = if gene.id.is_empty() { "." } else { &gene.id };
+                    return Some((&gene.symbol, id));
+                }
+                find_extra(extra, set)
             }
-            Self::Named(names) => {
-                let name = names.get(usize::try_from(set).ok()?)?;
-                Some((name, "."))
+            Self::Named(names, extra) => {
+                if let Some(name) = usize::try_from(set).ok().and_then(|i| names.get(i)) {
+                    return Some((name, "."));
+                }
+                find_extra(extra, set)
             }
         }
     }

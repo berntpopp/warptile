@@ -43,6 +43,7 @@ mod analytics_loco;
 mod analytics_loco_memory;
 mod analytics_loco_sites;
 mod analytics_matmul;
+mod analytics_meta;
 mod analytics_meth;
 mod analytics_model;
 mod analytics_null;
@@ -50,6 +51,7 @@ mod analytics_orders;
 mod analytics_pca;
 mod analytics_pca_basis;
 mod analytics_pca_project;
+mod analytics_pcg;
 mod analytics_planes;
 mod analytics_projection;
 mod analytics_prune;
@@ -65,7 +67,11 @@ mod analytics_singles;
 mod analytics_site_planes;
 mod analytics_site_sums;
 mod analytics_sites;
+mod analytics_spa;
+mod analytics_spa_cox;
+mod analytics_spa_gxe;
 mod analytics_sparse;
+mod analytics_staar;
 mod analytics_stats;
 mod analytics_subset_sums;
 mod analytics_table;
@@ -220,6 +226,10 @@ pub use analytics_heteroplasmy::PairFractions;
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_meta::{
+    CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneOptions, MetaGeneResult, VariantSummary,
+    meta_analyze_gene, meta_analyze_gene_checked,
+};
 pub use analytics_meth::{
     HaplotypeTrack, MAGIC_METH_V1, MethCatalog, MethModKind, MethQueryOptions, MethRegion,
     MethRegionSummary, MethSampleTrack, MethSite, MethTrackKey, TrackRegionStats, parse_bedmethyl,
@@ -229,9 +239,18 @@ pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
 pub use analytics_pca_project::Projection;
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
-pub use analytics_relatives::{RelatedPair, RelativesReport};
+pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
+pub use analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
+pub use analytics_spa_cox::{CoxNullModel, GwasSurvivalSite, SpaCoxResult};
+pub use analytics_spa_gxe::{
+    GwasInteractionSite, InteractionPlan, InteractionResult, genotypic_2df_f_test, interaction_ols,
+};
+pub use analytics_staar::{
+    AnnotationScale, StaarResult, infer_annotation_scale, normalize_annotation_track,
+    normalize_annotation_track_scaled, phred_to_weight, prob_to_weight,
+};
 pub use analytics_tr::{
     ClinicalRepeatThreshold, MAGIC_TR_V1, RepeatInheritance, TrAlleleCall, TrCatalog,
     TrClinicalClass, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery, TrSampleCall,

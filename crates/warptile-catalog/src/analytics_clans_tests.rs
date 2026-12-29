@@ -92,7 +92,7 @@ fn a_sparse_factor_gives_the_same_tests_as_an_inverse() {
             let entries: Vec<_> = entries.map(|(s, c)| (s, c, 1.0 + noise(s))).collect();
             let covariance = |null: &Null| {
                 let mut out: Vec<Vec<f64>> = (1..5).map(|len| vec![0.0; len]).collect();
-                null.add_relatives(&entries, &mut out);
+                null.add_relatives(&entries, &mut out).unwrap();
                 out.concat()
             };
             for (a, b) in covariance(&a).iter().zip(covariance(&b)) {
@@ -136,4 +136,57 @@ fn a_covariance_that_does_not_fit_is_refused() {
     assert!(refused(2, 10_000_000).is_ok());
     let error = refused(1_000, 10_000_000).unwrap_err().to_string();
     assert!(error.contains("for 1000 traits"), "{error}");
+}
+
+#[test]
+fn pcg_fallback_matches_cholesky_for_mixed_model_scores_and_covariance() {
+    let families = 60_u32;
+    let n = 180_usize;
+    let pairs = chain(families);
+    let exact = Relatives::with_limit(&pairs, n, 1);
+    let pcg = Relatives::with_limit(&pairs, n, 1);
+    for clan in &pcg.clans {
+        clan.enable_pcg();
+    }
+    let rows = covariates(n);
+    let part: Vec<bool> = (0..n).map(|s| s % 17 != 3).collect();
+    let [level, _] = traits(n);
+    let a = exact
+        .linear(&level, &rows, WIDTH, &part, Some(0.35))
+        .unwrap();
+    let b = pcg.linear(&level, &rows, WIDTH, &part, Some(0.35)).unwrap();
+    assert_close(a.squares(), b.squares(), 1e-6);
+    for step in [1, 7, 30] {
+        let carriers: Vec<(usize, f64)> =
+            (0..n).step_by(step).map(|s| (s, 1.0 + noise(s))).collect();
+        let pa = a.project(&carriers, &rows).unwrap();
+        let pb = b.project(&carriers, &rows).unwrap();
+        assert_close(pa.score, pb.score, 1e-6);
+        assert_close(pa.total, pb.total, 1e-6);
+        assert_close(pa.left(), pb.left(), 1e-6);
+    }
+    // Lone carrier (singleton) inside a PCG clan must still solve exact V^-1 g without Hutchinson
+    // diagonal noise in both `project` and `add_relatives` (#35 A-H2).
+    for lone in [0_usize, 5, 41, 120] {
+        if !part[lone] {
+            continue;
+        }
+        let carriers = vec![(lone, 1.0)];
+        let pa = a.project(&carriers, &rows).unwrap();
+        let pb = b.project(&carriers, &rows).unwrap();
+        assert_close(pa.total, pb.total, 1e-6);
+        assert_close(pa.left(), pb.left(), 1e-6);
+        let entries = vec![(lone, 0_usize, 1.0)];
+        let mut cov_a = vec![vec![a.precision(lone).unwrap()]];
+        let mut cov_b = vec![vec![b.precision(lone).unwrap()]];
+        a.add_relatives(&entries, &mut cov_a).unwrap();
+        b.add_relatives(&entries, &mut cov_b).unwrap();
+        assert_close(cov_a[0][0], cov_b[0][0], 1e-6);
+    }
+    // Tight memory triggers automatic PCG fallback instead of hard-aborting.
+    let tight = Relatives::with_limit(&pairs, n, 1);
+    let factor_bytes: usize = tight.clans.iter().map(|c| c.shared.bytes_of_factor()).sum();
+    let tight_budget = u64::try_from(factor_bytes * 5).unwrap();
+    assert!(Clan::fit_or_use_pcg(&tight.clans, 10, tight_budget).is_ok());
+    assert!(tight.clans.iter().all(|c| c.uses_pcg()));
 }

@@ -40,6 +40,12 @@ pub struct Traits {
 impl Traits {
     /// Adds how the models account for relatives, one per trait, to the status.
     pub fn report_relatives(&mut self, reports: &[RelativesReport]) {
+        if reports.iter().any(|r| r.backend == "pcg") {
+            warn!(
+                "large kinship clan(s) fell back to matrix-free Jacobi-PCG + SLQ backend \
+                 (see `relatives[*].backend` and `pcg_slq_probes` in status output)"
+            );
+        }
         let pairs = self.related.as_ref().map(Vec::len);
         self.report.push(("related_pairs", json!(pairs)));
         self.report.push(("relatives", json!(reports)));
@@ -52,6 +58,22 @@ impl Traits {
     pub fn load(
         args: &TraitArgs,
         groups: &[String],
+        engine: &WarptileEngine,
+        meta: &mut StoreMeta,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Self, CoreError> {
+        Self::load_with_event(args, groups, None, engine, meta, modality)
+    }
+
+    /// Like [`Self::load`], also decoding `case`/`control` strings in `survival_event_col` when
+    /// running `SPACox` survival GWAS (`#35 A-H5`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on unreadable or malformed files.
+    pub fn load_with_event(
+        args: &TraitArgs,
+        groups: &[String],
+        survival_event_col: Option<&str>,
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         modality: Option<ModalitySlot>,
@@ -70,6 +92,12 @@ impl Traits {
         if args.case_control {
             for column in &mut table.cells {
                 code_words(column);
+            }
+        } else if let Some(ev_name) = survival_event_col {
+            for (name, column) in table.names.iter().zip(&mut table.cells) {
+                if name == ev_name {
+                    code_words(column);
+                }
             }
         }
         let related = args.related.as_deref();
@@ -399,6 +427,27 @@ pub fn case_status(
     };
     let coded = numbers.into_iter().map(|v| v.map(status).transpose());
     coded.collect()
+}
+
+/// Converts a numeric event indicator column (`0/1` or PLINK `1/2`, after `case`/`control` word
+/// decoding) into `Option<bool>` (`false` = censored, `true` = event), rejecting invalid codings.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if values mix `0` and `2` or contain values outside `{0, 1}` / `{1, 2}`.
+pub fn code_event_column(name: &str, raw: &[Option<f64>]) -> Result<Vec<Option<bool>>, CoreError> {
+    let mut numbers = raw.to_vec();
+    code_as_zero_and_one(name, &mut numbers)?;
+    numbers
+        .into_iter()
+        .map(|opt| match opt {
+            None => Ok(None),
+            Some(v) if v.to_bits() == 0.0_f64.to_bits() => Ok(Some(false)),
+            Some(v) if v.to_bits() == 1.0_f64.to_bits() => Ok(Some(true)),
+            Some(other) => Err(CoreError::Codec(format!(
+                "survival event column {name:?} has value {other}; expected 0/1, 1/2, or case/control"
+            ))),
+        })
+        .collect()
 }
 
 /// Turns PLINK's coding, 1 for controls and 2 for cases, into 0 and 1.

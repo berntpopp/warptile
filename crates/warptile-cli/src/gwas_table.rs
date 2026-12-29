@@ -353,6 +353,7 @@ const fn test_name(test: CaseControlTest) -> &'static str {
         CaseControlTest::Score => "SCORE",
         CaseControlTest::Firth => "FIRTH",
         CaseControlTest::ApproximateFirth => "FIRTH_APPROX",
+        CaseControlTest::Spa => "SPA",
     }
 }
 

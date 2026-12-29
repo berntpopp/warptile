@@ -27,6 +27,7 @@ use crate::analytics_linalg::{
 use crate::analytics_planes::{Plane, Planes, commonest, plane_of};
 use crate::analytics_site_sums::{Reduced, SiteSums, degrees_of_freedom, test_genotype};
 use crate::analytics_sites::SiteGenotypes;
+use crate::analytics_spa::woodbury_downdate;
 use crate::analytics_stats::{Slope, StudentT};
 use crate::analytics_table::{Table, centred, dense_columns, is_constant, value};
 
@@ -57,7 +58,7 @@ pub struct AdjustedGwas {
 /// Regressions of a GWAS with covariates, ready to be applied to sites.
 pub(crate) struct AdjustedModel {
     table: Table,
-    designs: Vec<Design>,
+    pub(crate) designs: Vec<Design>,
     pub(crate) constant_covariates: Vec<Vec<String>>,
 }
 
@@ -161,9 +162,9 @@ impl AdjustedModel {
 }
 
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
-struct Design {
+pub(crate) struct Design {
     /// Columns of the phenotype table.
-    traits: Vec<usize>,
+    pub(crate) traits: Vec<usize>,
     /// Columns of the covariate table.
     covariates: Vec<usize>,
     members: Vec<usize>,
@@ -174,7 +175,7 @@ struct Design {
     /// subjects that are not included.
     rows: Rows,
     /// Width of the basis: covariates plus intercept.
-    rank: usize,
+    pub(crate) rank: usize,
     /// `R` in `[1, C] = Q R`.
     factor: Factor,
     /// For a genotype without missing values.
@@ -519,21 +520,25 @@ impl Design {
             )
             .unwrap_or(undefined);
         }
+        let vif = self.factor.max_vif();
+        if let Some(fast) = woodbury_downdate(
+            sums,
+            &self.residual_squares,
+            removed,
+            vif,
+            MIN_REMAINING,
+            df,
+        ) {
+            return fast;
+        }
         self.downdate(sums, removed).map_or_else(
             || self.refit(table, site, sums),
-            |reduced| {
-                let Ok(factor) = reduced.factor else {
+            |r| {
+                let Ok(factor) = r.factor else {
                     return undefined.clone();
                 };
-                let residuals = StudentT::new(df);
-                test_genotype(
-                    &factor,
-                    &reduced.onto_basis,
-                    sums,
-                    &reduced.traits,
-                    &residuals,
-                )
-                .unwrap_or_else(|| undefined.clone())
+                test_genotype(&factor, &r.onto_basis, sums, &r.traits, &StudentT::new(df))
+                    .unwrap_or_else(|| undefined.clone())
             },
         )
     }

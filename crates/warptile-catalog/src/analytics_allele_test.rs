@@ -17,6 +17,7 @@ use crate::analytics_null::Null;
 use crate::analytics_planes::{Coded, Planes, commonest};
 use crate::analytics_shared::{Fitted, by_block, project};
 use crate::analytics_sites::SiteGenotypes;
+use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa};
 use crate::analytics_stats::{chi_square_1_tail, fisher_exact_two_sided};
 
 /// Dosages of an allele for the subjects of a trait.
@@ -156,7 +157,14 @@ impl CaseControlModel {
             for ((&nth, t), without) in numbers.iter().zip(traits).zip(without) {
                 let found = found.next().flatten();
                 let cache = cache.get_mut(nth)?;
-                let result = t.regress(site, without, &dosage, found, cache, self.firth);
+                let result = t.regress(
+                    site,
+                    without,
+                    &dosage,
+                    found,
+                    cache,
+                    (self.firth, self.firth_p_threshold),
+                );
                 *out.get_mut(nth)? = Some(result);
                 // Every thread has a fit per trait here. That without a few subjects seldom serves again.
                 let is_seldom = |(gone, _): &(Vec<u32>, _)| {
@@ -356,7 +364,7 @@ impl Trait {
         dosage: &Dosage,
         found: Option<Found>,
         cache: &mut Option<(Vec<u32>, Option<Null>)>,
-        firth: FirthAccuracy,
+        (firth, firth_p_threshold): (FirthAccuracy, f64),
     ) -> (GwasTraitResult, CaseControlCounts) {
         let Without {
             mut counts,
@@ -379,11 +387,13 @@ impl Trait {
             others: Cow::Borrowed(&dosage.others),
         };
         let groups = [counts.cases.n, counts.controls.n];
-        let screened = if firth == FirthAccuracy::Exact || self.kind == TraitKind::Quantitative {
-            None
-        } else {
-            self.approximate(&coded, groups, &missing)
-        };
+        let use_spa = firth == FirthAccuracy::Spa && self.kind == TraitKind::CaseControl;
+        let screened =
+            if use_spa || firth == FirthAccuracy::Exact || self.kind == TraitKind::Quantitative {
+                None
+            } else {
+                self.approximate(&coded, groups, &missing)
+            };
         let mut finish = |test, estimate: &Estimate| {
             counts.test = test;
             result.beta = Some(estimate.beta);
@@ -391,7 +401,6 @@ impl Trait {
             result.t_stat = Some(estimate.z);
             result.p_value = Some(chi_square_1_tail(estimate.z * estimate.z));
         };
-        // Without relatives, this saves the fit of the covariates without some subjects.
         if self.relatives.is_none()
             && let Some(screened) = screened
             && let Some(estimate) = self.settled(screened, None, &coded, None)
@@ -402,13 +411,26 @@ impl Trait {
         let mut effort = self.effort(groups, dosage.carriers);
         effort.visit_all |= firth != FirthAccuracy::Fast;
         let mut projection = found.map(|found| found.projection);
-        if let Some(close) = &close {
-            let found = projection.take();
-            let tested = self.test_without(close, &missing, &coded, effort, found);
-            if let Some((test, estimate)) = tested {
+        if use_spa {
+            if let Some((test, estimate)) = self.regress_spa(
+                &coded,
+                &missing,
+                close.as_ref(),
+                effort,
+                projection.take(),
+                cache,
+                firth_p_threshold,
+            ) {
                 finish(test, &estimate);
-                return (result, counts);
             }
+            return (result, counts);
+        }
+        if let Some(close) = &close
+            && let Some((test, estimate)) =
+                self.test_without(close, &missing, &coded, effort, projection.take())
+        {
+            finish(test, &estimate);
+            return (result, counts);
         }
         let refit = |cache: &mut Option<(Vec<u32>, Option<Null>)>| {
             if cache.as_ref().is_none_or(|(key, _)| *key != missing) {
@@ -432,27 +454,138 @@ impl Trait {
             refit(cache);
             cache.as_ref().and_then(|(_, null)| null.as_ref())
         };
+        self.finish_on_null(
+            null,
+            &coded,
+            effort,
+            projection,
+            screened,
+            &mut result,
+            &mut counts,
+        );
+        (result, counts)
+    }
+
+    /// Evaluates the quantitative slope or case-control Firth test on a resolved null model.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_on_null(
+        &self,
+        null: Option<&Null>,
+        coded: &Coded<'_>,
+        effort: crate::analytics_case_control::Effort,
+        projection: Option<crate::analytics_projection::Projection>,
+        screened: Option<Estimate>,
+        result: &mut GwasTraitResult,
+        counts: &mut CaseControlCounts,
+    ) {
         if self.kind == TraitKind::Quantitative {
-            if let Some(slope) = null.and_then(|null| self.slope(null, &coded, projection)) {
+            if let Some(slope) = null.and_then(|null| self.slope(null, coded, projection)) {
                 (result.beta, result.se) = (Some(slope.beta), Some(slope.se));
                 (result.t_stat, result.p_value) = (Some(slope.t), Some(slope.p));
             }
-            return (result, counts);
+            return;
         }
         let Some(null) = null else {
-            return (result, counts);
+            return;
+        };
+        let mut apply = |test, estimate: &Estimate| {
+            counts.test = test;
+            result.beta = Some(estimate.beta);
+            result.se = Some(estimate.se);
+            result.t_stat = Some(estimate.z);
+            result.p_value = Some(chi_square_1_tail(estimate.z * estimate.z));
         };
         if self.relatives.is_some()
             && let Some(screened) = screened
-            && let Some(estimate) = self.settled(screened, Some(null), &coded, projection.as_ref())
+            && let Some(estimate) = self.settled(screened, Some(null), coded, projection.as_ref())
         {
-            finish(CaseControlTest::ApproximateFirth, &estimate);
-            return (result, counts);
+            apply(CaseControlTest::ApproximateFirth, &estimate);
+            return;
         }
-        if let Some((test, estimate)) = self.test(null, &coded, effort, projection) {
-            finish(test, &estimate);
+        if let Some((test, estimate)) = self.test(null, coded, effort, projection) {
+            apply(test, &estimate);
         }
-        (result, counts)
+    }
+
+    /// 3-tier Score (`|Z| <= 2`) -> partial-CGF `SPA` (`P_SPA >= firth_p_threshold`) -> exact
+    /// Firth (`P_SPA < firth_p_threshold`) for unbalanced binary GWAS/PheWAS (`#26`).
+    #[allow(clippy::too_many_arguments)]
+    fn regress_spa(
+        &self,
+        coded: &Coded<'_>,
+        missing: &[u32],
+        close: Option<&Close<'_>>,
+        effort: crate::analytics_case_control::Effort,
+        projection: Option<crate::analytics_projection::Projection>,
+        cache: &mut Option<(Vec<u32>, Option<Null>)>,
+        firth_p_threshold: f64,
+    ) -> Option<(CaseControlTest, Estimate)> {
+        // Check `|Z| <= SPA_Z_CUTOFF` via the fast `close` projection before paying for a
+        // `null_without(missing)` refit when only a few subjects are missing (#35 Part A M1).
+        let mut fast_found = projection;
+        if !missing.is_empty()
+            && self.relatives.is_none()
+            && self.null.fitted
+            && let Some(close) = close
+        {
+            let found = fast_found
+                .take()
+                .or_else(|| close.project(&self.y, &coded.others))?;
+            if let Some(variance) = found.variance() {
+                let z = found.score / variance.sqrt();
+                if z.is_finite() && z.abs() <= SPA_Z_CUTOFF {
+                    let est = Estimate {
+                        beta: found.score / variance,
+                        se: variance.sqrt().recip(),
+                        z,
+                    };
+                    return Some((CaseControlTest::Score, est));
+                }
+            }
+            fast_found = Some(found);
+        }
+        let null = if missing.is_empty() {
+            &self.null
+        } else {
+            if cache.as_ref().is_none_or(|(key, _)| key != missing) {
+                *cache = Some((missing.to_vec(), self.null_without(missing)));
+            }
+            cache.as_ref()?.1.as_ref()?
+        };
+        // Unfitted null models (complete separation in covariates) must go through full Firth
+        // rather than SPA on non-converged residuals (#35 Part A M2).
+        if !null.fitted {
+            return self.test(null, coded, effort, None);
+        }
+        let found = if let Some(found) = fast_found {
+            found
+        } else if let Some(close) = close {
+            close.project(&self.y, &coded.others)?
+        } else {
+            null.project(&coded.others, &self.rows)?
+        };
+        let variance = found.variance()?;
+        let spa = logistic_spa(
+            null,
+            &self.rows,
+            &coded.others,
+            found.score,
+            variance,
+            &found.explained,
+            SPA_Z_CUTOFF,
+        )?;
+        if !spa.used_spa {
+            return Some((CaseControlTest::Score, spa.estimate));
+        }
+        if spa.p_value >= firth_p_threshold {
+            return Some((CaseControlTest::Spa, spa.estimate));
+        }
+        // Significant hit (`P_SPA < firth_p_threshold`): escalate to exact Firth for unbiased BETA/SE/P.
+        let exact_effort = crate::analytics_case_control::Effort {
+            always_firth: true,
+            visit_all: effort.visit_all,
+        };
+        self.test(null, coded, exact_effort, Some(found))
     }
 }
 

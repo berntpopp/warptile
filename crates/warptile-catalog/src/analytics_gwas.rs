@@ -113,11 +113,11 @@ impl GwasRegion {
 pub struct GwasPlan {
     pub(crate) index: SubjectIndex,
     modality: Option<ModalitySlot>,
-    model: Model,
+    pub(crate) model: Model,
     pub(crate) genetic_model: GeneticModel,
 }
 
-enum Model {
+pub(crate) enum Model {
     Simple(Vec<TraitColumn>),
     Adjusted(Box<AdjustedModel>),
     CaseControl(CaseControlModel),
@@ -509,7 +509,7 @@ impl WarptileEngine {
 }
 
 /// One phenotype, centred to keep the regression sums well conditioned.
-struct TraitColumn {
+pub(crate) struct TraitColumn {
     mean: f64,
     /// Centred values; `NaN` marks a missing phenotype.
     centred: Vec<f64>,

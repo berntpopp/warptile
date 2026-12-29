@@ -86,6 +86,8 @@ pub enum Command {
     SexCheck(crate::args_sex::SexCheckArgs),
     /// Test the rare alleles of each gene together (burden, `SKAT`, `ACAT-V` and their combination).
     GeneTest(crate::args_analytics::GeneTestArgs),
+    /// Federated rare-variant meta-analysis (Burden, `SKAT-O`, `ACAT-V`, `STAAR-O`) across cohorts.
+    MetaGene(crate::args_analytics::MetaGeneArgs),
     /// Find persons with two selected alleles in one gene on different copies (compound heterozygous).
     CompoundHet(crate::args_compound::CompoundHetArgs),
     /// Find alleles that children have and their parents do not (de novo), for all trios at once.
