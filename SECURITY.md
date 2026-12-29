@@ -11,17 +11,19 @@ Security fixes are released for the latest minor series only:
 | Version | Supported          |
 | ------- | ------------------ |
 | 0.5.x   | :white_check_mark: |
-| < 0.5.0 | :x:                |
+| < 0.5   | :x:                |
 
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities privately through **GitHub Private
-Vulnerability Reporting**:
+Vulnerability Reporting** (available once enabled on the public repository):
 
 - https://github.com/berntpopp/warptile/security/advisories/new
 
-Do **not** open a public issue, public discussion, or public pull request
-describing an undisclosed security vulnerability.
+If GitHub Private Vulnerability Reporting is unavailable, send a private report
+directly to the maintainer at `maintainer@example.invalid`. Do **not** open a public
+issue, public discussion, or public pull request describing an undisclosed
+security vulnerability.
 
 ### What to Include
 

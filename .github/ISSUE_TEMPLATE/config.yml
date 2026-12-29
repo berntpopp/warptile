@@ -2,4 +2,4 @@ blank_issues_enabled: true
 contact_links:
   - name: Report a security vulnerability
     url: https://github.com/berntpopp/warptile/security/advisories/new
-    about: Use GitHub Private Vulnerability Reporting instead of filing a public issue.
+    about: Use GitHub Private Vulnerability Reporting (or the fallback maintainer email in SECURITY.md) instead of filing a public issue.

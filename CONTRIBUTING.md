@@ -62,7 +62,8 @@ invariants enforced by CI:
    - Avoid slice indexing `s[i]` — use `.get(i)` or iterators.
    - Avoid truncating `as` casts — use `TryFrom`/`TryInto` or checked helpers.
    - Never call `.unwrap()`, `.expect()`, or `panic!()` outside tests and
-     benchmarks; propagate structured errors via `thiserror`.
+     benchmarks; propagate structured errors (such as `CoreError`, defined with
+     `thiserror` in `warptile-core`).
 3. **File size budget (`<= 649` physical lines)**: Every authored source,
    configuration, script, and documentation file must contain **fewer than 650
    physical lines** (`<= 649`, `Cargo.lock` excluded), enforced by
