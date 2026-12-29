@@ -185,21 +185,33 @@ fn export_write_index_tbi_and_csi_including_over_512mb_and_tabix_cli_parity() {
         "tbi must be BGZF/gzip compressed"
     );
 
-    // If real `tabix` binary is available on PATH, verify byte-exact HTSlib query parity!
-    if let Ok(out) = Command::new("tabix")
+    // If real `tabix` binary is present on PATH, verify byte-exact HTSlib query parity (skip ONLY
+    // if binary is NotFound; never swallow failed exit codes — B-M1).
+    match Command::new("tabix")
         .args([&vcf_tbi, "chr22:20000100-20000500"])
         .output()
-        && out.status.success()
     {
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(
-            lines.len(),
-            2,
-            "tabix must return exactly 2 records: {stdout}"
-        );
-        assert!(lines[0].starts_with("chr22\t20000100\t"));
-        assert!(lines[1].starts_with("chr22\t20000500\t"));
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "tabix rejected warptile .tbi: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "tabix must return exactly 2 records: {stdout}"
+            );
+            assert!(lines[0].starts_with("chr22\t20000100\t"));
+            assert!(lines[1].starts_with("chr22\t20000500\t"));
+        }
+        Err(e) => assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "failed to invoke tabix: {e}"
+        ),
     }
 
     // 2. Force `--write-index csi` on small `.vcf.gz`.
@@ -228,15 +240,44 @@ fn export_write_index_tbi_and_csi_including_over_512mb_and_tabix_cli_parity() {
     let giant_csi = format!("{giant_auto}.csi");
     assert_eq!(st_giant["index"].as_str(), Some(giant_csi.as_str()));
     assert!(Path::new(&giant_csi).exists());
-    if let Ok(out) = Command::new("tabix")
+    match Command::new("tabix")
         .args([&giant_auto, "chrGiant:600000000-600001000"])
         .output()
-        && out.status.success()
     {
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(stdout.lines().count(), 1);
-        assert!(stdout.contains("chrGiant\t600000500"));
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "tabix rejected warptile >512Mb .csi: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 1);
+            assert!(stdout.contains("chrGiant\t600000500"));
+        }
+        Err(e) => assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "failed to invoke tabix: {e}"
+        ),
     }
+
+    // Explicit `--write-index tbi` on plain uncompressed `.vcf` must error (B-M2).
+    let plain_vcf = store.path("plain.vcf");
+    let plain_err = store.fail(
+        "export",
+        &[
+            "--format",
+            "vcf",
+            "--write-index",
+            "tbi",
+            "--output",
+            &plain_vcf,
+        ],
+    );
+    assert!(
+        plain_err.contains("BGZF") || plain_err.contains("--write-index"),
+        "unexpected plain VCF index error: {plain_err}"
+    );
 
     let giant_tbi = store.path("giant_bad.vcf.gz");
     let err = store.fail(

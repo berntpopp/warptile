@@ -28,8 +28,10 @@ use crate::memwal::ShardedMemWal;
 use crate::pack_files::{PackOwners, PackUse};
 use crate::partitions::CatalogPartitions;
 
-/// Namespaces of the catalog pages.
-const PAGE_KINDS: [&str; 6] = ["cs/", "subj/", "pack/", "tile/", "vec/", "ann/"];
+/// Namespaces of the catalog pages (including V9 `dir/` and `meta/`).
+const PAGE_KINDS: [&str; 8] = [
+    "cs/", "subj/", "pack/", "tile/", "vec/", "ann/", "dir/", "meta/",
+];
 
 /// What a cleanup may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +196,13 @@ impl WarptileEngine {
         self.ensure_no_bulk_session()?;
         let mut needed = BTreeSet::new();
         self.collect_own(&mut needed);
+        for snap in [&*self.committed, &self.staged] {
+            if snap.directory.is_some() || snap.meta_catalog.is_some() {
+                let v9 = self.collect_v9_live_keys(snap).await?;
+                let kv = self.manifests.kv();
+                needed.extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+            }
+        }
         let objects = std::mem::take(&mut self.writer.superseded);
         let pages = std::mem::take(&mut self.writer.superseded_pages);
         let kv = self.manifests.kv();
@@ -230,6 +239,14 @@ impl WarptileEngine {
     async fn needed(&self, latest: &ManifestSnapshot, cutoff: u64) -> Result<Needed, CoreError> {
         let mut out = Needed::default();
         self.collect_own(&mut out.current);
+        for snap in [&*self.committed, &self.staged] {
+            if snap.directory.is_some() || snap.meta_catalog.is_some() {
+                let v9 = self.collect_v9_live_keys(snap).await?;
+                let kv = self.manifests.kv();
+                out.current
+                    .extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+            }
+        }
         let mut read = BTreeSet::new();
         self.collect_snapshot(latest, &mut read, &mut out.current)
             .await?;
@@ -277,8 +294,15 @@ impl WarptileEngine {
         read: &mut BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) -> Result<(), CoreError> {
-        self.collect_pages(&snapshot.partitions, out);
-        let mut pages = snapshot.partitions.without_people();
+        let resolved =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, snapshot).await?;
+        self.collect_pages(&resolved, out);
+        if snapshot.directory.is_some() || snapshot.meta_catalog.is_some() {
+            let v9 = self.collect_v9_live_keys(snapshot).await?;
+            let kv = self.manifests.kv();
+            out.extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+        }
+        let mut pages = resolved.without_people();
         pages.tile.retain(|_, key| !read.contains(key));
         pages.vec.retain(|_, key| !read.contains(key));
         pages.vectors.retain(|_, key| !read.contains(key));

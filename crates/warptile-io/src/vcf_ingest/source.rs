@@ -203,6 +203,15 @@ impl<'r> VariantSource<'r> {
         open_path_with_regions(path, regions)
     }
 
+    /// Opens ONLY the header of `path` (supporting remote `http://`/`gs://` BGZF URLs without
+    /// requiring `--region` or fetching the body).
+    ///
+    /// # Errors
+    /// Same as [`Self::open`].
+    pub(super) fn open_header_only(path: &Path) -> Result<Self, CoreError> {
+        super::source_open::open_path_header_only(path)
+    }
+
     /// Replaces the underlying body stream (used after reading a header before indexed seeking).
     pub(super) fn replace_body(&mut self, body: Pieces<'r>) {
         self.body = body;

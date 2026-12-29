@@ -90,6 +90,40 @@ fn header_contig_names(header: &noodles::vcf::Header) -> Vec<String> {
     header.contigs().keys().cloned().collect()
 }
 
+fn build_remote_range_source(
+    uri: &str,
+) -> Result<std::sync::Arc<dyn crate::tabix_remote::RemoteByteRangeSource>, CoreError> {
+    if uri.starts_with("http://") {
+        return Ok(std::sync::Arc::new(
+            crate::tabix_remote::HttpRangeSource::parse(uri)?,
+        ));
+    }
+    if let Some(rest) = uri.strip_prefix("gs://") {
+        let Some((bucket, key)) = rest.split_once('/') else {
+            return Err(CoreError::Codec(format!(
+                "remote gs:// input URI must include bucket and object key: {uri}"
+            )));
+        };
+        if bucket.is_empty() || key.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "remote gs:// input URI has empty bucket or object key: {uri}"
+            )));
+        }
+        // Build a bucket-level store (empty prefix) and pass `key` ONCE to avoid double-prefixing.
+        let bucket_uri = warptile_catalog::StoreUri::parse(&format!("gs://{bucket}"))?;
+        let (store, _) = bucket_uri.build_existing()?;
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            CoreError::Storage("remote gs:// slicing requires an active Tokio runtime".to_owned())
+        })?;
+        return Ok(std::sync::Arc::new(
+            crate::tabix_remote::ObjectStoreRangeSource::new(store, key, uri, handle),
+        ));
+    }
+    Err(CoreError::Codec(format!(
+        "unsupported remote input scheme: {uri}"
+    )))
+}
+
 fn open_remote_uri_with_regions(
     uri: &str,
     regions: &[IngestRegion],
@@ -99,31 +133,10 @@ fn open_remote_uri_with_regions(
             "remote indexed input {uri} requires at least one --region for byte-range slicing"
         )));
     }
-    let source: std::sync::Arc<dyn crate::tabix_remote::RemoteByteRangeSource> = if uri
-        .starts_with("http://")
-    {
-        std::sync::Arc::new(crate::tabix_remote::HttpRangeSource::parse(uri)?)
-    } else if uri.starts_with("gs://") {
-        let parsed = warptile_catalog::StoreUri::parse(uri)?;
-        let (store, _) = parsed.build_existing()?;
-        let key = uri
-            .strip_prefix("gs://")
-            .and_then(|rest| rest.split_once('/').map(|(_, k)| k))
-            .unwrap_or("");
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            CoreError::Storage("remote gs:// slicing requires an active Tokio runtime".to_owned())
-        })?;
-        std::sync::Arc::new(crate::tabix_remote::ObjectStoreRangeSource::new(
-            store, key, uri, handle,
-        ))
-    } else {
-        return Err(CoreError::Codec(format!(
-            "unsupported remote input scheme: {uri}"
-        )));
-    };
-    let sliced = crate::tabix_remote::slice_remote_indexed_bgzf(source, regions, &[])?;
-    let combined = Cursor::new(sliced.header_bytes).chain(Cursor::new(sliced.body_bytes));
-    let src = if sliced.is_bcf {
+    let source = build_remote_range_source(uri)?;
+    let stream = crate::tabix_remote::open_remote_indexed_bgzf(source, regions, &[])?;
+    let combined = Cursor::new(stream.header_bytes).chain(stream.body);
+    let src = if stream.is_bcf {
         VariantSource::bcf_of(Pieces::plain(combined))?
     } else {
         VariantSource::vcf_of(Pieces::plain(combined))?
@@ -131,6 +144,31 @@ fn open_remote_uri_with_regions(
     let header_contigs = header_contig_names(&src.header);
     validate_regions_against_header(regions, &header_contigs)?;
     Ok(src)
+}
+
+/// Opens ONLY the header of `path` (supporting remote `http://`/`gs://` BGZF files without
+/// requiring `--region` or downloading the body, used by `sample_count`, `sample_names`, and
+/// `inspect_vcf_headers`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on I/O, truncated BGZF, or malformed
+/// header errors.
+pub(super) fn open_path_header_only(path: &Path) -> Result<VariantSource<'static>, CoreError> {
+    if let Some(uri) = path
+        .to_str()
+        .filter(|s| crate::tabix_remote::is_remote_input_uri(s))
+    {
+        let source = build_remote_range_source(uri)?;
+        let (is_bcf, header_bytes, _contigs) =
+            crate::tabix_remote::fetch_remote_bgzf_header(source)?;
+        let reader = Pieces::plain(Cursor::new(header_bytes));
+        return if is_bcf {
+            VariantSource::bcf_of(reader)
+        } else {
+            VariantSource::vcf_of(reader)
+        };
+    }
+    open_path_with_regions(path, &[])
 }
 
 /// Raw stream wrapper verifying the trailing 28-byte `BGZF_EOF` block on piped stdin BGZF streams
@@ -235,7 +273,10 @@ fn open_stdin() -> Result<VariantSource<'static>, CoreError> {
 /// # Errors
 /// Same as [`unusual_source`].
 pub fn sample_count(path: &Path) -> Result<u64, CoreError> {
-    let samples = VariantSource::open(path)?.header.sample_names().len();
+    let samples = VariantSource::open_header_only(path)?
+        .header
+        .sample_names()
+        .len();
     Ok(u64::try_from(samples).unwrap_or(u64::MAX))
 }
 
@@ -244,7 +285,7 @@ pub fn sample_count(path: &Path) -> Result<u64, CoreError> {
 /// # Errors
 /// Same as [`unusual_source`].
 pub fn sample_names(path: &Path) -> Result<Vec<String>, CoreError> {
-    Ok(VariantSource::open(path)?
+    Ok(VariantSource::open_header_only(path)?
         .header
         .sample_names()
         .iter()
@@ -257,7 +298,7 @@ pub fn sample_names(path: &Path) -> Result<Vec<String>, CoreError> {
 /// # Errors
 /// Returns [`CoreError::Storage`] on I/O errors and [`CoreError::Codec`] for a malformed header.
 pub fn header_contigs(path: &Path) -> Result<Vec<String>, CoreError> {
-    Ok(VariantSource::open(path)?
+    Ok(VariantSource::open_header_only(path)?
         .header
         .contigs()
         .keys()

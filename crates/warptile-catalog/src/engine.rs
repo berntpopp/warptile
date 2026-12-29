@@ -97,6 +97,10 @@ pub struct EngineConfig {
     /// that concerns few people. A page that cannot be read fails the next commit, not the call that
     /// needs it, see [`CallsetTable::ensure_read`](crate::CallsetTable::ensure_read).
     pub callsets_on_demand: bool,
+    /// When opening a V9 catalog with a 2-level [`crate::ManifestDirectoryRoot`], keep L1/L2
+    /// directory shards unloaded on open (`O(1)` cold open, zero L1/L2 GETs) so callers resolve
+    /// pages lazily through [`WarptileEngine::open_paged_directory`] and unified metadata APIs.
+    pub lazy_directory: bool,
 }
 
 impl Default for EngineConfig {
@@ -118,6 +122,7 @@ impl Default for EngineConfig {
             tile_part_limits: TilePartLimits::default(),
             pack_limits: PackLimits::default(),
             callsets_on_demand: false,
+            lazy_directory: false,
         }
     }
 }

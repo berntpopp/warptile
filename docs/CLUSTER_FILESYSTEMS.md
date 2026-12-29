@@ -1,41 +1,43 @@
-# Cluster Filesystems, Locking & SLURM Guidance
+# Cluster Filesystems, Locking & SLURM Deployment
 
-Warptile coordinates exclusive writes across cluster nodes using a two-layer lock under
-`<store>/warptile_meta/`:
+Warptile coordinates exclusive store writes across local and HPC compute nodes using a layered
+lock:
 
-1. **OS advisory `flock`** on `.write.lock` (immediate conflict detection and instant kernel cleanup on crash).
-2. **Atomic cross-node `.write.lease`** (`O_CREAT | O_EXCL`) with monotonic renewal heartbeats and
-   content-observed stale-lease reclamation (no cross-node wall-clock comparison).
-3. **Fail-closed mount verification** (`store_lock_cluster.rs`): before writing, Warptile inspects
-   `/proc/self/mountinfo` and refuses to write when coherent cross-node locking is disabled.
+1. **Mount-option pre-flight check (`/proc/self/mountinfo`)**: On Linux, Warptile inspects the
+   backing mount of `<store>` as raw bytes before opening the write lock and **refuses writes
+   fail-closed** when the mount is read-only (`ro`), Lustre without coherent flock
+   (`noflock`/`localflock`), NFSv3 with `nolock`, `local_lock=flock`, or `local_lock=all`, or
+   BeeGFS with `tuneUseGlobalFileLocks=false`.
+2. **Coherent OS `flock` (`warptile_meta/.write.lock`)**: Blocks concurrent local and cross-node
+   writers on `NFSv4`, `Lustre (-o flock)`, `CephFS`, `GPFS`, and `BeeGFS`
+   (`tuneUseGlobalFileLocks=true`).
+3. **Atomic Lease + Heartbeat (`warptile_meta/.write.lease`)**: Protects against crashed remote
+   writers and supports opt-in lease-only operation (`WARPTILE_ALLOW_LEASE_LOCK=1`) on filesystems
+   without global `flock`.
+4. **Lock-free Concurrent Readers**: Readers read immutable snapshots and catalog pages without
+   acquiring the write lock. During GDPR `--shred-subject` erasure, concurrent readers fail closed
+   until erasure finishes so erased subject metadata cannot leak.
 
-## Filesystem Safety Matrix
+## Recommended Mount Options
 
-| Filesystem | Safe for Multi-Node Writes? | Required Mount Options / Notes |
+| Filesystem | Required Mount / Client Option | Notes |
 | --- | --- | --- |
-| Local `ext4` / `xfs` / `zfs` / `tmpfs` | Yes (single node) | Recommended for highest small-file throughput (`TMPDIR` / node-local NVMe). |
-| `NFSv4` (`vers=4.1` / `4.2`) | Yes | Coherent server-side locking + atomic rename. Warptile avoids negative dentry lookup races via directory scans (`local_exists`). |
-| `Lustre` (`-o flock`) | Yes | **Must** be mounted with `-o flock`. Warptile refuses to write on `noflock` or `localflock` mounts unless `WARPTILE_ALLOW_LEASE_LOCK=1` is explicitly set. |
-| `BeeGFS` | Yes | Supports `flock` + atomic `O_CREAT \| O_EXCL` lease files. |
-| `CephFS` | Yes | Supports POSIX `flock` + atomic rename + `O_CREAT \| O_EXCL`. |
-| `NFSv3` with `nolock` | **No (refused)** | Warptile detects `nolock` and refuses to write (upgrade to `NFSv4` or remove `nolock`). |
-| Read-only (`ro`) mounts | **No (refused)** | Readers work cleanly; writers fail closed immediately. |
+| **Lustre** | `-o flock` | `noflock` and `localflock` are refused unless `WARPTILE_ALLOW_LEASE_LOCK=1`. |
+| **NFSv4** | `vers=4.1` / `vers=4.2` | Native server-side locking and atomic rename supported. |
+| **NFSv3** | NLM `lockd` enabled | `nolock`, `local_lock=flock`, and `local_lock=all` are refused unless `WARPTILE_ALLOW_LEASE_LOCK=1`. |
+| **BeeGFS** | `tuneUseGlobalFileLocks=true` | Required in `beegfs-client.conf` for cross-node `flock`; `tuneUseGlobalFileLocks=false` is refused. |
+| **CephFS** | default kernel or `ceph-fuse` | Supports POSIX `flock` and atomic rename. |
+| **GPFS / Spectrum Scale** | default | Supports cluster-wide `flock`. |
 
-## Concurrent Readers During Writes, Compaction & GDPR Erasure
+## SLURM & Local Validation
 
-- Readers open immutable MVCC manifest snapshots (`manifest/snap/{seq:020}`) and never acquire the
-  write lock.
-- Concurrent `inspect`, `query`, and `export` commands on other cluster nodes see a consistent
-  pre-commit or post-commit snapshot during `ingest`, `compact`, and `delete --shred-subject`.
-- On network filesystems with attribute/dentry caches, Warptile probes snapshot existence via
-  parent-directory reads rather than direct `stat(seq + 1)` so `NFSv4` negative dentries cannot
-  hide newly committed snapshots.
+```bash
+# Run multi-process lock, compaction, and concurrent reader stress test locally:
+./scripts/cluster/stress_cluster_locks.sh target/release/warptile
 
-## SLURM & Cluster Stress Scripts
+# Submit 2-node cross-kernel SLURM stress job targeting a shared cluster filesystem:
+WARPTILE_CLUSTER_DIR=/mnt/lustre/warptile-test sbatch scripts/cluster/slurm_stress.sbatch
+```
 
-- [`scripts/cluster/stress_cluster_locks.sh`](../scripts/cluster/stress_cluster_locks.sh): runs
-  concurrent multi-process writers (`--wait-for-writer 120`) alongside continuous readers and live
-  compaction on any target directory.
-- [`scripts/cluster/slurm_stress.sbatch`](../scripts/cluster/slurm_stress.sbatch): SLURM job
-  template that pins `RAYON_NUM_THREADS=$SLURM_CPUS_PER_TASK`, stages scratch files in
-  `$SLURM_TMPDIR`, and compares node-local disk vs shared cluster filesystem throughput.
+Pin `RAYON_NUM_THREADS=$SLURM_CPUS_PER_TASK` and point `TMPDIR=$SLURM_TMPDIR` at node-local NVMe
+scratch for bulk-ingest tile spooling.

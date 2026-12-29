@@ -1,14 +1,16 @@
 //! Distributed cluster filesystem detection and fail-closed locking validation (#51).
 //!
-//! Parses Linux `/proc/self/mountinfo` in pure safe Rust (`#![forbid(unsafe_code)]`) to identify
-//! the backing filesystem of a store directory (`Lustre`, `NFSv4`, `NFSv3`, `BeeGFS`, `CephFS`,
-//! `GPFS`, `FUSE`, or local `ext4`/`xfs`/`tmpfs`) and refuses to write when a cluster filesystem
-//! is mounted without coherent cross-node locking (such as Lustre without `-o flock` or `NFSv3`
-//! mounted with `nolock`), unless `WARPTILE_ALLOW_LEASE_LOCK=1` is explicitly set.
+//! Parses Linux `/proc/self/mountinfo` as raw bytes in pure safe Rust (`#![forbid(unsafe_code)]`)
+//! so unrelated non-UTF-8 mount paths never disable validation. Refuses to write when a cluster
+//! filesystem is mounted without coherent cross-node locking (read-only `ro`, Lustre
+//! `noflock`/`localflock`, `NFSv3` `nolock`/`local_lock=flock`/`local_lock=all`, or `BeeGFS`
+//! `tuneUseGlobalFileLocks=false`), unless `WARPTILE_ALLOW_LEASE_LOCK=1` is explicitly set.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tracing::warn;
 use warptile_core::CoreError;
 
 /// Backing filesystem class relevant to cross-node exclusive write locking.
@@ -18,11 +20,11 @@ pub enum ClusterFsKind {
     Local,
     /// `NFSv4` (supports coherent server-side locks and atomic rename).
     NfsV4,
-    /// `NFSv3` (requires NLM `lockd`; unsafe when mounted with `nolock`).
+    /// `NFSv3` (requires NLM `lockd`; unsafe with `nolock`, `local_lock=flock`, `local_lock=all`).
     NfsV3,
     /// Lustre parallel filesystem (requires `-o flock`; `noflock`/`localflock` are unsafe).
     Lustre,
-    /// `BeeGFS` parallel filesystem.
+    /// `BeeGFS` parallel filesystem (requires `tuneUseGlobalFileLocks=true` for cross-node flock).
     BeeGfs,
     /// `CephFS` distributed POSIX filesystem.
     CephFs,
@@ -60,7 +62,7 @@ pub struct MountInfo {
 }
 
 impl MountInfo {
-    /// Returns `true` if `opt` is present among the mount options (exact match or `key=val`).
+    /// Returns `true` if `opt` is present among the mount options (exact token match).
     #[must_use]
     pub fn has_option(&self, opt: &str) -> bool {
         self.options.iter().any(|o| o == opt)
@@ -91,32 +93,45 @@ pub fn classify_fs_type(fs_type: &str) -> ClusterFsKind {
     }
 }
 
-/// Parses Linux `/proc/self/mountinfo` text and returns the deepest mount covering `target`.
+/// Parses Linux `/proc/self/mountinfo` raw bytes and returns the deepest mount covering `target`.
+///
+/// Operates directly on raw bytes so unrelated non-UTF-8 mount paths never abort parsing.
 #[must_use]
-pub fn find_mount_in_mountinfo(mountinfo: &str, target: &Path) -> Option<MountInfo> {
+pub fn find_mount_in_mountinfo_bytes(mountinfo: &[u8], target: &Path) -> Option<MountInfo> {
     let mut best: Option<MountInfo> = None;
     let mut best_len = 0_usize;
 
-    for line in mountinfo.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
+    for raw_line in mountinfo.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(sep) = line.windows(3).position(|w| w == b" - ") else {
             continue;
         };
-        let left_cols: Vec<&str> = left.split(' ').collect();
-        let right_cols: Vec<&str> = right.split(' ').collect();
-        let (Some(&raw_mp), Some(&mount_opts)) = (left_cols.get(4), left_cols.get(5)) else {
+        let left = line.get(..sep).unwrap_or_default();
+        let right = line.get(sep + 3..).unwrap_or_default();
+        let left_cols: Vec<&[u8]> = left.split(|&b| b == b' ').collect();
+        let right_cols: Vec<&[u8]> = right.split(|&b| b == b' ').collect();
+        let (Some(&raw_mp), Some(&mount_opts_bytes)) = (left_cols.get(4), left_cols.get(5)) else {
             continue;
         };
-        let (Some(&fs_type), Some(&super_opts)) = (right_cols.first(), right_cols.get(2)) else {
+        let (Some(&fs_type_bytes), Some(&super_opts_bytes)) =
+            (right_cols.first(), right_cols.get(2))
+        else {
             continue;
         };
-        let decoded_mp = unescape_mount_path(raw_mp);
-        let mp = PathBuf::from(&decoded_mp);
+        let decoded_mp_bytes = unescape_mount_path_bytes(raw_mp);
+        let mp = path_from_bytes(&decoded_mp_bytes);
         if !target.starts_with(&mp) {
             continue;
         }
-        let mp_len = decoded_mp.len();
+        let mp_len = decoded_mp_bytes.len();
         if mp_len >= best_len {
             best_len = mp_len;
+            let fs_type = String::from_utf8_lossy(fs_type_bytes).into_owned();
+            let mount_opts = String::from_utf8_lossy(mount_opts_bytes);
+            let super_opts = String::from_utf8_lossy(super_opts_bytes);
             let mut options: Vec<String> = mount_opts
                 .split(',')
                 .chain(super_opts.split(','))
@@ -125,10 +140,11 @@ pub fn find_mount_in_mountinfo(mountinfo: &str, target: &Path) -> Option<MountIn
                 .collect();
             options.sort();
             options.dedup();
+            let kind = classify_fs_type(&fs_type);
             best = Some(MountInfo {
                 mount_point: mp,
-                fs_type: fs_type.to_owned(),
-                kind: classify_fs_type(fs_type),
+                fs_type,
+                kind,
                 options,
             });
         }
@@ -136,19 +152,42 @@ pub fn find_mount_in_mountinfo(mountinfo: &str, target: &Path) -> Option<MountIn
     best
 }
 
-/// Detects the backing mount info of `path` by inspecting `/proc/self/mountinfo` (Linux only).
+/// Parses UTF-8 `/proc/self/mountinfo` text (convenience wrapper over [`find_mount_in_mountinfo_bytes`]).
+#[cfg(test)]
 #[must_use]
-pub fn detect_mount_info(path: &Path) -> Option<MountInfo> {
-    let raw = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let resolved = fs::canonicalize(path)
-        .or_else(|_| {
-            path.parent()
-                .map(fs::canonicalize)
-                .transpose()
-                .map(|p| p.unwrap_or_else(|| path.to_path_buf()))
-        })
-        .unwrap_or_else(|_| path.to_path_buf());
-    find_mount_in_mountinfo(&raw, &resolved)
+pub fn find_mount_in_mountinfo(mountinfo: &str, target: &Path) -> Option<MountInfo> {
+    find_mount_in_mountinfo_bytes(mountinfo.as_bytes(), target)
+}
+
+/// Resolves `path` against `cwd` and canonicalizes its nearest existing ancestor so relative or
+/// not-yet-created store paths always match `/proc/self/mountinfo` mount points.
+fn resolve_target_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut missing_suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_suffix.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for seg in missing_suffix.into_iter().rev() {
+                rebuilt.push(seg);
+            }
+            return rebuilt;
+        }
+        cur = parent;
+    }
+    abs
 }
 
 /// Validates that `mount` supports safe cross-node exclusive write locking.
@@ -156,7 +195,9 @@ pub fn detect_mount_info(path: &Path) -> Option<MountInfo> {
 /// Fails closed on:
 /// - Read-only mounts (`ro`).
 /// - Lustre mounted with `noflock` or `localflock` (unless `allow_lease_only` is `true`).
-/// - `NFSv3` mounted with `nolock` (unless `allow_lease_only` is `true`).
+/// - `NFSv3` mounted with `nolock`, `local_lock=flock`, or `local_lock=all` (unless
+///   `allow_lease_only` is `true`).
+/// - `BeeGFS` mounted with `tuneUseGlobalFileLocks=false` (unless `allow_lease_only` is `true`).
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] with actionable mount remediation instructions.
@@ -186,10 +227,23 @@ pub fn validate_mount_locking(
                 mount.mount_point.display()
             )));
         }
-        ClusterFsKind::NfsV3 if mount.has_option("nolock") => {
+        ClusterFsKind::NfsV3
+            if mount.has_option("nolock")
+                || mount.has_option("local_lock=flock")
+                || mount.has_option("local_lock=all") =>
+        {
             return Err(CoreError::Storage(format!(
-                "refusing to write to {}: NFSv3 mount {} is mounted with `nolock`, which \
-                 disables cross-node locking. Remount with NFSv4 or remove `nolock`, or set \
+                "refusing to write to {}: NFSv3 mount {} disables coherent cross-node flock \
+                 (found nolock / local_lock=flock / local_lock=all). Remount with NFSv4 or \
+                 enable server-side NLM locking, or set WARPTILE_ALLOW_LEASE_LOCK=1",
+                store_dir.display(),
+                mount.mount_point.display()
+            )));
+        }
+        ClusterFsKind::BeeGfs if mount.has_option("tuneUseGlobalFileLocks=false") => {
+            return Err(CoreError::Storage(format!(
+                "refusing to write to {}: BeeGFS mount {} has tuneUseGlobalFileLocks=false. \
+                 Enable `tuneUseGlobalFileLocks=true` in beegfs-client.conf, or set \
                  WARPTILE_ALLOW_LEASE_LOCK=1",
                 store_dir.display(),
                 mount.mount_point.display()
@@ -208,17 +262,56 @@ pub fn validate_cluster_fs_locking(
     store_dir: &Path,
     allow_lease_only: bool,
 ) -> Result<(), CoreError> {
-    if let Some(mount) = detect_mount_info(store_dir) {
+    let Ok(raw) = fs::read("/proc/self/mountinfo") else {
+        return Ok(());
+    };
+    let resolved = resolve_target_path(store_dir);
+    if let Some(mount) = find_mount_in_mountinfo_bytes(&raw, &resolved) {
         validate_mount_locking(store_dir, &mount, allow_lease_only)?;
+    } else if !raw.is_empty() {
+        warn!(
+            "could not match {} (resolved {}) to any /proc/self/mountinfo entry; verify cluster \
+             filesystem locking manually",
+            store_dir.display(),
+            resolved.display()
+        );
     }
     Ok(())
 }
 
-fn unescape_mount_path(raw: &str) -> String {
-    raw.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
+fn unescape_mount_path_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0_usize;
+    while i < raw.len() {
+        if raw.get(i) == Some(&b'\\')
+            && let (Some(&d1), Some(&d2), Some(&d3)) =
+                (raw.get(i + 1), raw.get(i + 2), raw.get(i + 3))
+            && (b'0'..=b'3').contains(&d1)
+            && (b'0'..=b'7').contains(&d2)
+            && (b'0'..=b'7').contains(&d3)
+        {
+            let val = ((d1 - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        if let Some(&b) = raw.get(i) {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    PathBuf::from(OsString::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 #[cfg(test)]
@@ -231,9 +324,12 @@ mod tests {
 45 22 0:44 / /mnt/lustre_bad rw,relatime shared:2 - lustre 10.0.0.1@o2ib:/fs rw,localflock
 46 22 0:45 / /mnt/lustre_ok rw,relatime shared:3 - lustre 10.0.0.1@o2ib:/fs rw,flock
 47 22 0:46 / /mnt/nfs3_bad rw,relatime shared:4 - nfs 10.0.0.2:/exp rw,vers=3,nolock
+471 22 0:461 / /mnt/nfs3_local_flock rw,relatime shared:4 - nfs 10.0.0.2:/exp rw,vers=3,local_lock=flock
+472 22 0:462 / /mnt/nfs3_local_all rw,relatime shared:4 - nfs 10.0.0.2:/exp rw,vers=3,local_lock=all
 48 22 0:47 / /mnt/nfs4_ok rw,relatime shared:5 - nfs4 10.0.0.2:/exp rw,vers=4.2
 49 22 0:48 / /mnt/ceph_ok rw,relatime shared:6 - ceph 10.0.0.3:/ rw,acl
-50 22 0:49 / /mnt/beegfs_ok rw,relatime shared:7 - beegfs beegfs_nodev rw
+50 22 0:49 / /mnt/beegfs_ok rw,relatime shared:7 - beegfs beegfs_nodev rw,tuneUseGlobalFileLocks=true
+501 22 0:491 / /mnt/beegfs_bad rw,relatime shared:7 - beegfs beegfs_nodev rw,tuneUseGlobalFileLocks=false
 51 22 0:50 / /mnt/ro_disk ro,relatime shared:8 - ext4 /dev/sdb1 ro
 ";
 
@@ -255,11 +351,21 @@ mod tests {
             validate_mount_locking(Path::new("/mnt/lustre_ok/store"), &lustre_ok, false).is_ok()
         );
 
-        let nfs3_bad =
-            find_mount_in_mountinfo(SAMPLE_MOUNTINFO, Path::new("/mnt/nfs3_bad/store")).unwrap();
-        assert_eq!(nfs3_bad.kind, ClusterFsKind::NfsV3);
+        for p in [
+            "/mnt/nfs3_bad/store",
+            "/mnt/nfs3_local_flock/store",
+            "/mnt/nfs3_local_all/store",
+        ] {
+            let m = find_mount_in_mountinfo(SAMPLE_MOUNTINFO, Path::new(p)).unwrap();
+            assert_eq!(m.kind, ClusterFsKind::NfsV3);
+            assert!(validate_mount_locking(Path::new(p), &m, false).is_err());
+            assert!(validate_mount_locking(Path::new(p), &m, true).is_ok());
+        }
+
+        let beegfs_bad =
+            find_mount_in_mountinfo(SAMPLE_MOUNTINFO, Path::new("/mnt/beegfs_bad/store")).unwrap();
         assert!(
-            validate_mount_locking(Path::new("/mnt/nfs3_bad/store"), &nfs3_bad, false).is_err()
+            validate_mount_locking(Path::new("/mnt/beegfs_bad/store"), &beegfs_bad, false).is_err()
         );
 
         for p in ["/mnt/nfs4_ok/s", "/mnt/ceph_ok/s", "/mnt/beegfs_ok/s"] {
@@ -271,5 +377,15 @@ mod tests {
         let ro =
             find_mount_in_mountinfo(SAMPLE_MOUNTINFO, Path::new("/mnt/ro_disk/store")).unwrap();
         assert!(validate_mount_locking(Path::new("/mnt/ro_disk/store"), &ro, true).is_err());
+    }
+
+    #[test]
+    fn non_utf8_unrelated_mount_does_not_disable_validation() {
+        let mut raw = b"10 1 0:10 / /mnt/weird_\xff_mount rw - tmpfs tmpfs rw\n".to_vec();
+        raw.extend_from_slice(SAMPLE_MOUNTINFO.as_bytes());
+        let found =
+            find_mount_in_mountinfo_bytes(&raw, Path::new("/mnt/lustre_bad/store")).unwrap();
+        assert_eq!(found.kind, ClusterFsKind::Lustre);
+        assert!(validate_mount_locking(Path::new("/mnt/lustre_bad/store"), &found, false).is_err());
     }
 }

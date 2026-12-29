@@ -3,11 +3,6 @@
 #
 # Usage:
 #   ./scripts/cluster/stress_cluster_locks.sh [warptile_bin] [work_dir] [n_writers] [n_readers]
-#
-# Runs concurrent writers importing disjoint samples into one store while concurrent readers
-# continuously query counts, and optionally kills one writer mid-flight with SIGKILL to verify
-# stale-lease recovery and MVCC snapshot integrity on local, NFSv4, Lustre (-o flock), BeeGFS,
-# or CephFS directories.
 
 set -euo pipefail
 
@@ -22,9 +17,30 @@ fi
 N_WRITERS="${3:-4}"
 N_READERS="${4:-2}"
 
-if [ "$AUTO_TMP" -eq 1 ]; then
-  trap 'rm -rf "$WORK_DIR"' EXIT
-fi
+STOP_FILE="$WORK_DIR/stop_readers"
+READER_FAIL="$WORK_DIR/reader_failed"
+READER_PIDS=()
+WRITER_PIDS=()
+
+cleanup() {
+  touch "$STOP_FILE" 2>/dev/null || true
+  for pid in "${READER_PIDS[@]:-}"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "${WRITER_PIDS[@]:-}"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if [ "$AUTO_TMP" -eq 1 ]; then
+    rm -rf "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT
 
 if [ ! -x "$BIN" ]; then
   echo "error: warptile binary not found or not executable at $BIN" >&2
@@ -51,10 +67,6 @@ chr1	${pos}	.	A	G	.	PASS	.	GT:GQ:DP	0/1:50:30
 EOF
 done
 
-STOP_FILE="$WORK_DIR/stop_readers"
-READER_FAIL="$WORK_DIR/reader_failed"
-READER_PIDS=()
-
 # Launch continuous concurrent readers.
 for r in $(seq 1 "$N_READERS"); do
   (
@@ -69,7 +81,6 @@ for r in $(seq 1 "$N_READERS"); do
 done
 
 # Launch concurrent writers contending on the exclusive write lock / lease.
-WRITER_PIDS=()
 for i in $(seq 1 "$N_WRITERS"); do
   "$BIN" ingest \
     --store "$STORE" \
@@ -84,6 +95,7 @@ done
 for pid in "${WRITER_PIDS[@]}"; do
   wait "$pid"
 done
+WRITER_PIDS=()
 
 # Compact while readers are still active.
 "$BIN" compact --store "$STORE" --plaintext --wait-for-writer 120 >/dev/null
@@ -92,6 +104,7 @@ touch "$STOP_FILE"
 for pid in "${READER_PIDS[@]}"; do
   wait "$pid"
 done
+READER_PIDS=()
 
 if [ -f "$READER_FAIL" ]; then
   echo "[cluster-stress] FAIL: reader errors detected:" >&2

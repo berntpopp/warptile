@@ -24,7 +24,7 @@ use crate::frame::{
     MAX_CONCURRENT_IO, fresh_object_uid, len_u64, map_as_vec, run_bounded, sha256_hex,
 };
 use crate::kv::CatalogKvStore;
-use crate::manifest::{ManifestManager, PartitionPointers};
+use crate::manifest::ManifestManager;
 use crate::tile_pages::WindowPageId;
 
 /// Binary frame magic for L1 manifest directory pages.
@@ -176,7 +176,7 @@ impl ManifestDirectoryRoot {
             .map(String::as_str)
     }
 
-    fn map_for(&self, ns: DirectoryNamespace) -> &BTreeMap<u32, String> {
+    pub(super) fn map_for(&self, ns: DirectoryNamespace) -> &BTreeMap<u32, String> {
         match ns {
             DirectoryNamespace::Tiles => &self.tile_shards,
             DirectoryNamespace::Annotations => &self.annotation_shards,
@@ -201,6 +201,8 @@ impl ManifestDirectoryRoot {
     }
 }
 
+#[path = "manifest_directory_sync.rs"]
+mod sync;
 #[path = "manifest_directory_wire.rs"]
 mod wire;
 pub use wire::{U64DirShard, WindowDirShard};
@@ -224,7 +226,7 @@ pub struct DirectoryIoStats {
 /// window/stripe; writers load and mutate only shards containing dirty L2 pages.
 #[derive(Debug, Clone)]
 pub struct PagedCatalogDirectory {
-    root: ManifestDirectoryRoot,
+    pub(super) root: ManifestDirectoryRoot,
     stats: DirectoryIoStats,
 }
 
@@ -461,69 +463,6 @@ impl PagedCatalogDirectory {
         Ok(shard.entries.get(&page_id).cloned())
     }
 
-    /// Builds a 2-level [`ManifestDirectoryRoot`] from a flat [`PartitionPointers`].
-    ///
-    /// # Errors
-    /// Returns KV or encoding errors.
-    pub async fn from_flat_pointers<K: CatalogKvStore>(
-        manifests: &ManifestManager<K>,
-        ptrs: &PartitionPointers,
-    ) -> Result<Self, CoreError> {
-        let mut dir = Self::new(ManifestDirectoryRoot::default());
-        let tile_updates: BTreeMap<WindowPageId, Option<String>> = ptrs
-            .tiles
-            .iter()
-            .map(|(&k, v)| (k, Some(v.clone())))
-            .collect();
-        dir.apply_tile_updates(manifests, &tile_updates).await?;
-
-        let mut ann_by_shard: BTreeMap<u32, WindowDirShard> = BTreeMap::new();
-        for (&page, key) in &ptrs.annotations {
-            ann_by_shard
-                .entry(u32::from(page.contig.0))
-                .or_default()
-                .entries
-                .insert(page, key.clone());
-        }
-        for (shard_id, shard) in ann_by_shard {
-            let encoded = shard.encode()?;
-            let key = dir
-                .write_shard(
-                    manifests,
-                    DirectoryNamespace::Annotations,
-                    shard_id,
-                    encoded,
-                )
-                .await?;
-            dir.root.annotation_shards.insert(shard_id, key);
-        }
-
-        for (ns, map) in [
-            (DirectoryNamespace::Callsets, &ptrs.callsets),
-            (DirectoryNamespace::Subjects, &ptrs.subjects),
-            (DirectoryNamespace::Packs, &ptrs.pack),
-        ] {
-            let updates: BTreeMap<u64, Option<String>> =
-                map.iter().map(|(&k, v)| (k, Some(v.clone()))).collect();
-            dir.apply_u64_updates(manifests, ns, &updates).await?;
-        }
-        let subj_updates: BTreeMap<u64, Option<String>> = ptrs
-            .subj
-            .iter()
-            .map(|(&k, v)| (u64::from(k.0), Some(v.clone())))
-            .collect();
-        dir.apply_u64_updates(manifests, DirectoryNamespace::Karyotypes, &subj_updates)
-            .await?;
-        let vec_updates: BTreeMap<u64, Option<String>> = ptrs
-            .vectors
-            .iter()
-            .map(|(&k, v)| (u64::from(k), Some(v.clone())))
-            .collect();
-        dir.apply_u64_updates(manifests, DirectoryNamespace::Vectors, &vec_updates)
-            .await?;
-        Ok(dir)
-    }
-
     /// Collects all L2 keys referenced across all L1 shards (used by full GC sweeps).
     ///
     /// # Errors
@@ -558,7 +497,7 @@ impl PagedCatalogDirectory {
         Ok(out)
     }
 
-    async fn load_window_shard<K: CatalogKvStore>(
+    pub(super) async fn load_window_shard<K: CatalogKvStore>(
         &mut self,
         manifests: &ManifestManager<K>,
         ns: DirectoryNamespace,
@@ -571,7 +510,7 @@ impl PagedCatalogDirectory {
         WindowDirShard::decode(&raw).map(Some)
     }
 
-    async fn load_u64_shard<K: CatalogKvStore>(
+    pub(super) async fn load_u64_shard<K: CatalogKvStore>(
         &mut self,
         manifests: &ManifestManager<K>,
         ns: DirectoryNamespace,
@@ -602,7 +541,7 @@ impl PagedCatalogDirectory {
         Ok(val.value)
     }
 
-    async fn write_shard<K: CatalogKvStore>(
+    pub(super) async fn write_shard<K: CatalogKvStore>(
         &mut self,
         manifests: &ManifestManager<K>,
         ns: DirectoryNamespace,
@@ -626,6 +565,11 @@ impl PagedCatalogDirectory {
         {
             Ok(_) => base_key,
             Err(CoreError::CasConflict { .. }) => {
+                if let Some(existing) = manifests.kv().get(&base_key).await?
+                    && existing.value == payload
+                {
+                    return Ok(base_key);
+                }
                 let uid = fresh_object_uid()?;
                 let unique =
                     manifests.prefixed_key(&format!("{prefix}/s{shard_id:08}/{hash}-{uid}.dir"));

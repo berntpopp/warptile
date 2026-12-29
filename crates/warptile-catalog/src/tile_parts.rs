@@ -7,10 +7,9 @@
 
 use std::borrow::Cow;
 
-use croaring::Bitmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use warptile_core::{CoreError, LocalSubjectId};
+use warptile_core::CoreError;
 
 use crate::manifest::StripeStateRef;
 use crate::packed::data_id;
@@ -33,57 +32,6 @@ pub struct TilePart {
     /// Whether the store keeps sidecars, so that a part without one has nothing to tell there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_sidecar: bool,
-    /// Serialized Roaring bitmap of `LocalSubjectId`s superseded/deleted in this part so
-    /// replacements and deletions append small delta parts instead of rewriting whole stripes (#29).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub superseded_subjects: Vec<u8>,
-}
-
-impl TilePart {
-    /// Decodes the Roaring bitmap of superseded/masked subjects in this part.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if the stored bitmap bytes are malformed.
-    pub fn superseded_bitmap(&self) -> Result<Bitmap, CoreError> {
-        if self.superseded_subjects.is_empty() {
-            return Ok(Bitmap::new());
-        }
-        Bitmap::try_deserialize::<croaring::Portable>(&self.superseded_subjects).ok_or_else(|| {
-            CoreError::Codec("invalid tile-part superseded_subjects bitmap".to_owned())
-        })
-    }
-
-    /// Marks `subjects` as superseded/masked in this part without rewriting the `.wtl` tile.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if an existing mask is corrupt.
-    pub fn mask_subjects(
-        &mut self,
-        subjects: impl IntoIterator<Item = LocalSubjectId>,
-    ) -> Result<(), CoreError> {
-        let mut bm = self.superseded_bitmap()?;
-        for local in subjects {
-            bm.add(u32::from(local.0));
-        }
-        bm.run_optimize();
-        self.superseded_subjects = if bm.is_empty() {
-            Vec::new()
-        } else {
-            bm.serialize::<croaring::Portable>()
-        };
-        Ok(())
-    }
-
-    /// Returns `true` when `local` is masked out (superseded or deleted) in this part.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if the stored bitmap bytes are malformed.
-    pub fn is_subject_superseded(&self, local: LocalSubjectId) -> Result<bool, CoreError> {
-        if self.superseded_subjects.is_empty() {
-            return Ok(false);
-        }
-        Ok(self.superseded_bitmap()?.contains(u32::from(local.0)))
-    }
 }
 
 /// When a batch adds a part to a tile instead of rewriting it.
@@ -299,7 +247,6 @@ impl StripeStateRef {
             aux_needed_for_an: new.aux_needed_for_an,
             people: united.fold(added, u64::saturating_add),
             has_sidecar,
-            superseded_subjects: Vec::new(),
         });
         Ok(Self {
             generation: new.generation,

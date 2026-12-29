@@ -41,7 +41,7 @@ test-cli-versions:
 test-release:
 	cargo build --locked --release -p warptile-cli
 	cargo test --locked --release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io --lib
-	cargo test --locked --release -p warptile-cli --bins --test million_scale_catalog_tests --test tabix_csi_tests --test cluster_lock_stress_tests
+	cargo test --locked --release -p warptile-cli --bins --test million_scale_catalog_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests
 	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
 
 # Needs bcftools with the fill-tags plugin.

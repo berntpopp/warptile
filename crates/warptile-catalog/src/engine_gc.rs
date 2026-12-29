@@ -69,7 +69,9 @@ impl WarptileEngine {
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
-        let pages = latest.partitions.without_people();
+        let latest_ptrs =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
+        let pages = latest_ptrs.without_people();
         let latest_parts = CatalogPartitions::load(&self.manifests, &pages).await?;
         collect_referenced_keys(&latest, &latest_parts, &mut live);
         let tail = ShardedMemWal::discover_tail(
@@ -98,7 +100,10 @@ impl WarptileEngine {
                     Err(e) => return Err(e),
                 };
                 replaced_ms = older.created_at_epoch_ms;
-                let mut older_pages = older.partitions.without_people();
+                let older_ptrs =
+                    crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
+                        .await?;
+                let mut older_pages = older_ptrs.without_people();
                 older_pages.tile.retain(|_, key| !read_pages.contains(key));
                 older_pages.vec.retain(|_, key| !read_pages.contains(key));
                 older_pages

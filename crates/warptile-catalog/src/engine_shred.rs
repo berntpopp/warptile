@@ -103,6 +103,7 @@ impl WarptileEngine {
             cryptor.shred_subject(subject)?;
         }
         let newly_shredded = self.staged.shredded_subjects.insert(subject);
+        self.remove_catalog_sample(subject);
         self.partitions
             .scrub_karyotype(subject, &mut self.dirty_partitions);
 
@@ -225,10 +226,28 @@ impl WarptileEngine {
             .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
             .await?;
 
+        let touched_windows: Vec<WindowId> = self
+            .stored_windows_of(stripe)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
         self.redactions = Some(Box::new(redactions));
         let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;
         self.redactions = None;
         let pruned_alleles = committed?;
+
+        if !pruned_alleles.is_empty() && self.has_catalog_metadata() {
+            let mut removals = Vec::new();
+            for &window in &touched_windows {
+                for &uid in &pruned_alleles {
+                    removals.push((window, uid));
+                }
+            }
+            if !removals.is_empty() {
+                self.remove_catalog_alleles(removals);
+                self.flush().await?;
+            }
+        }
 
         let gc_deleted_objects = self.purge_unreferenced().await?;
         Ok(ShredScrubReport {

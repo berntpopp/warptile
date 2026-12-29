@@ -356,15 +356,11 @@ pub(crate) fn encode_tiles(tiles: &[(WindowId, &StripeStateRef)]) -> Result<Vec<
                 aux_needed_for_an,
                 people,
                 has_sidecar,
-                superseded_subjects,
             } = part;
             let sidecar = aux_column_key.as_ref();
-            let more = u8::from(*has_sidecar) | (u8::from(!superseded_subjects.is_empty()) << 1);
+            let more = u8::from(*has_sidecar);
             e.tile(object_key, sidecar, *byte_len, *aux_needed_for_an, more)?;
             e.body.write_varint_u64(*people);
-            if !superseded_subjects.is_empty() {
-                e.body.write_bytes_u32(superseded_subjects)?;
-            }
         }
     }
     e.seal(KIND_TILES, tiles.len())
@@ -392,6 +388,9 @@ pub(crate) fn decode_tiles(
         generation = read_near(&mut d.r, generation)?;
         folded_lsn = read_near(&mut d.r, folded_lsn)?;
         let tile = d.tile()?;
+        if tile.more & !3 != 0 || tile.more == 2 {
+            return Err(damaged("unknown tile summary flags"));
+        }
         let window_summary = if tile.more & 1 == 1 {
             let object_key = d.key()?;
             let byte_len = d.r.read_varint_u64()?;
@@ -419,12 +418,10 @@ pub(crate) fn decode_tiles(
         let mut parts = Vec::new();
         for _ in 0..d.r.read_varint_u64()? {
             let part = d.tile()?;
+            if part.more & !1 != 0 {
+                return Err(damaged("unknown tile part flags"));
+            }
             let people = d.r.read_varint_u64()?;
-            let superseded_subjects = if part.more & 2 != 0 {
-                d.r.read_bytes_u32()?.to_vec()
-            } else {
-                Vec::new()
-            };
             parts.push(TilePart {
                 object_key: part.key,
                 aux_column_key: part.sidecar,
@@ -432,7 +429,6 @@ pub(crate) fn decode_tiles(
                 aux_needed_for_an: part.needed,
                 people,
                 has_sidecar: part.more & 1 == 1,
-                superseded_subjects,
             });
         }
         let window = WindowId {

@@ -13,6 +13,12 @@ use crate::tile_pages::WindowPageId;
 const ZSTD_LEVEL: i32 = 3;
 const KIND_TILE_L1: u8 = 1;
 const KIND_U64_L1: u8 = 2;
+/// Maximum uncompressed L1 directory shard payload (`64 MiB`).
+pub const MAX_DIR_BYTES: usize = 64 << 20;
+/// Maximum single decoded KV key length in bytes (`4 KiB`, prevents prefix-expansion bombs).
+pub const MAX_DIR_KEY_LEN: usize = 4_096;
+/// Maximum total decoded key bytes across one L1 shard (`64 MiB`, prevents prefix-expansion bombs).
+pub const MAX_DIR_TOTAL_KEY_BYTES: usize = 64 << 20;
 
 /// Decoded L1 tile/annotation directory shard mapping [`WindowPageId`] -> L2 KV key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +39,12 @@ impl WindowDirShard {
         let (mut prev_contig, mut prev_win, mut prev_stripe) = (0_u64, 0_u64, 0_u64);
         let mut prev_key = String::new();
         for (page, key) in &self.entries {
+            if key.len() > MAX_DIR_KEY_LEN {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory key length {} exceeds limit {MAX_DIR_KEY_LEN}",
+                    key.len()
+                )));
+            }
             write_near(&mut w, u64::from(page.contig.0), prev_contig);
             prev_contig = u64::from(page.contig.0);
             write_near(&mut w, u64::from(page.windows), prev_win);
@@ -65,16 +77,33 @@ impl WindowDirShard {
         let mut entries = BTreeMap::new();
         let (mut contig, mut win, mut stripe) = (0_u64, 0_u64, 0_u64);
         let mut prev_key = String::new();
+        let mut total_key_bytes = 0_usize;
         for _ in 0..count {
             contig = read_near(&mut r, contig)?;
             win = read_near(&mut r, win)?;
             stripe = read_near(&mut r, stripe)?;
             let shared = to_usize(r.read_varint_u64()?, "prefix length")?;
             let suffix = r.read_str_u32()?;
+            let key_len = shared.checked_add(suffix.len()).ok_or_else(|| {
+                CoreError::Codec("manifest directory key length overflow".to_owned())
+            })?;
+            if key_len > MAX_DIR_KEY_LEN {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory key length {key_len} exceeds limit {MAX_DIR_KEY_LEN}"
+                )));
+            }
+            total_key_bytes = total_key_bytes.checked_add(key_len).ok_or_else(|| {
+                CoreError::Codec("manifest directory total key bytes overflow".to_owned())
+            })?;
+            if total_key_bytes > MAX_DIR_TOTAL_KEY_BYTES {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory decoded key bytes {total_key_bytes} exceeds limit {MAX_DIR_TOTAL_KEY_BYTES}"
+                )));
+            }
             let prefix = prev_key.get(..shared).ok_or_else(|| {
                 CoreError::Codec("manifest directory prefix exceeds previous key".to_owned())
             })?;
-            let mut key = String::with_capacity(prefix.len().saturating_add(suffix.len()));
+            let mut key = String::with_capacity(key_len);
             key.push_str(prefix);
             key.push_str(&suffix);
             let page = WindowPageId {
@@ -119,6 +148,12 @@ impl U64DirShard {
         let mut prev_id = 0_u64;
         let mut prev_key = String::new();
         for (&id, key) in &self.entries {
+            if key.len() > MAX_DIR_KEY_LEN {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory key length {} exceeds limit {MAX_DIR_KEY_LEN}",
+                    key.len()
+                )));
+            }
             write_near(&mut w, id, prev_id);
             prev_id = id;
             let shared = common_prefix_len(&prev_key, key);
@@ -147,14 +182,31 @@ impl U64DirShard {
         let mut entries = BTreeMap::new();
         let mut id = 0_u64;
         let mut prev_key = String::new();
+        let mut total_key_bytes = 0_usize;
         for _ in 0..count {
             id = read_near(&mut r, id)?;
             let shared = to_usize(r.read_varint_u64()?, "prefix length")?;
             let suffix = r.read_str_u32()?;
+            let key_len = shared.checked_add(suffix.len()).ok_or_else(|| {
+                CoreError::Codec("manifest directory key length overflow".to_owned())
+            })?;
+            if key_len > MAX_DIR_KEY_LEN {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory key length {key_len} exceeds limit {MAX_DIR_KEY_LEN}"
+                )));
+            }
+            total_key_bytes = total_key_bytes.checked_add(key_len).ok_or_else(|| {
+                CoreError::Codec("manifest directory total key bytes overflow".to_owned())
+            })?;
+            if total_key_bytes > MAX_DIR_TOTAL_KEY_BYTES {
+                return Err(CoreError::Codec(format!(
+                    "manifest directory decoded key bytes {total_key_bytes} exceeds limit {MAX_DIR_TOTAL_KEY_BYTES}"
+                )));
+            }
             let prefix = prev_key.get(..shared).ok_or_else(|| {
                 CoreError::Codec("manifest directory prefix exceeds previous key".to_owned())
             })?;
-            let mut key = String::with_capacity(prefix.len().saturating_add(suffix.len()));
+            let mut key = String::with_capacity(key_len);
             key.push_str(prefix);
             key.push_str(&suffix);
             prev_key.clone_from(&key);
@@ -181,6 +233,12 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 }
 
 fn compress_dir_frame(raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+    if raw.len() > MAX_DIR_BYTES {
+        return Err(CoreError::Codec(format!(
+            "manifest directory shard of {} bytes exceeds encode limit {MAX_DIR_BYTES}",
+            raw.len()
+        )));
+    }
     let packed = zstd::bulk::compress(raw, ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("compress manifest directory: {e}")))?;
     let mut body = WireWriter::with_capacity(packed.len().saturating_add(8));
@@ -197,10 +255,9 @@ fn decompress_dir_frame(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     let body = decode_frame(MAGIC_MANIFEST_DIR_V1, bytes)?;
     let mut r = WireCursor::new(body);
     let raw_len = to_usize(r.read_u64()?, "manifest directory uncompressed length")?;
-    let max_bytes: usize = 64 << 20;
-    if raw_len > max_bytes {
+    if raw_len > MAX_DIR_BYTES {
         return Err(CoreError::Codec(format!(
-            "manifest directory shard of {raw_len} bytes exceeds limit {max_bytes}"
+            "manifest directory shard of {raw_len} bytes exceeds limit {MAX_DIR_BYTES}"
         )));
     }
     let packed = r.read_slice(r.remaining())?;

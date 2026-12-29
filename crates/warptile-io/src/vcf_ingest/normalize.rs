@@ -1,12 +1,13 @@
 //! Tan et al. (2015) Algorithm 1 FASTA-backed indel left-alignment & parsimony normalization (#34).
 //!
 //! Works directly with [`crate::vcf_ingest::ReferenceGenome`] (preserving #60's 2 MiB shared
-//! `SharedContigCache`) and also exposes a standalone pure function [`normalize_indel_with_ref`]
-//! for direct verification against `bcftools norm -f` and `AlleleUid` convergence tests.
+//! `SharedContigCache`), shares IUPAC rules with `vcf_ingest/align.rs`, returns monomorphic
+//! `REF == ALT` sites unchanged without shifting, and signals `MAX_SHIFT` overflow explicitly as
+//! an error.
 
 use warptile_core::CoreError;
 
-use super::reference::{MAX_SHIFT, ReferenceGenome};
+use super::reference::{MAX_SHIFT, ReferenceGenome, plain, ref_base_agrees};
 
 /// Parsimonious, left-aligned variant representation produced by Tan et al. (2015) Algorithm 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,19 +23,17 @@ pub struct NormalizedVariant {
 }
 
 /// Normalizes a VCF variant `(pos_0based, ref_bases, alt_bases)` against a reference slice
-/// `ref_window` starting at `window_start_0based` using Tan et al. (2015) Algorithm 1:
+/// `ref_window` starting at `window_start_0based` using Tan et al. (2015) Algorithm 1.
 ///
-/// 1. While all alleles end with the same base:
-///    - If any allele has length 1 and `pos > 0` (and within `MAX_SHIFT` & `ref_window`), prepend
-///      the preceding reference base to every allele and decrement `pos`.
-///    - Truncate the rightmost base of every allele (while all alleles have length `>= 2`).
-/// 2. While all alleles start with the same base AND every allele has length `>= 2`:
-///    - Strip the leftmost base of every allele and increment `pos`.
-///
-/// Symbolic alleles (`<DEL>`, `*`, `<NON_REF>`, breakends) are returned unchanged.
+/// - Symbolic alleles (`<DEL>`, `*`, `<NON_REF>`, breakends) and monomorphic sites where every
+///   `ALT == REF` are returned unchanged (`shifted_left == 0`).
+/// - Reference validation uses the same IUPAC ambiguity rules as `vcf_ingest::reference::Site::check`.
+/// - Returns [`CoreError::Codec`] if shifting would exceed `MAX_SHIFT` instead of returning a
+///   silently truncated partial shift.
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] if `ref_bases` is empty or disagrees with `ref_window`.
+/// Returns [`CoreError::Codec`] if `ref_bases`/`alt_bases` are empty, `REF` disagrees with
+/// `ref_window`, or left-alignment exceeds `MAX_SHIFT`.
 pub fn normalize_indel_with_ref(
     pos_0based: u32,
     ref_bases: &[u8],
@@ -76,7 +75,7 @@ pub fn normalize_indel_with_ref(
     if !ref_upper
         .iter()
         .zip(expected_ref)
-        .all(|(a, b)| *a == b.to_ascii_uppercase())
+        .all(|(&given, &genome)| ref_base_agrees(given, genome))
     {
         return Err(CoreError::Codec(format!(
             "REF '{}' does not match reference window at 1-based pos {}",
@@ -85,10 +84,20 @@ pub fn normalize_indel_with_ref(
         )));
     }
 
+    // Monomorphic / REF==ALT records have no indel to left-align; never walk left across the contig.
+    if alts_upper.iter().all(|alt| alt == &ref_upper) {
+        return Ok(NormalizedVariant {
+            pos_0based,
+            ref_bases: ref_upper,
+            alt_bases: alts_upper,
+            shifted_left: 0,
+        });
+    }
+
     let mut alleles: Vec<Vec<u8>> = Vec::with_capacity(alts_upper.len().saturating_add(1));
     alleles.push(ref_upper);
     alleles.extend(alts_upper);
-    let pos = trim_and_left_shift(&mut alleles, pos_0based, window_start_0based, ref_window);
+    let pos = trim_and_left_shift(&mut alleles, pos_0based, window_start_0based, ref_window)?;
     let shifted_left = pos_0based.saturating_sub(pos);
     let mut iter = alleles.into_iter();
     let norm_ref = iter.next().unwrap_or_default();
@@ -106,7 +115,7 @@ fn trim_and_left_shift(
     pos_0based: u32,
     window_start_0based: u32,
     ref_window: &[u8],
-) -> u32 {
+) -> Result<u32, CoreError> {
     let mut pos = pos_0based;
     let mut shifts = 0_usize;
 
@@ -124,18 +133,24 @@ fn trim_and_left_shift(
                 break;
             };
             if shifts >= MAX_SHIFT {
-                break;
+                return Err(CoreError::Codec(format!(
+                    "indel normalization exceeded MAX_SHIFT ({MAX_SHIFT}) at 1-based pos {}",
+                    pos_0based.saturating_add(1)
+                )));
             }
             let Some(prev_idx) = prev_pos
                 .checked_sub(window_start_0based)
                 .and_then(|d| usize::try_from(d).ok())
             else {
-                break;
+                return Err(CoreError::Codec(format!(
+                    "indel normalization reached reference window start before converging at 1-based pos {}",
+                    pos_0based.saturating_add(1)
+                )));
             };
             let Some(&raw_base) = ref_window.get(prev_idx) else {
                 break;
             };
-            let prev_base = raw_base.to_ascii_uppercase();
+            let prev_base = plain(raw_base.to_ascii_uppercase());
             if !b"ACGT".contains(&prev_base) {
                 break;
             }
@@ -162,14 +177,15 @@ fn trim_and_left_shift(
         }
         pos = pos.saturating_add(1);
     }
-    pos
+    Ok(pos)
 }
 
 /// Normalizes a single variant directly against a [`ReferenceGenome`] using its shared 2 MiB
 /// block cache (#60).
 ///
 /// # Errors
-/// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on missing contig, REF mismatch, or I/O.
+/// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on missing contig, REF mismatch,
+/// `MAX_SHIFT` overflow, or I/O.
 pub fn normalize_variant_on_genome(
     genome: &ReferenceGenome,
     contig: &str,
@@ -193,24 +209,39 @@ mod tests {
 
     #[test]
     fn tan2015_left_aligns_homopolymer_tandem_repeat_and_padded_indels() {
-        // Genome: 0-based "GGCACACATTTTTTTG"
         let seq = b"GGCACACATTTTTTTG";
-        // Right-shifted CA deletion at 1-based pos 6 (0-based 5): ACA -> A
         let norm = normalize_indel_with_ref(5, b"ACA", &[b"A"], 0, seq).unwrap();
         assert_eq!(norm.pos_0based, 1);
         assert_eq!(norm.ref_bases, b"GCA");
         assert_eq!(norm.alt_bases, vec![b"G".to_vec()]);
 
-        // Padded right-shifted deletion at 1-based pos 5 (0-based 4): CACAT -> CAT
         let norm2 = normalize_indel_with_ref(4, b"CACAT", &[b"CAT"], 0, seq).unwrap();
         assert_eq!(norm2.pos_0based, 1);
         assert_eq!(norm2.ref_bases, b"GCA");
         assert_eq!(norm2.alt_bases, vec![b"G".to_vec()]);
 
-        // Already-parsimonious SNV with redundant context: pos 1-based 10 (0-based 9): TTT -> TGT
         let norm3 = normalize_indel_with_ref(9, b"TTT", &[b"TGT"], 0, seq).unwrap();
         assert_eq!(norm3.pos_0based, 10);
         assert_eq!(norm3.ref_bases, b"T");
         assert_eq!(norm3.alt_bases, vec![b"G".to_vec()]);
+    }
+
+    #[test]
+    fn ref_eq_alt_stays_unchanged_and_max_shift_errors() {
+        let seq = vec![b'A'; MAX_SHIFT + 64];
+        // Monomorphic REF == ALT must NOT shift left.
+        let mono = normalize_indel_with_ref(500, b"A", &[b"A"], 0, &seq).unwrap();
+        assert_eq!(mono.pos_0based, 500);
+        assert_eq!(mono.shifted_left, 0);
+
+        // Homopolymer deletion exceeding MAX_SHIFT must return Err explicitly.
+        let pos = u32::try_from(MAX_SHIFT + 10).unwrap();
+        let err = normalize_indel_with_ref(pos, b"AA", &[b"A"], 0, &seq).unwrap_err();
+        assert!(err.to_string().contains("MAX_SHIFT"), "{err}");
+
+        // IUPAC ambiguity code 'R' (A/G) in reference agrees with VCF 'A' and 'N' like Site::check.
+        let iupac = b"GRT";
+        let ok = normalize_indel_with_ref(1, b"A", &[b"C"], 0, iupac).unwrap();
+        assert_eq!(ok.pos_0based, 1);
     }
 }

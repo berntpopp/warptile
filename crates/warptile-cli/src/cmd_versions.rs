@@ -113,7 +113,7 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     erasure.save(&state_root)?;
     meta.index_sites(sites.into_sorted());
     meta.save_without_sites()?;
-    prepare_sites_for_commit(&args.access, &engine, &mut meta)?;
+    prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
 
     let switched = use_callsets(&mut engine, &meta, &targets, planned).await?;
     if let Some(id) = set_aside {

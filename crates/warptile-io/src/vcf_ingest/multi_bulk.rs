@@ -124,7 +124,7 @@ pub fn inspect_vcf_headers(
         let opened: Vec<(String, noodles::vcf::Header)> = chunk
             .par_iter()
             .map(|path| {
-                let source = VariantSource::open(path)?;
+                let source = VariantSource::open_header_only(path)?;
                 Ok((source.raw_header, source.header))
             })
             .collect::<Result<_, CoreError>>()?;

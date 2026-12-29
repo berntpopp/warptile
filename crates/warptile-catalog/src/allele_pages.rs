@@ -6,7 +6,7 @@
 //! (`65,536` humans). Both use Zstd-compressed CRC32-verified binary frames stored in the catalog
 //! KV store and indexed via 2-level directory shards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{WireCursor, WireWriter};
@@ -24,7 +24,8 @@ pub const MAGIC_ALLELE_PAGE_V1: [u8; 8] = *b"WALP\x01\x00\x00\x00";
 pub const MAGIC_SAMPLE_PAGE_V1: [u8; 8] = *b"WCSP\x01\x00\x00\x00";
 
 const ZSTD_LEVEL: i32 = 3;
-const MAX_PAGE_BYTES: usize = 64 << 20;
+/// Maximum uncompressed byte size of a single `WALP` or `WCSP` page (`64 MiB`).
+pub const MAX_PAGE_BYTES: usize = 64 << 20;
 
 /// Canonical variant allele descriptor persisted inside the unified catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,23 +69,110 @@ pub struct AlleleMetadataPage {
 }
 
 impl AlleleMetadataPage {
-    /// Inserts `records`, deduplicating by [`AlleleUid`] within each window. Returns the net
-    /// number of newly added alleles.
+    /// Inserts `records`, deduplicating by [`AlleleUid`] within each window in `O(n log n)`.
+    /// Returns the net number of newly added alleles.
     pub fn upsert_many(&mut self, records: impl IntoIterator<Item = CatalogAlleleRecord>) -> u64 {
-        let mut added = 0_u64;
+        let mut grouped: BTreeMap<WindowId, Vec<CatalogAlleleRecord>> = BTreeMap::new();
         for rec in records {
-            let win = rec.window();
-            let list = self.by_window.entry(win).or_default();
-            if list.iter().any(|r| r.allele_uid == rec.allele_uid) {
-                continue;
-            }
-            list.push(rec);
-            added = added.saturating_add(1);
+            grouped.entry(rec.window()).or_default().push(rec);
         }
-        for list in self.by_window.values_mut() {
+        let mut added = 0_u64;
+        for (win, incoming) in grouped {
+            let list = self.by_window.entry(win).or_default();
+            let mut seen: BTreeSet<AlleleUid> = list.iter().map(|r| r.allele_uid).collect();
+            for rec in incoming {
+                if seen.insert(rec.allele_uid) {
+                    list.push(rec);
+                    added = added.saturating_add(1);
+                }
+            }
             list.sort_unstable_by_key(CatalogAlleleRecord::sort_key);
         }
         added
+    }
+
+    /// Removes alleles in `removed` (grouped by window), returning the number removed.
+    pub fn remove_many(&mut self, removed: &BTreeMap<WindowId, BTreeSet<AlleleUid>>) -> u64 {
+        let mut count = 0_u64;
+        for (win, uids) in removed {
+            if let Some(list) = self.by_window.get_mut(win) {
+                let before = list.len();
+                list.retain(|rec| !uids.contains(&rec.allele_uid));
+                count = count.saturating_add(
+                    u64::try_from(before.saturating_sub(list.len())).unwrap_or(u64::MAX),
+                );
+                if list.is_empty() {
+                    self.by_window.remove(win);
+                }
+            }
+        }
+        count
+    }
+
+    /// Splits this page into one or more sub-pages whose uncompressed wire size each fits within
+    /// `max_raw_bytes`, preventing dense WGS buckets from exceeding [`MAX_PAGE_BYTES`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if a single allele record alone exceeds `max_raw_bytes`.
+    pub fn split_to_budget(&self, max_raw_bytes: usize) -> Result<Vec<Self>, CoreError> {
+        let limit = max_raw_bytes.min(MAX_PAGE_BYTES);
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.encode_raw()?.len() <= limit {
+            return Ok(vec![self.clone()]);
+        }
+        let mut chunks = Vec::new();
+        let mut current = Self::default();
+        let mut approx_bytes = 16_usize;
+        for (&win, recs) in &self.by_window {
+            if recs.is_empty() {
+                continue;
+            }
+            approx_bytes = approx_bytes.saturating_add(32);
+            for rec in recs {
+                let rec_est = 64_usize
+                    .saturating_add(rec.ref_bases.len())
+                    .saturating_add(rec.alt_bases.len())
+                    .saturating_add(rec.record_id.as_ref().map_or(0, String::len));
+                if !current.is_empty() && approx_bytes.saturating_add(rec_est) > limit {
+                    // Verify exact wire size before emitting.
+                    if current.encode_raw()?.len() > limit {
+                        return Err(CoreError::Codec(format!(
+                            "allele sub-page exceeded budget {limit}"
+                        )));
+                    }
+                    chunks.push(std::mem::take(&mut current));
+                    approx_bytes = 48;
+                }
+                current.by_window.entry(win).or_default().push(rec.clone());
+                approx_bytes = approx_bytes.saturating_add(rec_est);
+                if current.encode_raw()?.len() > limit {
+                    // Pop last record into a fresh chunk (or fail if single record > limit).
+                    if let Some(list) = current.by_window.get_mut(&win) {
+                        list.pop();
+                        if list.is_empty() {
+                            current.by_window.remove(&win);
+                        }
+                    }
+                    if !current.is_empty() {
+                        chunks.push(std::mem::take(&mut current));
+                    }
+                    current.by_window.entry(win).or_default().push(rec.clone());
+                    let single_len = current.encode_raw()?.len();
+                    if single_len > limit {
+                        return Err(CoreError::Codec(format!(
+                            "single allele record ({single_len} bytes) exceeds page budget {limit}"
+                        )));
+                    }
+                    approx_bytes = single_len;
+                }
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        Ok(chunks)
     }
 
     /// Total number of allele records in this page.
@@ -104,6 +192,11 @@ impl AlleleMetadataPage {
     /// # Errors
     /// Returns [`CoreError::Codec`] or [`CoreError::IntegerOverflow`] on failure.
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        let raw = self.encode_raw()?;
+        compress_page(MAGIC_ALLELE_PAGE_V1, &raw)
+    }
+
+    fn encode_raw(&self) -> Result<Vec<u8>, CoreError> {
         let mut w = WireWriter::with_capacity(self.len().saturating_mul(48).max(64));
         let non_empty: Vec<(&WindowId, &Vec<CatalogAlleleRecord>)> = self
             .by_window
@@ -135,7 +228,7 @@ impl AlleleMetadataPage {
                 }
             }
         }
-        compress_page(MAGIC_ALLELE_PAGE_V1, w.as_slice())
+        Ok(w.into_bytes())
     }
 
     /// Decodes a `WALP` frame produced by [`Self::encode`].
@@ -330,6 +423,12 @@ fn karyotype_from_code(code: u8) -> Result<SexKaryotype, CoreError> {
 }
 
 fn compress_page(magic: [u8; 8], raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+    if raw.len() > MAX_PAGE_BYTES {
+        return Err(CoreError::Codec(format!(
+            "metadata page of {} bytes exceeds encode limit {MAX_PAGE_BYTES}",
+            raw.len()
+        )));
+    }
     let packed = zstd::bulk::compress(raw, ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("compress catalog metadata page: {e}")))?;
     let mut body = WireWriter::with_capacity(packed.len().saturating_add(8));

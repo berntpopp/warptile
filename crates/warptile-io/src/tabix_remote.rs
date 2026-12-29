@@ -1,15 +1,16 @@
 //! Remote `.tbi`/`.csi` indexed BGZF region slicing over `ObjectStore` (`gs://`, in-memory, etc.)
 //! and HTTP/1.1 `Range: bytes=start-end` endpoints (#34).
 //!
-//! Fetches ONLY:
-//! 1. The sibling `.tbi` (or fallback `.csi`) index file.
-//! 2. The trailing 28-byte `BGZF_EOF` block (failing closed on truncated remote BGZF files).
-//! 3. Leading BGZF blocks containing the VCF/BCF header.
-//! 4. The coalesced compressed BGZF byte ranges overlapping the requested genomic regions.
-//!
-//! Never downloads the full remote VCF/BCF file!
+//! Enforces strict range semantics:
+//! - Rejects URL control/whitespace characters (header injection defense), strips `#fragment`,
+//!   inserts `.tbi`/`.csi` suffixes before `?query` (supporting presigned URLs), and supports
+//!   bracketed IPv6 hosts (`[::1]:port`).
+//! - Parses HTTP response headers before reading the body, rejects HTTP `200` on range requests
+//!   without downloading the file, validates `206 Partial Content` + exact `Content-Range` +
+//!   exact byte length (preventing silent truncation), decodes `Transfer-Encoding: chunked` with
+//!   strict byte caps, and falls back from `.tbi` to `.csi` on HTTP `404` or `403`.
 
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,8 +22,14 @@ use warptile_core::CoreError;
 
 /// Default socket timeout for HTTP/1.1 range requests.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum HTTP response header block (`64 KiB`).
+pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum companion `.tbi`/`.csi` index size (`128 MiB`).
+pub const MAX_REMOTE_INDEX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum single byte-range fetch (`64 MiB`).
+pub const MAX_RANGE_BYTES: usize = 64 * 1024 * 1024;
 
-type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+type HttpHeaderResponse = (u16, Vec<(String, String)>, BufReader<TcpStream>);
 
 /// Observability counters proving that remote region slicing fetches only index + overlapping
 /// BGZF byte ranges instead of downloading the full file.
@@ -46,17 +53,19 @@ pub trait RemoteByteRangeSource: Send + Sync {
     /// Returns [`CoreError::Storage`] or [`CoreError::NotFound`] on remote failure.
     fn content_len(&self) -> Result<u64, CoreError>;
 
-    /// Fetches byte range `range` (`[start, end)`) from the primary BGZF file.
+    /// Fetches exact byte range `range` (`[start, end)`) from the primary BGZF file.
+    ///
+    /// Implementations MUST return exactly `end - start` bytes and fail closed on short reads.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] on remote failure.
+    /// Returns [`CoreError::Storage`] on remote failure, unsupported range requests, or truncation.
     fn fetch_range(&self, range: Range<u64>) -> Result<Vec<u8>, CoreError>;
 
     /// Fetches the entire sibling index object (`suffix` is `".tbi"` or `".csi"`), returning
-    /// `Ok(None)` when the sibling index does not exist (`404`).
+    /// `Ok(None)` when the sibling index does not exist (`404`/`403`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] on non-404 remote failure.
+    /// Returns [`CoreError::Storage`] on non-404/403 remote failure or oversized index.
     fn fetch_sibling(&self, suffix: &str) -> Result<Option<Vec<u8>>, CoreError>;
 
     /// Human-readable URI/path label for error messages.
@@ -104,11 +113,33 @@ impl RemoteByteRangeSource for ObjectStoreRangeSource {
     }
 
     fn fetch_range(&self, range: Range<u64>) -> Result<Vec<u8>, CoreError> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let expected = usize::try_from(range.end - range.start).map_err(|_| {
+            CoreError::Storage(format!(
+                "requested range on {} exceeds addressable size",
+                self.label
+            ))
+        })?;
+        if expected > MAX_RANGE_BYTES {
+            return Err(CoreError::Storage(format!(
+                "requested range of {expected} bytes on {} exceeds limit {MAX_RANGE_BYTES}",
+                self.label
+            )));
+        }
         let store = Arc::clone(&self.store);
         let path = self.path.clone();
         let bytes = self
             .block_on(async move { store.get_range(&path, range).await })
             .map_err(|e| CoreError::Storage(format!("GET range {}: {e}", self.label)))?;
+        if bytes.len() != expected {
+            return Err(CoreError::Storage(format!(
+                "short object-store range read on {}: expected {expected} bytes, got {}",
+                self.label,
+                bytes.len()
+            )));
+        }
         Ok(bytes.to_vec())
     }
 
@@ -117,8 +148,23 @@ impl RemoteByteRangeSource for ObjectStoreRangeSource {
         let sib = ObjPath::from(format!("{}{suffix}", self.path.as_ref()));
         let res = self.block_on(async move {
             match store.get(&sib).await {
-                Ok(r) => r.bytes().await.map(|b| Some(b.to_vec())),
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Ok(r) => {
+                    if r.meta.size > u64::try_from(MAX_REMOTE_INDEX_BYTES).unwrap_or(u64::MAX) {
+                        return Err(object_store::Error::Generic {
+                            store: "warptile",
+                            source: format!(
+                                "remote index size {} exceeds limit {MAX_REMOTE_INDEX_BYTES}",
+                                r.meta.size
+                            )
+                            .into(),
+                        });
+                    }
+                    r.bytes().await.map(|b| Some(b.to_vec()))
+                }
+                Err(
+                    object_store::Error::NotFound { .. }
+                    | object_store::Error::PermissionDenied { .. },
+                ) => Ok(None),
                 Err(e) => Err(e),
             }
         });
@@ -136,44 +182,77 @@ pub struct HttpRangeSource {
     host_port: String,
     host_header: String,
     path: String,
+    query: Option<String>,
     label: String,
 }
 
 impl HttpRangeSource {
-    /// Parses an `http://host[:port]/path` URL.
+    /// Parses an `http://host[:port]/path[?query][#fragment]` URL, rejecting CR/LF/whitespace,
+    /// handling bracketed IPv6 hosts (`[::1]:port`), stripping `#fragment`, and keeping `?query`
+    /// separate so `.tbi`/`.csi` suffixes insert before `?query`.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if the URL is not valid `http://`.
+    /// Returns [`CoreError::Codec`] if the URL is malformed or contains control/whitespace bytes.
     pub fn parse(url: &str) -> Result<Self, CoreError> {
-        let rest = url
+        if url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(CoreError::Codec(format!(
+                "invalid HTTP URL {url:?}: control or whitespace characters are forbidden"
+            )));
+        }
+        let no_frag = url.split('#').next().unwrap_or(url);
+        let rest = no_frag
             .strip_prefix("http://")
             .ok_or_else(|| CoreError::Codec(format!("unsupported HTTP URL {url:?}")))?;
-        let (authority, path_part) = match rest.split_once('/') {
+        let (authority, path_and_query) = match rest.split_once('/') {
             Some((a, p)) => (a, format!("/{p}")),
-            None => (rest, "/".to_owned()),
+            None => match rest.split_once('?') {
+                Some((a, q)) => (a, format!("/?{q}")),
+                None => (rest, "/".to_owned()),
+            },
         };
         if authority.is_empty() {
             return Err(CoreError::Codec(format!("missing host in URL {url:?}")));
         }
-        let host_port = if authority.contains(':') {
-            authority.to_owned()
-        } else {
-            format!("{authority}:80")
+        let host_port = parse_authority_host_port(authority, url)?;
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+            None => (path_and_query, None),
         };
         Ok(Self {
             host_port,
             host_header: authority.to_owned(),
-            path: path_part,
-            label: url.to_owned(),
+            path,
+            query,
+            label: no_frag.to_owned(),
         })
     }
 
-    fn request(
+    fn full_request_target(&self) -> String {
+        match &self.query {
+            Some(q) => format!("{}?{q}", self.path),
+            None => self.path.clone(),
+        }
+    }
+
+    /// Inserts `suffix` (e.g. `".tbi"` or `".csi"`) immediately after the path component,
+    /// preserving any `?query` string (presigned URLs).
+    #[must_use]
+    pub fn sibling_request_target(&self, suffix: &str) -> String {
+        match &self.query {
+            Some(q) => format!("{}{suffix}?{q}", self.path),
+            None => format!("{}{suffix}", self.path),
+        }
+    }
+
+    fn send_request(
         &self,
         method: &str,
         req_path: &str,
         range: Option<&Range<u64>>,
-    ) -> Result<HttpResponse, CoreError> {
+    ) -> Result<HttpHeaderResponse, CoreError> {
         use std::fmt::Write as _;
         use std::io::Write as _;
         let mut stream = TcpStream::connect(&self.host_port)
@@ -194,17 +273,16 @@ impl HttpRangeSource {
         stream
             .write_all(req.as_bytes())
             .map_err(|e| CoreError::Storage(format!("send HTTP request {}: {e}", self.label)))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| CoreError::Storage(format!("read HTTP response {}: {e}", self.label)))?;
-        parse_http_response(&raw, &self.label)
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = read_http_headers(&mut reader, &self.label)?;
+        Ok((status, headers, reader))
     }
 }
 
 impl RemoteByteRangeSource for HttpRangeSource {
     fn content_len(&self) -> Result<u64, CoreError> {
-        let (status, headers, _) = self.request("HEAD", &self.path, None)?;
+        let target = self.full_request_target();
+        let (status, headers, _) = self.send_request("HEAD", &target, None)?;
         if status == 404 {
             return Err(CoreError::NotFound(self.label.clone()));
         }
@@ -214,13 +292,9 @@ impl RemoteByteRangeSource for HttpRangeSource {
                 self.label
             )));
         }
-        let len_str = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .map(|(_, v)| v.as_str())
-            .ok_or_else(|| {
-                CoreError::Storage(format!("HEAD {} missing Content-Length", self.label))
-            })?;
+        let len_str = header_value(&headers, "content-length").ok_or_else(|| {
+            CoreError::Storage(format!("HEAD {} missing Content-Length", self.label))
+        })?;
         len_str
             .trim()
             .parse::<u64>()
@@ -231,33 +305,66 @@ impl RemoteByteRangeSource for HttpRangeSource {
         if range.start >= range.end {
             return Ok(Vec::new());
         }
-        let (status, _, body) = self.request("GET", &self.path, Some(&range))?;
+        let expected = usize::try_from(range.end - range.start).map_err(|_| {
+            CoreError::Storage(format!("range on {} exceeds addressable size", self.label))
+        })?;
+        if expected > MAX_RANGE_BYTES {
+            return Err(CoreError::Storage(format!(
+                "requested range of {expected} bytes on {} exceeds limit {MAX_RANGE_BYTES}",
+                self.label
+            )));
+        }
+        let target = self.full_request_target();
+        let (status, headers, mut reader) = self.send_request("GET", &target, Some(&range))?;
         if status == 404 {
             return Err(CoreError::NotFound(self.label.clone()));
         }
-        if status == 206 {
-            return Ok(body);
-        }
         if status == 200 {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(range.end)
-                .unwrap_or(body.len())
-                .min(body.len());
-            return Ok(body.get(start..end).unwrap_or_default().to_vec());
+            return Err(CoreError::Storage(format!(
+                "GET range {} returned HTTP 200 (server ignored Range header; refusing full download)",
+                self.label
+            )));
         }
-        Err(CoreError::Storage(format!(
-            "GET range {} returned HTTP {status}",
-            self.label
-        )))
+        if status != 206 {
+            return Err(CoreError::Storage(format!(
+                "GET range {} returned HTTP {status} (expected 206 Partial Content)",
+                self.label
+            )));
+        }
+        let cr = header_value(&headers, "content-range").ok_or_else(|| {
+            CoreError::Storage(format!(
+                "GET range {} returned 206 without Content-Range header",
+                self.label
+            ))
+        })?;
+        let (cr_start, cr_end_incl) = parse_content_range(cr, &self.label)?;
+        if cr_start != range.start || cr_end_incl != range.end.saturating_sub(1) {
+            return Err(CoreError::Storage(format!(
+                "GET range {} Content-Range {cr_start}-{cr_end_incl} != requested {}-{}",
+                self.label,
+                range.start,
+                range.end.saturating_sub(1)
+            )));
+        }
+        let body = read_http_body(&mut reader, &headers, expected, &self.label)?;
+        if body.len() != expected {
+            return Err(CoreError::Storage(format!(
+                "short HTTP range body from {}: expected {expected} bytes, got {}",
+                self.label,
+                body.len()
+            )));
+        }
+        Ok(body)
     }
 
     fn fetch_sibling(&self, suffix: &str) -> Result<Option<Vec<u8>>, CoreError> {
-        let sib_path = format!("{}{suffix}", self.path);
-        let (status, _, body) = self.request("GET", &sib_path, None)?;
-        if status == 404 {
+        let sib_path = self.sibling_request_target(suffix);
+        let (status, headers, mut reader) = self.send_request("GET", &sib_path, None)?;
+        if status == 404 || status == 403 {
             return Ok(None);
         }
         if (200..300).contains(&status) {
+            let body = read_http_body(&mut reader, &headers, MAX_REMOTE_INDEX_BYTES, &self.label)?;
             return Ok(Some(body));
         }
         Err(CoreError::Storage(format!(
@@ -271,14 +378,104 @@ impl RemoteByteRangeSource for HttpRangeSource {
     }
 }
 
-fn parse_http_response(raw: &[u8], label: &str) -> Result<HttpResponse, CoreError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| CoreError::Storage(format!("malformed HTTP response from {label}")))?;
-    let head = std::str::from_utf8(raw.get(..split).unwrap_or_default())
+fn parse_authority_host_port(authority: &str, url: &str) -> Result<String, CoreError> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((host, rest)) = after_open.split_once(']') else {
+            return Err(CoreError::Codec(format!(
+                "unclosed IPv6 literal in URL {url:?}"
+            )));
+        };
+        if host.is_empty() {
+            return Err(CoreError::Codec(format!(
+                "empty IPv6 literal in URL {url:?}"
+            )));
+        }
+        if rest.is_empty() {
+            return Ok(format!("[{host}]:80"));
+        }
+        if let Some(port) = rest.strip_prefix(':')
+            && port.parse::<u16>().is_ok()
+        {
+            return Ok(format!("[{host}]:{port}"));
+        }
+        return Err(CoreError::Codec(format!(
+            "invalid IPv6 port in URL {url:?}"
+        )));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return Err(CoreError::Codec(format!(
+                "invalid host:port in URL {url:?}"
+            )));
+        }
+        Ok(authority.to_owned())
+    } else {
+        Ok(format!("{authority}:80"))
+    }
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_content_range(value: &str, label: &str) -> Result<(u64, u64), CoreError> {
+    let rest = value.trim().strip_prefix("bytes ").ok_or_else(|| {
+        CoreError::Storage(format!("invalid Content-Range {value:?} from {label}"))
+    })?;
+    let span = rest.split('/').next().ok_or_else(|| {
+        CoreError::Storage(format!("invalid Content-Range {value:?} from {label}"))
+    })?;
+    let (s, e) = span.split_once('-').ok_or_else(|| {
+        CoreError::Storage(format!("invalid Content-Range {value:?} from {label}"))
+    })?;
+    let start = s
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| CoreError::Storage(format!("invalid Content-Range start in {value:?}")))?;
+    let end = e
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| CoreError::Storage(format!("invalid Content-Range end in {value:?}")))?;
+    if end < start {
+        return Err(CoreError::Storage(format!(
+            "inverted Content-Range {value:?} from {label}"
+        )));
+    }
+    Ok((start, end))
+}
+
+fn read_http_headers(
+    reader: &mut BufReader<TcpStream>,
+    label: &str,
+) -> Result<(u16, Vec<(String, String)>), CoreError> {
+    let mut header_bytes = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| CoreError::Storage(format!("read HTTP headers from {label}: {e}")))?;
+        if n == 0 {
+            return Err(CoreError::Storage(format!(
+                "unexpected EOF while reading HTTP headers from {label}"
+            )));
+        }
+        if header_bytes.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES {
+            return Err(CoreError::Storage(format!(
+                "HTTP response headers from {label} exceed limit {MAX_HTTP_HEADER_BYTES}"
+            )));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        header_bytes.extend_from_slice(&line);
+    }
+    let head = std::str::from_utf8(&header_bytes)
         .map_err(|e| CoreError::Storage(format!("non-UTF8 HTTP headers from {label}: {e}")))?;
-    let mut lines = head.split("\r\n");
+    let mut lines = head.lines();
     let status_line = lines
         .next()
         .ok_or_else(|| CoreError::Storage(format!("empty HTTP response from {label}")))?;
@@ -288,18 +485,123 @@ fn parse_http_response(raw: &[u8], label: &str) -> Result<HttpResponse, CoreErro
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| CoreError::Storage(format!("invalid HTTP status {status_line:?}")))?;
     let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
+    for hdr in lines {
+        if let Some((k, v)) = hdr.split_once(':') {
             headers.push((k.trim().to_owned(), v.trim().to_owned()));
         }
     }
-    let body = raw.get(split + 4..).unwrap_or_default().to_vec();
-    Ok((status, headers, body))
+    Ok((status, headers))
+}
+
+fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    if let Some(te) = header_value(headers, "transfer-encoding") {
+        let lower = te.to_ascii_lowercase();
+        if lower.split(',').any(|tok| tok.trim() == "chunked") {
+            return read_chunked_body(reader, max_bytes, label);
+        }
+        return Err(CoreError::Storage(format!(
+            "unsupported Transfer-Encoding {te:?} from {label}"
+        )));
+    }
+    if let Some(cl_str) = header_value(headers, "content-length") {
+        let cl = cl_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| CoreError::Storage(format!("invalid Content-Length {cl_str:?}")))?;
+        if cl > max_bytes {
+            return Err(CoreError::Storage(format!(
+                "HTTP Content-Length {cl} from {label} exceeds limit {max_bytes}"
+            )));
+        }
+        let mut buf = vec![0_u8; cl];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| CoreError::Storage(format!("short HTTP body from {label}: {e}")))?;
+        return Ok(buf);
+    }
+    let mut body = Vec::new();
+    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    reader
+        .take(cap)
+        .read_to_end(&mut body)
+        .map_err(|e| CoreError::Storage(format!("read HTTP body from {label}: {e}")))?;
+    if body.len() > max_bytes {
+        return Err(CoreError::Storage(format!(
+            "HTTP response body from {label} exceeds limit {max_bytes}"
+        )));
+    }
+    Ok(body)
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| CoreError::Storage(format!("read HTTP chunk size from {label}: {e}")))?;
+        if n == 0 {
+            return Err(CoreError::Storage(format!(
+                "truncated chunked HTTP body from {label}"
+            )));
+        }
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            CoreError::Storage(format!("invalid HTTP chunk size {size_hex:?} from {label}"))
+        })?;
+        if chunk_len == 0 {
+            // Drain trailing CRLF / trailer headers up to empty line.
+            loop {
+                line.clear();
+                let m = reader.read_line(&mut line).map_err(|e| {
+                    CoreError::Storage(format!("read HTTP chunk trailer from {label}: {e}"))
+                })?;
+                if m == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(CoreError::Storage(format!(
+                "chunked HTTP body from {label} exceeds limit {max_bytes}"
+            )));
+        }
+        let prev = out.len();
+        out.resize(prev + chunk_len, 0);
+        if let Some(dst) = out.get_mut(prev..prev + chunk_len) {
+            reader
+                .read_exact(dst)
+                .map_err(|e| CoreError::Storage(format!("short HTTP chunk from {label}: {e}")))?;
+        }
+        let mut crlf = [0_u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| CoreError::Storage(format!("missing chunk CRLF from {label}: {e}")))?;
+        if crlf != *b"\r\n" {
+            return Err(CoreError::Storage(format!(
+                "malformed chunk delimiter from {label}"
+            )));
+        }
+    }
 }
 
 #[path = "tabix_remote_slice.rs"]
 mod slice;
-pub use slice::{RemoteSlicedBgzf, slice_remote_indexed_bgzf};
+pub use slice::{
+    RemoteBgzfBodyStream, RemoteBgzfStream, RemoteSlicedBgzf, fetch_remote_bgzf_header,
+    open_remote_indexed_bgzf, slice_remote_indexed_bgzf,
+};
 
 /// Returns `true` when `raw` looks like a remote URI (`http://`, `gs://`).
 #[must_use]

@@ -97,12 +97,17 @@ impl WarptileEngine {
         Ok(written)
     }
 
-    /// Whether a compacted window has no summary at all, as after its tiles were rewritten.
+    /// Whether a compacted window has no base `.wsum` summary (including windows that only carry
+    /// uncompacted LSM delta segments).
     #[must_use]
     pub fn has_unsummarized_windows(&self) -> bool {
         let mut windows = self.partitions.super_tiles.iter();
         windows.any(|(id, tile)| {
-            !tile.stripes.is_empty() && self.partitions.window_summary(id.window).is_none()
+            !tile.stripes.is_empty()
+                && self
+                    .partitions
+                    .window_summary(id.window)
+                    .is_none_or(|s| s.object_key.is_empty())
         })
     }
 

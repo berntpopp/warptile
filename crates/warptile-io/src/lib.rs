@@ -83,8 +83,9 @@ pub use site_list::{
 };
 pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
 pub use tabix_remote::{
-    HttpRangeSource, ObjectStoreRangeSource, RemoteByteRangeSource, RemoteSliceStats,
-    RemoteSlicedBgzf, is_remote_input_uri, slice_remote_indexed_bgzf,
+    HttpRangeSource, ObjectStoreRangeSource, RemoteBgzfBodyStream, RemoteBgzfStream,
+    RemoteByteRangeSource, RemoteSliceStats, RemoteSlicedBgzf, fetch_remote_bgzf_header,
+    is_remote_input_uri, open_remote_indexed_bgzf, slice_remote_indexed_bgzf,
 };
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,

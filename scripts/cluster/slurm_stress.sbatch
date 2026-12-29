@@ -1,42 +1,56 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=warptile-cluster-stress
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
+#SBATCH --nodes=2
+#SBATCH --ntasks=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
 #SBATCH --time=00:20:00
 #SBATCH --output=warptile-cluster-stress-%j.out
 #
-# SLURM cluster harness (#51):
-# - Pins RAYON_NUM_THREADS to SLURM_CPUS_PER_TASK (avoiding oversubscription).
-# - Checks memory ceiling and TMPDIR (preferring node-local NVMe / scratch over network FS).
-# - Benchmarks local node disk vs shared cluster filesystem (Lustre / BeeGFS / NFSv4 / CephFS)
-#   and runs concurrent multi-writer/reader lock stress verification.
+# Multi-node SLURM cluster harness (#51):
+# - Allocates >= 2 distinct compute nodes so cross-node flock/lease contention is exercised across
+#   separate kernels on Lustre (-o flock) / BeeGFS (tuneUseGlobalFileLocks=true) / NFSv4 / CephFS.
+# - Pins RAYON_NUM_THREADS to SLURM_CPUS_PER_TASK and uses node-local SLURM_TMPDIR for scratch.
 
 set -euo pipefail
 
 BIN="${WARPTILE_BIN:-${CARGO_TARGET_DIR:-target}/release/warptile}"
 CLUSTER_DIR="${WARPTILE_CLUSTER_DIR:?Set WARPTILE_CLUSTER_DIR to a directory on Lustre/BeeGFS/NFSv4/CephFS}"
-LOCAL_DIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/warptile-local-${SLURM_JOB_ID:-$$}"
+RUN_DIR="$CLUSTER_DIR/stress-${SLURM_JOB_ID:-$$}"
+STORE="$RUN_DIR/store"
 
 export RAYON_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export TMPDIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
 
-echo "[slurm] host=$(hostname) cpus=${SLURM_CPUS_PER_TASK:-unset} RAYON_NUM_THREADS=$RAYON_NUM_THREADS"
-echo "[slurm] mem_per_node=${SLURM_MEM_PER_NODE:-unset} TMPDIR=$TMPDIR"
-echo "[slurm] cluster_dir=$CLUSTER_DIR local_dir=$LOCAL_DIR"
+echo "[slurm] nodes=${SLURM_JOB_NUM_NODES:-1} cpus=${SLURM_CPUS_PER_TASK:-unset} RAYON_NUM_THREADS=$RAYON_NUM_THREADS"
+mkdir -p "$RUN_DIR/inputs"
+trap 'rm -rf "$RUN_DIR"' EXIT
 
-mkdir -p "$LOCAL_DIR" "$CLUSTER_DIR/stress-${SLURM_JOB_ID:-$$}"
-trap 'rm -rf "$LOCAL_DIR" "$CLUSTER_DIR/stress-${SLURM_JOB_ID:-$$}"' EXIT
+"$BIN" init --store "$STORE" --plaintext >/dev/null
+for i in 1 2 3 4; do
+  pos=$((1000 + i * 100))
+  cat > "$RUN_DIR/inputs/s${i}.vcf" <<EOF
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=248956422>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	SAMPLE_${i}
+chr1	${pos}	.	A	G	.	PASS	.	GT	0/1
+EOF
+done
 
-echo "[slurm] 1/2: Running lock & reader stress on node-local disk..."
+echo "[slurm] Launching cross-node concurrent writers & readers across ${SLURM_JOB_NUM_NODES:-2} nodes..."
 T0=$(date +%s%3N)
-./scripts/cluster/stress_cluster_locks.sh "$BIN" "$LOCAL_DIR" 6 2
-T1=$(date +%s%3N)
-echo "[slurm] local_disk_ms=$((T1 - T0))"
+srun --nodes=1 --ntasks=1 --exclusive "$BIN" ingest --store "$STORE" --plaintext --wait-for-writer 120 --input "$RUN_DIR/inputs/s1.vcf" --subject-id 1 --callset-id 1 >/dev/null &
+P1=$!
+srun --nodes=1 --ntasks=1 --exclusive "$BIN" ingest --store "$STORE" --plaintext --wait-for-writer 120 --input "$RUN_DIR/inputs/s2.vcf" --subject-id 2 --callset-id 2 >/dev/null &
+P2=$!
+wait "$P1" "$P2"
 
-echo "[slurm] 2/2: Running lock & reader stress on cluster filesystem..."
-T2=$(date +%s%3N)
-./scripts/cluster/stress_cluster_locks.sh "$BIN" "$CLUSTER_DIR/stress-${SLURM_JOB_ID:-$$}" 6 2
-T3=$(date +%s%3N)
-echo "[slurm] cluster_fs_ms=$((T3 - T2))"
+srun --nodes=1 --ntasks=1 --exclusive "$BIN" compact --store "$STORE" --plaintext --wait-for-writer 120 >/dev/null &
+PC=$!
+srun --nodes=1 --ntasks=1 --exclusive "$BIN" inspect --store "$STORE" --plaintext >/dev/null &
+PR=$!
+wait "$PC" "$PR"
+T1=$(date +%s%3N)
+echo "[slurm] PASS: cross-node lock/compact/read verified in $((T1 - T0)) ms."

@@ -201,7 +201,7 @@ mod window_track;
 
 pub use allele_pages::{
     AlleleMetadataPage, CatalogAlleleRecord, CatalogSampleRecord, MAGIC_ALLELE_PAGE_V1,
-    MAGIC_SAMPLE_PAGE_V1, SampleMetadataPage,
+    MAGIC_SAMPLE_PAGE_V1, MAX_PAGE_BYTES, SampleMetadataPage,
 };
 pub use analytics::{
     PrsCohortReport, PrsWeightEntry, RohParams, RohPreset, RohReport, RohRequest, RohSegment,
@@ -331,7 +331,8 @@ pub use memwal::{
 };
 pub use memwal_segment::{MAGIC_WAL_V2, MAGIC_WAL_V3};
 pub use meta_catalog::{
-    CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef, StagedCatalogMeta,
+    CATALOG_SAMPLE_META_KEY_SUBJECT, CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef,
+    StagedCatalogMeta,
 };
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,

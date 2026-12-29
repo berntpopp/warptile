@@ -305,7 +305,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         )
     };
     let before = removal_state(&engine);
-    let removed = remove_from_engine(&mut engine, &meta, args, &erasure).await;
+    let removed = remove_from_engine(&mut engine, &mut meta, args, &erasure).await;
     if removed.is_err() && removal_state(&engine) == before {
         // The engine refused before it removed anything. After any later error the removal may be in
         // the log or in a manifest, so the record stays.
@@ -366,7 +366,7 @@ async fn add_deleted_named(
 /// newly shredded, and the number of deleted objects.
 async fn remove_from_engine(
     engine: &mut WarptileEngine,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
     args: &DeleteArgs,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
@@ -382,6 +382,7 @@ async fn remove_from_engine(
     };
     // Alleles of callsets that were set aside may have other carriers, see `PendingErasure::finish`.
     engine.stage_annotation_removal(&erasure.alleles)?;
+    crate::store_meta_catalog::remove_erased_alleles_if_unified(engine, meta, &erasure.alleles)?;
     let alleles = meta.window_alleles()?;
     let listed = |window| alleles.of(window).unwrap_or_default();
     let report = engine
@@ -427,7 +428,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
-    if engine.catalog_meta_ref().is_some() {
+    if engine.has_catalog_metadata() {
         crate::store_meta_catalog::sync_store_meta_into_catalog(&mut engine, &mut meta)?;
         engine.flush().await?;
     }
@@ -461,9 +462,10 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
 /// Returns storage or encoding errors.
 pub(crate) fn prepare_sites_for_commit(
     access: &StoreAccessArgs,
-    engine: &WarptileEngine,
+    engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
 ) -> Result<(), CoreError> {
+    crate::store_meta_catalog::sync_store_meta_if_unified(engine, meta)?;
     if access.is_remote()? {
         meta.save_sites()
     } else {

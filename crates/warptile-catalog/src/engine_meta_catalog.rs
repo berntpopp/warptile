@@ -1,10 +1,6 @@
 //! Native in-catalog metadata (`contigs`, sharded `alleles`, sharded `samples`, `.wtl.ann`
 //! annotations), 2-level manifest directory access, and LSM delta-summary operations on
 //! [`WarptileEngine`] (#29).
-//!
-//! Enables Rust, Python, and SQL embedders to resolve contigs, allele bases, sample records, and
-//! annotations directly through `warptile-catalog` without `warptile-cli` or monolithic
-//! `alleles.wmeta` loads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,9 +18,10 @@ use crate::manifest::WindowSummaryRef;
 use crate::manifest_directory::{ManifestDirectoryRoot, PagedCatalogDirectory};
 use crate::meta_catalog::{
     CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef, load_alleles_in_window,
-    load_contigs, load_samples_in_stripe,
+    load_alleles_in_windows, load_contigs, load_samples_in_stripe,
 };
 use crate::packed::read_stored;
+use crate::query_region::SiteCounts;
 use crate::tile_pages::WindowPageId;
 
 impl WarptileEngine {
@@ -48,6 +45,11 @@ impl WarptileEngine {
         );
     }
 
+    /// Configures the maximum uncompressed byte size per `WALP` allele sub-page before splitting.
+    pub fn set_catalog_allele_page_budget(&mut self, max_raw_bytes: usize) {
+        self.staged_meta.max_allele_page_bytes = Some(max_raw_bytes);
+    }
+
     /// Stages allele descriptors into their `256`-window `WALP` pages (committed atomically by
     /// [`Self::flush`], touching only dirty window pages).
     pub fn register_catalog_alleles(
@@ -55,7 +57,16 @@ impl WarptileEngine {
         records: impl IntoIterator<Item = CatalogAlleleRecord>,
     ) {
         for rec in records {
-            let page_id = WindowPageId::of_annotation(rec.window());
+            let win = rec.window();
+            let page_id = WindowPageId::of_annotation(win);
+            if let Some(rem_win) = self
+                .staged_meta
+                .removed_alleles
+                .get_mut(&page_id)
+                .and_then(|m| m.get_mut(&win))
+            {
+                rem_win.remove(&rec.allele_uid);
+            }
             self.staged_meta
                 .added_alleles
                 .entry(page_id)
@@ -64,29 +75,48 @@ impl WarptileEngine {
         }
     }
 
-    /// Stages a sample descriptor into its stripe-sharded `WCSP` page (committed atomically by
-    /// [`Self::flush`]).
-    pub fn register_catalog_sample(&mut self, record: CatalogSampleRecord) {
-        if let Ok(stripe) = record.subject.stripe_id() {
-            if let Some(removed) = self.staged_meta.removed_samples.get_mut(&stripe) {
-                removed.remove(&record.subject);
+    /// Stages removal of pruned/erased alleles from their `256`-window `WALP` pages (committed
+    /// atomically by [`Self::flush`]).
+    pub fn remove_catalog_alleles(
+        &mut self,
+        alleles: impl IntoIterator<Item = (WindowId, AlleleUid)>,
+    ) {
+        for (win, uid) in alleles {
+            let page_id = WindowPageId::of_annotation(win);
+            if let Some(added) = self.staged_meta.added_alleles.get_mut(&page_id) {
+                added.retain(|r| !(r.window() == win && r.allele_uid == uid));
             }
             self.staged_meta
-                .updated_samples
-                .entry(stripe)
+                .removed_alleles
+                .entry(page_id)
                 .or_default()
-                .push(record);
+                .entry(win)
+                .or_default()
+                .insert(uid);
         }
     }
 
-    /// Stages removal of `subject` from the unified sample table (e.g., GDPR erasure).
+    /// Stages a sample descriptor into its stripe-sharded `WCSP` page (last-write-wins before
+    /// [`Self::flush`]).
+    pub fn register_catalog_sample(&mut self, record: CatalogSampleRecord) {
+        if let Ok(stripe) = record.subject.stripe_id() {
+            self.staged_meta
+                .sample_changes
+                .entry(stripe)
+                .or_default()
+                .insert(record.subject, Some(record));
+        }
+    }
+
+    /// Stages removal of `subject` from the unified sample table (e.g., GDPR erasure; overrides
+    /// any earlier uncommitted registration in the same flush).
     pub fn remove_catalog_sample(&mut self, subject: GlobalSubjectId) {
         if let Ok(stripe) = subject.stripe_id() {
             self.staged_meta
-                .removed_samples
+                .sample_changes
                 .entry(stripe)
                 .or_default()
-                .insert(subject);
+                .insert(subject, None);
         }
     }
 
@@ -96,24 +126,56 @@ impl WarptileEngine {
         self.committed.meta_catalog.as_deref()
     }
 
-    /// Loads the unified [`CatalogContigRegistry`], merging any staged contig registrations.
-    /// Returns an empty registry for legacy v0.2/v0.3 stores without in-catalog metadata.
+    /// Returns `true` when this store has unified in-catalog metadata (either committed or staged).
+    #[must_use]
+    pub fn has_catalog_metadata(&self) -> bool {
+        self.committed.meta_catalog.is_some() || !self.staged_meta.is_empty()
+    }
+
+    /// Loads the unified [`CatalogContigRegistry`], returning `Ok(None)` on legacy v0.2/v0.3
+    /// stores that have no in-catalog metadata (`meta_catalog == None`).
     ///
     /// # Errors
-    /// Returns KV or decoding errors.
+    /// Returns KV, conflict, or decoding errors.
+    pub async fn catalog_contigs_opt(&self) -> Result<Option<CatalogContigRegistry>, CoreError> {
+        if !self.has_catalog_metadata() {
+            return Ok(None);
+        }
+        self.catalog_contigs().await.map(Some)
+    }
+
+    /// Loads the unified [`CatalogContigRegistry`], merging any staged contig registrations.
+    ///
+    /// # Errors
+    /// Returns KV, conflict, or decoding errors.
     pub async fn catalog_contigs(&self) -> Result<CatalogContigRegistry, CoreError> {
         let mut reg = match self.committed.meta_catalog.as_ref() {
             Some(meta_ref) => load_contigs(&self.manifests, meta_ref).await?,
             None => CatalogContigRegistry::default(),
         };
         for entry in self.staged_meta.contigs.values() {
-            reg.upsert(entry.clone());
+            reg.upsert_checked(entry.clone())?;
         }
         Ok(reg)
     }
 
-    /// Queries alleles in `window` strictly on demand (fetches at most 1 L1 shard + 1 `WALP` page),
-    /// merging any staged allele registrations for `window`.
+    /// Queries alleles in `window` strictly on demand, returning `Ok(None)` on legacy v0.2/v0.3
+    /// stores without in-catalog metadata.
+    ///
+    /// # Errors
+    /// Returns KV or decoding errors.
+    pub async fn query_catalog_alleles_in_window_opt(
+        &self,
+        window: WindowId,
+    ) -> Result<Option<Vec<CatalogAlleleRecord>>, CoreError> {
+        if !self.has_catalog_metadata() {
+            return Ok(None);
+        }
+        self.query_catalog_alleles_in_window(window).await.map(Some)
+    }
+
+    /// Queries alleles in `window` strictly on demand (fetches at most 1 L1 shard + its `WALP`
+    /// bucket), merging any staged additions and removals for `window`.
     ///
     /// # Errors
     /// Returns KV or decoding errors.
@@ -125,20 +187,12 @@ impl WarptileEngine {
             Some(meta_ref) => load_alleles_in_window(&self.manifests, meta_ref, window).await?,
             None => Vec::new(),
         };
-        let page_id = WindowPageId::of_annotation(window);
-        if let Some(staged) = self.staged_meta.added_alleles.get(&page_id) {
-            for rec in staged {
-                if rec.window() == window && !out.iter().any(|e| e.allele_uid == rec.allele_uid) {
-                    out.push(rec.clone());
-                }
-            }
-            out.sort_unstable_by_key(CatalogAlleleRecord::sort_key);
-        }
+        self.apply_staged_window_alleles(window, &mut out);
         Ok(out)
     }
 
-    /// Queries alleles overlapping `[start_0based, end_0based_excl)` on `contig` by loading **only**
-    /// the overlapping windows' `WALP` pages.
+    /// Queries alleles overlapping `[start_0based, end_0based_excl)` on `contig` by loading each
+    /// touched L1 shard and `256`-window `WALP` bucket **at most once**.
     ///
     /// # Errors
     /// Returns KV or decoding errors.
@@ -153,13 +207,28 @@ impl WarptileEngine {
         }
         let first_win = WindowId::from_linear_pos(contig, start_0based).0;
         let last_win = WindowId::from_linear_pos(contig, end_0based_excl.saturating_sub(1)).0;
+        let mut by_window = match self.committed.meta_catalog.as_ref() {
+            Some(meta_ref) => {
+                load_alleles_in_windows(
+                    &self.manifests,
+                    meta_ref,
+                    contig,
+                    first_win.window_idx,
+                    last_win.window_idx,
+                )
+                .await?
+            }
+            None => BTreeMap::new(),
+        };
         let mut out = Vec::new();
         for w_idx in first_win.window_idx..=last_win.window_idx {
             let win = WindowId {
                 contig,
                 window_idx: w_idx,
             };
-            for rec in self.query_catalog_alleles_in_window(win).await? {
+            let mut recs = by_window.remove(&win).unwrap_or_default();
+            self.apply_staged_window_alleles(win, &mut recs);
+            for rec in recs {
                 if rec.pos_0based >= start_0based && rec.pos_0based < end_0based_excl {
                     out.push(rec);
                 }
@@ -168,27 +237,50 @@ impl WarptileEngine {
         Ok(out)
     }
 
-    /// Queries the sample page for `stripe` strictly on demand (fetches at most 1 L1 shard + 1
-    /// `WCSP` page), merging staged updates and removals.
+    fn apply_staged_window_alleles(&self, window: WindowId, out: &mut Vec<CatalogAlleleRecord>) {
+        let page_id = WindowPageId::of_annotation(window);
+        if let Some(removed) = self
+            .staged_meta
+            .removed_alleles
+            .get(&page_id)
+            .and_then(|m| m.get(&window))
+        {
+            out.retain(|rec| !removed.contains(&rec.allele_uid));
+        }
+        if let Some(staged) = self.staged_meta.added_alleles.get(&page_id) {
+            let mut seen: BTreeSet<AlleleUid> = out.iter().map(|r| r.allele_uid).collect();
+            for rec in staged {
+                if rec.window() == window && seen.insert(rec.allele_uid) {
+                    out.push(rec.clone());
+                }
+            }
+            out.sort_unstable_by_key(CatalogAlleleRecord::sort_key);
+        }
+    }
+
+    /// Queries the sample page for `stripe` strictly on demand (fetches at most 1 L1 shard and 1
+    /// `WCSP` page, decrypting automatically when the store is encrypted), merging staged changes.
     ///
     /// # Errors
-    /// Returns KV or decoding errors.
+    /// Returns KV, decryption, or decoding errors.
     pub async fn query_catalog_samples_in_stripe(
         &self,
         stripe: SubjectStripeId,
     ) -> Result<SampleMetadataPage, CoreError> {
         let mut page = match self.committed.meta_catalog.as_ref() {
-            Some(meta_ref) => load_samples_in_stripe(&self.manifests, meta_ref, stripe).await?,
+            Some(meta_ref) => {
+                load_samples_in_stripe(&self.manifests, meta_ref, stripe, self.cryptor.as_deref())
+                    .await?
+            }
             None => SampleMetadataPage::default(),
         };
-        if let Some(removed) = self.staged_meta.removed_samples.get(&stripe) {
-            for subj in removed {
-                page.remove(subj.local_id());
-            }
-        }
-        if let Some(updated) = self.staged_meta.updated_samples.get(&stripe) {
-            for rec in updated {
-                page.upsert(rec.clone());
+        if let Some(changes) = self.staged_meta.sample_changes.get(&stripe) {
+            for (&subj, change) in changes {
+                if self.staged.shredded_subjects.contains(&subj) || change.is_none() {
+                    page.remove(subj.local_id());
+                } else if let Some(rec) = change {
+                    page.upsert(rec.clone());
+                }
             }
         }
         Ok(page)
@@ -197,7 +289,7 @@ impl WarptileEngine {
     /// Looks up a single subject's sample record by loading only its owning stripe's `WCSP` page.
     ///
     /// # Errors
-    /// Returns KV or decoding errors.
+    /// Returns KV, decryption, or decoding errors.
     pub async fn query_catalog_sample(
         &self,
         subject: GlobalSubjectId,
@@ -244,11 +336,23 @@ impl WarptileEngine {
     /// without rewriting existing `.wsum` base objects (`O(batch)` I/O).
     ///
     /// # Errors
-    /// Returns encoding or object-store errors.
+    /// Returns [`CoreError::NotFound`] if `window` has no compacted tile, or encoding/storage
+    /// errors.
     pub async fn append_window_summary_delta(
         &mut self,
         delta: &WindowSummaryDelta,
     ) -> Result<SummaryDeltaRef, CoreError> {
+        if self
+            .partitions
+            .tiles_of_window(delta.window)
+            .next()
+            .is_none()
+        {
+            return Err(CoreError::NotFound(format!(
+                "cannot attach summary delta: window {:?} has no compacted tile",
+                delta.window
+            )));
+        }
         let encoded = delta.encode()?;
         let byte_len = len_u64(encoded.len(), "summary delta length")?;
         let uid = fresh_object_uid()?;
@@ -276,11 +380,13 @@ impl WarptileEngine {
         summary.deltas.push(delta_ref.clone());
         self.partitions
             .set_window_summary(delta.window, summary, &mut self.dirty_partitions);
+        self.staged.has_summary_deltas = true;
         Ok(delta_ref)
     }
 
     /// Loads and folds all appended [`WindowSummaryDelta`] segments for `window` into an
-    /// [`LsmWindowSummary`].
+    /// [`LsmWindowSummary`]. When a base `.wsum` object exists, use
+    /// [`Self::load_lsm_window_summary_with_alleles`] to fold deltas onto the decoded base counts.
     ///
     /// # Errors
     /// Returns object-store or decoding errors.
@@ -288,13 +394,53 @@ impl WarptileEngine {
         &self,
         window: WindowId,
     ) -> Result<Option<LsmWindowSummary>, CoreError> {
+        self.load_lsm_window_summary_with_alleles(window, &[]).await
+    }
+
+    /// Loads the optional `.wsum` base summary (for `listed_alleles`) and folds all appended
+    /// [`WindowSummaryDelta`] segments onto it in order.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] if a referenced base `.wsum` or
+    /// delta object is missing/corrupt or if folding fails.
+    pub async fn load_lsm_window_summary_with_alleles(
+        &self,
+        window: WindowId,
+        listed_alleles: &[AlleleUid],
+    ) -> Result<Option<LsmWindowSummary>, CoreError> {
         let Some(summary_ref) = self.partitions.window_summary(window) else {
             return Ok(None);
         };
-        if summary_ref.deltas.is_empty() {
+        if summary_ref.deltas.is_empty() && summary_ref.object_key.is_empty() {
             return Ok(None);
         }
-        let mut lsm = LsmWindowSummary::new(window);
+        let mut lsm = if summary_ref.object_key.is_empty() {
+            LsmWindowSummary::new(window)
+        } else {
+            let base_wsum = self.fetch_summary(summary_ref)?;
+            let mut base_counts: BTreeMap<AlleleUid, SiteCounts> = BTreeMap::new();
+            if !listed_alleles.is_empty() {
+                let distinct = base_wsum.distinct();
+                for (uid, &row_idx) in listed_alleles.iter().zip(base_wsum.rows().iter()) {
+                    let idx = usize::try_from(row_idx).map_err(|_| {
+                        CoreError::Codec("base .wsum row index overflow".to_owned())
+                    })?;
+                    let counts = distinct.get(idx).copied().ok_or_else(|| {
+                        CoreError::Codec(format!("base .wsum row index {idx} out of bounds"))
+                    })?;
+                    base_counts.insert(*uid, counts);
+                }
+            }
+            let watermarks: BTreeMap<SubjectStripeId, (u64, u64)> = self
+                .partitions
+                .tiles_of_window(window)
+                .map(|t| (t.stripe, (t.generation, t.folded_lsn)))
+                .collect();
+            LsmWindowSummary::from_base(window, watermarks, base_counts)
+        };
+        if summary_ref.deltas.is_empty() && lsm.counts.is_empty() {
+            return Ok(None);
+        }
         for dref in &summary_ref.deltas {
             let raw = read_stored(&self.store, &dref.object_key).await?;
             let delta = WindowSummaryDelta::decode(&raw)?;
@@ -313,7 +459,30 @@ impl WarptileEngine {
         window: WindowId,
         min_deltas: usize,
     ) -> Result<bool, CoreError> {
-        let Some(mut lsm) = self.load_lsm_window_summary(window).await? else {
+        self.compact_window_summary_deltas_with_alleles(window, &[], min_deltas)
+            .await
+    }
+
+    /// Like [`Self::compact_window_summary_deltas`], folding any existing `.wsum` base summary for
+    /// `listed_alleles` into the compacted checkpoint so subsequent reads never double-count.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if `window` lacks a tile, or encoding/storage errors.
+    pub async fn compact_window_summary_deltas_with_alleles(
+        &mut self,
+        window: WindowId,
+        listed_alleles: &[AlleleUid],
+        min_deltas: usize,
+    ) -> Result<bool, CoreError> {
+        if self.partitions.tiles_of_window(window).next().is_none() {
+            return Err(CoreError::NotFound(format!(
+                "cannot compact summary deltas: window {window:?} has no compacted tile"
+            )));
+        }
+        let Some(mut lsm) = self
+            .load_lsm_window_summary_with_alleles(window, listed_alleles)
+            .await?
+        else {
             return Ok(false);
         };
         if lsm.uncompacted_deltas < min_deltas {
@@ -336,23 +505,20 @@ impl WarptileEngine {
             stripe_count: u32::try_from(ckpt.watermarks.len()).unwrap_or(u32::MAX),
             allele_count: u32::try_from(ckpt.allele_deltas.len()).unwrap_or(u32::MAX),
         };
-        let mut summary = self
-            .partitions
-            .window_summary(window)
-            .cloned()
-            .unwrap_or_else(|| WindowSummaryRef {
-                object_key: String::new(),
-                byte_len: 0,
-                deltas: Vec::new(),
-            });
-        summary.deltas = vec![ckpt_ref];
+        // Checkpoint subsumes any prior `.wsum` base + delta chain.
+        let summary = WindowSummaryRef {
+            object_key: String::new(),
+            byte_len: 0,
+            deltas: vec![ckpt_ref],
+        };
         self.partitions
             .set_window_summary(window, summary, &mut self.dirty_partitions);
+        self.staged.has_summary_deltas = true;
         Ok(true)
     }
 
     /// Opens a lazy 2-level [`PagedCatalogDirectory`] rooted at the current committed snapshot's
-    /// L0 directory (O(1), zero L1 shard reads until queried).
+    /// L0 directory (`O(1)`, zero L1 shard reads until queried).
     #[must_use]
     pub fn open_paged_directory(&self) -> PagedCatalogDirectory {
         let root = self

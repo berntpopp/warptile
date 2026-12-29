@@ -48,23 +48,26 @@ impl WarptileEngine {
             actual: fresh_snap.seq.0,
         };
         let (cow_snap, cow_parts, cow_dirty) = (&cow.snap, &cow.parts, &cow.dirty);
+        let mut fresh_resolved = fresh_snap.clone();
+        fresh_resolved.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, fresh_snap).await?;
         let fresh_parts = &match self.partitions.callsets.stored_pages() {
             Some(pages) => {
-                CatalogPartitions::load_on_demand(&self.manifests, fresh_snap, pages).await?
+                CatalogPartitions::load_on_demand(&self.manifests, &fresh_resolved, pages).await?
             }
-            None => CatalogPartitions::load(&self.manifests, &fresh_snap.partitions).await?,
+            None => CatalogPartitions::load(&self.manifests, &fresh_resolved.partitions).await?,
         };
         let ext_stripes = changed_stripes_between(
             &self.committed_partitions,
             fresh_parts,
             &self.committed,
-            fresh_snap,
+            &fresh_resolved,
         );
         if !cow_dirty.touched_stripes.is_disjoint(&ext_stripes) {
             return Err(conflict());
         }
 
-        let mut merged_snap = fresh_snap.clone();
+        let mut merged_snap = fresh_resolved;
         let mut merged_parts = fresh_parts.clone();
         let mut merged_dirty = DirtyPartitions::default();
 

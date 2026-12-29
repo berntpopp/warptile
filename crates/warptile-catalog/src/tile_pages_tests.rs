@@ -50,7 +50,6 @@ fn examples() -> Vec<(WindowId, StripeStateRef)> {
         aux_needed_for_an: Some(true),
         people: 70_000,
         has_sidecar,
-        superseded_subjects: Vec::new(),
     };
     packed.parts = vec![
         part("data/tiles/b.wtl", false),

@@ -153,21 +153,36 @@ const fn format_label(format: CohortVcfFormat) -> &'static str {
     }
 }
 
-/// Resolves the requested sibling index format (`None` when disabled or output is plain text / stdout).
+/// Resolves the requested sibling index format (`None` when disabled or default plain text / stdout).
+///
+/// Fails closed if the user explicitly passed `--write-index auto|tbi|csi` on an uncompressed
+/// `.vcf` or non-regular output (stdout/FIFO) that cannot be indexed.
 fn requested_index(
     args: &ExportArgs,
     format: CohortVcfFormat,
     out: &OutputFile,
-) -> Option<IndexFormat> {
-    if args.no_index || format == CohortVcfFormat::Vcf || !out.is_regular() {
-        return None;
+) -> Result<Option<IndexFormat>, CoreError> {
+    if args.no_index || matches!(args.write_index, Some(WriteIndexArg::None)) {
+        return Ok(None);
     }
-    match args.write_index.unwrap_or(WriteIndexArg::Auto) {
-        WriteIndexArg::Auto => Some(IndexFormat::Auto),
-        WriteIndexArg::Tbi => Some(IndexFormat::Tbi),
-        WriteIndexArg::Csi => Some(IndexFormat::Csi),
-        WriteIndexArg::None => None,
+    if format == CohortVcfFormat::Vcf || !out.is_regular() {
+        if args.write_index.is_some() {
+            return Err(CoreError::Codec(
+                "--write-index requires a BGZF-compressed output file (.vcf.gz or .bcf) written \
+                 to a regular file path (not plain uncompressed .vcf or stdout)"
+                    .to_owned(),
+            ));
+        }
+        return Ok(None);
     }
+    Ok(Some(
+        match args.write_index.unwrap_or(WriteIndexArg::Auto) {
+            WriteIndexArg::Auto => IndexFormat::Auto,
+            WriteIndexArg::Tbi => IndexFormat::Tbi,
+            WriteIndexArg::Csi => IndexFormat::Csi,
+            WriteIndexArg::None => return Ok(None),
+        },
+    ))
 }
 
 fn state_index(status: &mut serde_json::Map<String, serde_json::Value>, index: Option<&Path>) {
@@ -219,7 +234,7 @@ async fn export_callset(
         options: VcfExportOptions::default(),
         sites: sites.as_ref(),
     };
-    let index_fmt = requested_index(args, format, &out);
+    let index_fmt = requested_index(args, format, &out)?;
     let index = if let Some(fmt) = index_fmt {
         export.write_with_index_format(&mut out, format, fmt)?
     } else {
@@ -323,7 +338,7 @@ fn write_cohort(
         })
         .collect();
     let out = OutputFile::create(&args.output)?;
-    let index_fmt = requested_index(args, options.format, &out);
+    let index_fmt = requested_index(args, options.format, &out)?;
     let mut writer = CohortVcfWriter::create(
         out,
         &meta.contigs,
