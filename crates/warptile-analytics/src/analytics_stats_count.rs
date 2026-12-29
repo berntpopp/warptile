@@ -18,8 +18,8 @@ use warptile_core::{
 
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use types::{
-    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, f64_u64, fill_site_gt_states,
-    matches_zygosity, passes_freq_filters, resolve_exact_star_two, subject_ac_an,
+    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, WindowStarTwoCache, f64_u64,
+    fill_site_gt_states, matches_zygosity, passes_freq_filters, subject_ac_an,
 };
 pub use types::{
     RejectedRefIntervals, StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport,
@@ -232,6 +232,7 @@ pub(crate) fn compute_stats_counts(
                 alleles: Some(&wanted_uids),
             };
             let mut gt_buf = vec![0_u8; n_samples];
+            let mut star_two_cache = WindowStarTwoCache::default();
             let mut pos_counts: BTreeMap<u32, u32> = BTreeMap::new();
             let mut group_pos_counts: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); n_groups];
 
@@ -256,13 +257,12 @@ pub(crate) fn compute_stats_counts(
                             return Ok(());
                         }
                         fill_site_gt_states(site, &mut gt_buf);
-                        resolve_exact_star_two(
+                        star_two_cache.resolve(
                             ctx,
                             &index.subjects,
                             win.window,
+                            &request,
                             site.pos,
-                            uid,
-                            config.modality,
                             &mut gt_buf,
                         )?;
                         if ctx.manifest.contig_kind(win.window.contig) == ContigPloidyKind::ChrY

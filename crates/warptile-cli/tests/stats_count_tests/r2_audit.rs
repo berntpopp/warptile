@@ -56,6 +56,7 @@ chr1\t400\t.\tC\tA,T\t50\tPASS\t.\tGT:DP:GQ\t0/2:30:40\t0/0:30:40
 ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"MIN_DP\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 chr1\t305\t.\tG\tA\t10\tLowQual\t.\tGT:DP:GQ\t0/1:3:5
+chr1\t308\t.\tT\tA\t10\tLowQual\t.\tGT:DP:GQ\t0/1:3:5
 chr1\t345\t.\tA\t<NON_REF>\t.\tPASS\tEND=355\tGT:DP:GQ:MIN_DP\t0/0:3:5:3
 ";
     fs::write(&wgs_s1_path, wgs_s1).unwrap();
@@ -165,6 +166,24 @@ chr1\t345\t.\tA\t<NON_REF>\t.\tPASS\tEND=355\tGT:DP:GQ:MIN_DP\t0/0:3:5:3
     assert_eq!(
         r350["cohort"]["total_an"], 6,
         "H-3 dir 2 WGS 0/0 record beats failing WES block: {r350}"
+    );
+
+    // #78 M-1: chr1:308 has ONLY a WES LowQual call on S1 (covered by WGS hom-ref block 300..310)
+    // and zero PASS carriers anywhere -> `--pass-only` MUST exclude it (records == 0)!
+    let r308 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:308",
+        "--pass-only",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    assert_eq!(
+        r308["cohort"]["records"], 0,
+        "M-1 site with zero PASS carriers must be excluded under --pass-only: {r308}"
     );
 
     // M-1: S1's failing 0/1 (GQ=10) at multiallelic chr1:400 masks BOTH allele A and allele T -> T has AN=4.

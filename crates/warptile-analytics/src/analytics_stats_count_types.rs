@@ -1,13 +1,12 @@
 //! Public types and variant-classification helpers for filtered `warptile stats`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_catalog::query::QueryContext;
 use warptile_catalog::query_window::{RegionRequest, Visit, WindowScan};
 use warptile_core::{
-    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, PrecedenceOrder,
-    SubjectStripeId, VariantClass, WindowId,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, ModalitySlot, SubjectStripeId, WindowId,
 };
 
 use crate::analytics_qc::classify_ts_tv;
@@ -102,52 +101,90 @@ pub(crate) const fn subject_ac_an(state: u8) -> (u64, u64) {
     }
 }
 
-/// Resolves exact per-subject `*/*` (`GT_STAR_TWO`) vs `0/*` copies from `WindowScan` whenever
-/// a site has diploid zero-dosage `GT_STAR` subjects (no-op on non-star sites).
-pub(crate) fn resolve_exact_star_two(
-    ctx: QueryContext<'_>,
-    subjects: &[GlobalSubjectId],
-    window: WindowId,
-    pos: u32,
-    uid: AlleleUid,
-    modality: Option<ModalitySlot>,
-    gt_buf: &mut [u8],
-) -> Result<(), CoreError> {
-    let mut ambiguous: Vec<(usize, SubjectStripeId, LocalSubjectId)> = Vec::new();
-    for (sidx, &s) in gt_buf.iter().enumerate() {
-        if (s & (GT_ABSENT | GT_MISSING | GT_HAPLOID)) == 0
-            && (s & GT_STAR) != 0
-            && (s & GT_DOSAGE_MASK) == 0
-            && let Some(&sub) = subjects.get(sidx)
-        {
-            ambiguous.push((sidx, sub.stripe_id()?, sub.local_id()));
+/// Per-window lazy cache of exact `*/*` (`star_two`) subject indices by genomic position.
+///
+/// Loads `WindowScan::load_stripes` **at most once per window**, and only when a site in that
+/// window contains an ambiguous zero-dosage diploid `GT_STAR` subject (zero overhead on windows
+/// without `*` calls, and O(1) lookup across all star sites in the window).
+#[derive(Default)]
+pub(crate) struct WindowStarTwoCache {
+    loaded: bool,
+    by_pos: HashMap<u32, Vec<usize>>,
+}
+
+impl WindowStarTwoCache {
+    /// Marks exact per-subject `*/*` (`GT_STAR_TWO`) bits in `gt_buf` at `pos` for `window`.
+    pub(crate) fn resolve(
+        &mut self,
+        ctx: QueryContext<'_>,
+        subjects: &[GlobalSubjectId],
+        window: WindowId,
+        request: &RegionRequest<'_>,
+        pos: u32,
+        gt_buf: &mut [u8],
+    ) -> Result<(), CoreError> {
+        let has_ambiguous = gt_buf.iter().any(|&s| {
+            (s & (GT_ABSENT | GT_MISSING | GT_HAPLOID)) == 0
+                && (s & GT_STAR) != 0
+                && (s & GT_DOSAGE_MASK) == 0
+        });
+        if !has_ambiguous {
+            return Ok(());
         }
-    }
-    if ambiguous.is_empty() {
-        return Ok(());
-    }
-    let only_uid = BTreeSet::from([uid]);
-    let req = RegionRequest {
-        contig: window.contig,
-        range: pos..pos.saturating_add(1),
-        order: PrecedenceOrder::default_for_class(VariantClass::Snv),
-        only: modality,
-        alleles: Some(&only_uid),
-    };
-    let mut ws = WindowScan::load(ctx, window, &req)?;
-    ws.visit(|visit| {
-        if let Visit::Stripe { scan, .. } = visit {
-            for &(sidx, stripe, local) in &ambiguous {
-                if stripe == scan.stripe
-                    && scan.state.star_two.contains(local.0)
-                    && let Some(slot) = gt_buf.get_mut(sidx)
+        if !self.loaded {
+            self.load_window(ctx, subjects, window, request)?;
+        }
+        if let Some(indices) = self.by_pos.get(&pos) {
+            for &sidx in indices {
+                if let Some(slot) = gt_buf.get_mut(sidx)
+                    && (*slot & (GT_ABSENT | GT_MISSING | GT_HAPLOID)) == 0
+                    && (*slot & GT_STAR) != 0
+                    && (*slot & GT_DOSAGE_MASK) == 0
                 {
                     *slot |= GT_STAR_TWO;
                 }
             }
         }
         Ok(())
-    })
+    }
+
+    fn load_window(
+        &mut self,
+        ctx: QueryContext<'_>,
+        subjects: &[GlobalSubjectId],
+        window: WindowId,
+        request: &RegionRequest<'_>,
+    ) -> Result<(), CoreError> {
+        let mut by_stripe: HashMap<SubjectStripeId, Vec<(u16, usize)>> = HashMap::new();
+        for (sidx, &sub) in subjects.iter().enumerate() {
+            by_stripe
+                .entry(sub.stripe_id()?)
+                .or_default()
+                .push((sub.local_id().0, sidx));
+        }
+        let wanted_stripes: HashSet<SubjectStripeId> = by_stripe.keys().copied().collect();
+        let mut ws =
+            WindowScan::load_stripes(ctx, window, request, |st| wanted_stripes.contains(&st))?;
+        let site_pos: Vec<u32> = ws.sites.iter().map(|&(p, _)| p).collect();
+        let mut seen_stripe_pos: HashSet<(SubjectStripeId, u32)> = HashSet::new();
+        ws.visit(|visit| {
+            if let Visit::Stripe { site, scan, .. } = visit
+                && scan.state.has_star
+                && let Some(&pos) = site_pos.get(site)
+                && seen_stripe_pos.insert((scan.stripe, pos))
+                && let Some(members) = by_stripe.get(&scan.stripe)
+            {
+                for &(local, sidx) in members {
+                    if scan.state.star_two.contains(local) {
+                        self.by_pos.entry(pos).or_default().push(sidx);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.loaded = true;
+        Ok(())
+    }
 }
 
 /// Variant allele class matching `bcftools stats` / `bcftools +counts` + SV split.

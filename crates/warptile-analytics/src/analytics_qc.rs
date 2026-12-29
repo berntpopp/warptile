@@ -24,8 +24,8 @@ use crate::AnalyticsEngine as _;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats_count::types::{
-    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, fill_site_gt_states,
-    resolve_exact_star_two, subject_ac_an,
+    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, WindowStarTwoCache,
+    fill_site_gt_states, subject_ac_an,
 };
 use types::{KinshipAcc, f64_u64};
 pub use types::{
@@ -86,7 +86,12 @@ pub(crate) fn run_single_pass_qc(
     let is_female_x: Vec<bool> = index
         .subjects
         .iter()
-        .map(|&s| matches!(engine.subject_karyotype(s), Ok(SexKaryotype::XX)))
+        .map(|&s| {
+            matches!(
+                engine.subject_karyotype(s),
+                Ok(SexKaryotype::XX | SexKaryotype::Unknown)
+            )
+        })
         .collect();
     let mut scan = QcScanState {
         options,
@@ -150,6 +155,7 @@ pub(crate) fn run_single_pass_qc(
             ContigPloidyKind::ChrY => par.is_y_par(pos),
             _ => false,
         };
+        let mut star_two_cache = WindowStarTwoCache::default();
         engine.leaving_tile_cache(window, || {
             for_each_site(
                 regular_ctx,
@@ -173,13 +179,12 @@ pub(crate) fn run_single_pass_qc(
                     }
                     scan.total_sites = scan.total_sites.saturating_add(1);
                     fill_site_gt_states(site, &mut gt_buf);
-                    resolve_exact_star_two(
+                    star_two_cache.resolve(
                         regular_ctx,
                         &index.subjects,
                         window,
+                        &request,
                         site.pos,
-                        uid,
-                        options.modality,
                         &mut gt_buf,
                     )?;
                     if kind == ContigPloidyKind::ChrY && !par.is_y_par(site.pos) {
@@ -235,7 +240,42 @@ pub(crate) fn run_single_pass_qc(
                     only: options.modality,
                     alleles: win_alleles,
                 };
-                let mut last_pos: Option<u32> = None;
+                let mut pending_x: Option<(u32, Vec<u8>)> = None;
+                let mut pending_x_multi = false;
+                let mut last_y_pos: Option<u32> = None;
+                let flush_x = |scan: &mut QcScanState<'_>,
+                               pending: &mut Option<(u32, Vec<u8>)>,
+                               is_multi: &mut bool| {
+                    if let Some((_, ref x_gt)) = pending.take()
+                        && !*is_multi
+                    {
+                        let (mut ac, mut an) = (0_u64, 0_u64);
+                        for &s in x_gt {
+                            let (alt_c, called_n) = subject_ac_an(s);
+                            ac = ac.saturating_add(alt_c);
+                            an = an.saturating_add(called_n);
+                        }
+                        if an > 1 && ac > 0 && ac < an {
+                            let af = f64_u64(ac) / f64_u64(an);
+                            let copies = f64_u64(an);
+                            let exp_hom = 1.0 - 2.0 * af * (1.0 - af) * copies / (copies - 1.0);
+                            scan.x_sites = scan.x_sites.saturating_add(1);
+                            for (acc, &state) in scan.samples.iter_mut().zip(x_gt) {
+                                if (state & (GT_ABSENT | GT_MISSING)) != 0 {
+                                    continue;
+                                }
+                                acc.x_called = acc.x_called.saturating_add(1);
+                                acc.x_exp_hom += exp_hom;
+                                if (state & (GT_HAPLOID | GT_STAR)) == 0
+                                    && (state & GT_DOSAGE_MASK) == 1
+                                {
+                                    acc.x_het = acc.x_het.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    *is_multi = false;
+                };
                 engine.leaving_tile_cache(window, || {
                     for_each_site(
                         neutral_ctx,
@@ -243,40 +283,24 @@ pub(crate) fn run_single_pass_qc(
                         window,
                         &request,
                         |site: &mut SiteGenotypes| {
-                            if last_pos == Some(site.pos) {
-                                return Ok(());
-                            }
-                            last_pos = Some(site.pos);
-                            fill_site_gt_states(site, &mut gt_buf);
                             match kind {
                                 ContigPloidyKind::ChrX if !par.is_x_par(site.pos) => {
-                                    let (mut ac, mut an) = (0_u64, 0_u64);
-                                    for &s in &gt_buf {
-                                        let (alt_c, called_n) = subject_ac_an(s);
-                                        ac = ac.saturating_add(alt_c);
-                                        an = an.saturating_add(called_n);
-                                    }
-                                    if an > 1 && ac > 0 && ac < an {
-                                        let af = f64_u64(ac) / f64_u64(an);
-                                        let copies = f64_u64(an);
-                                        let exp_hom =
-                                            1.0 - 2.0 * af * (1.0 - af) * copies / (copies - 1.0);
-                                        scan.x_sites = scan.x_sites.saturating_add(1);
-                                        for (acc, &state) in scan.samples.iter_mut().zip(&gt_buf) {
-                                            if (state & (GT_ABSENT | GT_MISSING)) != 0 {
-                                                continue;
-                                            }
-                                            acc.x_called = acc.x_called.saturating_add(1);
-                                            acc.x_exp_hom += exp_hom;
-                                            if (state & (GT_HAPLOID | GT_STAR)) == 0
-                                                && (state & GT_DOSAGE_MASK) == 1
-                                            {
-                                                acc.x_het = acc.x_het.saturating_add(1);
-                                            }
+                                    if let Some((prev_pos, _)) = pending_x {
+                                        if prev_pos == site.pos {
+                                            pending_x_multi = true;
+                                            return Ok(());
                                         }
+                                        flush_x(&mut scan, &mut pending_x, &mut pending_x_multi);
                                     }
+                                    fill_site_gt_states(site, &mut gt_buf);
+                                    pending_x = Some((site.pos, gt_buf.clone()));
                                 }
                                 ContigPloidyKind::ChrY if !par.is_y_par(site.pos) => {
+                                    if last_y_pos == Some(site.pos) {
+                                        return Ok(());
+                                    }
+                                    last_y_pos = Some(site.pos);
+                                    fill_site_gt_states(site, &mut gt_buf);
                                     scan.y_sites = scan.y_sites.saturating_add(1);
                                     for (acc, &state) in scan.samples.iter_mut().zip(&gt_buf) {
                                         if (state & (GT_ABSENT | GT_MISSING)) == 0 {
@@ -290,6 +314,7 @@ pub(crate) fn run_single_pass_qc(
                         },
                     )
                 })?;
+                flush_x(&mut scan, &mut pending_x, &mut pending_x_multi);
             }
             Ok(())
         })?;
