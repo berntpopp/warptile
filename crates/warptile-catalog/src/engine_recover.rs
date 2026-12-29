@@ -404,8 +404,8 @@ impl WarptileEngine {
     }
 }
 
-pub(crate) async fn resolve_snapshot_pointers(
-    manifests: &ManifestManager<ObjectStoreCatalogKv>,
+pub(crate) async fn resolve_snapshot_pointers<K: crate::kv::CatalogKvStore>(
+    manifests: &ManifestManager<K>,
     snapshot: &ManifestSnapshot,
 ) -> Result<PartitionPointers, CoreError> {
     if let Some(dir_root) = &snapshot.directory

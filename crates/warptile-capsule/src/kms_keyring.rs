@@ -20,6 +20,19 @@ pub use crate::kms_provider::{
 
 /// Wire magic for KMS-wrapped per-stripe keyring blobs (`keys/s{stripe:05}.wkeyenc`).
 pub const MAGIC_STRIPE_KEYRING_V1: [u8; 8] = *b"WKEYENC1";
+/// Reserved system subject used by `meta_catalog` to encrypt `WCSP` sample pages.
+const SYSTEM_META_KEY_SUBJECT: GlobalSubjectId = GlobalSubjectId(u64::MAX);
+/// Reserved stripe hosting the system `meta_catalog` key (`GlobalSubjectId(u64::MAX)`) in
+/// [`EncryptedStripeKeyring`].
+pub const SYSTEM_KEYRING_STRIPE: SubjectStripeId = SubjectStripeId(u32::MAX);
+
+fn keyring_stripe_for(subject: GlobalSubjectId) -> Result<SubjectStripeId, CoreError> {
+    if subject == SYSTEM_META_KEY_SUBJECT {
+        Ok(SYSTEM_KEYRING_STRIPE)
+    } else {
+        subject.stripe_id()
+    }
+}
 
 enum StripeSlot {
     Active(BoxedKey),
@@ -247,7 +260,7 @@ impl EncryptedStripeKeyring {
     /// Returns [`CoreError::NotFound`] if the stripe is not loaded/initialized, or
     /// [`CoreError::CryptoShredded`] if `subject` was previously shredded.
     pub fn ensure_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let stripe = subject.stripe_id()?;
+        let stripe = keyring_stripe_for(subject)?;
         let mut guard = self
             .stripes
             .write()
@@ -288,7 +301,7 @@ impl EncryptedStripeKeyring {
     where
         F: FnOnce(&[u8], &ShredAuditCertificate) -> Result<(), CoreError>,
     {
-        let stripe = subject.stripe_id()?;
+        let stripe = keyring_stripe_for(subject)?;
         let mut guard = self
             .stripes
             .write()
@@ -438,7 +451,7 @@ impl EncryptedStripeKeyring {
         let mut slots = BTreeMap::new();
         for _ in 0..count {
             let subj = GlobalSubjectId(pcur.read_u64()?);
-            if subj.stripe_id()? != stripe {
+            if keyring_stripe_for(subj)? != stripe {
                 return Err(CoreError::Codec(format!(
                     "subject {subj} does not belong to stripe {}",
                     stripe.0
@@ -543,7 +556,7 @@ impl EnvelopeCryptor for EncryptedStripeKeyring {
         aad: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
         self.ensure_subject(subject)?;
-        let stripe = subject.stripe_id()?;
+        let stripe = keyring_stripe_for(subject)?;
         let guard = self
             .stripes
             .read()
@@ -564,7 +577,7 @@ impl EnvelopeCryptor for EncryptedStripeKeyring {
         envelope: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
-        let stripe = subject.stripe_id()?;
+        let stripe = keyring_stripe_for(subject)?;
         let guard = self
             .stripes
             .read()
@@ -579,13 +592,42 @@ impl EnvelopeCryptor for EncryptedStripeKeyring {
         }
     }
 
+    fn provision_subjects_batch(&self, subjects: &[GlobalSubjectId]) -> Result<usize, CoreError> {
+        let mut created = 0_usize;
+        let mut guard = self
+            .stripes
+            .write()
+            .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
+        for &subject in subjects {
+            let stripe = keyring_stripe_for(subject)?;
+            let state = guard.get_mut(&stripe).ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "stripe {} must be loaded or initialized before provisioning {subject}",
+                    stripe.0
+                ))
+            })?;
+            match state.slots.get(&subject) {
+                Some(StripeSlot::Active(_)) => {}
+                Some(StripeSlot::Shredded) => return Err(CoreError::CryptoShredded(subject)),
+                None => {
+                    let mut key = new_boxed_key();
+                    fill_random(key.as_mut_slice())?;
+                    state.slots.insert(subject, StripeSlot::Active(key));
+                    state.epoch = state.epoch.saturating_add(1);
+                    created = created.saturating_add(1);
+                }
+            }
+        }
+        Ok(created)
+    }
+
     fn shred_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
         let _ = self.shred_subject_with_certificate(subject)?;
         Ok(())
     }
 
     fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
-        let Ok(stripe) = subject.stripe_id() else {
+        let Ok(stripe) = keyring_stripe_for(subject) else {
             return false;
         };
         self.stripes.read().is_ok_and(|guard| {

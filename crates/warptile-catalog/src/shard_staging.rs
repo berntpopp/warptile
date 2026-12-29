@@ -513,7 +513,7 @@ where
             tokio::time::sleep(crate::manifest_manager::jittered_backoff(attempt - 1)).await;
         }
         // Load `base` FIRST so any concurrent commit after `base` triggers CasConflict!
-        let base = manifest_mgr
+        let mut base = manifest_mgr
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest not bootstrapped".to_owned()))?;
@@ -524,8 +524,19 @@ where
             write_commit_marker_idempotent(store, &receipt).await?;
             return Ok((receipt, existing_seq));
         }
+        if base.directory.is_some() {
+            base.partitions =
+                crate::engine_recover::resolve_snapshot_pointers(manifest_mgr, &base).await?;
+        }
+        let prev_ptrs = base.partitions.clone();
         let mut next = base.clone();
         apply_to_snapshot(&mut next, &receipt)?;
+        if let Some(dir_root) = next.directory.take() {
+            let mut dir = crate::manifest_directory::PagedCatalogDirectory::new(*dir_root);
+            dir.sync_from_flat_diff(manifest_mgr, &prev_ptrs, &next.partitions)
+                .await?;
+            next.directory = Some(Box::new(dir.into_root()));
+        }
         next.writer_id.clone_from(&batch_tag);
         match manifest_mgr.commit(base.seq, next).await {
             Ok(committed) => {

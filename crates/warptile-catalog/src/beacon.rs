@@ -261,6 +261,9 @@ impl BeaconService {
         let gran = self.effective_granularity(requested_granularity);
         let authorized_subjects = match &self.config.consent_registry {
             Some(reg) => reg.authorize(&access).authorized_count,
+            None if self.engine.is_lazy_readonly() => {
+                return self.err_response(500, "beacon requires hydrated catalog engine");
+            }
             None => self.total_active_subjects(),
         };
         let exists =

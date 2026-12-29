@@ -351,4 +351,51 @@ async fn commit_batch_with_manifest_is_idempotent_across_crash_and_concurrent_co
             .active_callsets,
         51
     );
+
+    // 5. V9 2-level directory compatibility: pointer changes made by apply_to_snapshot MUST be
+    //    synced into the V9 directory shards (never silently dropped by ManifestSnapshot::encode).
+    let v9_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let v9_kv = ObjectStoreCatalogKv::new(v9_store.clone(), "", CasStrategy::ConditionalUpdate);
+    let v9_mgr = ManifestManager::new(v9_kv, "catalog");
+    let mut v9_boot = ManifestSnapshot::empty(CatalogEpochId(1), 1_700_000_000_000);
+    let v9_dir = crate::manifest_directory::PagedCatalogDirectory::from_flat_pointers(
+        &v9_mgr,
+        &v9_boot.partitions,
+    )
+    .await
+    .unwrap();
+    v9_boot.directory = Some(Box::new(v9_dir.into_root()));
+    v9_mgr.bootstrap(v9_boot).await.unwrap();
+
+    let pack_id = random_blob_pack_id().unwrap();
+    let _ = stage_shard(
+        &v9_store,
+        "v9b1",
+        "w0",
+        vec![SubjectStripeId(0)],
+        vec![pack_id],
+        vec![],
+        3,
+    )
+    .await
+    .unwrap();
+    let (_, v9_seq) = commit_batch_with_manifest(&v9_store, &v9_mgr, "v9b1", &["w0"], |s, rec| {
+        s.counts.active_callsets += rec.total_callsets;
+        s.partitions
+            .pack
+            .insert(pack_id.0, "packs/v9-test.kv".to_owned());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let loaded_v9 = v9_mgr.load(v9_seq).await.unwrap();
+    assert!(loaded_v9.directory.is_some());
+    assert!(loaded_v9.partitions.pack.is_empty());
+    let resolved_v9 = crate::engine_recover::resolve_snapshot_pointers(&v9_mgr, &loaded_v9)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved_v9.pack.get(&pack_id.0).map(String::as_str),
+        Some("packs/v9-test.kv")
+    );
 }

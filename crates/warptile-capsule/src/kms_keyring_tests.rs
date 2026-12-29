@@ -89,11 +89,33 @@ fn kms_stripe_keyring_seals_reloads_shreds_and_enforces_monotonicity() {
     ));
 
     // Divergent blob at the SAME epoch must be rejected!
-    let kr_div = EncryptedStripeKeyring::new("store-fp-abc", kms).unwrap();
+    let kr_div = EncryptedStripeKeyring::new("store-fp-abc", kms.clone()).unwrap();
     kr_div.load_sealed_stripe(&pre_shred_blob).unwrap();
     kr_div.ensure_subject(GlobalSubjectId(99)).unwrap();
     let same_epoch_div = kr_div.seal_stripe(SubjectStripeId(0)).unwrap();
     assert!(kr2.load_sealed_stripe(&same_epoch_div).is_err());
+
+    // Reserved system subject (GlobalSubjectId(u64::MAX), used by meta_catalog WCSP encryption)
+    // must provision, encrypt, seal, reload, and decrypt without stripe_id u32 overflow.
+    let sys_subj = GlobalSubjectId(u64::MAX);
+    kr_div.init_stripe(super::SYSTEM_KEYRING_STRIPE).unwrap();
+    assert_eq!(kr_div.provision_subjects_batch(&[sys_subj]).unwrap(), 1);
+    assert_eq!(kr_div.provision_subjects_batch(&[sys_subj]).unwrap(), 0);
+    let ct_sys = kr_div
+        .encrypt_with_aad(sys_subj, b"wcsp-page-bytes", b"wcsp:s0")
+        .unwrap();
+    let sealed_sys = kr_div.seal_stripe(super::SYSTEM_KEYRING_STRIPE).unwrap();
+    let kr_sys = EncryptedStripeKeyring::new("store-fp-abc", kms).unwrap();
+    assert_eq!(
+        kr_sys.load_sealed_stripe(&sealed_sys).unwrap(),
+        super::SYSTEM_KEYRING_STRIPE
+    );
+    assert_eq!(
+        kr_sys
+            .decrypt_with_aad(sys_subj, &ct_sys, b"wcsp:s0")
+            .unwrap(),
+        b"wcsp-page-bytes"
+    );
 
     assert!(matches!(
         CloudKmsSpec::parse("aws-kms://arn:aws:kms:eu-central-1:123:key/abc").unwrap(),

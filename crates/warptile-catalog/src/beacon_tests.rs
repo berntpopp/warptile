@@ -79,3 +79,25 @@ async fn small_spanning_deletion_count_suppresses_star_an_and_allele_frequency()
     assert_eq!(freq_large["alleleNumberNonStar"], 34);
     assert!(freq_large["alleleFrequency"].as_f64().is_some());
 }
+
+#[tokio::test]
+async fn beacon_individuals_fails_closed_on_lazy_directory_engine() {
+    let store = Arc::new(InMemory::new());
+    let kv = ObjectStoreCatalogKv::new(store.clone(), "", CasStrategy::ConditionalUpdate);
+    let mut engine = WarptileEngine::open_with(store.clone(), kv.clone(), EngineConfig::default())
+        .await
+        .unwrap();
+    engine.enable_two_level_directory().await.unwrap();
+    engine.flush().await.unwrap();
+    let lazy_cfg = EngineConfig {
+        lazy_directory: true,
+        ..EngineConfig::default()
+    };
+    let lazy = WarptileEngine::open_with(store, kv, lazy_cfg)
+        .await
+        .unwrap();
+    assert!(lazy.is_lazy_readonly());
+    let svc = BeaconService::new(Arc::new(lazy), BeaconConfig::default_human("GRCh38"), None);
+    let resp = svc.handle_individuals(None, None, Some(BeaconGranularity::Count));
+    assert_eq!(resp.status, 500);
+}
