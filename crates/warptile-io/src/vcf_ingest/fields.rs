@@ -4,9 +4,7 @@
 //! hold them exactly (missing entries, `PL` above `65,535`, unexpected arity), the source text is
 //! kept verbatim in a `FORMAT:` tag instead of being rounded, clamped, or shifted.
 
-use warptile_core::{
-    CoreError, ExtTagValue, GenotypeCall, LocalAlleleProjection, MissingQuality, PhaseInfo,
-};
+use warptile_core::{CoreError, ExtTagValue, GenotypeCall, LocalAlleleProjection, PhaseInfo};
 
 /// Allele-indexed integers with missing entries preserved.
 pub(super) type IntList = Vec<Option<u32>>;
@@ -62,10 +60,6 @@ impl SampleFields {
     /// Depth that qualifies the call: `MIN_DP` of a reference block, else `DP`.
     pub(super) fn min_depth(&self) -> Option<u32> {
         self.min_dp.or(self.dp)
-    }
-
-    pub(super) fn missing(&self) -> MissingQuality {
-        MissingQuality::of(self.gq, self.dp)
     }
 
     /// Read depth for 1-based `alt` allele without deriving the full local-allele projection.

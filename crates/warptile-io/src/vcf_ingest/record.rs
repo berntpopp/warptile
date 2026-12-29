@@ -276,16 +276,19 @@ fn emit_pure_ref_block(
     };
     let end_0based_excl = site.ref_block_end(fields.ref_block_len)?;
     if !fields.gt.is_called_ref_only() {
+        let is_gt_only = mode.options.storage_profile.is_gt_only();
+        let gq = fields.gq.filter(|_| !is_gt_only);
+        let min_dp = fields.min_depth().filter(|_| !is_gt_only);
         // Kept in the capsule so an export reproduces the no-call block.
         let block = ReferenceBlockInterval {
             contig: site.contig,
             start_0based: site.pos_0based,
             end_0based_excl,
             band: CallabilityBand::Band0Uncallable,
-            min_dp: fields.min_depth().unwrap_or(0),
-            min_gq: fields.gq.unwrap_or(0),
+            min_dp: min_dp.unwrap_or(0),
+            min_gq: gq.unwrap_or(0),
             attrs: RefBlockAttrs {
-                missing: warptile_core::MissingQuality::of(fields.gq, fields.min_depth()),
+                missing: warptile_core::MissingQuality::of(gq, min_dp),
                 phased: is_phased_no_call(&fields.gt),
                 ..RefBlockAttrs::default()
             },
@@ -400,11 +403,15 @@ fn emit_alt_record(
     partition: PartitionKind,
     capsule: &mut WarpCapsuleData,
 ) -> Result<(), CoreError> {
+    let is_gt_only = mode.options.storage_profile.is_gt_only();
     let alt_idx = alt.alt_idx_1based;
-    let alt_depth = fields.alt_depth(alt_idx);
+    let raw_alt_depth = fields.alt_depth(alt_idx);
+    let alt_depth = raw_alt_depth.filter(|_| !is_gt_only);
     let dosage = fields.gt.alt_dosage_for(alt_idx);
     let ref_only = fields.gt.is_called_ref_only();
-    let depth = fields.dp.unwrap_or(0);
+    let dp = fields.dp.filter(|_| !is_gt_only);
+    let depth = dp.unwrap_or(0);
+    let gq = fields.gq.filter(|_| !is_gt_only);
 
     // The same holds for a call of other alleles, such as `0/2` for the first one.
     let lacks_allele = ref_only
@@ -412,7 +419,8 @@ fn emit_alt_record(
             && dosage == 0
             && fields.gt.called_ploidy() > 0);
     let min_witness_ad = mode.options.effective_min_witness_ad();
-    if lacks_allele
+    if !is_gt_only
+        && lacks_allele
         && !alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
         && let Some(ad_alt) = alt_depth
         && let Some(witness) = build_witness(
@@ -438,8 +446,8 @@ fn emit_alt_record(
         capsule.spanning_deletions.push(span);
     }
 
-    let derived_vaf =
-        fraction_for_alt(&fields.vaf, alt_idx).or_else(|| depth_fraction(alt_depth, depth));
+    let derived_vaf = fraction_for_alt(&fields.vaf, alt_idx)
+        .or_else(|| depth_fraction(raw_alt_depth, fields.dp.unwrap_or(0)));
     let somatic_vaf = derived_vaf
         .filter(|_| partition == PartitionKind::SomaticDisjoint)
         .map(LogMicroVaf::from_fraction);
@@ -453,7 +461,7 @@ fn emit_alt_record(
     // hom-ref witness (#69).
     let emit_hom_ref_witness_record = !mode.options.storage_profile.is_locus_only()
         && ref_only
-        && alt_depth.is_some_and(|ad| is_witness_depth(ad, fields.dp, min_witness_ad));
+        && alt_depth.is_some_and(|ad| is_witness_depth(ad, dp, min_witness_ad));
     let should_emit = keeps_every_record(mode)
         || dosage > 0
         || mode.kept.iter().any(|o| o.alt == alt_idx)
@@ -486,11 +494,7 @@ fn emit_alt_record(
         gt: fields.gt.clone(),
         phase: fields.phase.clone(),
         filter: site.filter.clone(),
-        gq: if mode.options.storage_profile.is_gt_only() {
-            0
-        } else {
-            fields.gq.unwrap_or(0)
-        },
+        gq: gq.unwrap_or(0),
         dp: depth,
         alt_depth,
         somatic_vaf,
@@ -502,7 +506,7 @@ fn emit_alt_record(
         m5mc: fields.m5mc.or(site.info_m5mc),
         m5hmc: fields.m5hmc.or(site.info_m5hmc),
         ploidy_override,
-        missing: fields.missing(),
+        missing: warptile_core::MissingQuality::of(gq, dp),
         ext_tags: build_record_ext_tags(site, fields, alt, raw),
     });
     Ok(())

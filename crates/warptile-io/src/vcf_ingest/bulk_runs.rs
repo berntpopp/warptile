@@ -8,7 +8,7 @@
 use warptile_capsule::WarpCapsuleData;
 use warptile_core::{
     CallabilityBand, ContigId, GenotypeCall, MissingQuality, OneCopy, PloidyException,
-    RefBlockAttrs, ReferenceBlockInterval, StorageProfile, WINDOW_SIZE_BP,
+    RefBlockAttrs, ReferenceBlockInterval, WINDOW_SIZE_BP,
 };
 
 use super::VcfIngestOptions;
@@ -29,22 +29,24 @@ pub(super) struct RefEvidence {
 }
 
 impl RefEvidence {
+    /// [`warptile_core::StorageProfile::LocusGt`] keeps neither quality nor depth, so they must not
+    /// decide there which calls make up a block, whichever way a line is read.
     pub(super) fn new(
         gq: Option<u8>,
         dp: Option<u32>,
         ploidy: Option<PloidyException>,
         options: &VcfIngestOptions,
     ) -> Self {
-        let band = CallabilityBand::from_call(gq, dp, options.min_dp);
+        let (gq, dp) = if options.storage_profile.is_gt_only() {
+            (None, None)
+        } else {
+            (gq, dp)
+        };
         Self {
-            band: normalize_band_for_profile(band, options.storage_profile),
+            band: CallabilityBand::from_call(gq, dp, options.min_dp),
             min_dp: dp.unwrap_or(0),
             min_gq: gq.unwrap_or(0),
-            missing: if options.storage_profile.is_gt_only() {
-                MissingQuality::of(None, None)
-            } else {
-                MissingQuality::of(gq, dp)
-            },
+            missing: MissingQuality::of(gq, dp),
             ploidy,
             phased: false,
             called_first: false,
@@ -97,19 +99,6 @@ impl RefEvidence {
                 one_copy: self.one_copy,
             },
         }
-    }
-}
-
-/// Collapses all callable bands to [`CallabilityBand::Band3HighPass`] in
-/// [`StorageProfile::LocusGt`] mode, which stores no qualities.
-pub(super) const fn normalize_band_for_profile(
-    band: CallabilityBand,
-    profile: StorageProfile,
-) -> CallabilityBand {
-    if profile.is_gt_only() && !matches!(band, CallabilityBand::Band0Uncallable) {
-        CallabilityBand::Band3HighPass
-    } else {
-        band
     }
 }
 

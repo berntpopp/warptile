@@ -460,13 +460,8 @@ fn push_ref_cell_direct(
     } else {
         OneCopy::Unknown
     };
-    let gq_eff = if options.storage_profile.is_gt_only() {
-        None
-    } else {
-        gq
-    };
     let ploidy = ploidy_override(site, copies)?;
-    let evidence = RefEvidence::new(gq_eff, depth, ploidy, options)
+    let evidence = RefEvidence::new(gq, depth, ploidy, options)
         .with_phased(phased)
         .with_one_copy(one_copy);
     state

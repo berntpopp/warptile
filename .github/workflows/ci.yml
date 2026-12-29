@@ -42,8 +42,8 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: dev-base-1.100.1
-          cache-on-failure: true
+          shared-key: v2-dev-base-1.100.1
+          cache-on-failure: false
       # The durability tests abort a command at each of its writes. Ubuntu hands every abort to its
       # crash reporter, which reads the memory of the process and takes about a second.
       - name: No crash reports
@@ -62,24 +62,22 @@ jobs:
         include:
           - name: catalog
             target: test-catalog
-            nextest_flags: ""
-            cache_key: dev-catalog-1.100.1
+            cache_key: v2-dev-catalog-1.100.1
           - name: analytics
             target: test-analytics
-            nextest_flags: ""
-            cache_key: dev-analytics-1.100.1
+            cache_key: v2-dev-analytics-1.100.1
+          - name: sql
+            target: test-sql
+            cache_key: v2-dev-sql-1.100.1
           - name: cli (1/2)
-            target: test-cli
-            nextest_flags: "--partition count:1/2"
-            cache_key: dev-cli-1.100.1
+            target: test-cli-1
+            cache_key: v2-dev-cli-lean-1.100.1
           - name: cli (2/2)
-            target: test-cli
-            nextest_flags: "--partition count:2/2"
-            cache_key: dev-cli-1.100.1
+            target: test-cli-2
+            cache_key: v2-dev-cli-lean-1.100.1
           - name: cli-versions
             target: test-cli-versions
-            nextest_flags: ""
-            cache_key: dev-cli-1.100.1
+            cache_key: v2-dev-cli-lean-1.100.1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -91,13 +89,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ${{ matrix.cache_key }}
-          cache-on-failure: true
+          cache-on-failure: false
       - name: No crash reports
         run: |
           cat /proc/sys/kernel/core_pattern
           sudo sysctl -w kernel.core_pattern=core
       - name: Run ${{ matrix.name }} tests
-        run: make ${{ matrix.target }} NEXTEST_FLAGS="${{ matrix.nextest_flags }}"
+        run: make ${{ matrix.target }}
 
   parity:
     name: Genotype parity with bcftools
@@ -110,8 +108,8 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: release-1.100.1
-          cache-on-failure: true
+          shared-key: v2-release-lean-1.100.1
+          cache-on-failure: false
       - name: Install bcftools
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
       - name: Compare allele counts on synthetic VCFs
@@ -130,15 +128,15 @@ jobs:
           toolchain: "1.95"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: msrv-1.95
-          cache-on-failure: true
+          shared-key: v2-msrv-1.95
+          cache-on-failure: false
       - name: Check workspace on MSRV
         run: cargo check --locked --workspace --all-targets
 
   release-check:
     name: Release Build & Cluster Smoke Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -149,12 +147,84 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: release-1.100.1
-          cache-on-failure: true
+          shared-key: v2-release-1.100.1
+          cache-on-failure: false
       - name: Install tabix for HTSlib index parity
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends tabix
       - name: Run release-mode tests and cluster lock smoke check
         run: make test-release
+
+  python-bindings:
+    name: Python Bindings (warptile-py & PyArrow)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: v2-py-1.100.1
+          cache-on-failure: false
+      - name: Build warptile-py wheel and run PyArrow Arrow C Stream round-trip
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/py-venv"
+          "$RUNNER_TEMP/py-venv/bin/pip" install --upgrade pip "maturin>=1.7,<2.0" pyarrow
+          "$RUNNER_TEMP/py-venv/bin/maturin" build \
+            --manifest-path crates/warptile-py/Cargo.toml \
+            --locked \
+            --out "$RUNNER_TEMP/wheels"
+          "$RUNNER_TEMP/py-venv/bin/pip" install --force-reinstall "$RUNNER_TEMP/wheels/"warptile-*.whl
+          cargo build --locked -p warptile-cli --no-default-features --features mimalloc
+          WARPTILE_BIN="${CARGO_TARGET_DIR:-target}/debug/warptile" "$RUNNER_TEMP/py-venv/bin/python" - <<'PY'
+          import os, subprocess, tempfile
+          import pyarrow as pa
+          import warptile
+
+          cli = os.environ["WARPTILE_BIN"]
+          vcf = (
+              "##fileformat=VCFv4.2\n"
+              "##contig=<ID=chr1,length=248956422>\n"
+              "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n"
+              "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n"
+              "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n"
+              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+              "chr1\t100\trs1\tA\tG\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30\t0/0:45:28\n"
+              "chr1\t70000\trs2\tC\tT\t55\tPASS\t.\tGT:GQ:DP\t1/1:60:32\t0/1:55:29\n"
+          )
+          with tempfile.TemporaryDirectory() as tmp:
+              store_dir = os.path.join(tmp, "store")
+              vcf_path = os.path.join(tmp, "cohort.vcf")
+              with open(vcf_path, "w", encoding="utf-8") as fh:
+                  fh.write(vcf)
+              subprocess.run([cli, "init", "--store", store_dir, "--plaintext"], check=True)
+              subprocess.run([cli, "ingest", "--store", store_dir, "--plaintext", "--input", vcf_path], check=True)
+              store = warptile.open(store_dir, plaintext=True)
+              summary = store.summary()
+              assert summary["callset_count"] == 2, summary
+              assert summary["window_count"] == 2, summary
+
+              # Zero-copy Arrow C Stream (__arrow_c_stream__) via PyArrow RecordBatchReader.
+              tbl = pa.RecordBatchReader.from_stream(store.scan(batch_size=1)).read_all()
+              assert tbl.num_rows == 2, tbl
+              assert set(tbl.column_names) >= {"contig", "pos_0based", "ac", "an_non_star"}
+
+              # Region-pruned projection via to_pyarrow().
+              reg = store.scan(
+                  region="chr1:65537-80000",
+                  fields=["contig", "pos_0based", "ac"],
+              ).to_pyarrow().read_all()
+              assert reg.num_rows == 1, reg
+              assert reg.column("contig").to_pylist() == ["chr1"]
+              assert reg.column("pos_0based").to_pylist() == [69999]
+              assert reg.column("ac").to_pylist() == [3]
+
+              # Single-callset capsule scan.
+              cap = store.scan_callset(1).to_pyarrow().read_all()
+              assert cap.num_rows == 2, cap
+          PY
 
   supply-chain:
     name: Supply Chain (cargo-deny)

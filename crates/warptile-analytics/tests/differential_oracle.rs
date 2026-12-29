@@ -422,9 +422,15 @@ fn differential_summaries_after_deletions() {
         Ok(())
     };
     let steps = (first, later, prop::sample::select(PROFILES.to_vec()));
-    TestRunner::new(config).run(&steps, run).unwrap();
-    let (all, beside_newcomers) = changed.get();
-    assert!(all > 100 && beside_newcomers > 30, "{:?}", changed.get());
+    let is_enough = || changed.get().0 > 100 && changed.get().1 > 30;
+    // How often summaries can be changed differs widely between draws, so a poor one gets more cases.
+    for _ in 0..4 {
+        TestRunner::new(config.clone()).run(&steps, run).unwrap();
+        if is_enough() {
+            break;
+        }
+    }
+    assert!(is_enough(), "{:?}", changed.get());
 }
 
 /// First changes, newcomers, erased people, profile, and whether the alleles of the erased are unlisted.

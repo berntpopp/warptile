@@ -1,4 +1,4 @@
-.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-cli test-cli-versions test-release parity gcs-check bench
+.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-sql test-cli-1 test-cli-2 test-cli-versions test-release parity gcs-check bench
 
 # Auto-detect cargo-nextest (set USE_NEXTEST=0 to force plain `cargo test`).
 USE_NEXTEST ?= $(if $(shell cargo nextest --version >/dev/null 2>&1 && echo 1),1,0)
@@ -53,15 +53,20 @@ ci-check: quality
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
 # The parts of `ci-check` that CI runs at the same time; together they run every test across all
-# 10 workspace crates with zero overlap. A new CLI test file belongs to `test-cli` unless listed here.
+# 10 workspace crates with zero overlap. A new CLI test file belongs to `test-cli-1`/`test-cli-2`
+# unless listed here.
 CLI_VERSION_TESTS := versions versions_locus versions_many
-CLI_TESTS := $(filter-out $(CLI_VERSION_TESTS),$(basename $(notdir $(wildcard crates/warptile-cli/tests/*.rs))))
+CLI_SQL_TESTS := sql_provider_tests homref_issue70_tests
+CLI_TESTS := $(sort $(filter-out $(CLI_VERSION_TESTS) $(CLI_SQL_TESTS),$(basename $(notdir $(wildcard crates/warptile-cli/tests/*.rs)))))
+CLI_TESTS_1 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 1')
+CLI_TESTS_2 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 0')
+CLI_LEAN_FLAGS := --no-default-features --features mimalloc
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
 test-base:
-	$(call run-tests,--workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-cli,doc)
+	$(call run-tests,--workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-sql --exclude warptile-cli,doc)
 
 test-catalog:
 	$(call run-tests,-p warptile-catalog,doc)
@@ -69,11 +74,18 @@ test-catalog:
 test-analytics:
 	$(call run-tests,-p warptile-analytics,doc)
 
-test-cli:
-	$(call run-tests,-p warptile-cli --bins $(addprefix --test ,$(CLI_TESTS)),)
+test-sql:
+	$(call run-tests,-p warptile-sql,doc)
+	$(call run-tests,-p warptile-cli --features sql $(addprefix --test ,$(CLI_SQL_TESTS)),)
+
+test-cli-1:
+	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) --bins $(addprefix --test ,$(CLI_TESTS_1)),)
+
+test-cli-2:
+	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_TESTS_2)),)
 
 test-cli-versions:
-	$(call run-tests,-p warptile-cli $(addprefix --test ,$(CLI_VERSION_TESTS)),)
+	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_VERSION_TESTS)),)
 
 # Release-build verification (#42): builds optimized binary + runs release-mode unit & integration smoke tests.
 test-release:
@@ -84,11 +96,11 @@ test-release:
 
 # Needs bcftools with the fill-tags plugin.
 parity:
-	cargo build --locked --release -p warptile-cli
+	cargo build --locked --release -p warptile-cli $(CLI_LEAN_FLAGS)
 	./scripts/parity/run_synthetic.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "$${CARGO_TARGET_DIR:-target}/parity"
 
 gcs-check:
-	cargo build --locked --release -p warptile-cli
+	cargo build --locked --release -p warptile-cli $(CLI_LEAN_FLAGS)
 	./scripts/gcs/run.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
 	./scripts/gcs/machines.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
 

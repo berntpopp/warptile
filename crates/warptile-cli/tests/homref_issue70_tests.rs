@@ -539,14 +539,17 @@ async fn variant_only_store_warns_and_assume_hom_ref_restores_all_cohort_analyti
         stats_stderr.contains("total_ref_blocks == 0"),
         "expected variant-only warning from `stats`, got: {stats_stderr}"
     );
-    let (_, sql_stderr) = store.run(
-        "sql",
-        &["--plaintext", "SELECT count(*) AS n FROM variants"],
-    );
-    assert!(
-        sql_stderr.contains("total_ref_blocks == 0"),
-        "expected variant-only warning from `sql`, got: {sql_stderr}"
-    );
+    #[cfg(feature = "sql")]
+    {
+        let (_, sql_stderr) = store.run(
+            "sql",
+            &["--plaintext", "SELECT count(*) AS n FROM variants"],
+        );
+        assert!(
+            sql_stderr.contains("total_ref_blocks == 0"),
+            "expected variant-only warning from `sql`, got: {sql_stderr}"
+        );
+    }
 
     // Engine-level gene-test with target-BED `AssumeHomRef`:
     let mut gene_targets = BTreeMap::new();

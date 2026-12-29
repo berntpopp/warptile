@@ -213,10 +213,20 @@ impl<K: CatalogKvStore> ManifestManager<K> {
     /// # Errors
     /// Returns KV or decoding errors.
     pub async fn load_latest(&self) -> Result<Option<ManifestSnapshot>, CoreError> {
-        match self.latest_seq().await? {
-            Some(seq) => Ok(Some(self.load(seq).await?)),
-            None => Ok(None),
+        let mut latest = self.latest_seq().await?;
+        while let Some(seq) = latest {
+            match self.load(seq).await {
+                // Newer ones can be committed after the first request, and a cleanup then removes it.
+                Err(e @ CoreError::NotFound(_)) => {
+                    latest = self.latest_seq().await?;
+                    if latest.is_none_or(|newer| newer <= seq) {
+                        return Err(e);
+                    }
+                }
+                loaded => return loaded.map(Some),
+            }
         }
+        Ok(None)
     }
 
     /// Lists committed snapshot sequences in ascending order.
@@ -351,7 +361,7 @@ mod tests {
     use warptile_core::CatalogEpochId;
 
     use super::*;
-    use crate::kv::InMemoryCatalogKv;
+    use crate::kv::{InMemoryCatalogKv, KvValue};
 
     #[tokio::test]
     async fn retry_exhaustion_and_lagging_head_recovery() {
@@ -383,5 +393,75 @@ mod tests {
             })
             .await;
         assert!(matches!(err, Err(CoreError::CasConflict { .. })));
+    }
+
+    /// Removes the content of a snapshot when it is asked for, as a cleanup does that runs after
+    /// another commit.
+    struct CleanupBetween {
+        kv: InMemoryCatalogKv,
+        outdated: &'static str,
+        newer: Option<(&'static str, Bytes)>,
+    }
+
+    impl CatalogKvStore for CleanupBetween {
+        async fn get(&self, key: &str) -> Result<Option<KvValue>, CoreError> {
+            let mut found = self.kv.get(key).await?;
+            if key == self.outdated {
+                if let Some((newer, bytes)) = &self.newer {
+                    let _ = self.kv.put_if_not_exists(newer, bytes.clone()).await;
+                }
+                if let Some(found) = &mut found {
+                    found.value = Bytes::from_static(&MAGIC_RETIRED_SNAPSHOT);
+                }
+            }
+            Ok(found)
+        }
+
+        async fn exists(&self, key: &str) -> Result<bool, CoreError> {
+            self.kv.exists(key).await
+        }
+
+        async fn put_if_not_exists(&self, key: &str, value: Bytes) -> Result<KvVersion, CoreError> {
+            self.kv.put_if_not_exists(key, value).await
+        }
+
+        async fn compare_and_swap(
+            &self,
+            key: &str,
+            expected: &KvVersion,
+            value: Bytes,
+        ) -> Result<KvVersion, CoreError> {
+            self.kv.compare_and_swap(key, expected, value).await
+        }
+
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, CoreError> {
+            self.kv.list_prefix(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_removed_while_it_is_opened_is_replaced_by_the_newer_one() {
+        let mut newer = ManifestSnapshot::empty(CatalogEpochId(0), 1);
+        newer.seq = SnapshotSeq(1);
+        newer.parent_seq = Some(SnapshotSeq(0));
+        let newer = Bytes::from(newer.encode().unwrap());
+        for newer in [Some(("t/manifest/snap/00000000000000000001", newer)), None] {
+            let has_newer = newer.is_some();
+            let kv = CleanupBetween {
+                kv: InMemoryCatalogKv::new(),
+                outdated: "t/manifest/snap/00000000000000000000",
+                newer,
+            };
+            let mgr = ManifestManager::new(kv, "t");
+            let first = ManifestSnapshot::empty(CatalogEpochId(0), 1);
+            mgr.bootstrap(first).await.unwrap();
+            let loaded = mgr.load_latest().await;
+            if has_newer {
+                assert_eq!(loaded.unwrap().unwrap().seq, SnapshotSeq(1));
+            } else {
+                // Without a newer one, the store is damaged.
+                assert!(matches!(loaded, Err(CoreError::NotFound(_))));
+            }
+        }
     }
 }

@@ -10,18 +10,28 @@ use warptile_catalog::Fact;
 use warptile_core::StorageProfile;
 
 use crate::contig::ContigRegistry;
-use crate::vcf_ingest::{StreamingBulkConfig, VcfIngestOptions, stream_vcf_reader_bulk_collapsing};
+use crate::vcf_ingest::{
+    StreamingBulkConfig, VcfIngestOptions, ingest_vcf_str, stream_vcf_reader_bulk_collapsing,
+};
 
 fn collect_facts(vcf: &str, max_open_records: usize) -> BTreeMap<(u32, u32), Vec<Fact>> {
+    facts_of(StorageProfile::LocusBcf, vcf, max_open_records)
+}
+
+fn facts_of(
+    storage_profile: StorageProfile,
+    vcf: &str,
+    max_open_records: usize,
+) -> BTreeMap<(u32, u32), Vec<Fact>> {
     let mut headers = HeaderTemplateStore::new();
     let mut contigs = ContigRegistry::new();
     let opts = VcfIngestOptions {
-        storage_profile: StorageProfile::LocusBcf,
+        storage_profile,
         ..VcfIngestOptions::default()
     };
     let cfg = StreamingBulkConfig {
-        storage_profile: StorageProfile::LocusBcf,
         max_open_records,
+        storage_profile,
         ..StreamingBulkConfig::default()
     };
     let mut by_win: BTreeMap<(u32, u32), Vec<Fact>> = BTreeMap::new();
@@ -94,4 +104,117 @@ chr1\t2000\t.\tATC\tGTC\t80\tPASS\t.\tGT:GQ:DP:LAA:LAD\t1/1:80:35:1:0,35\t0/0:50
         !leftover_single,
         "diploid call after mid-window drain must clear earlier half-call Ploidy(1) at pos 999"
     );
+}
+
+/// `locus-gt` keeps neither quality nor depth, so a file with them has the facts of one without,
+/// also where usual lines and those that need the full parser (`LAA`) follow each other.
+#[test]
+fn quality_does_not_decide_about_genotypes_alone() {
+    let vcf = |calls: [&str; 5]| {
+        let mut text = String::from(
+            "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=248956422>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=LAA,Number=.,Type=Integer,Description=\"Local alt alleles\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\n",
+        );
+        for (pos, call) in (1_u32..).zip(calls) {
+            let keys = if pos % 2 == 0 { "GT:LAA" } else { "GT" };
+            let rated = call.matches(':').count() > keys.matches(':').count();
+            let more = if rated { ":GQ:DP" } else { "" };
+            let site = format!("chr1\t{pos}00\t.\tA\tC\t.\tPASS\t.");
+            text.extend([site.as_str(), "\t", keys, more, "\t", call, "\n"]);
+        }
+        facts_of(StorageProfile::LocusGt, &text, 1_000)
+    };
+    let plain = vcf(["0/0", "0/0:1", "0/1", "0/1:1", "0/0"]);
+    let rated = vcf([
+        "0/0:30:20",
+        "0/0:1:0:3",
+        "0/1:25:9",
+        "0/1:1:12:40",
+        "0/0:60:1",
+    ]);
+    assert_eq!(rated, plain);
+}
+
+/// Regression test: `locus-gt` fallback (`LAA`/`LAD`) must drop `dp`, `alt_depth`, and
+/// `SubthresholdWitness` identically to the fast path, including `0/0` + `LAA` and multiallelic
+/// `0/2` calls with sub-threshold reads on uncalled alleles.
+#[test]
+fn locus_gt_fallback_matches_fast_path_for_dp_alt_depth_and_witnesses() {
+    let header = "\
+##fileformat=VCFv4.3
+##contig=<ID=chr1,length=248956422>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">
+##FORMAT=<ID=LAA,Number=.,Type=Integer,Description=\"Local alt alleles\">
+##FORMAT=<ID=LAD,Number=.,Type=Integer,Description=\"Local allelic depths\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0
+";
+    let plain = format!(
+        "{header}\
+chr1\t100\t.\tA\tC,G\t.\tPASS\t.\tGT\t0/0
+chr1\t200\t.\tA\tC,G\t.\tPASS\t.\tGT\t0/2
+chr1\t300\t.\tA\tC\t.\tPASS\t.\tGT\t0/1
+chr1\t300\t.\tA\tG\t.\tPASS\t.\tGT\t0/0
+"
+    );
+    let fast_with_reads = format!(
+        "{header}\
+chr1\t100\t.\tA\tC,G\t.\tPASS\t.\tGT:GQ:DP:AD\t0/0:20:3:1,2,0
+chr1\t200\t.\tA\tC,G\t.\tPASS\t.\tGT:GQ:DP:AD\t0/2:40:30:10,5,15
+chr1\t300\t.\tA\tC\t.\tPASS\t.\tGT:GQ:DP:AD\t0/1:35:25:12,13
+chr1\t300\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP:AD\t0/0:15:3:1,2
+"
+    );
+    let fallback_laa = format!(
+        "{header}\
+chr1\t100\t.\tA\tC,G\t.\tPASS\t.\tGT:GQ:DP:LAA:LAD\t0/0:20:3:1:1,2
+chr1\t200\t.\tA\tC,G\t.\tPASS\t.\tGT:GQ:DP:LAA:LAD\t0/2:40:30:1,2:10,5,15
+chr1\t300\t.\tA\tC\t.\tPASS\t.\tGT:GQ:DP:LAA:LAD\t0/1:35:25:1:12,13
+chr1\t300\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP:LAA:LAD\t0/0:15:3:1:1,2
+"
+    );
+
+    let plain_facts = facts_of(StorageProfile::LocusGt, &plain, 1_000);
+    let fast_facts = facts_of(StorageProfile::LocusGt, &fast_with_reads, 1_000);
+    let fallback_facts = facts_of(StorageProfile::LocusGt, &fallback_laa, 1_000);
+    assert_eq!(fast_facts, plain_facts, "fast path must ignore GQ/DP/AD");
+    assert_eq!(
+        fallback_facts, fast_facts,
+        "LAA/LAD fallback must produce identical facts to fast path under locus-gt"
+    );
+    assert!(
+        fallback_facts
+            .values()
+            .flatten()
+            .all(|f| !matches!(f, Fact::Witness(_))),
+        "locus-gt must never emit SubthresholdWitness facts"
+    );
+
+    // Also verify non-collapsing record emission strips dp, alt_depth, gq, and witnesses under locus-gt.
+    let mut headers = HeaderTemplateStore::new();
+    let mut contigs = ContigRegistry::new();
+    let opts = VcfIngestOptions {
+        storage_profile: StorageProfile::LocusGt,
+        ..VcfIngestOptions::default()
+    };
+    let ingested = ingest_vcf_str(&fallback_laa, &opts, &mut headers, &mut contigs, None).unwrap();
+    let cap = &ingested[0].data;
+    assert!(
+        cap.witnesses.is_empty(),
+        "locus-gt must not emit capsule witnesses, got {:?}",
+        cap.witnesses
+    );
+    for rec in &cap.records {
+        assert_eq!(rec.gq, 0);
+        assert_eq!(rec.gq_opt(), None);
+        assert_eq!(rec.dp, 0);
+        assert_eq!(rec.dp_opt(), None);
+        assert_eq!(rec.alt_depth, None);
+    }
 }
