@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-analytics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "fastrand",
@@ -4110,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-capsule"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chacha20poly1305",
  "crc32fast",
@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-catalog"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -4200,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-codec"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "fastrand",
@@ -4214,7 +4214,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags",
@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -4260,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-py"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-pyarrow",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-sql"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "warptile-stripe"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "coitrees",
