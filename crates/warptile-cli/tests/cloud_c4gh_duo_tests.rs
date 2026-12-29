@@ -37,9 +37,11 @@ use warptile_core::c4gh::{C4ghKeyPair, decrypt_c4gh, encrypt_c4gh};
 use warptile_core::duo::{AccessRequest, ConsentRegistry, SubjectConsent};
 use warptile_core::{EnvelopeCryptor, GlobalSubjectId, SubjectStripeId};
 
+type MockObjectEntry = (Vec<u8>, String, BTreeMap<String, String>);
+
 #[derive(Default)]
 struct MockS3State {
-    objects: BTreeMap<String, (Vec<u8>, String)>,
+    objects: BTreeMap<String, MockObjectEntry>,
     etag_seq: u64,
 }
 
@@ -124,16 +126,21 @@ async fn spawn_mock_s3_server() -> String {
                 let (status, resp_etag, resp_body): (u16, Option<String>, Vec<u8>) = match method {
                     "PUT" => {
                         let mut g = st.lock().unwrap();
+                        let meta: BTreeMap<String, String> = hdrs
+                            .iter()
+                            .filter(|(k, _)| k.starts_with("x-amz-meta-"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
                         if hdrs.get("if-none-match").map(String::as_str) == Some("*")
                             && g.objects.contains_key(&key)
                         {
                             (412, None, Vec::new())
                         } else if let Some(want) = hdrs.get("if-match") {
-                            let cur = g.objects.get(&key).map(|(_, e)| e.as_str());
+                            let cur = g.objects.get(&key).map(|(_, e, _)| e.as_str());
                             if cur == Some(want.as_str()) {
                                 g.etag_seq += 1;
                                 let etag = format!("\"etag-{}\"", g.etag_seq);
-                                g.objects.insert(key, (body.to_vec(), etag.clone()));
+                                g.objects.insert(key, (body.to_vec(), etag.clone(), meta));
                                 (200, Some(etag), Vec::new())
                             } else {
                                 (412, None, Vec::new())
@@ -141,7 +148,7 @@ async fn spawn_mock_s3_server() -> String {
                         } else {
                             g.etag_seq += 1;
                             let etag = format!("\"etag-{}\"", g.etag_seq);
-                            g.objects.insert(key, (body.to_vec(), etag.clone()));
+                            g.objects.insert(key, (body.to_vec(), etag.clone(), meta));
                             (200, Some(etag), Vec::new())
                         }
                     }
@@ -162,7 +169,7 @@ async fn spawn_mock_s3_server() -> String {
                         let matching: Vec<(String, usize, String)> = g
                             .objects
                             .iter()
-                            .filter_map(|(k, (data, etag))| {
+                            .filter_map(|(k, (data, etag, _))| {
                                 let rel = k.strip_prefix(&bucket_prefix)?;
                                 rel.starts_with(prefix_param)
                                     .then(|| (rel.to_owned(), data.len(), etag.clone()))
@@ -193,9 +200,12 @@ async fn spawn_mock_s3_server() -> String {
                     }
                     "GET" | "HEAD" => {
                         let g = st.lock().unwrap();
-                        if let Some((data, etag)) = g.objects.get(&key) {
+                        if let Some((data, etag, meta)) = g.objects.get(&key) {
                             extra_headers
                                 .push_str("Last-Modified: Wed, 01 Apr 2026 12:34:56 GMT\r\n");
+                            for (mk, mv) in meta {
+                                let _ = write!(extra_headers, "{mk}: {mv}\r\n");
+                            }
                             if let Some(r) = hdrs.get("range")
                                 && let Some(spec) = r.strip_prefix("bytes=")
                                 && let Some((s, e)) = spec.split_once('-')
@@ -264,21 +274,38 @@ async fn s3_minio_mock_supports_206_ranges_paginated_list_and_encrypted_disk_cac
     };
     let (store, _kv) = uri.build_store_and_kv_with_options(&opts).unwrap();
 
-    // Conditional create succeeds once, fails on duplicate (single-RTT CAS).
+    // Conditional create succeeds once (with x-amz-meta-warptile-write-id preserved for lost-ACK
+    // recovery!), fails on duplicate (single-RTT CAS).
     let tile_path = ObjPath::from("data/tiles/w0.wtl");
     let payload = Bytes::from_static(b"WARPTILE_S3_OBJECT_PAYLOAD_0123456789");
+    let mut attrs = object_store::Attributes::new();
+    attrs.insert(
+        object_store::Attribute::Metadata("warptile-write-id".into()),
+        "wid-12345".into(),
+    );
     let put_res = store
         .put_opts(
             &tile_path,
             PutPayload::from_bytes(payload.clone()),
             PutOptions {
                 mode: PutMode::Create,
+                attributes: attrs,
                 ..PutOptions::default()
             },
         )
         .await
         .unwrap();
     assert!(put_res.e_tag.is_some());
+    let get_meta = store.get(&tile_path).await.unwrap();
+    assert_eq!(
+        get_meta
+            .attributes
+            .get(&object_store::Attribute::Metadata(
+                "warptile-write-id".into()
+            ))
+            .map(AsRef::as_ref),
+        Some("wid-12345")
+    );
 
     let dup = store
         .put_opts(
@@ -297,8 +324,10 @@ async fn s3_minio_mock_supports_206_ranges_paginated_list_and_encrypted_disk_cac
     assert_eq!(slices[0], Bytes::from_static(b"WARPTILE"));
     assert_eq!(slices[1], Bytes::from_static(b"0123456789"));
 
-    // Verify ZERO plaintext bytes on NVMe disk cache!
-    for shard in std::fs::read_dir(cache_dir.path()).unwrap().flatten() {
+    // Verify ZERO plaintext bytes on NVMe disk cache (scoped inside dedicated warptile-disk-cache-v1)!
+    let cache_root = cache_dir.path().join("warptile-disk-cache-v1");
+    assert!(cache_root.is_dir());
+    for shard in std::fs::read_dir(&cache_root).unwrap().flatten() {
         if shard.path().is_dir() {
             for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
                 let raw = std::fs::read(entry.path()).unwrap();
@@ -390,6 +419,12 @@ async fn c4gh_kms_duo_and_distributed_shard_staging_end_to_end() {
     let kms = Arc::new(LocalKmsProvider::generate("local://e2e-kek").unwrap());
     let audit_key = [0x42_u8; 32];
     let kr = EncryptedStripeKeyring::new_with_audit_key("fp-e2e", kms.clone(), audit_key);
+    // Uninitialized stripes MUST be refused until init_stripe or load_sealed_stripe is called!
+    assert!(
+        kr.encrypt_with_aad(GlobalSubjectId(1), b"capsule-data", b"aad1")
+            .is_err()
+    );
+    kr.init_stripe(SubjectStripeId(0)).unwrap();
     let ct = kr
         .encrypt_with_aad(GlobalSubjectId(1), b"capsule-data", b"aad1")
         .unwrap();
@@ -474,6 +509,12 @@ async fn c4gh_kms_duo_and_distributed_shard_staging_end_to_end() {
         )
     );
     assert!(s0.unwrap().verify_checksum() && s1.unwrap().verify_checksum());
+    // Reserved shard ID "COMMITTED" must be rejected cleanly.
+    assert!(
+        stage_shard(&store, "b1", "COMMITTED", vec![], vec![], vec![], 1)
+            .await
+            .is_err()
+    );
     let committed = commit_batch(&store, "b1", &["w0", "w1"]).await.unwrap();
     assert_eq!(committed.shard_count, 2);
     assert_eq!(committed.total_callsets, 22);

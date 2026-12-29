@@ -4,8 +4,29 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use warptile_core::{AlleleUid, CoreError, LocusAnchor};
+
+/// Deserializes a JSON array of numbers or `null` into `Vec<f64>` (`null` -> `f64::NAN`).
+fn deserialize_nullable_f64_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<Option<f64>> = Vec::deserialize(deserializer)?;
+    Ok(raw.into_iter().map(|opt| opt.unwrap_or(f64::NAN)).collect())
+}
+
+/// Deserializes a JSON matrix of covariate columns where `null` marks missing values (`f64::NAN`).
+fn deserialize_nullable_f64_matrix<'de, D>(deserializer: D) -> Result<Vec<Vec<f64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<Vec<Option<f64>>> = Vec::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|col| col.into_iter().map(|opt| opt.unwrap_or(f64::NAN)).collect())
+        .collect())
+}
 
 /// One pangenome snarl bubble or dark-gene SV allele with per-subject allelic dosages (`0..=2`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,7 +39,9 @@ pub struct SvQtlAlleleInput {
     pub allele_uid: AlleleUid,
     /// Optional allele label (e.g. `"SV_DEL_2.4kb"`, `">1>3>4"`).
     pub label: String,
-    /// Per-subject dosages aligned with the phenotype vector (`f64::NAN` marks missing/masked).
+    /// Per-subject dosages aligned with the phenotype vector (`0.0..=2.0`; `f64::NAN` or JSON
+    /// `null` marks missing/masked).
+    #[serde(deserialize_with = "deserialize_nullable_f64_vec")]
     pub dosages: Vec<f64>,
 }
 
@@ -27,10 +50,11 @@ pub struct SvQtlAlleleInput {
 pub struct SvQtlTrait {
     /// Molecular phenotype name (e.g. `"CYP2D6_TPM"`).
     pub trait_name: String,
-    /// Quantitative trait values per subject (`f64::NAN` marks missing).
+    /// Quantitative trait values per subject (`f64::NAN` or JSON `null` marks missing).
+    #[serde(deserialize_with = "deserialize_nullable_f64_vec")]
     pub values: Vec<f64>,
     /// Optional covariate columns (each of length `values.len()`), e.g. age, sex, PCs, PEER factors.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_f64_matrix")]
     pub covariates: Vec<Vec<f64>>,
 }
 
@@ -125,6 +149,14 @@ pub fn run_dark_gene_svqtl(
                 "dosage vector length {} does not match trait length {n}",
                 allele.dosages.len()
             )));
+        }
+        for (i, &d) in allele.dosages.iter().enumerate() {
+            if d.is_finite() && !(0.0..=2.0).contains(&d) {
+                return Err(CoreError::Codec(format!(
+                    "allele {:?} sample {i}: dosage {d} out of diploid range 0.0..=2.0",
+                    allele.label
+                )));
+            }
         }
         // Collect complete cases (non-NaN trait, dosage, and covariates).
         let mut idx_keep = Vec::with_capacity(n);

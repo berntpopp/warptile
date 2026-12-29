@@ -223,8 +223,8 @@ pub use analytics_cna::{
 pub use analytics_cosmic::{
     COSMIC_GENOME_BUILD, COSMIC_TABLE_SHA256, COSMIC_VERSION, CosmicDecompositionReport,
     CosmicSignature, SBS6_CLASSES, SBS96_CHANNELS, SignatureExposure, builtin_cosmic_sbs96,
-    decompose_sbs96_nnls, parse_cosmic_sbs96_tsv, parse_sbs96_label, sbs96_channel_index,
-    sbs96_channel_label, tally_sbs96_spectrum,
+    decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, parse_cosmic_sbs96_tsv,
+    parse_sbs96_label, sbs96_channel_index, sbs96_channel_label, tally_sbs96_spectrum,
 };
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
@@ -261,7 +261,9 @@ pub use analytics_meth::{
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
 pub use analytics_pca_project::Projection;
-pub use analytics_pon::{MAGIC_PON_V1, NormalSiteObservation, PanelOfNormals, PonBuildConfig};
+pub use analytics_pon::{
+    MAGIC_PON_V1, NormalSiteObservation, PanelOfNormals, PonBuildConfig, canonical_pon_allele_uid,
+};
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
 pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes};

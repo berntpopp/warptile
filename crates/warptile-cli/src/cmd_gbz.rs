@@ -26,25 +26,25 @@ pub fn run_gbz(args: &GbzArgs) -> Result<Value, CoreError> {
         GbzCommand::Inspect {
             input,
             coord_system,
+            reference_sample,
         } => {
             let name = input.to_string_lossy();
-            let (node_count, walk_count, snarl_count, record_count) =
-                if name.ends_with(".gbz") || name.ends_with(".gbz.gz") {
-                    let gbz = GbzGraph::from_path(input)?;
-                    let snarls = gbz.detect_snarls();
-                    let recs = gbz.to_capsule_records();
-                    (gbz.nodes.len(), gbz.walks.len(), snarls.len(), recs.len())
-                } else {
-                    let rgfa = RgfaGraph::from_path(input, coord_system)?;
-                    let snarls = rgfa.detect_snarls();
-                    let recs = rgfa.walks_to_records();
-                    (
-                        rgfa.segments.len(),
-                        rgfa.walks.len(),
-                        snarls.len(),
-                        recs.len(),
-                    )
-                };
+            let (node_count, walk_count, snarl_count, record_count) = if name.ends_with(".gbz")
+                || name.ends_with(".gbz.gz")
+            {
+                let gbz = GbzGraph::from_path(input)?;
+                let (snarls, recs) = gbz.to_capsule_records_checked(reference_sample.as_deref())?;
+                (gbz.nodes.len(), gbz.walks.len(), snarls.len(), recs.len())
+            } else {
+                let rgfa = RgfaGraph::from_path(input, coord_system)?;
+                let (snarls, recs) = rgfa.walks_to_records_checked(reference_sample.as_deref())?;
+                (
+                    rgfa.segments.len(),
+                    rgfa.walks.len(),
+                    snarls.len(),
+                    recs.len(),
+                )
+            };
             Ok(json!({
                 "input": input.display().to_string(),
                 "nodes": node_count,
@@ -60,7 +60,10 @@ pub fn run_gbz(args: &GbzArgs) -> Result<Value, CoreError> {
             reference_sample,
         } => {
             let rgfa = RgfaGraph::from_path(input, coord_system)?;
-            let gbz = GbzGraph::from_rgfa(&rgfa, Some(reference_sample));
+            if let Some(ref_sample) = reference_sample.as_deref() {
+                let _ = rgfa.detect_snarls_for_reference(Some(ref_sample))?;
+            }
+            let gbz = GbzGraph::from_rgfa(&rgfa, reference_sample.as_deref());
             let wire = gbz.encode()?;
             fs::write(output, &wire)
                 .map_err(|e| CoreError::Storage(format!("write GBZ {}: {e}", output.display())))?;

@@ -130,7 +130,7 @@ impl BeaconService {
                     "missing Authorization: Bearer token for DUO-protected Beacon",
                 ));
             };
-            let Some(claims) = self.config.bearer_tokens.get(tok) else {
+            let Some(claims) = lookup_token_ct(&self.config.bearer_tokens, tok) else {
                 return Err(self.err_response(403, "unauthorized Beacon bearer token"));
             };
             // Under k-anonymity (min_count > 0), keep the authorized cohort strictly fixed to the
@@ -321,16 +321,20 @@ impl BeaconService {
             Ok(a) => a,
             Err(resp) => return resp,
         };
-        if let Some(ref asm) = query.assembly_id
-            && !asm.eq_ignore_ascii_case(&self.config.assembly_id)
-        {
-            return self.err_response(
-                400,
-                &format!(
-                    "assembly mismatch: requested {asm}, beacon serves {}",
-                    self.config.assembly_id
-                ),
-            );
+        if let Some(ref asm) = query.assembly_id {
+            let alias_match = asm.eq_ignore_ascii_case(&self.config.assembly_id)
+                || warptile_core::assembly_names(&self.config.assembly_id)
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(asm));
+            if !alias_match {
+                return self.err_response(
+                    400,
+                    &format!(
+                        "assembly mismatch: requested {asm}, beacon serves {}",
+                        self.config.assembly_id
+                    ),
+                );
+            }
         }
         let Some((contig, accession_opt)) = self.config.contigs.get(&query.reference_name) else {
             return self.err_response(
@@ -455,13 +459,16 @@ impl BeaconService {
         norm_alt: &[u8],
     ) -> Value {
         if let Some(acc) = accession_opt {
-            if let Some(seq) = self.config.reference_sequences.get(&contig)
-                && let Ok(start_usize) = usize::try_from(norm_pos)
-                && let Some(vrs) = VrsAllele::new(seq.as_slice(), start_usize, norm_ref, norm_alt)
-            {
-                return vrs.to_vrs2_json(acc);
-            }
-            if let Some(vrs) = vrs2_substitution_from_linear(norm_pos, norm_ref, norm_alt) {
+            if let Some(seq) = self.config.reference_sequences.get(&contig) {
+                // When reference FASTA is loaded, strictly validate against it; if REF disagrees
+                // with FASTA (`VrsAllele::new` returns `None`), NEVER emit a fabricated VRS id!
+                if let Ok(start_usize) = usize::try_from(norm_pos)
+                    && let Some(vrs) =
+                        VrsAllele::new(seq.as_slice(), start_usize, norm_ref, norm_alt)
+                {
+                    return vrs.to_vrs2_json(acc);
+                }
+            } else if let Some(vrs) = vrs2_substitution_from_linear(norm_pos, norm_ref, norm_alt) {
                 return vrs.to_vrs2_json(acc);
             }
         }
@@ -520,18 +527,20 @@ impl BeaconService {
             );
             freq.insert("alleleCount".to_owned(), json!(counts.ac));
             freq.insert("alleleNumber".to_owned(), json!(counts.an));
-            freq.insert("alleleNumberNonStar".to_owned(), json!(counts.an_non_star));
+            let star_small = k > 0 && counts.star_ac > 0 && counts.star_ac < k;
+            if !star_small {
+                freq.insert("alleleNumberNonStar".to_owned(), json!(counts.an_non_star));
+                freq.insert("spanningDeletionCount".to_owned(), json!(counts.star_ac));
+            }
             freq.insert("alleleFrequency".to_owned(), json!(af));
+            let het_carriers = counts.distinct_carriers.saturating_sub(counts.hom_alt);
             let hom_small = k > 0
                 && counts.hom_alt > 0
                 && (counts.hom_alt < k
                     || counts.evaluated_subjects.saturating_sub(counts.hom_alt) < k);
-            if !hom_small {
+            let het_small = k > 0 && het_carriers > 0 && het_carriers < k;
+            if !hom_small && !het_small {
                 freq.insert("alleleCountHomozygous".to_owned(), json!(counts.hom_alt));
-            }
-            let star_small = k > 0 && counts.star_ac > 0 && counts.star_ac < k;
-            if !star_small {
-                freq.insert("spanningDeletionCount".to_owned(), json!(counts.star_ac));
             }
             vec![json!({
                 "variation": variation_json,
@@ -605,6 +614,26 @@ struct VariantTallies {
     star_ac: u64,
     distinct_carriers: u64,
     evaluated_subjects: u64,
+}
+
+fn lookup_token_ct<'a>(
+    tokens: &'a BTreeMap<String, AccessRequest>,
+    candidate: &str,
+) -> Option<&'a AccessRequest> {
+    let cb = candidate.as_bytes();
+    let mut found: Option<&'a AccessRequest> = None;
+    for (stored, req) in tokens {
+        let sb = stored.as_bytes();
+        let len_eq = sb.len() == cb.len();
+        let mut diff = u8::from(!len_eq);
+        for (&a, &b) in sb.iter().zip(cb.iter()) {
+            diff |= a ^ b;
+        }
+        if diff == 0 {
+            found = Some(req);
+        }
+    }
+    found
 }
 
 fn elapsed_us(t0: Instant) -> u64 {

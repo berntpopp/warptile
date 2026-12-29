@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::disk_cache_index::{
-    EvictionIndex, set_dir_mode_0700, sweep_stale_cache_files, write_and_sync_0600,
+    CACHE_SUBDIR_NAME, EvictionIndex, set_dir_mode_0700, sweep_stale_cache_files,
+    write_and_sync_0600,
 };
 
 use async_trait::async_trait;
@@ -127,12 +128,24 @@ impl DiskCacheObjectStore {
     /// Returns an `object_store::Error` if creating the cache directory or generating the
     /// ephemeral encryption key fails.
     pub fn new(inner: Arc<dyn ObjectStore>, config: DiskCacheConfig) -> OsResult<Self> {
-        fs::create_dir_all(&config.cache_dir).map_err(|e| object_store::Error::Generic {
+        let cache_root = config.cache_dir.join(CACHE_SUBDIR_NAME);
+        if let Ok(meta) = fs::symlink_metadata(&cache_root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(object_store::Error::Generic {
+                store: "DiskCacheObjectStore",
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to use symlink as Warptile disk cache directory",
+                )),
+            });
+        }
+        fs::create_dir_all(&cache_root).map_err(|e| object_store::Error::Generic {
             store: "DiskCacheObjectStore",
             source: Box::new(e),
         })?;
-        set_dir_mode_0700(&config.cache_dir);
-        sweep_stale_cache_files(&config.cache_dir);
+        set_dir_mode_0700(&cache_root);
+        sweep_stale_cache_files(&cache_root);
 
         let mut raw_key = Zeroizing::new([0_u8; 32]);
         getrandom::fill(raw_key.as_mut()).map_err(|e| object_store::Error::Generic {
@@ -249,6 +262,7 @@ impl DiskCacheObjectStore {
         let shard = key_hex.get(..2).unwrap_or("00");
         self.config
             .cache_dir
+            .join(CACHE_SUBDIR_NAME)
             .join(shard)
             .join(format!("{key_hex}.cache"))
     }
@@ -558,8 +572,12 @@ mod tests {
         .await
         .unwrap();
 
+        // Unrelated user files in the parent directory must NEVER be deleted by cache init/sweep!
+        let sentinel = dir.path().join("user_sentinel.txt");
+        std::fs::write(&sentinel, b"keep-me").unwrap();
         let cache =
             DiskCacheObjectStore::new(mem.clone(), DiskCacheConfig::new(dir.path(), 1024)).unwrap();
+        assert!(sentinel.is_file());
 
         // Keyrings MUST NEVER be cached.
         assert!(!DiskCacheObjectStore::is_cacheable_path(&keyring));
@@ -575,8 +593,10 @@ mod tests {
         assert_eq!(warm.as_ref(), secret_marker);
         assert_eq!(cache.stats().remote_reads, 2);
 
-        // Inspect every file under cache_dir to confirm zero plaintext leakage.
-        for shard in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        // Inspect every file under the scoped cache child dir to confirm zero plaintext leakage.
+        let cache_root = dir.path().join("warptile-disk-cache-v1");
+        assert!(cache_root.is_dir());
+        for shard in std::fs::read_dir(&cache_root).unwrap().flatten() {
             if shard.path().is_dir() {
                 for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
                     let on_disk = std::fs::read(entry.path()).unwrap();

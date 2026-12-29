@@ -86,13 +86,41 @@ W\tHG002\t1\tJAHKSE010000001.1\t0\t32\t>1>3>4>6>7
     assert_eq!(snarls_wline.len(), 2);
     assert_eq!(snarls_wline, snarls_sr0);
 
-    // Graph with ONLY non-reference sample walks must fail detect_snarls_checked cleanly!
-    let no_ref = RgfaGraph::parse_str(
-        "H\tVN:Z:1.1\nS\t1\tACGT\nS\t2\tGGGG\nL\t1\t+\t2\t+\t0M\nW\tHG002\t1\tJAHKSE\t0\t8\t>1>2\n",
-        "HPRC-v1.1",
-    )
-    .unwrap();
+    // Graph with ONLY non-reference sample walks must fail detect_snarls_checked AND CLI `gbz inspect`!
+    let no_ref_gfa =
+        "H\tVN:Z:1.1\nS\t1\tACGT\nS\t2\tGGGG\nL\t1\t+\t2\t+\t0M\nW\tHG002\t1\tJAHKSE\t0\t8\t>1>2\n";
+    let no_ref = RgfaGraph::parse_str(no_ref_gfa, "HPRC-v1.1").unwrap();
     assert!(no_ref.detect_snarls_checked().is_err());
+    let no_ref_path = dir.path().join("no_ref.gfa");
+    fs::write(&no_ref_path, no_ref_gfa).unwrap();
+    let insp_fail = Command::new(warptile_bin())
+        .args(["gbz", "inspect", "--input", no_ref_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !insp_fail.status.success(),
+        "gbz inspect must fail cleanly when no reference spine exists"
+    );
+
+    // Verify RS:Z: declaration order (CHM13 before GRCh38) AND PanSN P-line matching (CHM13#0#chr1)!
+    let pansn_gfa = "\
+H\tVN:Z:1.1\tRS:Z:CHM13 GRCh38
+S\t1\tACGT
+S\t2\tTTTT
+S\t3\tCCCC
+S\t4\tGGGG
+L\t1\t+\t2\t+\t0M
+L\t1\t+\t3\t+\t0M
+L\t2\t+\t4\t+\t0M
+L\t3\t+\t4\t+\t0M
+P\tCHM13#0#chr1\t1+,3+,4+\t*
+P\tGRCh38#0#chr1\t1+,2+,4+\t*
+";
+    let g_pansn = RgfaGraph::parse_str(pansn_gfa, "HPRC-v1.1").unwrap();
+    let pansn_snarls = g_pansn.detect_snarls_checked().unwrap();
+    assert_eq!(pansn_snarls.len(), 1);
+    // CHM13 was declared FIRST in RS:Z:, so CHM13's path (1->3->4) MUST be the ref_walk!
+    assert_eq!(pansn_snarls[0].ref_walk[1].node_id, 3);
 
     // Native VG .gbz magic (0x205A4247) is explicitly diagnosed!
     let mut vg_bytes = Vec::from(VG_GBZ_MAGIC_U32.to_le_bytes());
@@ -100,9 +128,9 @@ W\tHG002\t1\tJAHKSE010000001.1\t0\t32\t>1>3>4>6>7
     let vg_err = GbzGraph::decode(&vg_bytes).unwrap_err();
     assert!(vg_err.to_string().contains("vg view -g"));
 
-    // 3. CLI `warptile gbz encode` & `warptile gbz inspect`
+    // 3. CLI `warptile gbz encode` (omitting --reference-sample respects RS:Z:, invalid fails) & inspect
     fs::write(&wline_gfa_path, wline_gfa).unwrap();
-    let enc = Command::new(warptile_bin())
+    let bad_ref_enc = Command::new(warptile_bin())
         .args([
             "gbz",
             "encode",
@@ -111,7 +139,20 @@ W\tHG002\t1\tJAHKSE010000001.1\t0\t32\t>1>3>4>6>7
             "--output",
             gbz_path.to_str().unwrap(),
             "--reference-sample",
-            "GRCh38",
+            "DOES_NOT_EXIST",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ref_enc.status.success());
+
+    let enc = Command::new(warptile_bin())
+        .args([
+            "gbz",
+            "encode",
+            "--input",
+            wline_gfa_path.to_str().unwrap(),
+            "--output",
+            gbz_path.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -205,6 +246,9 @@ fn dark_gene_svqtl_cli_and_phased_haplotype_graph_work_end_to_end() {
         })
         .collect();
 
+    // Also exercise JSON `null` missing dosage handling in `gbz svqtl`!
+    let mut del_dos_json: Vec<Value> = del_dos.iter().map(|&d| json!(d)).collect();
+    del_dos_json[0] = Value::Null;
     let input_doc = json!({
         "alleles": [
             {
@@ -212,7 +256,7 @@ fn dark_gene_svqtl_cli_and_phased_haplotype_graph_work_end_to_end() {
                 "anchor": anchor,
                 "allele_uid": uid_del,
                 "label": "SMN1_EX7_DEL",
-                "dosages": del_dos,
+                "dosages": del_dos_json,
             },
             {
                 "gene": "SMN1",
@@ -243,9 +287,21 @@ fn dark_gene_svqtl_cli_and_phased_haplotype_graph_work_end_to_end() {
     let lead = &report["hits"][0];
     assert_eq!(lead["gene"], "SMN1");
     assert_eq!(lead["label"], "SMN1_EX7_DEL");
+    assert_eq!(lead["n_samples"], 47);
     assert!((lead["beta"].as_f64().unwrap() + 8.0).abs() < 0.1);
     assert!(lead["p_value"].as_f64().unwrap() < 1e-10);
     assert_eq!(report["bubbles"][0]["gene"], "SMN1");
+
+    // Out-of-range dosage (e.g. 3.5) MUST be rejected!
+    let bad_svqtl_in = dir.path().join("bad_svqtl.json");
+    let mut bad_doc = input_doc.clone();
+    bad_doc["alleles"][0]["dosages"][1] = json!(3.5);
+    fs::write(&bad_svqtl_in, serde_json::to_vec(&bad_doc).unwrap()).unwrap();
+    let bad_out = Command::new(warptile_bin())
+        .args(["gbz", "svqtl", "--input", bad_svqtl_in.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
 
     // Verify kodama-style PhasedHaplotypeGraph exact multi-trait product parity (#6) + duplicate summing.
     let variants = vec![

@@ -274,10 +274,27 @@ impl RgfaGraph {
     #[must_use]
     pub fn walks_to_records(&self) -> Vec<CapsuleVariantRecord> {
         let snarls = self.detect_snarls();
+        self.project_walks_with_snarls(&snarls)
+    }
+
+    /// Like [`Self::walks_to_records`], failing cleanly when no reference spine can be resolved.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if no reference spine can be determined.
+    pub fn walks_to_records_checked(
+        &self,
+        preferred_sample: Option<&str>,
+    ) -> Result<(Vec<SnarlSite>, Vec<CapsuleVariantRecord>), CoreError> {
+        let snarls = self.detect_snarls_for_reference(preferred_sample)?;
+        let records = self.project_walks_with_snarls(&snarls);
+        Ok((snarls, records))
+    }
+
+    fn project_walks_with_snarls(&self, snarls: &[SnarlSite]) -> Vec<CapsuleVariantRecord> {
         let mut records = Vec::new();
         for walk in &self.walks {
             let mut matched = false;
-            for snarl in &snarls {
+            for snarl in snarls {
                 if let Some(sub_steps) = extract_snarl_subwalk(&walk.steps, &snarl.anchor) {
                     matched = true;
                     if sub_steps != snarl.ref_walk {

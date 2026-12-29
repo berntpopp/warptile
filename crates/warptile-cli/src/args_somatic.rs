@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
-use crate::args::StoreAccessArgs;
-
 /// Arguments for `warptile pon` (Panel of Normals builder & checker).
 #[derive(Debug, Clone, Args)]
 pub struct PonArgs {
@@ -17,21 +15,15 @@ pub struct PonArgs {
 /// Subcommands under `warptile pon`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum PonCommand {
-    /// Build a compact per-window Roaring `WPON\x01` Panel of Normals from normal observations JSON
-    /// or directly from normal callsets inside a Warptile store (`--store`).
+    /// Build a compact per-window Roaring `WPON\x01` Panel of Normals from normal-sample
+    /// read-evidence observations JSON (`Vec<NormalSiteObservation>`).
     Build {
         /// Name of the `PoN` (e.g. `DEFAULT`).
         #[arg(long, default_value = "DEFAULT")]
         name: String,
-        /// Optional path to JSON array of `NormalSiteObservation` records.
+        /// Path to JSON array of `NormalSiteObservation` records (with real normal VAF & alt read counts).
         #[arg(long)]
-        input: Option<PathBuf>,
-        /// Optional Warptile store path/URI from which to extract germline normal carriers.
-        #[arg(long)]
-        store: Option<String>,
-        /// Optional genomic region (`contig:start-end`, 1-based) when building from `--store`.
-        #[arg(long)]
-        region: Option<String>,
+        input: PathBuf,
         /// Output path for the `WPON\x01` binary file.
         #[arg(long)]
         output: PathBuf,
@@ -70,19 +62,12 @@ pub struct SomaticArgs {
 /// Subcommands under `warptile somatic`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum SomaticCommand {
-    /// Filter somatic calls (TLOD, NLOD, `F1R2`/`F2R1` `OxoG`/FFPE, SOR strand bias, `PoN`) and
-    /// compute Axis-3 callable-territory TMB.
+    /// Filter matched tumor-normal or ctDNA somatic calls (TLOD, NLOD, `F1R2`/`F2R1` `OxoG`/FFPE,
+    /// SOR strand bias, allele-exact `PoN`) from full read-evidence JSON and compute TMB.
     Filter {
-        /// Optional path to JSON array of `SomaticCallEvidence` records (if omitted, `--store` is
-        /// queried for `PartitionKind::SomaticDisjoint` hits).
+        /// Path to JSON array of `SomaticCallEvidence` records.
         #[arg(long)]
-        input: Option<PathBuf>,
-        /// Optional Warptile store path/URI for Axis-3 callable territory & somatic partition reads.
-        #[arg(long)]
-        store: Option<String>,
-        /// Optional genomic region (`contig:start-end`, 1-based) when querying `--store`.
-        #[arg(long)]
-        region: Option<String>,
+        input: PathBuf,
         /// Optional `WPON\x01` Panel of Normals file.
         #[arg(long)]
         pon: Option<PathBuf>,
@@ -92,8 +77,7 @@ pub enum SomaticCommand {
         /// Tumor-only mode (skip matched-normal NLOD/depth checks).
         #[arg(long, default_value_t = false)]
         tumor_only: bool,
-        /// Callable coding territory in base pairs (derived from `--store` Axis-3 callability if
-        /// omitted; returns `tmb_mut_per_mb: null` if neither `--callable-bp` nor `--store` is given).
+        /// Callable coding territory in base pairs (returns `tmb_mut_per_mb: null` if omitted or `0`).
         #[arg(long)]
         callable_bp: Option<u64>,
         /// Optional output JSON file path.
@@ -114,6 +98,10 @@ pub enum SomaticCommand {
         /// Minimum bins per segment.
         #[arg(long, default_value_t = 3)]
         min_bins: usize,
+        /// Optional biological sex (`M`/`male` sets haploid baseline `1.0` for `chrX`/`chrY`
+        /// contigs 23 & 24; `F`/`female` keeps diploid `chrX`).
+        #[arg(long)]
+        sex: Option<String>,
         /// Optional output JSON file path.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -132,17 +120,4 @@ pub enum SomaticCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-}
-
-/// Builds a minimal read-only [`StoreAccessArgs`] from a store URI string.
-#[must_use]
-pub fn store_access_from_uri(store: String) -> StoreAccessArgs {
-    StoreAccessArgs {
-        store,
-        local_state_dir: None,
-        keyring: None,
-        plaintext: true,
-        wait_for_writer: 600,
-        shared: std::sync::Arc::new(std::sync::OnceLock::new()),
-    }
 }

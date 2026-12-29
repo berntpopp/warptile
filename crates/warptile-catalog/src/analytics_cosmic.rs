@@ -280,13 +280,28 @@ pub struct CosmicDecompositionReport {
 }
 
 /// Decomposes an observed 96-channel SBS96 mutation spectrum `observed` over `signatures` using
-/// exact Lawson-Hanson Non-Negative Least Squares (`min_{h >= 0} ||W h - v||_2^2`).
+/// exact Lawson-Hanson Non-Negative Least Squares (`min_{h >= 0} ||W h - v||_2^2`), tagging the
+/// report with embedded COSMIC v3.4 `GRCh38` metadata.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if `signatures` is empty or any signature profile length != `96`.
 pub fn decompose_sbs96_nnls(
     observed: &[f64; SBS96_CHANNELS],
     signatures: &[CosmicSignature],
+) -> Result<CosmicDecompositionReport, CoreError> {
+    decompose_sbs96_nnls_with_metadata(observed, signatures, COSMIC_VERSION, COSMIC_GENOME_BUILD)
+}
+
+/// Like [`decompose_sbs96_nnls`], allowing callers supplying custom signature catalogues (e.g.
+/// `--signatures-tsv`) to record accurate `cosmic_version` and `genome_build` provenance.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if `signatures` is empty or any signature profile length != `96`.
+pub fn decompose_sbs96_nnls_with_metadata(
+    observed: &[f64; SBS96_CHANNELS],
+    signatures: &[CosmicSignature],
+    cosmic_version: &str,
+    genome_build: &str,
 ) -> Result<CosmicDecompositionReport, CoreError> {
     if signatures.is_empty() {
         return Err(CoreError::Codec(
@@ -337,8 +352,8 @@ pub fn decompose_sbs96_nnls(
     exposures.sort_by(|a, b| b.exposure_mutations.total_cmp(&a.exposure_mutations));
 
     Ok(CosmicDecompositionReport {
-        cosmic_version: COSMIC_VERSION.to_owned(),
-        genome_build: COSMIC_GENOME_BUILD.to_owned(),
+        cosmic_version: cosmic_version.to_owned(),
+        genome_build: genome_build.to_owned(),
         total_mutations,
         exposures,
         cosine_similarity,

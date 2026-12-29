@@ -32,28 +32,32 @@ pub(super) fn detect_graph_snarls_checked(
     }
 
     if sr0_by_contig.is_empty() {
-        // HPRC GFA v1.1 mode: select reference sample(s) GLOBALLY once across the entire graph.
-        // Never promote arbitrary sample contigs (e.g. `JAHKSE...`) into reference spines!
+        // HPRC GFA v1.1 mode: select reference sample(s) GLOBALLY once in strict priority order
+        // (preserving `RS:Z:` declaration order so the primary reference wins shared anchors!).
         let ref_samples = select_global_reference_samples(graph, preferred_sample)?;
-        let mut by_fragment_group: BTreeMap<(&str, u8, &str), Vec<&RgfaWalk>> = BTreeMap::new();
-        for walk in &graph.walks {
-            if !walk.steps.is_empty() && ref_samples.contains(walk.sample.as_str()) {
-                by_fragment_group
-                    .entry((walk.sample.as_str(), walk.hap_index, walk.seq_id.as_str()))
-                    .or_default()
-                    .push(walk);
+        let mut any_walks = false;
+        for ref_sample in ref_samples {
+            let mut by_fragment_group: BTreeMap<(u8, &str), Vec<&RgfaWalk>> = BTreeMap::new();
+            for walk in &graph.walks {
+                if !walk.steps.is_empty() && walk.sample == ref_sample {
+                    by_fragment_group
+                        .entry((walk.hap_index, walk.seq_id.as_str()))
+                        .or_default()
+                        .push(walk);
+                }
+            }
+            for mut frags in by_fragment_group.into_values() {
+                frags.sort_by_key(|w| w.seq_start.unwrap_or(0));
+                for frag in frags {
+                    any_walks = true;
+                    spines.push(frag.steps.clone());
+                }
             }
         }
-        if by_fragment_group.is_empty() {
+        if !any_walks {
             return Err(CoreError::Codec(
                 "selected reference sample(s) have no non-empty walks".to_owned(),
             ));
-        }
-        for mut frags in by_fragment_group.into_values() {
-            frags.sort_by_key(|w| w.seq_start.unwrap_or(0));
-            for frag in frags {
-                spines.push(frag.steps.clone());
-            }
         }
     } else {
         for mut spine in sr0_by_contig.into_values() {
@@ -81,16 +85,29 @@ pub(super) fn detect_graph_snarls_checked(
     Ok(snarls)
 }
 
+/// Matches a walk/path sample name against a target reference name, supporting both exact GFA v1.1
+/// `W`-line sample names (`"CHM13"`) and PanSN-formatted `P`-line names (`"CHM13#0#chr1"`).
+fn sample_matches_target(walk_sample: &str, target: &str) -> bool {
+    if walk_sample.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    walk_sample
+        .split('#')
+        .next()
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(target))
+}
+
 fn select_global_reference_samples<'a>(
     graph: &'a RgfaGraph,
     preferred_sample: Option<&'a str>,
-) -> Result<BTreeSet<&'a str>, CoreError> {
-    let available: BTreeSet<&str> = graph
-        .walks
-        .iter()
-        .filter(|w| !w.steps.is_empty())
-        .map(|w| w.sample.as_str())
-        .collect();
+) -> Result<Vec<&'a str>, CoreError> {
+    let mut available: Vec<&str> = Vec::new();
+    let mut seen_avail: BTreeSet<&str> = BTreeSet::new();
+    for w in &graph.walks {
+        if !w.steps.is_empty() && seen_avail.insert(w.sample.as_str()) {
+            available.push(w.sample.as_str());
+        }
+    }
     if available.is_empty() {
         return Err(CoreError::Codec(
             "no SR:i:0 segments and no W/P walks found in graph".to_owned(),
@@ -98,12 +115,11 @@ fn select_global_reference_samples<'a>(
     }
 
     if let Some(pref) = preferred_sample {
-        let mut chosen = BTreeSet::new();
-        for &s in &available {
-            if s.eq_ignore_ascii_case(pref) {
-                chosen.insert(s);
-            }
-        }
+        let chosen: Vec<&str> = available
+            .iter()
+            .copied()
+            .filter(|&s| sample_matches_target(s, pref))
+            .collect();
         if !chosen.is_empty() {
             return Ok(chosen);
         }
@@ -112,13 +128,14 @@ fn select_global_reference_samples<'a>(
         )));
     }
 
-    // 1. Respect GFA v1.1 `H ... RS:Z:<samples>` header declarations first.
+    // 1. Respect GFA v1.1 `H ... RS:Z:<samples>` header declarations in exact priority order!
     if !graph.reference_samples.is_empty() {
-        let mut chosen = BTreeSet::new();
+        let mut chosen = Vec::new();
+        let mut seen = BTreeSet::new();
         for declared in &graph.reference_samples {
             for &s in &available {
-                if s.eq_ignore_ascii_case(declared) {
-                    chosen.insert(s);
+                if sample_matches_target(s, declared) && seen.insert(s) {
+                    chosen.push(s);
                 }
             }
         }
@@ -135,7 +152,7 @@ fn select_global_reference_samples<'a>(
         }
     }
     if let Some(tier) = best_tier {
-        let chosen: BTreeSet<&str> = available
+        let chosen: Vec<&str> = available
             .into_iter()
             .filter(|&s| known_reference_tier(s) == Some(tier))
             .collect();

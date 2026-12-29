@@ -14,22 +14,19 @@ use futures_util::future::try_join_all;
 use futures_util::stream::{self, BoxStream};
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, Result as OsResult, UpdateVersion,
+    CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, Result as OsResult, UpdateVersion,
 };
 use reqwest::StatusCode;
-use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HOST, IF_MATCH, IF_NONE_MATCH,
-    LAST_MODIFIED, RANGE,
-};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, HOST, IF_MATCH, IF_NONE_MATCH, RANGE};
 use url::Url;
 
 pub use crate::store_uri_s3_wire::S3StoreConfig;
 use crate::store_uri_s3_wire::{
-    ListV2Page, compute_sigv4_authorization, encode_canonical_query, parse_content_range,
-    parse_http_last_modified, parse_list_v2_xml, s3_err, sha256_hex, sigv4_uri_encode,
-    utc_amz_timestamps, verify_bounded_content_range,
+    ListV2Page, compute_sigv4_authorization, encode_canonical_query, extract_meta_headers,
+    parse_content_range, parse_list_v2_xml, parse_s3_get_headers, s3_err, s3_transport_err,
+    sha256_hex, sigv4_uri_encode, utc_amz_timestamps, verify_bounded_content_range,
 };
 
 const MAX_RETRIES: u32 = 3;
@@ -138,6 +135,10 @@ impl S3ObjectStore {
         self.build_url(&raw_path, query_pairs)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SigV4 signer with optional signed metadata headers"
+    )]
     fn sign_request(
         &self,
         mut req: reqwest::RequestBuilder,
@@ -146,6 +147,7 @@ impl S3ObjectStore {
         canonical_uri: &str,
         canonical_query: &str,
         payload_bytes: &[u8],
+        extra_headers: &[(String, String)],
     ) -> reqwest::RequestBuilder {
         let host = match url.port() {
             Some(port) => format!("{}:{port}", url.host_str().unwrap_or("localhost")),
@@ -155,7 +157,9 @@ impl S3ObjectStore {
         req = req
             .header(HOST, &host)
             .header("x-amz-content-sha256", &payload_hash);
-
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
         let (Some(ak), Some(sk)) = (
             self.config.access_key_id.as_deref(),
             self.config.secret_access_key.as_deref(),
@@ -179,28 +183,43 @@ impl S3ObjectStore {
             ak,
             sk,
             self.config.session_token.as_deref(),
+            extra_headers,
         );
         req.header(AUTHORIZATION, auth)
     }
 
-    async fn send_with_retry<F>(&self, label: &str, mut build_req: F) -> OsResult<reqwest::Response>
+    async fn send_with_retry<F>(
+        &self,
+        label: &str,
+        retry_conflict: bool,
+        mut build_req: F,
+    ) -> OsResult<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
         for attempt in 0..=MAX_RETRIES {
-            let resp = build_req()
-                .send()
-                .await
-                .map_err(|e| s3_err(format!("{label}: {e}")))?;
-            let status = resp.status();
-            let retryable = status == StatusCode::TOO_MANY_REQUESTS
-                || status == StatusCode::SERVICE_UNAVAILABLE;
-            if retryable && attempt < MAX_RETRIES {
-                let backoff = Duration::from_millis(100_u64.saturating_mul(1_u64 << attempt));
-                tokio::time::sleep(backoff).await;
-                continue;
+            match build_req().send().await {
+                Ok(resp) => {
+                    let s = resp.status();
+                    let retryable = matches!(
+                        s,
+                        StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::INTERNAL_SERVER_ERROR
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ) || (retry_conflict && s == StatusCode::CONFLICT);
+                    if retryable && attempt < MAX_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(100_u64 << attempt)).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if (err.is_connect() || err.is_timeout()) && attempt < MAX_RETRIES => {
+                    tokio::time::sleep(Duration::from_millis(100_u64 << attempt)).await;
+                }
+                Err(err) => return Err(s3_transport_err(label, &err)),
             }
-            return Ok(resp);
         }
         Err(s3_err(format!("{label}: exhausted retries")))
     }
@@ -212,13 +231,14 @@ impl S3ObjectStore {
         let (url, c_uri, c_query) = self.object_url(location);
         let range_hdr = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
         let resp = self
-            .send_with_retry(&format!("S3 GET range {location}"), || {
+            .send_with_retry(&format!("S3 GET range {location}"), true, || {
                 self.sign_request(
                     self.client.get(url.clone()),
                     "GET",
                     &url,
                     &c_uri,
                     &c_query,
+                    &[],
                     &[],
                 )
                 .header(RANGE, &range_hdr)
@@ -275,13 +295,14 @@ impl S3ObjectStore {
         }
         let (url, c_uri, c_query) = self.bucket_url(&params);
         let resp = self
-            .send_with_retry("S3 LIST", || {
+            .send_with_retry("S3 LIST", true, || {
                 self.sign_request(
                     self.client.get(url.clone()),
                     "GET",
                     &url,
                     &c_uri,
                     &c_query,
+                    &[],
                     &[],
                 )
             })
@@ -358,8 +379,10 @@ impl ObjectStore for S3ObjectStore {
                 Some((IF_MATCH, tag.clone()))
             }
         };
+        let meta_headers = extract_meta_headers(&opts.attributes);
+        let retry_conflict = matches!(opts.mode, PutMode::Overwrite);
         let resp = self
-            .send_with_retry(&format!("S3 PUT {location}"), || {
+            .send_with_retry(&format!("S3 PUT {location}"), retry_conflict, || {
                 let mut req = self.sign_request(
                     self.client.put(url.clone()),
                     "PUT",
@@ -367,6 +390,7 @@ impl ObjectStore for S3ObjectStore {
                     &c_uri,
                     &c_query,
                     &body,
+                    &meta_headers,
                 );
                 if let Some((ref name, ref val)) = mode_hdr {
                     req = req.header(name.clone(), val.as_str());
@@ -416,10 +440,6 @@ impl ObjectStore for S3ObjectStore {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "S3 GET/HEAD with strict HTTP 206 Content-Range and Last-Modified verification"
-    )]
     async fn get_opts(&self, location: &ObjPath, options: GetOptions) -> OsResult<GetResult> {
         let (url, c_uri, c_query) = self.object_url(location);
         let method = if options.head { "HEAD" } else { "GET" };
@@ -432,13 +452,13 @@ impl ObjectStore for S3ObjectStore {
             None => None,
         };
         let resp = self
-            .send_with_retry(&format!("S3 {method} {location}"), || {
+            .send_with_retry(&format!("S3 {method} {location}"), true, || {
                 let builder = if options.head {
                     self.client.head(url.clone())
                 } else {
                     self.client.get(url.clone())
                 };
-                let mut req = self.sign_request(builder, method, &url, &c_uri, &c_query, &[]);
+                let mut req = self.sign_request(builder, method, &url, &c_uri, &c_query, &[], &[]);
                 if let Some(ref rh) = range_hdr {
                     req = req.header(RANGE, rh.as_str());
                 }
@@ -451,74 +471,15 @@ impl ObjectStore for S3ObjectStore {
                 req
             })
             .await?;
-        let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
-            return Err(object_store::Error::NotFound {
-                path: location.to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "S3 object not found",
-                )),
-            });
-        }
-        if status == StatusCode::PRECONDITION_FAILED {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: Box::new(std::io::Error::other("S3 precondition failed")),
-            });
-        }
-        if options.range.is_some() && !options.head && status != StatusCode::PARTIAL_CONTENT {
-            return Err(s3_err(format!(
-                "S3 ranged GET {location}: expected HTTP 206 Partial Content, got HTTP {status}"
-            )));
-        }
-        if !status.is_success() {
-            return Err(s3_err(format!("S3 {method} {location}: HTTP {status}")));
-        }
-
-        let e_tag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let lm_raw = resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                s3_err(format!(
-                    "S3 {method} {location}: missing Last-Modified header"
-                ))
-            })?;
-        let last_modified = parse_http_last_modified(lm_raw)?;
-        let content_len = resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        let parsed_cr = if options.range.is_some() && !options.head {
-            let cr_hdr = resp
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    s3_err(format!(
-                        "S3 ranged GET {location}: missing Content-Range header on HTTP 206"
-                    ))
-                })?;
-            Some(parse_content_range(cr_hdr)?)
-        } else {
-            None
-        };
-
+        let hdr = parse_s3_get_headers(method, location, &options, resp.status(), resp.headers())?;
         let body = if options.head {
             Bytes::new()
         } else {
             resp.bytes()
                 .await
-                .map_err(|e| s3_err(format!("S3 read {location}: {e}")))?
+                .map_err(|e| s3_transport_err(&format!("S3 read {location}"), &e))?
         };
-        if let Some(cr) = parsed_cr {
+        if let Some(cr) = hdr.parsed_cr {
             if let Some(GetRange::Bounded(ref req_r)) = options.range {
                 verify_bounded_content_range(cr, req_r, body.len())?;
             } else {
@@ -532,24 +493,24 @@ impl ObjectStore for S3ObjectStore {
             }
         }
         let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        let (size, range) = if let Some(cr) = parsed_cr {
+        let (size, range) = if let Some(cr) = hdr.parsed_cr {
             (cr.total_size, cr.start..cr.end_inclusive.saturating_add(1))
         } else {
-            let sz = content_len.unwrap_or(body_len);
+            let sz = hdr.content_len.unwrap_or(body_len);
             (sz, 0..sz)
         };
         let meta = ObjectMeta {
             location: location.clone(),
-            last_modified,
+            last_modified: hdr.last_modified,
             size,
-            e_tag,
+            e_tag: hdr.e_tag,
             version: None,
         };
         Ok(GetResult {
             payload: GetResultPayload::Stream(Box::pin(stream::once(async move { Ok(body) }))),
             meta,
             range,
-            attributes: Attributes::default(),
+            attributes: hdr.attributes,
             extensions: http::Extensions::default(),
         })
     }
@@ -573,13 +534,14 @@ impl ObjectStore for S3ObjectStore {
                 let loc = res?;
                 let (url, c_uri, c_query) = s3.object_url(&loc);
                 let resp = s3
-                    .send_with_retry(&format!("S3 DELETE {loc}"), || {
+                    .send_with_retry(&format!("S3 DELETE {loc}"), true, || {
                         s3.sign_request(
                             s3.client.delete(url.clone()),
                             "DELETE",
                             &url,
                             &c_uri,
                             &c_query,
+                            &[],
                             &[],
                         )
                     })

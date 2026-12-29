@@ -88,7 +88,7 @@ impl S3StoreConfig {
 use aws_lc_rs::hmac;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectMeta, Result as OsResult};
+use object_store::{Attribute, AttributeValue, Attributes, ObjectMeta, Result as OsResult};
 use sha2::{Digest as _, Sha256};
 
 /// Parsed page from an S3 `ListObjectsV2` XML response.
@@ -152,7 +152,9 @@ pub(crate) fn encode_canonical_query(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-/// Computes the AWS `SigV4` `Authorization` header value for explicit timestamps `(amz_date, date_stamp)`.
+/// Computes the AWS `SigV4` `Authorization` header value for explicit timestamps
+/// `(amz_date, date_stamp)`, signing `extra_headers` (e.g. `x-amz-meta-*`) in canonical sorted
+/// order alongside `host`, `x-amz-content-sha256`, `x-amz-date`, and optional security token.
 #[expect(
     clippy::too_many_arguments,
     reason = "AWS SigV4 canonical request parameters"
@@ -169,14 +171,32 @@ pub(crate) fn compute_sigv4_authorization(
     access_key_id: &str,
     secret_access_key: &str,
     session_token: Option<&str>,
+    extra_headers: &[(String, String)],
 ) -> String {
-    let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
-    let mut canonical_headers =
-        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let mut hdrs: Vec<(String, String)> = Vec::with_capacity(4 + extra_headers.len());
+    hdrs.push(("host".to_owned(), host.trim().to_owned()));
+    hdrs.push((
+        "x-amz-content-sha256".to_owned(),
+        payload_hash.trim().to_owned(),
+    ));
+    hdrs.push(("x-amz-date".to_owned(), amz_date.trim().to_owned()));
     if let Some(token) = session_token {
+        hdrs.push(("x-amz-security-token".to_owned(), token.trim().to_owned()));
+    }
+    for (k, v) in extra_headers {
+        hdrs.push((k.to_ascii_lowercase(), v.trim().to_owned()));
+    }
+    hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let signed_headers = hdrs
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut canonical_headers = String::new();
+    for (k, v) in &hdrs {
         use std::fmt::Write as _;
-        signed_headers.push_str(";x-amz-security-token");
-        let _ = writeln!(canonical_headers, "x-amz-security-token:{token}");
+        let _ = writeln!(canonical_headers, "{k}:{v}");
     }
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
@@ -197,6 +217,115 @@ pub(crate) fn compute_sigv4_authorization(
     format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
     )
+}
+
+/// Extracts `Attribute::Metadata(k)` pairs from `Attributes` as lowercase `x-amz-meta-<k>` headers.
+pub(crate) fn extract_meta_headers(attrs: &Attributes) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (attr, val) in attrs {
+        if let Attribute::Metadata(k) = attr {
+            out.push((
+                format!("x-amz-meta-{}", k.to_ascii_lowercase()),
+                val.as_ref().to_owned(),
+            ));
+        }
+    }
+    out
+}
+
+/// Parses `x-amz-meta-*` HTTP response headers into `object_store::Attributes`.
+pub(crate) fn parse_meta_attributes(headers: &reqwest::header::HeaderMap) -> Attributes {
+    let mut out = Attributes::default();
+    for (name, val) in headers {
+        if let Some(meta_key) = name.as_str().strip_prefix("x-amz-meta-")
+            && let Ok(v_str) = val.to_str()
+        {
+            out.insert(
+                Attribute::Metadata(meta_key.to_owned().into()),
+                AttributeValue::from(v_str.to_owned()),
+            );
+        }
+    }
+    out
+}
+
+/// Parsed response headers for an S3 `GET`/`HEAD` response.
+pub(crate) struct S3GetHeaders {
+    pub(crate) e_tag: Option<String>,
+    pub(crate) last_modified: DateTime<Utc>,
+    pub(crate) content_len: Option<u64>,
+    pub(crate) parsed_cr: Option<ContentRange>,
+    pub(crate) attributes: Attributes,
+}
+
+/// Validates HTTP status and parses response headers for an S3 `GET`/`HEAD` response.
+pub(crate) fn parse_s3_get_headers(
+    method: &str,
+    location: &ObjPath,
+    options: &object_store::GetOptions,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> OsResult<S3GetHeaders> {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(object_store::Error::NotFound {
+            path: location.to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "S3 object not found",
+            )),
+        });
+    }
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Err(object_store::Error::Precondition {
+            path: location.to_string(),
+            source: Box::new(std::io::Error::other("S3 precondition failed")),
+        });
+    }
+    if options.range.is_some() && !options.head && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(s3_err(format!(
+            "S3 ranged GET {location}: expected HTTP 206 Partial Content, got HTTP {status}"
+        )));
+    }
+    if !status.is_success() {
+        return Err(s3_err(format!("S3 {method} {location}: HTTP {status}")));
+    }
+    let e_tag = headers
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let lm_raw = headers
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            s3_err(format!(
+                "S3 {method} {location}: missing Last-Modified header"
+            ))
+        })?;
+    let last_modified = parse_http_last_modified(lm_raw)?;
+    let content_len = headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let parsed_cr = if options.range.is_some() && !options.head {
+        let cr_hdr = headers
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_err(format!(
+                    "S3 ranged GET {location}: missing Content-Range header on HTTP 206"
+                ))
+            })?;
+        Some(parse_content_range(cr_hdr)?)
+    } else {
+        None
+    };
+    Ok(S3GetHeaders {
+        e_tag,
+        last_modified,
+        content_len,
+        parsed_cr,
+        attributes: parse_meta_attributes(headers),
+    })
 }
 
 /// Parses an HTTP `Content-Range: bytes start-end/total` header value.
@@ -323,8 +452,10 @@ pub(crate) fn parse_list_v2_xml(xml: &str) -> OsResult<ListV2Page> {
                 ))
             })?;
         let e_tag = xml_tag(block, "ETag").map(xml_unescape);
+        let location = ObjPath::parse(&key)
+            .map_err(|e| s3_err(format!("invalid S3 object key {key:?}: {e}")))?;
         objects.push(ObjectMeta {
-            location: ObjPath::from(key),
+            location,
             last_modified,
             size,
             e_tag,
@@ -344,7 +475,10 @@ pub(crate) fn parse_list_v2_xml(xml: &str) -> OsResult<ListV2Page> {
         };
         let block = after.get(..end).unwrap_or_default();
         if let Some(p) = xml_tag(block, "Prefix") {
-            common_prefixes.push(ObjPath::from(xml_unescape(p)));
+            let unescaped = xml_unescape(p);
+            let parsed = ObjPath::parse(&unescaped)
+                .map_err(|e| s3_err(format!("invalid S3 common prefix {unescaped:?}: {e}")))?;
+            common_prefixes.push(parsed);
         }
         cp_rest = after.get(end + 17..).unwrap_or_default();
     }
@@ -378,6 +512,28 @@ pub(crate) fn s3_err(msg: impl Into<String>) -> object_store::Error {
     object_store::Error::Generic {
         store: "S3ObjectStore",
         source: Box::new(std::io::Error::other(msg.into())),
+    }
+}
+
+/// Maps `reqwest` connection/timeout/request errors into `object_store::client::HttpError` so
+/// `conditional_put::is_broken_connection` recognizes lost-ACK failures cleanly.
+pub(crate) fn s3_transport_err(label: &str, err: &reqwest::Error) -> object_store::Error {
+    let kind = if err.is_connect() {
+        object_store::client::HttpErrorKind::Connect
+    } else if err.is_timeout() {
+        object_store::client::HttpErrorKind::Timeout
+    } else if err.is_decode() {
+        object_store::client::HttpErrorKind::Decode
+    } else {
+        object_store::client::HttpErrorKind::Request
+    };
+    let http_err = object_store::client::HttpError::new(
+        kind,
+        std::io::Error::other(format!("{label}: {err}")),
+    );
+    object_store::Error::Generic {
+        store: "S3ObjectStore",
+        source: Box::new(http_err),
     }
 }
 
@@ -431,76 +587,5 @@ pub(crate) fn utc_amz_timestamps() -> (String, String) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::{
-        compute_sigv4_authorization, encode_canonical_query, parse_content_range,
-        parse_http_last_modified, parse_list_v2_xml, sha256_hex, sigv4_uri_encode,
-        verify_bounded_content_range,
-    };
-
-    #[test]
-    fn sigv4_rfc3986_encoding_and_canonical_query_match_aws_spec() {
-        assert_eq!(sigv4_uri_encode("data/wal", true), "data%2Fwal");
-        assert_eq!(
-            sigv4_uri_encode("/bucket/a+b=c:d@e", false),
-            "/bucket/a%2Bb%3Dc%3Ad%40e"
-        );
-        let q = encode_canonical_query(&[("prefix", "data/wal"), ("list-type", "2")]);
-        assert_eq!(q, "list-type=2&prefix=data%2Fwal");
-
-        // AWS SigV4 official S3 GetBucket (List Objects) test vector:
-        // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
-        let empty_hash = sha256_hex(b"");
-        assert_eq!(
-            empty_hash,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let auth = compute_sigv4_authorization(
-            "GET",
-            "/",
-            &encode_canonical_query(&[("max-keys", "2"), ("prefix", "J")]),
-            "examplebucket.s3.amazonaws.com",
-            &empty_hash,
-            "20130524T000000Z",
-            "20130524",
-            "us-east-1",
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            None,
-        );
-        assert_eq!(
-            auth,
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
-        );
-    }
-
-    #[test]
-    fn parses_valid_list_v2_xml_and_rejects_malformed_or_missing_timestamps() {
-        let xml = r"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1==</NextContinuationToken><Contents><Key>stage/b1/w0.json</Key><LastModified>2026-04-01T12:34:56.000Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>42</Size></Contents><CommonPrefixes><Prefix>stage/b1/sub/</Prefix></CommonPrefixes></ListBucketResult>";
-        let page = parse_list_v2_xml(xml).unwrap();
-        assert!(page.is_truncated);
-        assert_eq!(page.next_continuation_token.as_deref(), Some("tok+1=="));
-        assert_eq!(page.objects.len(), 1);
-        assert_eq!(page.objects[0].size, 42);
-        assert_eq!(page.objects[0].last_modified.timestamp(), 1_775_046_896);
-        assert_eq!(page.common_prefixes.len(), 1);
-
-        assert!(parse_list_v2_xml("<Error>Denied</Error>").is_err());
-        assert!(
-            parse_list_v2_xml("<ListBucketResult><Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>").is_err()
-        );
-    }
-
-    #[test]
-    fn parses_content_range_and_http_last_modified() {
-        let cr = parse_content_range("bytes 10-19/100").unwrap();
-        assert_eq!(cr.total_size, 100);
-        verify_bounded_content_range(cr, &(10..20), 10).unwrap();
-        assert!(verify_bounded_content_range(cr, &(10..20), 9).is_err());
-        assert!(verify_bounded_content_range(cr, &(0..10), 10).is_err());
-
-        let lm = parse_http_last_modified("Wed, 01 Apr 2026 12:34:56 GMT").unwrap();
-        assert_eq!(lm.timestamp(), 1_775_046_896);
-        assert!(parse_http_last_modified("not-a-date").is_err());
-    }
-}
+#[path = "store_uri_s3_wire_tests.rs"]
+mod tests;

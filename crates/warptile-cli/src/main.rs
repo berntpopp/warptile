@@ -323,8 +323,8 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Diagnose(args) => cmd_diagnose::run_diagnose(&args).await,
         Command::Serve(args) => cmd_serve::run_serve(&args).await,
         Command::Gbz(args) => cmd_gbz::run_gbz(&args),
-        Command::Pon(args) => cmd_pon::run_pon(&args).await,
-        Command::Somatic(args) => cmd_somatic::run_somatic(&args).await,
+        Command::Pon(args) => cmd_pon::run_pon(&args),
+        Command::Somatic(args) => cmd_somatic::run_somatic(&args),
     }
 }
 

@@ -218,12 +218,65 @@ impl GbzGraph {
         self.to_rgfa().walks_to_records()
     }
 
-    /// Encodes this [`GbzGraph`] into compact Warptile `WGBZ\x01` binary format (header + CRC32 +
-    /// Zstd-compressed `GRPH` and `GBWT` sections).
+    /// Like [`Self::to_capsule_records`], failing cleanly when no reference spine can be resolved.
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] on oversized inputs.
+    /// Returns [`CoreError::Codec`] if no reference spine exists.
+    pub fn to_capsule_records_checked(
+        &self,
+        preferred_sample: Option<&str>,
+    ) -> Result<(Vec<SnarlSite>, Vec<CapsuleVariantRecord>), CoreError> {
+        self.to_rgfa().walks_to_records_checked(preferred_sample)
+    }
+
+    /// Encodes this [`GbzGraph`] into compact Warptile `WGBZ\x01` binary format (header + CRC32 +
+    /// Zstd-compressed `GRPH` and `GBWT` sections), validating decoder invariants (`MAX_GBZ_NODES`,
+    /// `MAX_GBZ_WALKS`, `MAX_GBZ_DECOMPRESSED_BYTES`, and link/walk node referential integrity)
+    /// BEFORE writing.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] on invalid or oversized inputs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "WGBZ encode invariant validation plus GRPH and GBWT wire sections"
+    )]
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        let node_ct = u32::try_from(self.nodes.len()).map_err(|_| CoreError::IntegerOverflow {
+            context: "WGBZ node count",
+        })?;
+        if node_ct > MAX_GBZ_NODES {
+            return Err(CoreError::Codec(format!(
+                "WGBZ node count {node_ct} exceeds limit {MAX_GBZ_NODES}"
+            )));
+        }
+        let walk_ct = u32::try_from(self.walks.len()).map_err(|_| CoreError::IntegerOverflow {
+            context: "WGBZ walk count",
+        })?;
+        if walk_ct > MAX_GBZ_WALKS {
+            return Err(CoreError::Codec(format!(
+                "WGBZ walk count {walk_ct} exceeds limit {MAX_GBZ_WALKS}"
+            )));
+        }
+        for link in &self.links {
+            if !self.nodes.contains_key(&link.from_node) || !self.nodes.contains_key(&link.to_node)
+            {
+                return Err(CoreError::Codec(format!(
+                    "WGBZ encode: link references missing node ({} -> {})",
+                    link.from_node, link.to_node
+                )));
+            }
+        }
+        for walk in &self.walks {
+            for step in &walk.steps {
+                if !self.nodes.contains_key(&step.node_id) {
+                    return Err(CoreError::Codec(format!(
+                        "WGBZ encode: walk {:?} references missing node_id {}",
+                        walk.sample, step.node_id
+                    )));
+                }
+            }
+        }
+
         let mut payload = WireWriter::with_capacity(4096);
         let tag_ct = u32::try_from(self.tags.len()).map_err(|_| CoreError::IntegerOverflow {
             context: "WGBZ tag count",
@@ -236,9 +289,6 @@ impl GbzGraph {
 
         // GRPH section: nodes + full rGFA segment metadata + bidirected links.
         payload.write_raw(&GBZ_SECTION_GRAPH);
-        let node_ct = u32::try_from(self.nodes.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "WGBZ node count",
-        })?;
         payload.write_u32(node_ct);
         for (&id, seq) in &self.nodes {
             payload.write_u64(id);
@@ -282,9 +332,6 @@ impl GbzGraph {
 
         // GBWT section: full 64-bit node IDs + orientation byte (never truncates bit 63!).
         payload.write_raw(&GBZ_SECTION_GBWT);
-        let walk_ct = u32::try_from(self.walks.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "WGBZ walk count",
-        })?;
         payload.write_u32(walk_ct);
         for walk in &self.walks {
             payload.write_bytes_u32(walk.sample.as_bytes())?;
@@ -303,6 +350,13 @@ impl GbzGraph {
             }
         }
 
+        if u64::try_from(payload.as_slice().len()).unwrap_or(u64::MAX) > MAX_GBZ_DECOMPRESSED_BYTES
+        {
+            return Err(CoreError::Codec(format!(
+                "WGBZ encode: uncompressed payload ({} bytes) exceeds limit {MAX_GBZ_DECOMPRESSED_BYTES}",
+                payload.as_slice().len()
+            )));
+        }
         let compressed = zstd::bulk::compress(payload.as_slice(), 3)
             .map_err(|e| CoreError::Codec(format!("compress WGBZ payload: {e}")))?;
         let comp_len = u32::try_from(compressed.len()).map_err(|_| CoreError::IntegerOverflow {
@@ -580,50 +634,5 @@ impl GbzGraph {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::{GbzGraph, MAGIC_WARP_GBZ_V1, VG_GBZ_MAGIC_U32};
-    use crate::rgfa::RgfaGraph;
-
-    #[test]
-    fn wgbz_roundtrips_hashed_64bit_nodes_sr0_metadata_and_rejects_vg_magic() {
-        // Explicit VG/GBWTGraph magic is rejected cleanly before CRC.
-        let mut fake_vg = Vec::from(VG_GBZ_MAGIC_U32.to_le_bytes());
-        fake_vg.extend_from_slice(&[0_u8; 64]);
-        let err = GbzGraph::decode(&fake_vg).unwrap_err();
-        assert!(err.to_string().contains("vg view -g"));
-
-        // Non-numeric segment names produce full 64-bit hashed node IDs (including bit 63 set!)
-        // plus rGFA SN:Z:/SO:i:/SR:i: metadata AND H RS:Z: reference header.
-        let gfa = "\
-H\tVN:Z:1.1\tRS:Z:GRCh38
-S\tnode_alpha\tACGT\tSN:Z:chr1\tSO:i:0\tSR:i:0
-S\tnode_ref_mid\tTTTT\tSN:Z:chr1\tSO:i:4\tSR:i:0
-S\tnode_alt_mid\tCCCC\tSN:Z:chr1\tSO:i:4\tSR:i:1
-S\tnode_omega\tGGGG\tSN:Z:chr1\tSO:i:8\tSR:i:0
-L\tnode_alpha\t+\tnode_ref_mid\t+\t0M
-L\tnode_alpha\t+\tnode_alt_mid\t+\t0M
-L\tnode_ref_mid\t+\tnode_omega\t+\t0M
-L\tnode_alt_mid\t+\tnode_omega\t+\t0M
-W\tGRCh38\t0\tchr1\t0\t12\t>node_alpha>node_ref_mid>node_omega
-W\tHG002\t1\tchr1\t0\t12\t>node_alpha>node_alt_mid>node_omega
-";
-        let rgfa = RgfaGraph::parse_str(gfa, "HPRC-v1.1").unwrap();
-        let gbz = GbzGraph::from_rgfa(&rgfa, None);
-        let wire = gbz.encode().unwrap();
-        assert!(wire.starts_with(&MAGIC_WARP_GBZ_V1));
-
-        let decoded = GbzGraph::decode(&wire).unwrap();
-        assert_eq!(decoded.nodes, gbz.nodes);
-        assert_eq!(decoded.walks, gbz.walks);
-        let restored = decoded.to_rgfa();
-        assert_eq!(restored.reference_samples, vec!["GRCh38".to_owned()]);
-        for (id, orig) in &rgfa.segments {
-            let got = restored.segments.get(id).unwrap();
-            assert_eq!(got.name, orig.name);
-            assert_eq!(got.stable_name, orig.stable_name);
-            assert_eq!(got.stable_offset, orig.stable_offset);
-            assert_eq!(got.stable_rank, orig.stable_rank);
-        }
-        assert_eq!(decoded.detect_snarls().len(), 1);
-    }
-}
+#[path = "gbz_tests.rs"]
+mod tests;

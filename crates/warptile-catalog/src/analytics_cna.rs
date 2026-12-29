@@ -31,13 +31,15 @@ pub struct CnaMarkerBin {
 pub enum CnaState {
     /// Neutral diploid (`total_cn == 2, minor_cn == 1` or marker-free neutral).
     DiploidBalanced,
+    /// Neutral haploid baseline (`total_cn == 1` on a haploid contig such as male `chrX`/`chrY`).
+    HaploidNeutral,
     /// Copy-neutral LOH (`total_cn == 2, minor_cn == 0`).
     CopyNeutralLoh,
-    /// Hemizygous deletion (`total_cn == 1`).
+    /// Hemizygous deletion (`total_cn == 1` on a diploid contig).
     HemizygousDeletion,
     /// Homozygous deletion (`total_cn == 0`).
     HomozygousDeletion,
-    /// Focal/arm gain (`total_cn == 3` or `4`).
+    /// Focal/arm gain (`total_cn == 3` or `4` on diploid; `2..=4` on haploid).
     Gain,
     /// High-level amplification (`total_cn >= 5`).
     Amplification,
@@ -233,7 +235,10 @@ pub fn call_cna_segments(
     for seg in &segments {
         let len = u64::from(seg.end_0based.saturating_sub(seg.start_0based));
         total_bp = total_bp.saturating_add(len);
-        if seg.state != CnaState::DiploidBalanced {
+        if !matches!(
+            seg.state,
+            CnaState::DiploidBalanced | CnaState::HaploidNeutral
+        ) {
             altered_bp = altered_bp.saturating_add(len);
         }
     }
@@ -353,6 +358,10 @@ fn erf_approx(x: f64) -> f64 {
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "joint allele-specific (total_cn, minor_cn, CCF) likelihood grid search"
+)]
 fn summarize_segment(
     contig: ContigId,
     slice: &[NormBin],
@@ -378,19 +387,35 @@ fn summarize_segment(
     let mean_mbaf = (het_cnt > 0).then(|| mbaf_sum / f64::from(het_cnt));
 
     let denom = purity * ploidy + (1.0 - purity) * 2.0;
-    let obs_mix = log2_r.exp2() * denom;
+    let is_haploid_normal = normal_ploidy < 1.5;
+    // Account for normal_ploidy in depth-normalized tumor/normal ratio:
+    // expected ratio = ((purity * eff_tumor_cn + (1 - purity) * normal_ploidy) / normal_ploidy) * (2.0 / denom).
+    let obs_mix = log2_r.exp2() * denom * (normal_ploidy / 2.0);
     let rough_cn = ((obs_mix - (1.0 - purity) * normal_ploidy) / purity).clamp(0.0, 255.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let max_cand_cn = ((rough_cn.ceil() as u16).saturating_add(2)).clamp(6, 20);
-    let is_haploid_normal = normal_ploidy < 1.5;
+    let rough_cn_u16 = (rough_cn.round() as u16).min(255);
+
+    // Always explore low copy states 0..=20 plus a window around any high-level amplification
+    // (e.g. 50-copy MYCN/ERBB2 focal amplifications) without capping at 20!
+    let mut cn_candidates: Vec<u16> = (0..=20_u16).collect();
+    if rough_cn_u16 > 18 {
+        let lo = rough_cn_u16.saturating_sub(4).max(21);
+        let hi = rough_cn_u16.saturating_add(4).min(255);
+        cn_candidates.extend(lo..=hi);
+    }
+
+    // Systematic-noise-floored standard errors so small residual log2R/mBAF bias across large
+    // segments does not overpower clonal/subclonal model-selection parsimony.
+    let se_logr = (0.08_f64 * 0.08 / n_bins_f + 0.05 * 0.05).sqrt();
+    let se_mbaf = (0.04_f64 * 0.04 / f64::from(het_cnt.max(1)) + 0.015 * 0.015).sqrt();
 
     let mut best_loss = f64::INFINITY;
-    let mut best_cn = 2_u16;
+    let mut best_cn = if is_haploid_normal { 1_u16 } else { 2_u16 };
     let mut best_minor: Option<u16> = None;
     let mut best_ccf = 1.0_f64;
 
     // Joint grid search over discrete (total_cn, minor_cn) and CCF in {0.10, 0.15, ..., 1.00}.
-    for cn_t in 0..=max_cand_cn {
+    for cn_t in cn_candidates {
         let minor_candidates: Vec<Option<u16>> = if is_haploid_normal || mean_mbaf.is_none() {
             vec![None]
         } else {
@@ -410,10 +435,10 @@ fn summarize_segment(
             for &ccf in ccf_steps {
                 let eff_tumor_cn = ccf * f64::from(cn_t) + (1.0 - ccf) * normal_ploidy;
                 let exp_mix = (purity * eff_tumor_cn + (1.0 - purity) * normal_ploidy).max(1e-4);
-                let exp_log2r = (exp_mix / denom).max(1e-4).log2();
-                // Weight depth residual by segment bin count.
-                let err_logr = (log2_r - exp_log2r) / 0.08;
-                let mut loss = n_bins_f * err_logr * err_logr;
+                let exp_ratio = (exp_mix / normal_ploidy) * (2.0 / denom);
+                let exp_log2r = exp_ratio.max(1e-4).log2();
+                let err_logr = (log2_r - exp_log2r) / se_logr;
+                let mut loss = err_logr * err_logr;
 
                 if let (Some(obs_m), Some(cn_min)) = (mean_mbaf, minor_opt) {
                     let cn_maj = f64::from(cn_t.saturating_sub(cn_min));
@@ -422,12 +447,12 @@ fn summarize_segment(
                         / exp_mix)
                         .clamp(0.5, 1.0);
                     let exp_m = expected_folded_mbaf(p_true, mean_dp);
-                    let err_m = (obs_m - exp_m) / 0.03;
-                    loss += f64::from(het_cnt) * err_m * err_m;
+                    let err_m = (obs_m - exp_m) / se_mbaf;
+                    loss += err_m * err_m;
                 }
-                // Mild parsimony penalty favoring clonal (ccf = 1.0) and lower copy states on ties.
+                // Parsimony penalty favoring clonal (ccf = 1.0) and neutral states on noise.
                 if !is_neutral && ccf < 0.999 {
-                    loss += 1.5;
+                    loss += 2.5;
                 }
                 if !is_neutral {
                     loss += 0.05 * (f64::from(cn_t) - normal_ploidy).abs();
@@ -444,15 +469,24 @@ fn summarize_segment(
     }
 
     let major_cn = best_minor.map(|m| best_cn.saturating_sub(m));
-    let state = match (best_cn, best_minor) {
-        (0, _) => CnaState::HomozygousDeletion,
-        (1, _) => CnaState::HemizygousDeletion,
-        (2, Some(0)) => CnaState::CopyNeutralLoh,
-        (2, _) => CnaState::DiploidBalanced,
-        (3..=4, Some(0)) => CnaState::AmplifiedLoh,
-        (3..=4, _) => CnaState::Gain,
-        (_, Some(0)) => CnaState::AmplifiedLoh,
-        _ => CnaState::Amplification,
+    let state = if is_haploid_normal {
+        match best_cn {
+            0 => CnaState::HomozygousDeletion,
+            1 => CnaState::HaploidNeutral,
+            2..=4 => CnaState::Gain,
+            _ => CnaState::Amplification,
+        }
+    } else {
+        match (best_cn, best_minor) {
+            (0, _) => CnaState::HomozygousDeletion,
+            (1, _) => CnaState::HemizygousDeletion,
+            (2, Some(0)) => CnaState::CopyNeutralLoh,
+            (2, _) => CnaState::DiploidBalanced,
+            (3..=4, Some(0)) => CnaState::AmplifiedLoh,
+            (3..=4, _) => CnaState::Gain,
+            (_, Some(0)) => CnaState::AmplifiedLoh,
+            _ => CnaState::Amplification,
+        }
     };
 
     CnaSegment {
@@ -472,114 +506,6 @@ fn summarize_segment(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use warptile_core::ContigId;
-
-    use super::{CnaCallerConfig, CnaMarkerBin, CnaState, call_cna_segments};
-
-    #[test]
-    fn cna_caller_detects_diploid_cnloh_amplification_marker_free_and_subclonal_ccf() {
-        let mut bins = Vec::new();
-        let purity = 0.8_f64;
-        for i in 0..10_u32 {
-            bins.push(CnaMarkerBin {
-                contig: ContigId(1),
-                start_0based: i * 100_000,
-                end_0based: (i + 1) * 100_000,
-                tumor_dp: 100,
-                normal_dp: 100,
-                tumor_baf: Some(0.50),
-            });
-        }
-        for i in 10..20_u32 {
-            bins.push(CnaMarkerBin {
-                contig: ContigId(1),
-                start_0based: i * 100_000,
-                end_0based: (i + 1) * 100_000,
-                tumor_dp: 100,
-                normal_dp: 100,
-                tumor_baf: Some(0.90),
-            });
-        }
-        for i in 20..30_u32 {
-            bins.push(CnaMarkerBin {
-                contig: ContigId(1),
-                start_0based: i * 100_000,
-                end_0based: (i + 1) * 100_000,
-                tumor_dp: 260,
-                normal_dp: 100,
-                tumor_baf: Some(0.81),
-            });
-        }
-
-        let report = call_cna_segments(
-            &bins,
-            &CnaCallerConfig {
-                purity,
-                ploidy: 10.0 / 3.0,
-                min_segment_bins: 3,
-                split_threshold: 4.0,
-                ..CnaCallerConfig::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(report.segments.len(), 3);
-        assert_eq!(report.segments[0].state, CnaState::DiploidBalanced);
-        assert_eq!(report.segments[1].state, CnaState::CopyNeutralLoh);
-        assert_eq!(report.segments[1].minor_cn, Some(0));
-        assert_eq!(report.segments[2].state, CnaState::Amplification);
-        assert!(report.segments[2].total_cn >= 5);
-
-        // Marker-free bins MUST return minor_cn: None and major_cn: None!
-        let mf_bins: Vec<CnaMarkerBin> = (0..10_u32)
-            .map(|i| CnaMarkerBin {
-                contig: ContigId(2),
-                start_0based: i * 50_000,
-                end_0based: (i + 1) * 50_000,
-                tumor_dp: 100,
-                normal_dp: 100,
-                tumor_baf: None,
-            })
-            .collect();
-        let mf_rep = call_cna_segments(&mf_bins, &CnaCallerConfig::default()).unwrap();
-        assert_eq!(mf_rep.segments[0].mean_mbaf, None);
-        assert_eq!(mf_rep.segments[0].minor_cn, None);
-        assert_eq!(mf_rep.segments[0].major_cn, None);
-
-        // Subclonal CN-LOH (CCF = 0.40, purity = 0.80 -> mBAF = 0.5 + 0.5*0.8*0.4 = 0.66).
-        let sub_bins: Vec<CnaMarkerBin> = (0..12_u32)
-            .map(|i| CnaMarkerBin {
-                contig: ContigId(3),
-                start_0based: i * 50_000,
-                end_0based: (i + 1) * 50_000,
-                tumor_dp: 120,
-                normal_dp: 120,
-                tumor_baf: Some(0.66),
-            })
-            .collect();
-        let sub_rep = call_cna_segments(
-            &sub_bins,
-            &CnaCallerConfig {
-                purity: 0.8,
-                ploidy: 2.0,
-                ..CnaCallerConfig::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(sub_rep.segments[0].state, CnaState::CopyNeutralLoh);
-        assert!((sub_rep.segments[0].ccf - 0.40).abs() <= 0.06);
-
-        // Non-finite purity must fail cleanly.
-        assert!(
-            call_cna_segments(
-                &mf_bins,
-                &CnaCallerConfig {
-                    purity: f64::NAN,
-                    ..CnaCallerConfig::default()
-                }
-            )
-            .is_err()
-        );
-    }
-}
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+#[path = "analytics_cna_tests.rs"]
+mod tests;

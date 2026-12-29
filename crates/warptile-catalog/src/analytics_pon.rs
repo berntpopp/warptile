@@ -12,10 +12,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use croaring::{Bitmap, Portable};
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{AlleleUid, ContigId, CoreError, GlobalSubjectId, WindowId};
+use warptile_core::{
+    AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
+    WindowId, normalize_linear_allele,
+};
 
 /// Binary magic header for serialized [`PanelOfNormals`] blobs (`WPON\x01`).
 pub const MAGIC_PON_V1: [u8; 8] = *b"WPON\x01\x00\x00\x00";
+
+/// Computes a deterministic canonical [`AlleleUid`] from `(contig, pos_0based, ref_bases,
+/// alt_bases)` for allele-exact `PoN` matching when callers omit an explicit binary `AlleleUid`.
+#[must_use]
+pub fn canonical_pon_allele_uid(
+    contig: ContigId,
+    pos_0based: u32,
+    ref_bases: &str,
+    alt_bases: &str,
+) -> AlleleUid {
+    let ref_u = ref_bases.trim().to_ascii_uppercase();
+    let alt_u = alt_bases.trim().to_ascii_uppercase();
+    let (norm_pos, norm_ref, norm_alt) =
+        normalize_linear_allele(pos_0based, ref_u.as_bytes(), alt_u.as_bytes());
+    let ref_len = u32::try_from(norm_ref.len()).unwrap_or(1);
+    let anchor = LocusAnchor::Linear {
+        contig,
+        pos_0based: norm_pos,
+        ref_len,
+    };
+    let payload = AllelePayload::LinearAlt {
+        ref_bases: norm_ref,
+        alt_bases: norm_alt,
+    };
+    AlleleUid::compute(
+        CoordSystemDigest::from_descriptor("GRCh38"),
+        &anchor,
+        &payload,
+    )
+}
 
 /// One normal-sample observation at a candidate somatic site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,8 +58,16 @@ pub struct NormalSiteObservation {
     /// 0-based genomic position.
     pub pos_0based: u32,
     /// Optional universal `AlleleUid` for allele-exact `PoN` masking.
-    /// When `Some(_)`, flags ONLY that exact allele; when `None`, flags the genomic position.
+    /// When `Some(_)`, flags ONLY that exact allele; when `None` and `ref_bases`/`alt_bases` are
+    /// present, derives a canonical `AlleleUid` automatically; otherwise flags the genomic position.
+    #[serde(default)]
     pub allele_uid: Option<AlleleUid>,
+    /// Optional reference bases (enables allele-exact `PoN` matching without pre-computed UIDs).
+    #[serde(default)]
+    pub ref_bases: Option<String>,
+    /// Optional alternate bases (enables allele-exact `PoN` matching without pre-computed UIDs).
+    #[serde(default)]
+    pub alt_bases: Option<String>,
     /// Normal subject ID (deduplicated per locus/allele).
     pub subject: GlobalSubjectId,
     /// Observed alternate allele fraction in this normal sample.
@@ -91,7 +132,15 @@ impl PanelOfNormals {
             if obs.normal_vaf < config.min_normal_vaf || obs.alt_reads < config.min_alt_reads {
                 continue;
             }
-            if let Some(uid) = obs.allele_uid {
+            let effective_uid = obs.allele_uid.or_else(|| {
+                match (obs.ref_bases.as_deref(), obs.alt_bases.as_deref()) {
+                    (Some(r), Some(a)) if !r.trim().is_empty() && !a.trim().is_empty() => {
+                        Some(canonical_pon_allele_uid(obs.contig, obs.pos_0based, r, a))
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(uid) = effective_uid {
                 by_allele.entry(uid).or_default().insert(obs.subject);
             } else {
                 by_pos_only
@@ -148,6 +197,32 @@ impl PanelOfNormals {
             && self.alleles.contains(uid)
         {
             return true;
+        }
+        self.contains_locus(contig, pos_0based)
+    }
+
+    /// Like [`Self::contains_variant`], deriving a canonical [`AlleleUid`] from `(ref_bases,
+    /// alt_bases)` whenever `allele_uid` is `None` so allele-exact `PoN`s still match calls whose
+    /// JSON input omitted an explicit binary `AlleleUid`.
+    #[must_use]
+    pub fn contains_variant_bases(
+        &self,
+        contig: ContigId,
+        pos_0based: u32,
+        ref_bases: &str,
+        alt_bases: &str,
+        allele_uid: Option<&AlleleUid>,
+    ) -> bool {
+        if let Some(uid) = allele_uid
+            && self.alleles.contains(uid)
+        {
+            return true;
+        }
+        if !ref_bases.trim().is_empty() && !alt_bases.trim().is_empty() {
+            let derived = canonical_pon_allele_uid(contig, pos_0based, ref_bases, alt_bases);
+            if self.alleles.contains(&derived) {
+                return true;
+            }
         }
         self.contains_locus(contig, pos_0based)
     }
@@ -304,6 +379,8 @@ mod tests {
                 contig: ContigId(1),
                 pos_0based: 1000,
                 allele_uid: Some(uid_alt_g),
+                ref_bases: None,
+                alt_bases: None,
                 subject: GlobalSubjectId(1),
                 normal_vaf: 0.04,
                 alt_reads: 4,
@@ -312,6 +389,8 @@ mod tests {
                 contig: ContigId(1),
                 pos_0based: 1000,
                 allele_uid: Some(uid_alt_g),
+                ref_bases: None,
+                alt_bases: None,
                 subject: GlobalSubjectId(2),
                 normal_vaf: 0.03,
                 alt_reads: 3,
@@ -319,8 +398,11 @@ mod tests {
         ];
         let pon = PanelOfNormals::build("ALLELE_EXACT", &obs, PonBuildConfig::default());
         assert!(pon.contains_variant(ContigId(1), 1000, Some(&uid_alt_g)));
+        // Also matches when caller omits explicit AlleleUid and supplies ref/alt bases!
+        assert!(pon.contains_variant_bases(ContigId(1), 1000, "A", "G", None));
         // Distinct allele A>T at the exact same position MUST NOT be masked!
         assert!(!pon.contains_variant(ContigId(1), 1000, Some(&uid_alt_t)));
+        assert!(!pon.contains_variant_bases(ContigId(1), 1000, "A", "T", None));
 
         let wire = pon.encode_wire().unwrap();
         let decoded = PanelOfNormals::decode_wire(&wire).unwrap();

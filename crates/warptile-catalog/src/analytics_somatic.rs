@@ -4,8 +4,8 @@
 //! Filters somatic calls in the physically disjoint Somatic partition using:
 //! - Tumor Log-Odds (`TLOD`, clamped to `0.0` when observed VAF `<=` base error rate) and
 //!   Tumor-in-Normal (`TiN`)-aware Normal Log-Odds (`NLOD`),
-//! - Chemistry-specific one-sided binomial read-orientation bias (`F2R1` for `G>T`/`C>T`,
-//!   `F1R2` for `C>A`/`G>A` `OxoG`/FFPE damage),
+//! - Chemistry-specific one-sided binomial read-orientation bias (`F1R2` for `G>T`/`C>T`,
+//!   `F2R1` for `C>A`/`G>A` `OxoG`/FFPE damage per Picard `CollectOxoGMetrics` / GATK),
 //! - Symmetric Odds Ratio (`SOR`) strand bias,
 //! - Tumor/normal VAF ratio (`min_tumor_normal_vaf_ratio`) & max normal VAF,
 //! - Allele-exact in-store Roaring [`PanelOfNormals`] artifact masking,
@@ -78,9 +78,9 @@ pub struct SomaticCallEvidence {
     /// Optional precomputed normal log-odds (`NLOD`); calculated from read counts if `None`.
     #[serde(default)]
     pub nlod: Option<f64>,
-    /// `F1R2` read-pair orientation alternate read count (detects `OxoG` `C>A` / FFPE `G>A`).
+    /// `F1R2` read-pair orientation alternate read count (detects `OxoG` `G>T` / FFPE `C>T`).
     pub f1r2_alt: u32,
-    /// `F2R1` read-pair orientation alternate read count (detects `OxoG` `G>T` / FFPE `C>T`).
+    /// `F2R1` read-pair orientation alternate read count (detects `OxoG` `C>A` / FFPE `G>A`).
     pub f2r1_alt: u32,
     /// Forward-strand reference read count (for strand bias `SOR`).
     pub fwd_ref: u32,
@@ -192,18 +192,19 @@ impl SomaticCallEvidence {
     }
 
     /// Returns the expected artifact read count `(k_artifact, total)` for chemistry-specific
-    /// `OxoG` (`G>T` -> `F2R1`, `C>A` -> `F1R2`) and FFPE deamination (`C>T` -> `F2R1`, `G>A` ->
-    /// `F1R2`) orientation damage, or `None` for non-artifact substitution classes.
+    /// `OxoG` (`G>T` -> `F1R2`, `C>A` -> `F2R1`) and FFPE deamination (`C>T` -> `F1R2`, `G>A` ->
+    /// `F2R1`) orientation damage (Picard `CollectOxoGMetrics` / GATK standard), or `None` for
+    /// non-artifact substitution classes.
     #[must_use]
     pub fn artifact_orientation_counts(&self) -> Option<(u32, u32)> {
         let r = self.ref_bases.trim().to_ascii_uppercase();
         let a = self.alt_bases.trim().to_ascii_uppercase();
         let total = self.f1r2_alt.saturating_add(self.f2r1_alt);
         match (r.as_str(), a.as_str()) {
-            // OxoG G>T and FFPE C>T damage manifest specifically on F2R1 read pairs.
-            ("G" | "C", "T") => Some((self.f2r1_alt, total)),
-            // Complementary strand OxoG C>A and FFPE G>A manifest specifically on F1R2 read pairs.
-            ("C" | "G", "A") => Some((self.f1r2_alt, total)),
+            // OxoG G>T and FFPE C>T damage manifest specifically on F1R2 read pairs.
+            ("G" | "C", "T") => Some((self.f1r2_alt, total)),
+            // Complementary strand OxoG C>A and FFPE G>A manifest specifically on F2R1 read pairs.
+            ("C" | "G", "A") => Some((self.f2r1_alt, total)),
             _ => None,
         }
     }
@@ -418,7 +419,13 @@ pub fn filter_somatic_calls(
         let mut filters = Vec::new();
 
         if let Some(p) = pon
-            && p.contains_variant(call.contig, call.pos_0based, call.allele_uid.as_ref())
+            && p.contains_variant_bases(
+                call.contig,
+                call.pos_0based,
+                &call.ref_bases,
+                &call.alt_bases,
+                call.allele_uid.as_ref(),
+            )
         {
             filters.push(SomaticFilterFlag::PanelOfNormals);
         }
@@ -534,32 +541,27 @@ mod tests {
     use super::*;
     use crate::analytics_pon::{NormalSiteObservation, PanelOfNormals, PonBuildConfig};
 
+    fn normal_obs(subject: u64, vaf: f64, alt_reads: u32) -> NormalSiteObservation {
+        NormalSiteObservation {
+            contig: ContigId(1),
+            pos_0based: 500,
+            allele_uid: None,
+            ref_bases: Some("C".to_owned()),
+            alt_bases: Some("T".to_owned()),
+            subject: GlobalSubjectId(subject),
+            normal_vaf: vaf,
+            alt_reads,
+        }
+    }
+
     #[test]
     fn somatic_filter_uses_directional_binomial_orientation_and_exact_tmb() {
         let pon = PanelOfNormals::build(
             "TEST_PON",
-            &[
-                NormalSiteObservation {
-                    contig: ContigId(1),
-                    pos_0based: 500,
-                    allele_uid: None,
-                    subject: GlobalSubjectId(10),
-                    normal_vaf: 0.05,
-                    alt_reads: 4,
-                },
-                NormalSiteObservation {
-                    contig: ContigId(1),
-                    pos_0based: 500,
-                    allele_uid: None,
-                    subject: GlobalSubjectId(11),
-                    normal_vaf: 0.04,
-                    alt_reads: 3,
-                },
-            ],
+            &[normal_obs(10, 0.05, 4), normal_obs(11, 0.04, 3)],
             PonBuildConfig::default(),
         );
-
-        let clean_call = SomaticCallEvidence {
+        let clean = SomaticCallEvidence {
             contig: ContigId(1),
             pos_0based: 100,
             ref_bases: "C".to_owned(),
@@ -580,51 +582,57 @@ mod tests {
             rev_alt: 10,
             in_coding_territory: true,
         };
-        // True OxoG G>T artifact: 19 F2R1 vs 1 F1R2 -> p = 21 / 2^20 < 0.005 -> FILTERED!
-        let mut oxog_artifact = clean_call.clone();
-        oxog_artifact.pos_0based = 200;
-        oxog_artifact.ref_bases = "g".to_owned();
-        oxog_artifact.alt_bases = "t".to_owned();
-        oxog_artifact.f1r2_alt = 1;
-        oxog_artifact.f2r1_alt = 19;
+        let mut oxog_gt = clean.clone();
+        (oxog_gt.pos_0based, oxog_gt.ref_bases, oxog_gt.alt_bases) = (200, "g".into(), "t".into());
+        (oxog_gt.f1r2_alt, oxog_gt.f2r1_alt) = (19, 1);
 
-        // Low-count 4/0 reads on G>T -> P(Bin(4, 0.5) >= 4) = 0.0625 > 0.005 -> NOT falsely filtered!
-        let mut small_4_0 = clean_call.clone();
-        small_4_0.pos_0based = 250;
-        small_4_0.ref_bases = "G".to_owned();
-        small_4_0.alt_bases = "T".to_owned();
-        small_4_0.f1r2_alt = 0;
-        small_4_0.f2r1_alt = 4;
+        let mut oxog_ca = clean.clone();
+        (oxog_ca.pos_0based, oxog_ca.ref_bases, oxog_ca.alt_bases) = (220, "C".into(), "A".into());
+        (oxog_ca.f1r2_alt, oxog_ca.f2r1_alt) = (1, 19);
 
-        let mut pon_artifact = clean_call.clone();
-        pon_artifact.pos_0based = 500;
+        let mut small_4_0 = clean.clone();
+        (
+            small_4_0.pos_0based,
+            small_4_0.ref_bases,
+            small_4_0.alt_bases,
+        ) = (250, "G".into(), "T".into());
+        (small_4_0.f1r2_alt, small_4_0.f2r1_alt) = (4, 0);
 
-        let mut germline_call = clean_call.clone();
-        germline_call.pos_0based = 300;
-        germline_call.normal_ref_reads = 25;
-        germline_call.normal_alt_reads = 25;
+        let mut pon_hit = clean.clone();
+        pon_hit.pos_0based = 500;
+        let mut pon_other_alt = clean.clone();
+        (pon_other_alt.pos_0based, pon_other_alt.alt_bases) = (500, "A".into());
+        let mut germline = clean.clone();
+        (
+            germline.pos_0based,
+            germline.normal_ref_reads,
+            germline.normal_alt_reads,
+        ) = (300, 25, 25);
 
         let res = filter_somatic_calls(
             &[
-                clean_call,
-                oxog_artifact,
+                clean,
+                oxog_gt,
+                oxog_ca,
                 small_4_0,
-                pon_artifact,
-                germline_call,
+                pon_hit,
+                pon_other_alt,
+                germline,
             ],
             Some(&pon),
             &SomaticFilterConfig::default(),
         );
         assert!(res[0].is_pass());
         assert!(res[1].filters.contains(&SomaticFilterFlag::OrientationBias));
-        assert!(res[2].is_pass());
-        assert!(res[3].filters.contains(&SomaticFilterFlag::PanelOfNormals));
-        assert!(res[4].filters.contains(&SomaticFilterFlag::GermlineRisk));
+        assert!(res[2].filters.contains(&SomaticFilterFlag::OrientationBias));
+        assert!(res[3].is_pass());
+        assert!(res[4].filters.contains(&SomaticFilterFlag::PanelOfNormals));
+        assert!(res[5].is_pass());
+        assert!(res[6].filters.contains(&SomaticFilterFlag::GermlineRisk));
 
-        // 2 PASS coding mutations over 2.0 Mb -> TMB = 1.0 mut/Mb; 0 bp -> None!
         let tmb = compute_tmb(&res, 2_000_000);
-        assert_eq!(tmb.pass_coding_mutations, 2);
-        assert!((tmb.tmb_mut_per_mb.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(tmb.pass_coding_mutations, 3);
+        assert!((tmb.tmb_mut_per_mb.unwrap() - 1.5).abs() < 1e-9);
         assert!(compute_tmb(&res, 0).tmb_mut_per_mb.is_none());
     }
 }

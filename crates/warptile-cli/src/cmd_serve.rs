@@ -14,17 +14,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use warptile_catalog::{
-    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery,
-    DiskCacheConfig, EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
+    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, DiskCacheConfig,
+    EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
 };
 use warptile_core::duo::{AccessRequest, ConsentRegistry};
 use warptile_core::vrs::{grch38_refget_accession, refget_accession};
 use warptile_core::{CoreError, assembly_names};
 
+#[path = "cmd_serve_http.rs"]
+mod http;
+
+use self::http::{
+    find_subslice, http_err, parse_granularity, parse_query_params, parse_variant_query_body,
+    parse_variant_query_params, write_http_json,
+};
 use crate::args_serve::{BeaconGranularityArg, ServeArgs};
 use crate::store_open::open_store_for_query;
 
@@ -40,6 +47,10 @@ const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// # Errors
 /// Returns [`CoreError`] on misconfiguration (e.g. `--duo-registry` without `--duo-tokens`,
 /// mismatched `--assembly`), store/FASTA load failure, or socket bind failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Beacon v2 startup: disk-cached or local store open, FASTA/DUO wiring, TCP bind"
+)]
 pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     if !args.beacon_v2 {
         return Err(CoreError::Codec(
@@ -58,13 +69,32 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
             .disk_cache_dir
             .clone()
             .ok_or_else(|| CoreError::Codec("missing disk_cache_dir".to_owned()))?;
+        let shared = crate::shared_read::before_reading(&args.access).await?;
+        let state_root = args.access.local_state_root()?;
+        let meta = crate::store_meta::StoreMeta::load_minimal(&state_root)?;
         let opts = StoreUriOptions {
             disk_cache: Some(DiskCacheConfig::new(cache_dir, args.disk_cache_max_bytes)),
             ..StoreUriOptions::default()
         };
         let (store, kv) = uri.build_existing_with_options(&opts)?;
-        let eng = WarptileEngine::open_existing_with(store, kv, EngineConfig::default()).await?;
-        (eng, Vec::new())
+        let cfg = EngineConfig {
+            contig_kinds: meta.contigs.ploidy_kind_map(),
+            ..EngineConfig::default()
+        };
+        let eng = WarptileEngine::open_existing_with(store, kv, cfg).await?;
+        crate::erasure::ensure_none_pending(&state_root, &eng)?;
+        if !shared.covers(&eng).await? {
+            return Err(CoreError::Storage(
+                "remote store changed while initializing disk-cached Beacon; retry startup"
+                    .to_owned(),
+            ));
+        }
+        let contigs: Vec<(warptile_core::ContigId, String)> = meta
+            .contigs
+            .iter()
+            .map(|(id, n)| (id, n.to_owned()))
+            .collect();
+        (eng, contigs)
     } else {
         let (eng, meta, _keyring) = open_store_for_query(&args.access).await?;
         let contigs: Vec<(warptile_core::ContigId, String)> = meta
@@ -202,9 +232,10 @@ pub fn load_reference_fasta_into_config(
     let reader = BufReader::new(file);
     let mut current_name: Option<String> = None;
     let mut current_seq: Vec<u8> = Vec::new();
-    let flush = |name: &str, seq: &[u8], cfg: &mut BeaconConfig| {
+    let mut matched_contigs = 0_usize;
+    let flush = |name: &str, seq: &[u8], cfg: &mut BeaconConfig| -> bool {
         if seq.is_empty() {
-            return;
+            return false;
         }
         let acc = refget_accession(seq);
         let shared = Arc::new(seq.to_vec());
@@ -217,7 +248,9 @@ pub fn load_reference_fasta_into_config(
                     *other_acc = Some(acc.clone());
                 }
             }
+            return true;
         }
+        false
     };
     for line_res in reader.lines() {
         let line = line_res.map_err(|e| CoreError::Storage(format!("read FASTA line: {e}")))?;
@@ -227,7 +260,9 @@ pub fn load_reference_fasta_into_config(
         }
         if let Some(header) = trimmed.strip_prefix('>') {
             if let Some(prev) = current_name.take() {
-                flush(&prev, &current_seq, cfg);
+                if flush(&prev, &current_seq, cfg) {
+                    matched_contigs += 1;
+                }
                 current_seq.clear();
             }
             let name = header.split_whitespace().next().unwrap_or_default();
@@ -238,8 +273,16 @@ pub fn load_reference_fasta_into_config(
             current_seq.extend(trimmed.bytes().map(|b| b.to_ascii_uppercase()));
         }
     }
-    if let Some(prev) = current_name {
-        flush(&prev, &current_seq, cfg);
+    if let Some(prev) = current_name
+        && flush(&prev, &current_seq, cfg)
+    {
+        matched_contigs += 1;
+    }
+    if matched_contigs == 0 {
+        return Err(CoreError::Codec(format!(
+            "reference FASTA {} matched 0 contigs in Beacon configuration",
+            fasta_path.display()
+        )));
     }
     Ok(())
 }
@@ -283,15 +326,20 @@ pub async fn serve_listener(
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on timeout or socket I/O error.
+#[expect(
+    clippy::too_many_lines,
+    reason = "HTTP/1.1 connection framing with single per-connection I/O deadline"
+)]
 pub async fn handle_connection(
     mut stream: TcpStream,
     service: Arc<BeaconService>,
 ) -> Result<(), CoreError> {
+    let deadline = tokio::time::Instant::now() + CONNECTION_IO_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     let header_end;
     loop {
-        let n = tokio::time::timeout(CONNECTION_IO_TIMEOUT, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| CoreError::Storage("HTTP request header read timed out".to_owned()))?
             .map_err(|e| CoreError::Storage(format!("read HTTP request: {e}")))?;
@@ -301,6 +349,7 @@ pub async fn handle_connection(
         if buf.len().saturating_add(n) > MAX_HTTP_REQUEST_BYTES {
             write_http_json(
                 &mut stream,
+                deadline,
                 413,
                 &json!({
                     "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
@@ -341,6 +390,7 @@ pub async fn handle_connection(
     if header_end.saturating_add(content_len) > MAX_HTTP_REQUEST_BYTES {
         write_http_json(
             &mut stream,
+            deadline,
             413,
             &json!({
                 "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
@@ -352,7 +402,7 @@ pub async fn handle_connection(
         return Ok(());
     }
     while buf.len() < header_end.saturating_add(content_len) {
-        let n = tokio::time::timeout(CONNECTION_IO_TIMEOUT, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| CoreError::Storage("HTTP request body read timed out".to_owned()))?
             .map_err(|e| CoreError::Storage(format!("read HTTP body: {e}")))?;
@@ -382,7 +432,14 @@ pub async fn handle_connection(
     let resp = dispatch_http(
         &service, method, path, &params, body_bytes, bearer, header_duo,
     );
-    write_http_json(&mut stream, resp.status, &resp.body, resp.latency_us).await
+    write_http_json(
+        &mut stream,
+        deadline,
+        resp.status,
+        &resp.body,
+        resp.latency_us,
+    )
+    .await
 }
 
 fn dispatch_http(
@@ -437,194 +494,4 @@ fn dispatch_http(
             &format!("unknown endpoint {method} {path}"),
         ),
     }
-}
-
-fn http_err(beacon_id: &str, status: u16, msg: &str) -> BeaconHttpResponse {
-    BeaconHttpResponse {
-        status,
-        body: json!({
-            "meta": {"beaconId": beacon_id, "apiVersion": "v2.0.0"},
-            "error": {"errorCode": status, "errorMessage": msg}
-        }),
-        latency_us: 0,
-    }
-}
-
-fn parse_variant_query_params(
-    params: &BTreeMap<String, String>,
-    header_duo: Option<&str>,
-) -> Result<BeaconVariantQuery, String> {
-    let reference_name = params
-        .get("referenceName")
-        .cloned()
-        .ok_or_else(|| "missing referenceName parameter".to_owned())?;
-    let start = params
-        .get("start")
-        .ok_or_else(|| "missing start parameter".to_owned())?
-        .split(',')
-        .next()
-        .unwrap_or_default()
-        .parse::<u32>()
-        .map_err(|_| "invalid start coordinate".to_owned())?;
-    let reference_bases = params
-        .get("referenceBases")
-        .cloned()
-        .ok_or_else(|| "missing referenceBases parameter".to_owned())?;
-    let alternate_bases = params
-        .get("alternateBases")
-        .cloned()
-        .ok_or_else(|| "missing alternateBases parameter".to_owned())?;
-    let assembly_id = params.get("assemblyId").cloned();
-    let requested_granularity = params
-        .get("requestedGranularity")
-        .and_then(|s| parse_granularity(s));
-    let duo_codes = params
-        .get("duoCode")
-        .cloned()
-        .or_else(|| header_duo.map(str::to_owned));
-    Ok(BeaconVariantQuery {
-        reference_name,
-        start,
-        reference_bases,
-        alternate_bases,
-        assembly_id,
-        requested_granularity,
-        duo_codes,
-    })
-}
-
-fn parse_variant_query_body(
-    body: &[u8],
-    header_duo: Option<&str>,
-) -> Result<BeaconVariantQuery, String> {
-    let root: Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON request body: {e}"))?;
-    let rp = root.pointer("/query/requestParameters").unwrap_or(&root);
-    let reference_name = rp
-        .get("referenceName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing requestParameters.referenceName".to_owned())?
-        .to_owned();
-    let start = rp
-        .get("start")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_u64))
-        })
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| "missing or invalid requestParameters.start".to_owned())?;
-    let reference_bases = rp
-        .get("referenceBases")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing requestParameters.referenceBases".to_owned())?
-        .to_owned();
-    let alternate_bases = rp
-        .get("alternateBases")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing requestParameters.alternateBases".to_owned())?
-        .to_owned();
-    let assembly_id = rp
-        .get("assemblyId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let requested_granularity = root
-        .pointer("/query/requestedGranularity")
-        .or_else(|| rp.get("requestedGranularity"))
-        .and_then(Value::as_str)
-        .and_then(parse_granularity);
-    let duo_codes = root
-        .pointer("/query/duoCode")
-        .or_else(|| rp.get("duoCode"))
-        .and_then(Value::as_str)
-        .or(header_duo)
-        .map(str::to_owned);
-    Ok(BeaconVariantQuery {
-        reference_name,
-        start,
-        reference_bases,
-        alternate_bases,
-        assembly_id,
-        requested_granularity,
-        duo_codes,
-    })
-}
-
-fn parse_granularity(s: &str) -> Option<BeaconGranularity> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "boolean" => Some(BeaconGranularity::Boolean),
-        "count" => Some(BeaconGranularity::Count),
-        "aggregated" | "record" => Some(BeaconGranularity::Aggregated),
-        _ => None,
-    }
-}
-
-fn parse_query_params(query: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=') {
-            out.insert(percent_decode(k), percent_decode(v));
-        }
-    }
-    out
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes.get(i) == Some(&b'%')
-            && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
-            && let Ok(hex) = std::str::from_utf8(&[h1, h2])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        if let Some(&b) = bytes.get(i) {
-            out.push(if b == b'+' { b' ' } else { b });
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-async fn write_http_json(
-    stream: &mut TcpStream,
-    status: u16,
-    body: &Value,
-    latency_us: u64,
-) -> Result<(), CoreError> {
-    let payload = serde_json::to_vec(body)
-        .map_err(|e| CoreError::Codec(format!("serialize Beacon JSON: {e}")))?;
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        413 => "Payload Too Large",
-        _ => "Internal Server Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         X-Warptile-Query-Us: {latency_us}\r\n\
-         Connection: close\r\n\r\n",
-        payload.len()
-    );
-    tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(&payload).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| CoreError::Storage("HTTP response write timed out".to_owned()))?
-    .map_err(|e| CoreError::Storage(format!("write HTTP response: {e}")))
 }

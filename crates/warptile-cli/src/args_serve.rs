@@ -77,7 +77,7 @@ pub struct GbzArgs {
 /// Subcommands under `warptile gbz`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum GbzCommand {
-    /// Inspect a `.gbz` or HPRC GFA v1.1 `W`-line graph and report detected snarls & VRS records.
+    /// Inspect a `WGBZ\x01` or HPRC GFA v1.1 `W`-line graph and report detected snarls & VRS records.
     Inspect {
         /// Path to `.gbz`, `.gbz.gz`, or `.gfa`/`.rgfa` input file.
         #[arg(long)]
@@ -85,8 +85,11 @@ pub enum GbzCommand {
         /// Graph coordinate system descriptor (used for GFA inputs).
         #[arg(long, default_value = "HPRC-v1.1")]
         coord_system: String,
+        /// Optional explicit reference sample name override for snarl decomposition.
+        #[arg(long)]
+        reference_sample: Option<String>,
     },
-    /// Convert an `rGFA` / HPRC GFA v1.1 `W`-line file into compact binary `.gbz` v1 format.
+    /// Convert an `rGFA` / HPRC GFA v1.1 `W`-line file into compact binary `WGBZ\x01` format.
     Encode {
         /// Path to input `.gfa`/`.rgfa` file.
         #[arg(long)]
@@ -97,9 +100,9 @@ pub enum GbzCommand {
         /// Graph coordinate system descriptor.
         #[arg(long, default_value = "HPRC-v1.1")]
         coord_system: String,
-        /// Reference sample name tag (e.g. `GRCh38`).
-        #[arg(long, default_value = "GRCh38")]
-        reference_sample: String,
+        /// Optional explicit reference sample name tag (when omitted, preserves GFA `H ... RS:Z:`).
+        #[arg(long)]
+        reference_sample: Option<String>,
     },
     /// Run covariate-adjusted dark-gene SV-QTL association tests from JSON allele & trait inputs.
     Svqtl {

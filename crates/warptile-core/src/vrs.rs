@@ -164,37 +164,37 @@ impl VrsAllele {
 }
 
 /// Returns the official GA4GH Refget `SQ.*` accession for a `GRCh38` primary assembly contig
-/// (verified against GA4GH `SeqCol` `Ba88PY52_qeifhJrgUXyin6UITdXNsg3`).
+/// (verified against NCBI `RefSeq` `NC_*` GA4GH `SeqCol` `41Q6kDYWPOs4h-tpnmW0xyNosJFgX8tH`).
 ///
 /// Accepts both UCSC (`chr1`..`chr22`, `chrX`, `chrY`, `chrM`) and Ensembl (`1`..`22`, `X`, `Y`,
 /// `M`, `MT`) primary contig names. Returns `None` for non-GRCh38 or unmapped contigs.
 #[must_use]
 pub fn grch38_refget_accession(contig_name: &str) -> Option<&'static str> {
     match contig_name {
-        "chr1" | "1" => Some("SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST"),
-        "chr2" | "2" => Some("SQ.lwDyBi432Py-7xnAISyQlnlhWDEaBPv2"),
-        "chr3" | "3" => Some("SQ.Eqk6_SvMMDCc6C-uEfickOUWTatLMDQZ"),
+        "chr1" | "1" => Some("SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO"),
+        "chr2" | "2" => Some("SQ.pnAqCRBrTsUoBghSD1yp_jXWSmlbdh4g"),
+        "chr3" | "3" => Some("SQ.Zu7h9AggXxhTaGVsy7h_EZSChSZGcmgX"),
         "chr4" | "4" => Some("SQ.HxuclGHh0XCDuF8x6yQrpHUBL7ZntAHc"),
         "chr5" | "5" => Some("SQ.aUiQCzCPZ2d0csHbMSbh2NzInhonSXwI"),
-        "chr6" | "6" => Some("SQ.ON7LW9RjKnerzJ6gGZeuA4_yhG1_Kllz"),
-        "chr7" | "7" => Some("SQ.KZ9qSyP_4fsfj3sWAH9JfhGbo5jeo6Bh"),
+        "chr6" | "6" => Some("SQ.0iKlIQk2oZLoeOG9P1riRU6hvL5Ux8TV"),
+        "chr7" | "7" => Some("SQ.F-LrLMe1SRpfUZHkQmvkVKFEGaoDeHul"),
         "chr8" | "8" => Some("SQ.209Z7zJ-mFypBEWLk4rNC6S_OxY5p7bs"),
-        "chr9" | "9" => Some("SQ.9L7suHIpuSSW4yR5hxkc1Fl_60yfIEYl"),
-        "chr10" | "10" => Some("SQ.P6q4sxSkFfKZpUgEwW73rx2a2ZYY-_pH"),
+        "chr9" | "9" => Some("SQ.KEO-4XBcm1cxeo_DIQ8_ofqGUkp4iZhI"),
+        "chr10" | "10" => Some("SQ.ss8r_wB0-b9r44TQTMmVTI92884QvBiB"),
         "chr11" | "11" => Some("SQ.2NkFm8HK88MqeNkCgj78KidCAXgnsfV1"),
-        "chr12" | "12" => Some("SQ.7dzBrNZj_CM_Dg7zLl--e18KI8wVUxEd"),
-        "chr13" | "13" => Some("SQ.0qw_sn8Cl7OmMTFlukjFD2DUejW0T80Y"),
+        "chr12" | "12" => Some("SQ.6wlJpONE3oNb4D69ULmEXhqyDZ4vwNfl"),
+        "chr13" | "13" => Some("SQ._0wi-qoDrvram155UmcSC-zA5ZK4fpLT"),
         "chr14" | "14" => Some("SQ.eK4D2MosgK_ivBkgi6FVPg5UXs1bYESm"),
         "chr15" | "15" => Some("SQ.AsXvWL1-2i5U_buw6_niVIxD6zTbAuS6"),
-        "chr16" | "16" => Some("SQ.EjrUp_S2oCd2b_SdqeZeOYUkEC966iVh"),
-        "chr17" | "17" => Some("SQ.upqChCoU-Gtd_61IidCsln-r8cxUTFeP"),
+        "chr16" | "16" => Some("SQ.yC_0RBj3fgBlvgyAuycbzdubtLxq-rE0"),
+        "chr17" | "17" => Some("SQ.dLZ15tNO1Ur0IcGjwc3Sdi_0A6Yf4zm7"),
         "chr18" | "18" => Some("SQ.vWwFhJ5lQDMhh-czg06YtlWqu0lvFAZV"),
         "chr19" | "19" => Some("SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl"),
         "chr20" | "20" => Some("SQ.-A1QmD_MatoqxvgVxBLZTONHz9-c7nQo"),
-        "chr21" | "21" => Some("SQ.GXCqkr6wwzuwvHIzIV9oSL8FQWHf01gu"),
-        "chr22" | "22" => Some("SQ.D-dPEQb7gCnqcgG-1dTQYUYwqQFsbIEZ"),
-        "chrX" | "X" => Some("SQ.czClh4sOGr9Hhe3dlyWtKy_PMZtYeMsf"),
-        "chrY" | "Y" => Some("SQ.CBBenLVXTI0Elk41CQb56yfEQVwGoa1V"),
+        "chr21" | "21" => Some("SQ.5ZUqxCmDDgN4xTRbaSjN8LwgZironmB8"),
+        "chr22" | "22" => Some("SQ.7B7SHsmchAR0dFcDCuSFjJAo7tX87krQ"),
+        "chrX" | "X" => Some("SQ.w0WZEvgJF0zf_P4yyTzjjv9oW1z61HHP"),
+        "chrY" | "Y" => Some("SQ.8_liLu1aycC0tPQPFmUaGXJLDs5SbPZ5"),
         "chrM" | "M" | "MT" => Some("SQ.k3grVkjY-hoWcCUojHw6VU6GE3MZ8Sct"),
         _ => None,
     }
@@ -298,8 +298,12 @@ mod tests {
             Some("SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl")
         );
         assert_eq!(
+            grch38_refget_accession("chr7"),
+            Some("SQ.F-LrLMe1SRpfUZHkQmvkVKFEGaoDeHul")
+        );
+        assert_eq!(
             grch38_refget_accession("1"),
-            Some("SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST")
+            Some("SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO")
         );
         assert_eq!(
             grch38_refget_accession("MT"),

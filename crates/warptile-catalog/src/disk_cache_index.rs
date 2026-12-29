@@ -78,13 +78,30 @@ impl EvictionIndex {
     }
 }
 
+/// Dedicated child directory inside the user-supplied `cache_dir` so startup cleanup and `0o700`
+/// permissions NEVER touch or chmod arbitrary files outside Warptile's own cache namespace.
+pub(crate) const CACHE_SUBDIR_NAME: &str = "warptile-disk-cache-v1";
+
 pub(crate) fn sweep_stale_cache_files(dir: &Path) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        // Never follow symlinks during cache cleanup!
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             sweep_stale_cache_files(&p);
         } else if let Some(name) = p.file_name().and_then(|n| n.to_str())
             && (name.contains(".tmp.")

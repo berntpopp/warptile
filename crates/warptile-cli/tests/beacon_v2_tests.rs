@@ -252,13 +252,13 @@ async fn beacon_v2_enforces_bearer_auth_k_anonymity_authentic_vrs2_and_under_50m
     let ind_all: Value = serde_json::from_str(&ind_all_text).unwrap();
     assert_eq!(ind_all["responseSummary"]["numTotalResults"], 12);
 
-    // 3. GET /api/g_variants at chr1:1000 A>G with tok_dsca:
+    // 3. GET /api/g_variants at chr1:1000 A>G with tok_dsca (and assemblyId=hg38 alias!):
     // 6 carriers (>= 5), 6 non-carriers (>= 5) -> exists: true, AC=7, AN=24, homAlt=1 SUPPRESSED (< 5)!
-    // Authentic GRCh38 chr1 Refget SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST!
+    // Authentic official NCBI RefSeq GRCh38 chr1 (NC_000001.11) Refget SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO!
     let t0 = Instant::now();
     let var_resp = client
         .get(format!(
-            "{base}/api/g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G"
+            "{base}/api/g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G&assemblyId=hg38"
         ))
         .header("Authorization", "Bearer tok_dsca")
         .send()
@@ -282,7 +282,7 @@ async fn beacon_v2_enforces_bearer_auth_k_anonymity_authentic_vrs2_and_under_50m
     );
     assert_eq!(
         res0["variation"]["location"]["sequenceReference"]["refgetAccession"],
-        "SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST"
+        "SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO"
     );
     let freq = &res0["frequencyInPopulations"][0]["frequencies"][0];
     assert_eq!(freq["alleleCount"], 7);

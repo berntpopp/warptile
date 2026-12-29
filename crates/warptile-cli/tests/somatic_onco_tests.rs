@@ -37,12 +37,15 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     let ctdna_path = dir.path().join("ctdna.json");
     let cna_path = dir.path().join("cna_bins.json");
 
-    // 1. Build Panel of Normals (site chr1:5000 recurrent in 3 normals).
+    // 1. Build Panel of Normals (allele-exact C>T at chr1:5000 recurrent in 3 normals, WITHOUT
+    // pre-computed AlleleUid — derived automatically from ref_bases/alt_bases!).
     let obs = vec![
         NormalSiteObservation {
             contig: ContigId(1),
             pos_0based: 5000,
             allele_uid: None,
+            ref_bases: Some("C".to_owned()),
+            alt_bases: Some("T".to_owned()),
             subject: GlobalSubjectId(101),
             normal_vaf: 0.04,
             alt_reads: 4,
@@ -51,6 +54,8 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
             contig: ContigId(1),
             pos_0based: 5000,
             allele_uid: None,
+            ref_bases: Some("C".to_owned()),
+            alt_bases: Some("T".to_owned()),
             subject: GlobalSubjectId(102),
             normal_vaf: 0.03,
             alt_reads: 3,
@@ -59,6 +64,8 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
             contig: ContigId(1),
             pos_0based: 5000,
             allele_uid: None,
+            ref_bases: Some("C".to_owned()),
+            alt_bases: Some("T".to_owned()),
             subject: GlobalSubjectId(103),
             normal_vaf: 0.05,
             alt_reads: 5,
@@ -86,21 +93,13 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     );
 
     let pon_check = Command::new(warptile_bin())
-        .args([
-            "pon",
-            "check",
-            "--pon",
-            pon_bin_path.to_str().unwrap(),
-            "--contig",
-            "1",
-            "--pos",
-            "5000",
-        ])
+        .args(["pon", "check", "--pon", pon_bin_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(pon_check.status.success());
     let check_json: Value = serde_json::from_slice(&pon_check.stdout).unwrap();
-    assert_eq!(check_json["in_pon"], true);
+    assert_eq!(check_json["flagged_alleles"], 1);
+    assert_eq!(check_json["flagged_loci"], 0);
 
     // 2. Solid tumor-normal filtering + directional binomial OxoG test + callable-territory TMB.
     let base_pass = SomaticCallEvidence {
@@ -124,14 +123,14 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
         rev_alt: 13,
         in_coding_territory: true,
     };
-    // True OxoG G>T artifact: 24 F2R1 vs 1 F1R2 -> p < 0.005 -> orientation_bias!
+    // True OxoG G>T artifact per Picard CollectOxoGMetrics / GATK: 24 F1R2 vs 1 F2R1 -> orientation_bias!
     let mut oxog = base_pass.clone();
     oxog.pos_0based = 2000;
     oxog.ref_bases = "G".to_owned();
     oxog.alt_bases = "T".to_owned();
     oxog.trinuc_context = Some("AGT".to_owned());
-    oxog.f1r2_alt = 1;
-    oxog.f2r1_alt = 24;
+    oxog.f1r2_alt = 24;
+    oxog.f2r1_alt = 1;
 
     let mut in_pon = base_pass.clone();
     in_pon.pos_0based = 5000;
@@ -244,6 +243,7 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     assert_eq!(sig_json["cosmic_version"], COSMIC_VERSION);
     assert_eq!(sig_json["genome_build"], COSMIC_GENOME_BUILD);
     assert_eq!(sig_json["total_mutations"], 51.0);
+    assert_eq!(sig_json["skipped_missing_context"], 0);
     assert_eq!(sig_json["is_reliable"], true);
     let top_two: Vec<&str> = sig_json["exposures"]
         .as_array()
@@ -339,4 +339,34 @@ fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     assert_eq!(cna_json["segments"][0]["state"], "diploid_balanced");
     assert_eq!(cna_json["segments"][1]["state"], "copy_neutral_loh");
     assert_eq!(cna_json["segments"][1]["minor_cn"], 0);
+
+    // 6. Male haploid chrX (`--sex M`) baseline -> haploid_neutral & FGA == 0.0!
+    let male_cna_path = dir.path().join("male_chrx.json");
+    let male_bins: Vec<CnaMarkerBin> = (0..8_u32)
+        .map(|i| CnaMarkerBin {
+            contig: ContigId(23),
+            start_0based: i * 100_000,
+            end_0based: (i + 1) * 100_000,
+            tumor_dp: 50,
+            normal_dp: 50,
+            tumor_baf: None,
+        })
+        .collect();
+    fs::write(&male_cna_path, serde_json::to_vec(&male_bins).unwrap()).unwrap();
+    let male_out = Command::new(warptile_bin())
+        .args([
+            "somatic",
+            "cna",
+            "--input",
+            male_cna_path.to_str().unwrap(),
+            "--sex",
+            "M",
+        ])
+        .output()
+        .unwrap();
+    assert!(male_out.status.success());
+    let male_json: Value = serde_json::from_slice(&male_out.stdout).unwrap();
+    assert_eq!(male_json["segments"][0]["state"], "haploid_neutral");
+    assert_eq!(male_json["segments"][0]["total_cn"], 1);
+    assert_eq!(male_json["fraction_genome_altered"], 0.0);
 }

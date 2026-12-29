@@ -133,7 +133,7 @@ pub async fn stage_shard(
     callset_count: u64,
 ) -> Result<StagedShardReceipt, CoreError> {
     validate_stage_token(batch_id, "batch_id")?;
-    validate_stage_token(shard_id, "shard_id")?;
+    validate_shard_id(shard_id)?;
     if stripes.is_empty() {
         return Err(CoreError::Codec(
             "staged shard must declare at least one SubjectStripeId".to_owned(),
@@ -208,11 +208,21 @@ pub async fn stage_shard(
 /// # Errors
 /// Returns [`CoreError::Codec`] if `expected_shards` is empty, missing/unexpected shards exist,
 /// checksums fail, or stripes/pack IDs overlap; [`CoreError::Storage`] if already committed.
+pub async fn commit_batch(
+    store: &Arc<dyn ObjectStore>,
+    batch_id: &str,
+    expected_shards: &[&str],
+) -> Result<BatchCommitReceipt, CoreError> {
+    let summary = validate_and_summarize_batch(store, batch_id, expected_shards).await?;
+    write_commit_marker(store, &summary).await?;
+    Ok(summary)
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "atomic phase-2 verification and CAS commit"
+    reason = "atomic phase-2 receipt discovery and verification"
 )]
-pub async fn commit_batch(
+async fn validate_and_summarize_batch(
     store: &Arc<dyn ObjectStore>,
     batch_id: &str,
     expected_shards: &[&str],
@@ -225,7 +235,7 @@ pub async fn commit_batch(
     }
     let mut expected_set = BTreeSet::new();
     for &s in expected_shards {
-        validate_stage_token(s, "expected_shard")?;
+        validate_shard_id(s)?;
         if !expected_set.insert(s.to_owned()) {
             return Err(CoreError::Codec(format!(
                 "duplicate expected shard {s:?} in commit_batch"
@@ -318,7 +328,7 @@ pub async fn commit_batch(
 
     let commit_marker_key = format!("stage/{batch_id}/COMMITTED.json");
     let committed_shards: Vec<String> = expected_set.into_iter().collect();
-    let summary = BatchCommitReceipt {
+    Ok(BatchCommitReceipt {
         batch_id: batch_id.to_owned(),
         committed_shards,
         shard_count: u32::try_from(receipts.len()).unwrap_or(u32::MAX),
@@ -326,14 +336,20 @@ pub async fn commit_batch(
         total_callsets,
         total_objects,
         total_bytes,
-        commit_marker_key: commit_marker_key.clone(),
+        commit_marker_key,
         manifest_seq: None,
-    };
-    let marker_json = serde_json::to_vec(&summary)
+    })
+}
+
+async fn write_commit_marker(
+    store: &Arc<dyn ObjectStore>,
+    summary: &BatchCommitReceipt,
+) -> Result<(), CoreError> {
+    let marker_json = serde_json::to_vec(summary)
         .map_err(|e| CoreError::Codec(format!("serialize batch commit marker: {e}")))?;
     let _ = store
         .put_opts(
-            &ObjPath::from(commit_marker_key.as_str()),
+            &ObjPath::from(summary.commit_marker_key.as_str()),
             PutPayload::from_bytes(Bytes::from(marker_json)),
             PutOptions {
                 mode: PutMode::Create,
@@ -342,15 +358,16 @@ pub async fn commit_batch(
         )
         .await
         .map_err(|e| store_err(&e))?;
-    Ok(summary)
+    Ok(())
 }
 
-/// Phase 2 + Manifest CAS: validates and seals `stage/{batch_id}/COMMITTED.json` via
-/// [`commit_batch`], then atomically advances the live [`ManifestManager`] snapshot using
-/// `apply_to_snapshot` under optimistic concurrency control (`commit_with_retry`).
+/// Phase 2 + Manifest CAS: validates staged receipts, commits the catalog [`ManifestManager`]
+/// snapshot FIRST under optimistic concurrency control (`commit_with_retry`), and ONLY AFTER the
+/// manifest CAS succeeds writes `stage/{batch_id}/COMMITTED.json` (so a transient CAS failure
+/// never permanently wedges the batch as "already committed").
 ///
 /// # Errors
-/// Propagates validation errors from [`commit_batch`] or CAS errors from [`ManifestManager`].
+/// Propagates validation errors or CAS errors from [`ManifestManager`].
 pub async fn commit_batch_with_manifest<K, F>(
     store: &Arc<dyn ObjectStore>,
     manifest_mgr: &ManifestManager<K>,
@@ -362,7 +379,7 @@ where
     K: CatalogKvStore,
     F: Fn(&mut ManifestSnapshot, &BatchCommitReceipt) -> Result<(), CoreError> + Send + Sync,
 {
-    let mut receipt = commit_batch(store, batch_id, expected_shards).await?;
+    let mut receipt = validate_and_summarize_batch(store, batch_id, expected_shards).await?;
     let committed = manifest_mgr
         .commit_with_retry(8, |snap| {
             let mut next = snap.clone();
@@ -371,7 +388,18 @@ where
         })
         .await?;
     receipt.manifest_seq = Some(committed.seq.0);
+    write_commit_marker(store, &receipt).await?;
     Ok((receipt, committed.seq))
+}
+
+fn validate_shard_id(shard_id: &str) -> Result<(), CoreError> {
+    validate_stage_token(shard_id, "shard_id")?;
+    if shard_id.eq_ignore_ascii_case("COMMITTED") {
+        return Err(CoreError::Codec(
+            "shard_id \"COMMITTED\" is reserved for batch commit markers".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_stage_token(token: &str, label: &str) -> Result<(), CoreError> {
