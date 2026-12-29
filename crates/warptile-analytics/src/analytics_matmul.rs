@@ -205,10 +205,7 @@ pub(crate) fn allele_frequency(site: &SiteGenotypes) -> f64 {
     }
 }
 
-/// Multi-trait polygenic scores (`X · W`) with mean imputation of missing genotypes.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::score_prs_batch_with`].
+/// Implementation of [`crate::AnalyticsEngine::score_prs_batch`].
 pub(crate) fn score_prs_batch(
     engine: &WarptileEngine,
     traits: &[BatchPrsTraitSpec],
@@ -217,15 +214,7 @@ pub(crate) fn score_prs_batch(
     engine.score_prs_batch_with(traits, modality, PrsOptions::default())
 }
 
-/// Multi-trait polygenic scores (`X · W`): the sum of `weight * dosage` over alleles.
-///
-/// Each genotype comes from the highest-precedence modality *that called the locus*, or only
-/// from `modality` when given. `*` alleles count as zero copies of the scored allele, and a
-/// hemizygous genotype as at most one.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] if any trait weight is non-finite, or `.wtl` storage or
-/// decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::score_prs_batch_with`].
 pub(crate) fn score_prs_batch_with(
     engine: &WarptileEngine,
     traits: &[BatchPrsTraitSpec],
@@ -235,10 +224,7 @@ pub(crate) fn score_prs_batch_with(
     engine.score_prs_batch_dosages(traits, modality, options, None)
 }
 
-/// [`crate::AnalyticsEngine::score_prs_batch_with`] with the dosages of `dosages` instead of whole copies.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::score_prs_batch_with`] and [`GwasPlan::use_dosages`](crate::GwasPlan::use_dosages).
+/// Implementation of [`crate::AnalyticsEngine::score_prs_batch_dosages`].
 pub(crate) fn score_prs_batch_dosages(
     engine: &WarptileEngine,
     traits: &[BatchPrsTraitSpec],

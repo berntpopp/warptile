@@ -1,6 +1,6 @@
 # Compact Catalog Pages (`WKVP\x02`, manifest `WMNF\x04`, `WMNF\x05` and `WMNF\x08`)
 
-Pages `cs/`, `subj/` and `pack/` of the [catalog](wtl-supertile-v1.md) have one record per callset,
+Pages `cs/`, `subj/` and `pack/` of the [catalog](catalog-manifest-v1.md) have one record per callset,
 subject or capsule. Since manifest version 4 they hold columns instead of JSON, and since version 8
 the pages `vec/` do too.
 

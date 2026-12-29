@@ -109,14 +109,7 @@ impl LocoPrediction {
     }
 }
 
-/// Predicts `phenotypes` from common alleles of the autosomes, for people with all covariates.
-/// Arguments are those of [`crate::AnalyticsEngine::gwas_plan`]; cases and controls are 1 and 0.
-///
-/// Everybody's prediction comes from a fit to other people.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] if there are too few people, no usable sites on two autosomes or too
-/// little memory, and `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::loco_prediction`].
 pub(crate) fn loco_prediction(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],

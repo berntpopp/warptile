@@ -22,6 +22,13 @@ pub trait AnalyticsEngine {
     /// Evaluates an exact `f64` VRS-keyed Polygenic Risk Score across `subjects` (or all live
     /// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` window.
     ///
+    /// * Called subjects accumulate `weight * dosage` (respecting ploidy, multiallelics, `*` alleles
+    ///   and modality precedence).
+    /// * Subjects without a genotype at a matched site accumulate `weight * copies * AC / AN` into
+    ///   `imputed_score`, with the copies expected from their karyotype, and count it in
+    ///   `missing_sites`.
+    /// * `mean_score` is guaranteed finite (`0.0` when `valid_sites + missing_sites == 0`).
+    ///
     /// # Errors
     /// Returns [`CoreError::Codec`] for non-finite weights, [`CoreError::InvalidAllele`] if a
     /// weight's [`AlleleUid`] is not anchored at `(contig, pos_0based)`, or `.wtl` storage/codec
@@ -32,11 +39,12 @@ pub trait AnalyticsEngine {
         subjects: Option<&[GlobalSubjectId]>,
     ) -> Result<PrsCohortReport, CoreError>;
 
-    /// Groups the alleles of `p_values`, which `plan` has to have. Returns the groups by ascending
-    /// p-value and the number of alleles that were found on autosomes.
+    /// Groups the alleles of `p_values`, which `plan` has to have. Returns the groups by ascending p-value
+    /// and the number of alleles that were found on autosomes.
     ///
     /// # Errors
-    /// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] on memory limits.
+    /// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] if the alleles within the
+    /// distance need more than half of the free memory.
     fn clump(
         &self,
         plan: SitePlan,
@@ -44,12 +52,11 @@ pub trait AnalyticsEngine {
         rule: &ClumpRule,
     ) -> Result<(Vec<Clump>, usize), CoreError>;
 
-    /// Copies of each allele in every live subject, or imputed dosages if there are any, `None`
-    /// without a genotype. Genotypes that do not pass the depth filter are missing.
+    /// Copies of each allele in every live subject, or imputed dosages if there are any, `None` without a
+    /// genotype. Genotypes that do not pass the depth filter are missing.
     ///
     /// # Errors
-    /// Returns `.wtl` storage or decoding errors, and [`CoreError::NotFound`] for an allele
-    /// without data.
+    /// Returns `.wtl` storage or decoding errors, and [`CoreError::NotFound`] for an allele without data.
     fn dosages(
         &self,
         alleles: &[AlleleUid],
@@ -69,8 +76,8 @@ pub trait AnalyticsEngine {
     ) -> Result<Vec<WindowId>, CoreError>;
 
     /// Evaluates a single proband (singleton or trio) across `.wtl` Super-Tiles using Axis-3
-    /// internal cohort AF/AN filtering, clinical annotations, phase-set-aware compound-het,
-    /// whole-parent `de novo`, `ROH`, `UPD`, and HPO ranking.
+    /// internal cohort AF/AN filtering, clinical annotations (`AlleleAnnotationTable` / `.wann` /
+    /// TSV), phase-set-aware compound-het, whole-parent `de novo`, `ROH`, `UPD`, and HPO ranking.
     ///
     /// # Errors
     /// Returns [`CoreError`] on invalid parameters or storage/decoding errors.
@@ -80,8 +87,8 @@ pub trait AnalyticsEngine {
         params: &DiagnoseParams,
     ) -> Result<DiagnoseReport, CoreError>;
 
-    /// Prepares gene tests. Arguments are those of [`Self::case_control_plan_with`], also for
-    /// quantitative traits.
+    /// Prepares gene tests. Arguments are those of [`Self::case_control_plan_with`],
+    /// also for quantitative traits.
     ///
     /// # Errors
     /// Same as [`Self::gwas_plan`] and [`Self::case_control_plan`].
@@ -107,11 +114,17 @@ pub trait AnalyticsEngine {
     ) -> Result<Vec<GeneAllele>, CoreError>;
 
     /// Counts for each test the subjects of its group that meet its condition, for those of
-    /// `alleles` that lie in `window`, ascending by position and allele.
+    /// `alleles` that lie in `window`, ascending by position and allele. Alleles that nobody
+    /// carries, or that the store does not know, are counted as well. Carriers that a condition leaves
+    /// open are listed.
+    ///
+    /// Genotypes are those of [`warptile_catalog::WarptileEngine::scan_genotypes`] with the modality precedence of `class`. The
+    /// window is read once per technology of the tests. Conditions on the genotype quality and those
+    /// that leave carriers open take longest, and coverage is read only for conditions that need it.
     ///
     /// # Errors
-    /// Returns [`CoreError::NotFound`] if a test names an unknown group or needs coverage without
-    /// [`GroupPlan::set_depth`], or errors reading coverage and `.wtl` tiles.
+    /// Returns [`CoreError::NotFound`] if a test names a group that `plan` does not have or needs
+    /// coverage without [`GroupPlan::set_depth`], or errors of reading the coverage and `.wtl` tiles.
     fn group_genotypes(
         &self,
         plan: &GroupPlan,
@@ -121,8 +134,8 @@ pub trait AnalyticsEngine {
         class: VariantClass,
     ) -> Result<Vec<AlleleGroupCounts>, CoreError>;
 
-    /// Like [`Self::group_genotypes`], for conditions that depend on the reads of calls without
-    /// the allele.
+    /// Like [`Self::group_genotypes`], for conditions that depend on the reads of calls without the
+    /// allele. `known` tells which of them are known to have few reads if they have no witness.
     ///
     /// # Errors
     /// Same as [`Self::group_genotypes`].
@@ -150,7 +163,8 @@ pub trait AnalyticsEngine {
     ) -> Result<Vec<GwasSiteScore>, CoreError>;
 
     /// Tests every allele of `region` for association with each trait by ordinary least squares
-    /// with an intercept and no covariates.
+    /// with an intercept and no covariates (the model of `plink2 --glm allow-no-covars` for
+    /// quantitative traits).
     ///
     /// # Errors
     /// Same as [`Self::gwas_plan`] and [`Self::gwas_window`].
@@ -175,8 +189,17 @@ pub trait AnalyticsEngine {
 
     /// Prepares the regression of each trait on the allele dosage.
     ///
+    /// `phenotypes[trait][subject]` follows [`warptile_catalog::WarptileEngine::live_subjects`]; `None` marks a missing
+    /// phenotype. Subjects lacking the genotype or the phenotype are excluded per trait and site,
+    /// and those without a value for every covariate from all.
+    ///
+    /// A covariate with one value among the subjects of a trait is left out for that trait. With
+    /// covariates, statistics are undefined where the predictors at a site exceed the `plink2`
+    /// collinearity limits (absolute correlation 0.999, variance inflation factor 50).
+    ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on invalid phenotypes or covariates.
+    /// Returns [`CoreError::Codec`] on phenotypes or covariates of the wrong length or with
+    /// non-finite values, or on covariates that exceed the collinearity limits among themselves.
     fn gwas_plan(
         &self,
         phenotypes: &[Vec<Option<f64>>],
@@ -184,10 +207,20 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError>;
 
-    /// Prepares the case-control test of each trait (score test + Firth fallback).
+    /// Prepares the case-control test of each trait: a logistic score test per allele, replaced by
+    /// Firth's penalised likelihood ratio test where its p-value is below 0.05.
+    ///
+    /// With fewer than 10 cases or controls per predictor, every allele gets Firth's test. In a cohort
+    /// of at least 1,000 subjects, one with fixed covariate effects comes first and is the result if
+    /// its p-value is at least 0.1; see [`GwasPlan::set_firth`].
+    ///
+    /// Arguments are those of [`Self::gwas_plan`], with 1 for cases and 0 for controls.
+    /// [`crate::GwasTraitResult::beta`] is a log odds ratio and [`crate::GwasTraitResult::t_stat`] the signed
+    /// root of a chi-square statistic with one degree of freedom.
     ///
     /// # Errors
-    /// Same as [`Self::gwas_plan`], and [`CoreError::Codec`] on invalid binary phenotypes.
+    /// Same as [`Self::gwas_plan`], and [`CoreError::Codec`] on other phenotype values, on traits
+    /// without cases or controls, and on covariates that separate the two.
     fn case_control_plan(
         &self,
         phenotypes: &[Vec<Option<f64>>],
@@ -195,7 +228,8 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError>;
 
-    /// [`Self::case_control_plan`] with one additional per-trait covariate (e.g. LOCO offset).
+    /// [`Self::case_control_plan`] with one more covariate for each trait, such as
+    /// [`LocoPrediction::without`]. Its missing values count as 0.
     ///
     /// # Errors
     /// Same as [`Self::case_control_plan`].
@@ -207,7 +241,8 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<GwasPlan, CoreError>;
 
-    /// Prepares the quantitative trait plan for [`GwasPlan::correct_for_relatives`].
+    /// Prepares the same test of quantitative traits as [`Self::gwas_plan`] for
+    /// [`GwasPlan::correct_for_relatives`].
     ///
     /// # Errors
     /// Same as [`Self::gwas_plan`].
@@ -219,9 +254,11 @@ pub trait AnalyticsEngine {
     ) -> Result<GwasPlan, CoreError>;
 
     /// Windows of `region` that hold data, in the order of results.
+    #[must_use]
     fn gwas_windows(&self, region: GwasRegion) -> Vec<WindowId>;
 
-    /// Tests the alleles of `region` in one window, ascending by position and allele.
+    /// Tests the alleles of `region` in one window, ascending by position and allele: all, or only
+    /// `alleles`.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
@@ -233,7 +270,8 @@ pub trait AnalyticsEngine {
         alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<Vec<GwasSite>, CoreError>;
 
-    /// Mitochondrial heteroplasmy fractions for mother-child pairs at `>= least`.
+    /// The mitochondrial alleles, or those of `alleles`, of which the child or the mother of a pair has
+    /// a fraction of at least `least`, ascending by position, allele and pair.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
@@ -254,16 +292,21 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<KinshipPlan, CoreError>;
 
-    /// Kinship of all pairs from autosomal biallelic sites.
+    /// Kinship of all pairs, from the positions on autosomes that have one alternative allele.
     ///
     /// # Errors
-    /// Returns `.wtl` storage or decoding errors, and [`CoreError::IntegerOverflow`] on overflow.
+    /// Returns `.wtl` storage or decoding errors, and [`CoreError::IntegerOverflow`] for more than
+    /// 2^30 subjects.
     fn kinship(&self, plan: &KinshipPlan) -> Result<Kinship, CoreError>;
 
-    /// Leave-one-chromosome-out ridge predictions from common autosomal sites.
+    /// Predicts `phenotypes` from common alleles of the autosomes, for people with all covariates.
+    /// Arguments are those of [`Self::gwas_plan`]; cases and controls are 1 and 0.
+    ///
+    /// Everybody's prediction comes from a fit to other people.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on insufficient subjects/sites/memory or storage errors.
+    /// Returns [`CoreError::Codec`] if there are too few people, no usable sites on two autosomes or too
+    /// little memory, and `.wtl` storage or decoding errors.
     fn loco_prediction(
         &self,
         phenotypes: &[Vec<Option<f64>>],
@@ -283,10 +326,15 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<BatchPrsOutput, CoreError>;
 
-    /// Multi-trait polygenic scores (`X · W`) with explicit [`PrsOptions`].
+    /// Multi-trait polygenic scores (`X · W`): the sum of `weight * dosage` over alleles.
+    ///
+    /// Each genotype comes from the highest-precedence modality *that called the locus*, or only
+    /// from `modality` when given. `*` alleles count as zero copies of the scored allele, and a
+    /// hemizygous genotype as at most one.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] if any weight is non-finite, or storage/decoding errors.
+    /// Returns [`CoreError::Codec`] if any trait weight is non-finite, or `.wtl` storage or
+    /// decoding errors.
     fn score_prs_batch_with(
         &self,
         traits: &[BatchPrsTraitSpec],
@@ -294,10 +342,10 @@ pub trait AnalyticsEngine {
         options: PrsOptions,
     ) -> Result<BatchPrsOutput, CoreError>;
 
-    /// [`Self::score_prs_batch_with`] with optional imputed dosages.
+    /// [`Self::score_prs_batch_with`] with the dosages of `dosages` instead of whole copies.
     ///
     /// # Errors
-    /// Same as [`Self::score_prs_batch_with`].
+    /// Same as [`Self::score_prs_batch_with`] and [`GwasPlan::use_dosages`].
     fn score_prs_batch_dosages(
         &self,
         traits: &[BatchPrsTraitSpec],
@@ -306,22 +354,24 @@ pub trait AnalyticsEngine {
         dosages: Option<DosageSource>,
     ) -> Result<BatchPrsOutput, CoreError>;
 
-    /// Leading principal components of the subjects of `plan`.
+    /// The leading principal components of the people of `plan`, from its alleles.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on invalid dimensions/memory or storage errors.
+    /// Returns [`CoreError::Codec`] if there are too few people, alleles or components, if they are not
+    /// found, or if there is too little memory, and storage and decoding errors.
     fn pca(&self, plan: &SitePlan, options: PcaOptions) -> Result<Pca, CoreError>;
 
-    /// Variant loadings of `pca`, which must correspond to `plan`.
+    /// The loadings of `pca`, which has to be of the same `plan`.
     ///
     /// # Errors
-    /// Returns storage/decoding errors or [`CoreError::Codec`] on memory limits.
+    /// Returns storage and decoding errors, and [`CoreError::Codec`] if there is too little memory.
     fn pca_loadings(&self, plan: &SitePlan, pca: &Pca) -> Result<PcaLoadings, CoreError>;
 
-    /// Projects the subjects of `plan` onto `loadings`.
+    /// Places the people of `plan` among the components of `loadings`, whose alleles `plan` has to have.
+    /// `correct` removes the pull towards 0.
     ///
     /// # Errors
-    /// Returns storage/decoding errors or [`CoreError::Codec`] on memory limits.
+    /// Returns storage and decoding errors, and [`CoreError::Codec`] if there is too little memory.
     fn project_pca(
         &self,
         plan: &SitePlan,
@@ -329,16 +379,17 @@ pub trait AnalyticsEngine {
         correct: bool,
     ) -> Result<Projection, CoreError>;
 
-    /// LD-prunes correlated autosomal alleles of `plan`.
+    /// Chooses alleles of `plan` on autosomes of which no two that are close are correlated.
     ///
     /// # Errors
-    /// Returns `.wtl` storage/decoding errors or [`CoreError::Codec`] on memory limits.
+    /// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] if a window of alleles needs
+    /// more than half of the free memory.
     fn prune(&self, plan: &SitePlan, pruning: &Pruning) -> Result<Pruned, CoreError>;
 
-    /// Runs of homozygosity of one person in a region.
+    /// Runs of homozygosity of one person in a region, see [`Self::call_roh`].
     ///
     /// # Errors
-    /// Same as [`Self::call_roh`].
+    /// As [`Self::call_roh`].
     fn call_roh_subject(
         &self,
         subject: GlobalSubjectId,
@@ -358,20 +409,24 @@ pub trait AnalyticsEngine {
         params: &RohParams,
     ) -> Result<Vec<(GlobalSubjectId, Vec<RohSegment>)>, CoreError>;
 
-    /// Runs of homozygosity with gap-excluded autosomal covered span (`F_ROH`) and LD telemetry.
+    /// Runs of homozygosity with gap-excluded autosomal covered span (`F_ROH`) and store-wide
+    /// cohort LD weighting telemetry.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on invalid [`RohParams`] or storage/decoding errors.
+    /// Returns [`CoreError::Codec`] on invalid [`RohParams`] or when LD weighting is requested on
+    /// a store with fewer than `ld_min_cohort` live subjects.
     fn call_roh_with_summary(
         &self,
         request: &RohRequest<'_>,
         params: &RohParams,
     ) -> Result<RohReport, CoreError>;
 
-    /// Counts non-PAR sex-chromosome genotypes independent of registered karyotypes.
+    /// Counts the genotypes on the sex chromosomes outside the pseudoautosomal regions, at positions
+    /// with one alternative allele. The registered karyotypes have no influence.
+    /// Only `people`, ascending, are looked at if they are given.
     ///
     /// # Errors
-    /// Returns subject registry or `.wtl` storage/decoding errors.
+    /// Returns errors of the subject registry, and `.wtl` storage or decoding errors.
     fn sex_evidence(
         &self,
         modality: Option<ModalitySlot>,
@@ -392,7 +447,8 @@ pub trait AnalyticsEngine {
         modality: Option<ModalitySlot>,
     ) -> Result<Vec<GwasSurvivalSite>, CoreError>;
 
-    /// Prepares a `G x E` interaction scan.
+    /// Prepares a `G x E` interaction scan for `phenotypes`, `covariates`, and `env_column`
+    /// (which is automatically included in the covariate adjustment).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on dimension mismatch or too few complete subjects.
@@ -416,7 +472,10 @@ pub trait AnalyticsEngine {
         alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<Vec<GwasInteractionSite>, CoreError>;
 
-    /// De novo alleles in `window` carried by children of `plan` and absent in whole-called parents.
+    /// The alleles in `window` that children of `plan` have and their parents do not, of all alleles
+    /// or only of `alleles`. Every parent who could have passed the allele on must have a whole
+    /// genotype without it. On autosomes these are both, on X of a son the mother, on Y the father,
+    /// and on the mitochondrial genome the mother.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
@@ -427,10 +486,13 @@ pub trait AnalyticsEngine {
         alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<NewAlleles, CoreError>;
 
-    /// Uniparental disomy of the children of `plan` on autosomes.
+    /// Uniparental disomy of the children of `plan` on the autosomes, from the genotypes of all alleles
+    /// or only of `alleles`. Of a position with several alleles, the most frequent one counts, against
+    /// all others.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on invalid parameters or storage/decoding errors.
+    /// Returns [`CoreError::Codec`] for an error rate outside of 0 to 0.5, or `.wtl` storage or decoding
+    /// errors.
     fn uniparental_disomy(
         &self,
         plan: &TrioPlan,

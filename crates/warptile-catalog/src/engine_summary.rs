@@ -149,6 +149,7 @@ impl WarptileEngine {
     /// Runs `scan`, which reads the tiles of `window`, and evicts those that were not cached
     /// before. For passes over many windows, which would otherwise fill the cache with tiles they
     /// need only once.
+    #[doc(hidden)]
     pub fn leaving_tile_cache<T>(&self, window: WindowId, scan: impl FnOnce() -> T) -> T {
         let tiles: Vec<&StripeStateRef> = self
             .partitions
@@ -221,6 +222,7 @@ impl WarptileEngine {
 
     /// Runs `f` with a [`QueryContext`] whose karyotype table is empty (unknown sex for every
     /// subject), used by sex-karyotype inference from X/Y genotypes.
+    #[doc(hidden)]
     pub fn with_default_karyotypes<T>(&self, f: impl FnOnce(QueryContext<'_>) -> T) -> T {
         let mut partitions = self.partitions.clone();
         partitions.karyotypes = KaryotypeTable::default();

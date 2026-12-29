@@ -192,10 +192,7 @@ fn list(planes: &[u64], words: usize) -> Vec<u32> {
     out
 }
 
-/// Prepares [`crate::AnalyticsEngine::kinship`] of the live subjects.
-///
-/// # Errors
-/// Returns errors of the subject registry.
+/// Implementation of [`crate::AnalyticsEngine::kinship_plan`].
 pub(crate) fn kinship_plan(
     engine: &WarptileEngine,
     options: KinshipOptions,
@@ -208,11 +205,7 @@ pub(crate) fn kinship_plan(
     })
 }
 
-/// Kinship of all pairs, from the positions on autosomes that have one alternative allele.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors, and [`CoreError::IntegerOverflow`] for more than
-/// 2^30 subjects.
+/// Implementation of [`crate::AnalyticsEngine::kinship`].
 pub(crate) fn kinship(engine: &WarptileEngine, plan: &KinshipPlan) -> Result<Kinship, CoreError> {
     let subjects = plan.sites.subjects().len();
     if u32::try_from(subjects).map_or(true, |n| n >= 1 << 30) {

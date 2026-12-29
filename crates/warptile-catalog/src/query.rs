@@ -498,6 +498,7 @@ impl WarptileEngine {
 /// Copies of the locus expected for each subject, used to impute missing genotypes. They can be
 /// wrong if a page of karyotypes cannot be read; callers should check
 /// [`QueryContext::ensure_karyotypes_read`].
+#[doc(hidden)]
 #[must_use]
 pub fn expected_copies(
     ctx: QueryContext<'_>,

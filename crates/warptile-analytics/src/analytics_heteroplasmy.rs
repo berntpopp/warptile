@@ -36,11 +36,7 @@ pub struct PairFractions {
 /// Fractions of an allele by person and technology.
 type Fractions = BTreeMap<GlobalSubjectId, Vec<(ModalitySlot, LogHeteroplasmy)>>;
 
-/// The mitochondrial alleles, or those of `alleles`, of which the child or the mother of a pair has
-/// a fraction of at least `least`, ascending by position, allele and pair.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::mitochondrial_fractions`].
 pub(crate) fn mitochondrial_fractions(
     engine: &WarptileEngine,
     pairs: &[[GlobalSubjectId; 2]],

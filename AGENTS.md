@@ -37,7 +37,7 @@ make ci-check   # quality + full workspace tests + rustdoc -D warnings
 make bench      # Quick criterion benchmark smoke run
 ```
 
-- **Edition 2024**, stable Rust, 7-crate workspace under `crates/`.
+- **Edition 2024**, stable Rust, 9-crate workspace under `crates/`.
 - **`#![forbid(unsafe_code)]`** across all crates.
 - **Strict Clippy lints** (`all`, `pedantic`, `unwrap_used`, `expect_used`,
   `panic`, `cast_possible_truncation`, `indexing_slicing` denied in non-test code).

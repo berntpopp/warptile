@@ -303,12 +303,7 @@ impl Parts {
     }
 }
 
-/// Counts the genotypes on the sex chromosomes outside the pseudoautosomal regions, at positions
-/// with one alternative allele. The registered karyotypes have no influence.
-/// Only `people`, ascending, are looked at if they are given.
-///
-/// # Errors
-/// Returns errors of the subject registry, and `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::sex_evidence`].
 pub(crate) fn sex_evidence(
     engine: &WarptileEngine,
     modality: Option<ModalitySlot>,

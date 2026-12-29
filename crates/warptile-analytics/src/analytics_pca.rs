@@ -356,11 +356,7 @@ pub(crate) fn scaled_sites(
     Ok(())
 }
 
-/// The leading principal components of the people of `plan`, from its alleles.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] if there are too few people, alleles or components, if they are not
-/// found, or if there is too little memory, and storage and decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::pca`].
 pub(crate) fn pca(
     engine: &WarptileEngine,
     plan: &SitePlan,
@@ -447,10 +443,7 @@ pub(crate) fn pca(
     })
 }
 
-/// The loadings of `pca`, which has to be of the same `plan`.
-///
-/// # Errors
-/// Returns storage and decoding errors, and [`CoreError::Codec`] if there is too little memory.
+/// Implementation of [`crate::AnalyticsEngine::pca_loadings`].
 pub(crate) fn pca_loadings(
     engine: &WarptileEngine,
     plan: &SitePlan,

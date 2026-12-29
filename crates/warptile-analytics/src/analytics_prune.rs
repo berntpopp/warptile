@@ -423,11 +423,7 @@ impl Pruner {
     }
 }
 
-/// Chooses alleles of `plan` on autosomes of which no two that are close are correlated.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] if a window of alleles needs
-/// more than half of the free memory.
+/// Implementation of [`crate::AnalyticsEngine::prune`].
 pub(crate) fn prune(
     engine: &WarptileEngine,
     plan: &SitePlan,

@@ -1,7 +1,7 @@
 //! Common alleles as bits: which subjects have one copy, two copies and no genotype.
 //!
 //! Kinship, linkage disequilibrium and principal components read the store through
-//! [`WarptileEngine::common_sites`], so that they agree on the sites and the genotypes.
+//! [`common_sites`], so that they agree on the sites and the genotypes.
 
 use crate::AnalyticsEngine;
 use std::collections::{BTreeMap, BTreeSet};

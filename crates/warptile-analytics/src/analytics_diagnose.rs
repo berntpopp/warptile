@@ -31,11 +31,7 @@ pub use types::{
     InheritanceClass, PedigreeSanity, ProbandPhaseMap, score_candidate,
 };
 
-/// Returns the windows in `region` where `proband` carries at least one non-reference allele,
-/// enabling lazy annotation loading on WGS cohorts.
-///
-/// # Errors
-/// Returns storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::proband_carried_windows`].
 pub(crate) fn proband_carried_windows(
     engine: &WarptileEngine,
     proband: GlobalSubjectId,
@@ -78,12 +74,7 @@ pub(crate) fn proband_carried_windows(
     Ok(carried)
 }
 
-/// Evaluates a single proband (singleton or trio) across `.wtl` Super-Tiles using Axis-3
-/// internal cohort AF/AN filtering, clinical annotations (`AlleleAnnotationTable` / `.wann` /
-/// TSV), phase-set-aware compound-het, whole-parent `de novo`, `ROH`, `UPD`, and HPO ranking.
-///
-/// # Errors
-/// Returns [`CoreError`] on invalid parameters or storage/decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::diagnose_proband`].
 #[expect(clippy::too_many_lines, reason = "single-proband diagnostic pipeline")]
 pub(crate) fn diagnose_proband(
     engine: &WarptileEngine,

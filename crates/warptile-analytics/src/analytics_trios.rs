@@ -188,13 +188,7 @@ fn fill(words: &mut Vec<u64>, size: usize, persons: impl Iterator<Item = u32>) {
     persons.for_each(|person| set_bit(words, person));
 }
 
-/// The alleles in `window` that children of `plan` have and their parents do not, of all alleles
-/// or only of `alleles`. Every parent who could have passed the allele on must have a whole
-/// genotype without it. On autosomes these are both, on X of a son the mother, on Y the father,
-/// and on the mitochondrial genome the mother.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::new_alleles`].
 pub(crate) fn new_alleles(
     engine: &WarptileEngine,
     plan: &TrioPlan,

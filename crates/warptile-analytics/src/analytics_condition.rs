@@ -11,11 +11,7 @@ use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::facts::allele_linear_locus;
 use warptile_catalog::query_window::RegionRequest;
 
-/// Copies of each allele in every live subject, or imputed dosages if there are any, `None` without a
-/// genotype. Genotypes that do not pass the depth filter are missing.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors, and [`CoreError::NotFound`] for an allele without data.
+/// Implementation of [`crate::AnalyticsEngine::dosages`].
 pub(crate) fn dosages(
     engine: &WarptileEngine,
     alleles: &[AlleleUid],

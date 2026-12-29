@@ -90,11 +90,7 @@ pub struct InteractionPlan {
     traits: Vec<TraitEnvDesign>,
 }
 
-/// Prepares a `G x E` interaction scan for `phenotypes`, `covariates`, and `env_column`
-/// (which is automatically included in the covariate adjustment).
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] on dimension mismatch or too few complete subjects.
+/// Implementation of [`crate::AnalyticsEngine::interaction_plan`].
 pub(crate) fn interaction_plan(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -121,10 +117,7 @@ pub(crate) fn interaction_plan(
     })
 }
 
-/// Scans `window` for `G x E` interaction effects with Huber-White HC3 sandwich SEs.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::gwas_interaction_window`].
 pub(crate) fn gwas_interaction_window(
     engine: &WarptileEngine,
     plan: &InteractionPlan,

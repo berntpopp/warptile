@@ -22,7 +22,7 @@ pub struct GwasCovariates {
     pub columns: Vec<Vec<Option<f64>>>,
 }
 
-/// Result of [`crate::AnalyticsEngine::gwas_linear_covariates`](crate::AnalyticsEngine::gwas_linear_covariates).
+/// Result of [`crate::AnalyticsEngine::gwas_linear_covariates`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdjustedGwas {
     /// Association of every allele with every trait.

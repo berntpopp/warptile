@@ -48,11 +48,7 @@ pub struct Projection {
     pub limited: usize,
 }
 
-/// Places the people of `plan` among the components of `loadings`, whose alleles `plan` has to have.
-/// `correct` removes the pull towards 0.
-///
-/// # Errors
-/// Returns storage and decoding errors, and [`CoreError::Codec`] if there is too little memory.
+/// Implementation of [`crate::AnalyticsEngine::project_pca`].
 pub(crate) fn project_pca(
     engine: &WarptileEngine,
     plan: &SitePlan,

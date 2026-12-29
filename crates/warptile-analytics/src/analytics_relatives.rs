@@ -111,7 +111,7 @@ impl GwasPlan {
     /// expected dosage, as gene tests do.
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on traits of [`crate::AnalyticsEngine::gwas_plan`](crate::AnalyticsEngine::gwas_plan),
+    /// Returns [`CoreError::Codec`] on traits of [`crate::AnalyticsEngine::gwas_plan`],
     /// on groups of relatives that need too much memory, and if a model has no solution.
     pub fn correct_for_relatives(
         &mut self,

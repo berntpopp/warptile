@@ -227,10 +227,7 @@ impl GwasPlan {
     }
 }
 
-/// Multi-trait `X^T · Y` over subjects with a genotype; a thin view of [`crate::AnalyticsEngine::gwas_linear`].
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_linear`], and [`CoreError::Codec`] on non-finite phenotypes.
+/// Implementation of [`crate::AnalyticsEngine::gwas_xty`].
 pub(crate) fn gwas_xty(
     engine: &WarptileEngine,
     phenotypes: &[Vec<f64>],
@@ -260,12 +257,7 @@ pub(crate) fn gwas_xty(
         .collect())
 }
 
-/// Tests every allele of `region` for association with each trait by ordinary least squares
-/// with an intercept and no covariates (the model of `plink2 --glm allow-no-covars` for
-/// quantitative traits).
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_plan`] and [`crate::AnalyticsEngine::gwas_window`].
+/// Implementation of [`crate::AnalyticsEngine::gwas_linear`].
 pub(crate) fn gwas_linear(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -279,10 +271,7 @@ pub(crate) fn gwas_linear(
     )
 }
 
-/// [`crate::AnalyticsEngine::gwas_linear`] with covariates, the model of `plink2 --glm hide-covar`.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_plan`] and [`crate::AnalyticsEngine::gwas_window`].
+/// Implementation of [`crate::AnalyticsEngine::gwas_linear_covariates`].
 pub(crate) fn gwas_linear_covariates(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -297,19 +286,7 @@ pub(crate) fn gwas_linear_covariates(
     })
 }
 
-/// Prepares the regression of each trait on the allele dosage.
-///
-/// `phenotypes[trait][subject]` follows [`WarptileEngine::live_subjects`]; `None` marks a missing
-/// phenotype. Subjects lacking the genotype or the phenotype are excluded per trait and site,
-/// and those without a value for every covariate from all.
-///
-/// A covariate with one value among the subjects of a trait is left out for that trait. With
-/// covariates, statistics are undefined where the predictors at a site exceed the `plink2`
-/// collinearity limits (absolute correlation 0.999, variance inflation factor 50).
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] on phenotypes or covariates of the wrong length or with
-/// non-finite values, or on covariates that exceed the collinearity limits among themselves.
+/// Implementation of [`crate::AnalyticsEngine::gwas_plan`].
 pub(crate) fn gwas_plan(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -330,20 +307,7 @@ pub(crate) fn gwas_plan(
     Ok(GwasPlan::new(index, modality, model))
 }
 
-/// Prepares the case-control test of each trait: a logistic score test per allele, replaced by
-/// Firth's penalised likelihood ratio test where its p-value is below 0.05.
-///
-/// With fewer than 10 cases or controls per predictor, every allele gets Firth's test. In a cohort
-/// of at least 1,000 subjects, one with fixed covariate effects comes first and is the result if
-/// its p-value is at least 0.1; see [`GwasPlan::set_firth`].
-///
-/// Arguments are those of [`crate::AnalyticsEngine::gwas_plan`], with 1 for cases and 0 for controls.
-/// [`GwasTraitResult::beta`] is a log odds ratio and [`GwasTraitResult::t_stat`] the signed
-/// root of a chi-square statistic with one degree of freedom.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_plan`], and [`CoreError::Codec`] on other phenotype values, on traits
-/// without cases or controls, and on covariates that separate the two.
+/// Implementation of [`crate::AnalyticsEngine::case_control_plan`].
 pub(crate) fn case_control_plan(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -353,11 +317,7 @@ pub(crate) fn case_control_plan(
     engine.case_control_plan_with(phenotypes, covariates, &[], modality)
 }
 
-/// [`crate::AnalyticsEngine::case_control_plan`] with one more covariate for each trait, such as
-/// [`LocoPrediction::without`](crate::LocoPrediction::without). Its missing values count as 0.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::case_control_plan`].
+/// Implementation of [`crate::AnalyticsEngine::case_control_plan_with`].
 pub(crate) fn case_control_plan_with(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -372,11 +332,7 @@ pub(crate) fn case_control_plan_with(
     Ok(GwasPlan::new(index, modality, Model::CaseControl(model)))
 }
 
-/// Prepares the same test of quantitative traits as [`crate::AnalyticsEngine::gwas_plan`] for
-/// [`GwasPlan::correct_for_relatives`].
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_plan`].
+/// Implementation of [`crate::AnalyticsEngine::related_plan`].
 pub(crate) fn related_plan(
     engine: &WarptileEngine,
     phenotypes: &[Vec<Option<f64>>],
@@ -390,8 +346,7 @@ pub(crate) fn related_plan(
     Ok(GwasPlan::new(index, modality, Model::Related(model)))
 }
 
-/// Windows of `region` that hold data, in the order of results.
-#[must_use]
+/// Implementation of [`crate::AnalyticsEngine::gwas_windows`].
 pub(crate) fn gwas_windows(engine: &WarptileEngine, region: GwasRegion) -> Vec<WindowId> {
     let ctx = engine.query_context();
     let contigs = region.contig.map_or_else(
@@ -404,11 +359,7 @@ pub(crate) fn gwas_windows(engine: &WarptileEngine, region: GwasRegion) -> Vec<W
         .collect()
 }
 
-/// Tests the alleles of `region` in one window, ascending by position and allele: all, or only
-/// `alleles`.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::gwas_window`].
 pub(crate) fn gwas_window(
     engine: &WarptileEngine,
     plan: &GwasPlan,

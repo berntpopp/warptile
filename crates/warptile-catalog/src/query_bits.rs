@@ -196,7 +196,6 @@ impl Bits {
     }
 
     /// Set subjects in ascending order.
-    /// Iterates over every set stripe-local subject ascending.
     pub fn iter(&self) -> impl Iterator<Item = LocalSubjectId> + '_ {
         self.words.iter().zip(0_u32..).flat_map(|(&word, idx)| {
             let base = idx.saturating_mul(64);

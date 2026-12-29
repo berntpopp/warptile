@@ -412,18 +412,7 @@ impl Cell<'_, '_> {
 /// pseudoautosomal regions.
 type WithoutCopy = BTreeMap<SubjectStripeId, [Vec<u64>; 2]>;
 
-/// Counts for each test the subjects of its group that meet its condition, for those of
-/// `alleles` that lie in `window`, ascending by position and allele. Alleles that nobody
-/// carries, or that the store does not know, are counted as well. Carriers that a condition leaves
-/// open are listed.
-///
-/// Genotypes are those of `scan_genotypes` with the modality precedence of `class`. The
-/// window is read once per technology of the tests. Conditions on the genotype quality and those
-/// that leave carriers open take longest, and coverage is read only for conditions that need it.
-///
-/// # Errors
-/// Returns [`CoreError::NotFound`] if a test names a group that `plan` does not have or needs
-/// coverage without [`GroupPlan::set_depth`], or errors of reading the coverage and `.wtl` tiles.
+/// Implementation of [`crate::AnalyticsEngine::group_genotypes`].
 pub(crate) fn group_genotypes(
     engine: &WarptileEngine,
     plan: &GroupPlan,
@@ -436,11 +425,7 @@ pub(crate) fn group_genotypes(
     engine.group_genotypes_with_reads(plan, window, alleles, tests, class, &known)
 }
 
-/// Like [`crate::AnalyticsEngine::group_genotypes`], for conditions that depend on the reads of calls without the
-/// allele. `known` tells which of them are known to have few reads if they have no witness.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::group_genotypes`].
+/// Implementation of [`crate::AnalyticsEngine::group_genotypes_with_reads`].
 pub(crate) fn group_genotypes_with_reads(
     engine: &WarptileEngine,
     plan: &GroupPlan,
@@ -610,7 +595,7 @@ fn count_groups(
     })
 }
 
-/// What [`WarptileEngine::count_groups`] needs besides the request.
+/// What [`count_groups`] needs besides the request.
 struct GroupScan<'a> {
     plan: &'a GroupPlan,
     window: WindowId,

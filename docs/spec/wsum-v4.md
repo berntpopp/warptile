@@ -1,6 +1,6 @@
 # Window Count Summaries (`.wsum`), Version 4
 
-Part of the [`.wtl` Super-Tile format](wtl-supertile-v1.md), which describes versions 1 to 3.
+Part of the [catalog manifest & window summaries format](catalog-manifest-v1.md), which describes versions 1 to 3.
 
 `data/summaries/c{contig:05}_w{window_idx:010}/{uid}.wsum` stores what the region summary query returned
 for one compacted window, for the subjects registered at that time. A summary only saves time: a reader

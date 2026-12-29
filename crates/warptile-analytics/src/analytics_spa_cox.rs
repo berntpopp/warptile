@@ -416,10 +416,7 @@ pub struct GwasSurvivalSite {
     pub used_spa: bool,
 }
 
-/// Scans `window` with a fitted [`CoxNullModel`] (`SPACox` survival GWAS).
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::gwas_survival_window`].
 pub(crate) fn gwas_survival_window(
     engine: &WarptileEngine,
     null: &CoxNullModel,

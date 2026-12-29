@@ -396,13 +396,7 @@ impl TrioSites {
     }
 }
 
-/// Uniparental disomy of the children of `plan` on the autosomes, from the genotypes of all alleles
-/// or only of `alleles`. Of a position with several alleles, the most frequent one counts, against
-/// all others.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for an error rate outside of 0 to 0.5, or `.wtl` storage or decoding
-/// errors.
+/// Implementation of [`crate::AnalyticsEngine::uniparental_disomy`].
 pub(crate) fn uniparental_disomy(
     engine: &WarptileEngine,
     plan: &TrioPlan,
@@ -412,10 +406,7 @@ pub(crate) fn uniparental_disomy(
     engine.uniparental_disomy_in_region(plan, alleles, GwasRegion::default(), params)
 }
 
-/// Like [`crate::AnalyticsEngine::uniparental_disomy`], restricted to the contig/window span of `region`.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::uniparental_disomy`].
+/// Implementation of [`crate::AnalyticsEngine::uniparental_disomy_in_region`].
 pub(crate) fn uniparental_disomy_in_region(
     engine: &WarptileEngine,
     plan: &TrioPlan,

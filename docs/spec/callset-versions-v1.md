@@ -26,8 +26,8 @@ since the ingest apply, as for a callset that has always been current.
 
 ## 2. Versions of the catalog files
 
-Layouts are those of version 2 in [`.wtl`](wtl-supertile-v1.md), section 11, and
-[`.warp`](warp-capsule-v1.md), section 9. Version 3 only makes older releases refuse what they would
+Layouts are those of version 2 in [`catalog-manifest-v1.md`](catalog-manifest-v1.md), section 11, and
+[`blob-pack-and-wal-v1.md`](blob-pack-and-wal-v1.md), section 9. Version 3 only makes older releases refuse what they would
 misread: they report an invalid magic header. From this release on, the message for any catalog file
 with a known magic and a higher version byte says that a newer Warptile wrote the store, and which
 format is needed.

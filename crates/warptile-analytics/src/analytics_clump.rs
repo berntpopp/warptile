@@ -42,12 +42,7 @@ struct Near {
     sites: VecDeque<(u32, usize, Correlated)>,
 }
 
-/// Groups the alleles of `p_values`, which `plan` has to have. Returns the groups by ascending p-value
-/// and the number of alleles that were found on autosomes.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] if the alleles within the
-/// distance need more than half of the free memory.
+/// Implementation of [`crate::AnalyticsEngine::clump`].
 pub(crate) fn clump(
     engine: &WarptileEngine,
     mut plan: SitePlan,

@@ -259,10 +259,7 @@ fn read_window(
     Ok(collector.out)
 }
 
-/// Runs of homozygosity of one person in a region, see [`crate::AnalyticsEngine::call_roh`].
-///
-/// # Errors
-/// As [`crate::AnalyticsEngine::call_roh`].
+/// Implementation of [`crate::AnalyticsEngine::call_roh_subject`].
 pub(crate) fn call_roh_subject(
     engine: &WarptileEngine,
     subject: GlobalSubjectId,
@@ -287,10 +284,7 @@ pub(crate) fn call_roh_subject(
         .collect())
 }
 
-/// Runs of homozygosity of each person on autosomes and `chrX`.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for invalid [`RohParams`], or storage/decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::call_roh`].
 pub(crate) fn call_roh(
     engine: &WarptileEngine,
     request: &RohRequest<'_>,
@@ -299,12 +293,7 @@ pub(crate) fn call_roh(
     Ok(engine.call_roh_with_summary(request, params)?.calls)
 }
 
-/// Runs of homozygosity with gap-excluded autosomal covered span (`F_ROH`) and store-wide
-/// cohort LD weighting telemetry.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] on invalid [`RohParams`] or when LD weighting is requested on
-/// a store with fewer than `ld_min_cohort` live subjects.
+/// Implementation of [`crate::AnalyticsEngine::call_roh_with_summary`].
 pub(crate) fn call_roh_with_summary(
     engine: &WarptileEngine,
     request: &RohRequest<'_>,

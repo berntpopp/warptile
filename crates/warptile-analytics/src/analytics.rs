@@ -89,20 +89,7 @@ struct ScoreAcc {
     missing_sites: u64,
 }
 
-/// Evaluates an exact `f64` VRS-keyed Polygenic Risk Score across `subjects` (or all live
-/// cohort subjects when `subjects` is `None`), grouping weights by `64 kb` window.
-///
-/// * Called subjects accumulate `weight * dosage` (respecting ploidy, multiallelics, `*` alleles
-///   and modality precedence).
-/// * Subjects without a genotype at a matched site accumulate `weight * copies * AC / AN` into
-///   `imputed_score`, with the copies expected from their karyotype, and count it in
-///   `missing_sites`.
-/// * `mean_score` is guaranteed finite (`0.0` when `valid_sites + missing_sites == 0`).
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] for non-finite weights, [`CoreError::InvalidAllele`] if a
-/// weight's [`AlleleUid`] is not anchored at `(contig, pos_0based)`, or `.wtl` storage/codec
-/// errors.
+/// Implementation of [`crate::AnalyticsEngine::score_prs_cohort`].
 pub(crate) fn score_prs_cohort(
     engine: &WarptileEngine,
     weights: &[PrsWeightEntry],

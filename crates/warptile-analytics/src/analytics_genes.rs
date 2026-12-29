@@ -177,11 +177,7 @@ struct Usable<'a> {
     copies: u64,
 }
 
-/// Prepares gene tests. Arguments are those of [`crate::AnalyticsEngine::case_control_plan_with`],
-/// also for quantitative traits.
-///
-/// # Errors
-/// Same as [`crate::AnalyticsEngine::gwas_plan`] and [`crate::AnalyticsEngine::case_control_plan`].
+/// Implementation of [`crate::AnalyticsEngine::gene_plan`].
 pub(crate) fn gene_plan(
     engine: &WarptileEngine,
     kind: TraitKind,
@@ -201,11 +197,7 @@ pub(crate) fn gene_plan(
     })
 }
 
-/// Reads the genotypes of `alleles` in one window, ascending by position and allele. Alleles
-/// that nobody carries are left out.
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
+/// Implementation of [`crate::AnalyticsEngine::gene_alleles`].
 pub(crate) fn gene_alleles(
     engine: &WarptileEngine,
     plan: &GenePlan,

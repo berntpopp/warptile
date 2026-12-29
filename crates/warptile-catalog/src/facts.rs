@@ -99,7 +99,6 @@ pub fn graph_snarl_window_pos(start_node_id: u64) -> (WindowId, u32) {
 /// Contig and coordinate under which tiles index an allele: its linear anchor, or the
 /// pseudo-coordinate of its graph snarl.
 #[must_use]
-/// Linear or pangenome scan locus `(contig, pos_0based)` of an allele.
 pub fn allele_scan_locus(uid: &AlleleUid) -> Option<(ContigId, u32)> {
     if let Some((contig, pos, _)) = allele_linear_locus(uid) {
         return Some((contig, pos));

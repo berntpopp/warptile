@@ -99,8 +99,7 @@ mod query_own;
 pub mod query_people;
 mod query_phase;
 pub mod query_region;
-#[doc(hidden)]
-pub mod query_resolve;
+mod query_resolve;
 #[doc(hidden)]
 pub mod query_stripe;
 mod query_stripe_witnesses;
@@ -234,7 +233,9 @@ pub use ordered::{map_few_in_order, map_in_order};
 pub use pack_table::PackTable;
 pub use packed::{PackLimits, read_stored};
 pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_BUCKET_SHIFT};
-pub use query::{LocusResolution, QueryContext, ResolvedSubject, expected_copies};
+#[doc(hidden)]
+pub use query::expected_copies;
+pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_people::PersonCall;

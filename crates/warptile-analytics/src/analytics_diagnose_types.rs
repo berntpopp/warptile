@@ -1,4 +1,4 @@
-//! Types and composite clinical scoring for [`crate::AnalyticsEngine::diagnose_proband`](crate::AnalyticsEngine::diagnose_proband).
+//! Types and composite clinical scoring for [`crate::AnalyticsEngine::diagnose_proband`].
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{AlleleUid, AlleleUidHashMap, ConsequenceSet, ContigId, GlobalSubjectId};
@@ -9,7 +9,7 @@ use crate::analytics_diagnose_hpo::{HpoPrioritizer, PhenopacketQuery};
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_upd::{UpdParams, UpdSegment};
 
-/// Per-allele annotation supplied to [`crate::AnalyticsEngine::diagnose_proband`](crate::AnalyticsEngine::diagnose_proband).
+/// Per-allele annotation supplied to [`crate::AnalyticsEngine::diagnose_proband`].
 #[derive(Debug, Clone, Default)]
 pub struct DiagnoseAlleleAnnotation {
     /// Canonical functional consequence bitmask.
@@ -106,7 +106,7 @@ impl InheritanceClass {
     }
 }
 
-/// Configuration for [`crate::AnalyticsEngine::diagnose_proband`](crate::AnalyticsEngine::diagnose_proband).
+/// Configuration for [`crate::AnalyticsEngine::diagnose_proband`].
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -165,7 +165,7 @@ impl Default for DiagnoseParams {
 /// Phase-set-aware haplotype phase for one proband heterozygous allele: `((modality, phase_set), is_first)`.
 pub type ProbandPhaseMap = AlleleUidHashMap<((u8, Option<u32>), bool)>;
 
-/// Request inputs for [`crate::AnalyticsEngine::diagnose_proband`](crate::AnalyticsEngine::diagnose_proband).
+/// Request inputs for [`crate::AnalyticsEngine::diagnose_proband`].
 pub struct DiagnoseRequest<'a> {
     /// Proband subject ID.
     pub proband: GlobalSubjectId,
@@ -228,7 +228,7 @@ pub struct DiagnoseCandidate {
     pub diagnostic_score: f64,
 }
 
-/// Complete diagnostic report returned by [`crate::AnalyticsEngine::diagnose_proband`](crate::AnalyticsEngine::diagnose_proband).
+/// Complete diagnostic report returned by [`crate::AnalyticsEngine::diagnose_proband`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiagnoseReport {
     pub candidates: Vec<DiagnoseCandidate>,
