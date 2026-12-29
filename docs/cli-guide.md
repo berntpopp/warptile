@@ -213,12 +213,17 @@ warptile export --store "$STORE" --format vcz --bitround 8 --output cohort.vcz
 warptile export --store "$STORE" --format parquet --where 'impact >= HIGH' --output lof.parquet
 warptile export --store "$STORE" --format arrow-ipc --output cohort.arrow
 warptile export --store "$STORE" --format vrs --reference GRCh38.fa.gz --output alleles.vrs.tsv
+warptile export --store "$STORE" --format vrs --precise-symbolic --reference GRCh38.fa.gz --output alleles.vrs.tsv
+warptile export --store "$STORE" --format vrs-jsonl --precise-symbolic --reference GRCh38.fa.gz --output alleles.vrs.jsonl
 ```
 
 Supported formats are `vcf`, `bcf`, `pgen` (`.pgen`/`.pvar`/`.psam`), `vcz` (VCF Zarr v2),
-`parquet`, `arrow-ipc`, `arrow-json` (supports `--consequence` and `--fields` projection), and `vrs`
-(GA4GH VRS 2.0). Passing `--output -` streams `vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, or
-`vrs` to stdout while JSON status goes to stderr.
+`parquet`, `arrow-ipc`, `arrow-json` (supports `--consequence` and `--fields` projection), `vrs`
+(GA4GH VRS 2.0 TSV), and `vrs-jsonl` (GA4GH VRS 2.0 JSON Lines emitting `Allele` objects and
+deduplicated paired `BND` `Adjacency` objects via a streaming `SQ.*` pre-pass). Passing
+`--precise-symbolic` resolves precise symbolic `<DEL>` alleles to `ga4gh:VA.*` identifiers using
+the loaded FASTA and stored symbolic span. Passing `--output -` streams `vcf`, `bcf`, `arrow-json`,
+`parquet`, `arrow-ipc`, `vrs`, or `vrs-jsonl` to stdout while JSON status goes to stderr.
 
 `.vcf.gz` automatically writes `.tbi` (`.csi` beyond `512 Mb`) and `.bcf` writes `.csi`; control
 this with `--write-index auto|tbi|csi|none` or `--no-index`. Output files are replaced atomically
@@ -230,6 +235,23 @@ only on success. Cohort `vcf`/`bcf` exports write `GT` (and carrier `GQ`, no `DP
 | Phase (`\|` vs `/`) and allele order | Preserved (`PS`/`PGT`/`PID` appear in `--callset-id` exports) | Preserved on heterozygous calls |
 | Half-calls (`./1`) | Kept | Converted to missing |
 | `FILTER` | `PASS` if any carrier passed, `WARP_NONPASS` if none did, `.` without carriers | Same in `.pvar` |
+
+## Structural variants (SNV+SV ingest and SV-QTL)
+
+Combine SNV/indel and structural-variant VCFs per sample before ingestion so spanning deletions
+(`*`), symbolic SVs (`<DEL>`, `<DUP>`, `<INV>`, `BND`), and point variants share one callset:
+
+```bash
+# Merge SNV/indel and SV calls for a sample, then ingest into the store
+bcftools concat -a -O z -o sample.combined.vcf.gz sample.snv.vcf.gz sample.sv.vcf.gz
+warptile ingest --store "$STORE" --input sample.combined.vcf.gz
+
+# Run SV-QTL / structural-variant association directly over stored symbolic alleles
+warptile gwas --store "$STORE" --phenotypes pheno.tsv --where 'type == symbolic' --out sv_qtl.tsv
+```
+
+Multi-sample `.gbz` graphs are rejected on `warptile ingest` (use `warptile gbz inspect` or
+`warptile gbz svqtl`, or export per-sample VCFs for store ingestion).
 
 ## GDPR erasure, compaction, cleanup, and Beacon v2
 

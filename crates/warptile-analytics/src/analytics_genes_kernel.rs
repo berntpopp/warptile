@@ -56,25 +56,25 @@ impl GeneAllele {
         let mut star = site.star.clone();
         star.sort_unstable();
         star.dedup();
-        let mut carriers: Vec<(u32, u8)> = if star.is_empty() {
-            site.carriers.clone()
-        } else {
-            site.carriers
-                .iter()
-                .copied()
-                .filter(|(s, _)| star.binary_search(s).is_err())
-                .collect()
-        };
+        // Keep `1/*` (SNV/indel in trans with a spanning `<DEL>`) as carriers rather than erasing
+        // them to missing; only non-carrier `*` calls (`0/*`, `*/*`) become missing.
+        let mut carriers = site.carriers.clone();
         if carriers.is_empty() {
             return None;
         }
         carriers.sort_unstable();
+        let is_carrier = |s: u32| carriers.binary_search_by_key(&s, |&(sub, _)| sub).is_ok();
         let mut absent = site.absent.clone();
         absent.sort_unstable();
         let missing = if star.is_empty() {
             site.missing.iter().filter_map(|&s| copies(s)).collect()
         } else {
-            let mut both: Vec<u32> = site.missing.iter().chain(&star).copied().collect();
+            let mut both: Vec<u32> = site
+                .missing
+                .iter()
+                .copied()
+                .chain(star.iter().copied().filter(|&s| !is_carrier(s)))
+                .collect();
             both.sort_unstable();
             both.dedup();
             both.into_iter().filter_map(&copies).collect()
@@ -85,12 +85,16 @@ impl GeneAllele {
             site.haploid
                 .iter()
                 .copied()
-                .filter(|s| star.binary_search(s).is_err())
+                .filter(|&s| star.binary_search(&s).is_err() || is_carrier(s))
                 .collect()
         };
         let mut true_haploid: Vec<u32> = carriers
             .iter()
-            .filter_map(|&(s, _)| copies(s).filter(|&(_, exp)| exp == 1).map(|(sub, _)| sub))
+            .filter_map(|&(s, _)| {
+                let hemizygous_by_ploidy = copies(s).is_some_and(|(_, exp)| exp == 1);
+                let hemizygous_by_star = star.binary_search(&s).is_ok();
+                (hemizygous_by_ploidy || hemizygous_by_star).then_some(s)
+            })
             .collect();
         true_haploid.sort_unstable();
         true_haploid.dedup();

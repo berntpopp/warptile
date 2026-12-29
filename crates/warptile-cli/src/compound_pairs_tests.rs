@@ -7,10 +7,18 @@ fn het(pos: u32, ref_bases: &'static str, alt_bases: &'static str) -> Het<'stati
         pos,
         ref_bases: ref_bases.as_bytes(),
         alt_bases: alt_bases.as_bytes(),
+        span: None,
         origin: Origin::Unknown,
         phase: None,
         other_deleted: false,
         line: None,
+    }
+}
+
+fn sv_het(pos: u32, alt_bases: &'static str, span: u32) -> Het<'static> {
+    Het {
+        span: Some(span),
+        ..het(pos, "A", alt_bases)
     }
 }
 
@@ -65,6 +73,40 @@ fn one_base_cannot_be_two_things_on_one_copy() {
     assert!(apart(&het(10, "ATG", "A"), &deleted));
     assert!(!apart(&het(10, "A", "G"), &deleted));
     assert!(!apart(&het(10, "A", "<DEL>"), &deleted));
+    // Symbolic `<DEL>` with span covers pos 11 -> proven trans when other_deleted is true.
+    assert!(apart(&sv_het(10, "<DEL>", 500), &deleted));
+    assert!(!apart(&sv_het(10, "<DUP>", 500), &deleted));
+}
+
+#[test]
+fn sv_snv_rules_del_trans_contradiction_and_dedup() {
+    // 1. 1/* SNV inside symbolic <DEL> -> Trans (Genotype), 0 contradictions.
+    let del = sv_het(100, "<DEL>", 2000);
+    let snv_star = Het {
+        other_deleted: true,
+        ..het(500, "C", "T")
+    };
+    let pairs = Pairs::new(vec![del.clone(), snv_star]);
+    assert_eq!(pairs.relation(0, 1), (Relation::Trans, Evidence::Genotype));
+    assert_eq!(pairs.counts().contradictions, 0);
+
+    // 2. 0/1 SNV inside het <DEL> -> contradiction flagged, not promoted to Trans.
+    let snv_het = het(500, "C", "T");
+    let pairs = Pairs::new(vec![del.clone(), snv_het]);
+    assert_eq!(pairs.relation(0, 1), (Relation::Possible, Evidence::None));
+    assert_eq!(pairs.counts().contradictions, 1);
+
+    // 3. Duplicate same-type <DEL> with >= 80% reciprocal overlap deduplicated to 1 hit.
+    let del_dup = sv_het(120, "<DEL>", 1950);
+    let pairs = Pairs::new(vec![del.clone(), del_dup]);
+    assert_eq!(pairs.hets.len(), 1);
+    assert_eq!(pairs.counts().of(Relation::Possible), 0);
+
+    // 4. Different-type SVs or <80% reciprocal overlap stay distinct.
+    let dup = sv_het(100, "<DUP>", 2000);
+    assert_eq!(Pairs::new(vec![del.clone(), dup]).hets.len(), 2);
+    let small_del = sv_het(100, "<DEL>", 500);
+    assert_eq!(Pairs::new(vec![del, small_del]).hets.len(), 2);
 }
 
 #[test]

@@ -97,6 +97,28 @@ impl VrsAllele {
         })
     }
 
+    /// Normalizes a precise symbolic `<DEL>` spanning `span` reference bases from `start`
+    /// (including `anchor_ref` at `start`) using the loaded reference `sequence`.
+    ///
+    /// Returns `None` if `anchor_ref` is empty, `span <= anchor_ref.len()`, out of bounds, or
+    /// `sequence` does not match `anchor_ref` at `start`.
+    #[must_use]
+    pub fn from_precise_deletion(
+        sequence: &[u8],
+        start: usize,
+        anchor_ref: &[u8],
+        span: usize,
+    ) -> Option<Self> {
+        if anchor_ref.is_empty() || span <= anchor_ref.len() {
+            return None;
+        }
+        let full_ref = sequence.get(start..start.checked_add(span)?)?;
+        if !full_ref.starts_with(anchor_ref) {
+            return None;
+        }
+        Self::new(sequence, start, full_ref, anchor_ref)
+    }
+
     /// Computed identifier on the sequence with this [`refget_accession`].
     #[must_use]
     pub fn identifier(&self, accession: &str) -> String {
@@ -160,6 +182,213 @@ impl VrsAllele {
             },
             "state": state,
         })
+    }
+}
+
+/// One half-open terminal `SequenceLocation` endpoint of a GA4GH VRS 2.0 `Adjacency`.
+///
+/// Exactly one of `start` or `end` is set: `end` marks a sequence terminating at the junction
+/// (extending left), while `start` marks a sequence beginning at the junction (extending right).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VrsTerminalLocation {
+    /// Refget accession (`SQ.*`).
+    pub accession: String,
+    /// 0-based start coordinate when extending right from the junction.
+    pub start: Option<usize>,
+    /// 0-based end coordinate when extending left into the junction.
+    pub end: Option<usize>,
+}
+
+impl VrsTerminalLocation {
+    /// Raw SHA-512/24u digest of this `SequenceLocation` (without `ga4gh:SL.` prefix).
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let accession = &self.accession;
+        let canonical = match (self.start, self.end) {
+            (Some(start), Some(end)) => format!(
+                r#"{{"end":{end},"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"start":{start},"type":"SequenceLocation"}}"#
+            ),
+            (None, Some(end)) => format!(
+                r#"{{"end":{end},"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"type":"SequenceLocation"}}"#
+            ),
+            (Some(start), None) => format!(
+                r#"{{"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"start":{start},"type":"SequenceLocation"}}"#
+            ),
+            (None, None) => format!(
+                r#"{{"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"type":"SequenceLocation"}}"#
+            ),
+        };
+        sha512t24u_b64url(canonical.as_bytes())
+    }
+
+    /// Computed `ga4gh:SL.*` identifier of this `SequenceLocation`.
+    #[must_use]
+    pub fn identifier(&self) -> String {
+        format!("ga4gh:SL.{}", self.digest())
+    }
+
+    /// Structured GA4GH VRS 2.0 `SequenceLocation` JSON object.
+    #[must_use]
+    pub fn to_vrs2_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_owned(), self.identifier().into());
+        obj.insert("type".to_owned(), "SequenceLocation".into());
+        obj.insert(
+            "sequenceReference".to_owned(),
+            serde_json::json!({"type": "SequenceReference", "refgetAccession": self.accession}),
+        );
+        if let Some(start) = self.start {
+            obj.insert("start".to_owned(), start.into());
+        }
+        if let Some(end) = self.end {
+            obj.insert("end".to_owned(), end.into());
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+/// GA4GH VRS 2.0 `Adjacency` (`ga4gh:AJ.*`) representing a paired breakend (`BND`) junction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VrsAdjacency {
+    /// Pair of terminal `SequenceLocation` endpoints adjoined at the junction.
+    pub adjoined_sequences: [VrsTerminalLocation; 2],
+    /// Optional untemplated inserted sequence (`LiteralSequenceExpression`) between endpoints.
+    pub linker: Option<Vec<u8>>,
+}
+
+impl VrsAdjacency {
+    /// Parses a `VCF` breakend (`BND`) `ALT` token (`t[chr:pos[`, `t]chr:pos]`, `]chr:pos]t`,
+    /// `[chr:pos[t`) into a GA4GH VRS 2.0 [`VrsAdjacency`].
+    ///
+    /// Returns `None` if `alt_bases` is not a valid BND token or `resolve_mate_acc` returns `None`
+    /// for the mate contig.
+    #[must_use]
+    pub fn from_vcf_bnd(
+        local_acc: &str,
+        local_pos_0based: u32,
+        ref_bases: &[u8],
+        alt_bases: &[u8],
+        resolve_mate_acc: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let alt = std::str::from_utf8(alt_bases).ok()?;
+        let (b1, bracket) = alt
+            .bytes()
+            .enumerate()
+            .find(|&(_, b)| b == b'[' || b == b']')?;
+        let rel_b2 = alt.get(b1.saturating_add(1)..)?.find(char::from(bracket))?;
+        let b2 = b1.saturating_add(1).saturating_add(rel_b2);
+        let mate_str = alt.get(b1.saturating_add(1)..b2)?;
+        let (mate_contig, mate_pos_str) = mate_str.rsplit_once(':')?;
+        let mate_pos_1based: usize = mate_pos_str.parse().ok()?;
+        if mate_pos_1based == 0 {
+            return None;
+        }
+        let mate_acc = resolve_mate_acc(mate_contig)?;
+        let local_pos_0 = usize::try_from(local_pos_0based).ok()?;
+        let local_pos_1 = local_pos_0.checked_add(1)?;
+        let prefix = alt.get(..b1)?;
+        let suffix = alt.get(b2.saturating_add(1)..)?;
+        if !prefix.is_empty() && !suffix.is_empty() {
+            return None;
+        }
+        let ref_len = ref_bases.len().max(1);
+        let (adjoined_sequences, raw_linker) = if !prefix.is_empty() {
+            // `t[mate[` or `t]mate]`: local ends at `local_pos_1`, joined to mate.
+            let local = VrsTerminalLocation {
+                accession: local_acc.to_owned(),
+                start: None,
+                end: Some(local_pos_1),
+            };
+            let mate = if bracket == b'[' {
+                VrsTerminalLocation {
+                    accession: mate_acc,
+                    start: Some(mate_pos_1based.saturating_sub(1)),
+                    end: None,
+                }
+            } else {
+                VrsTerminalLocation {
+                    accession: mate_acc,
+                    start: None,
+                    end: Some(mate_pos_1based),
+                }
+            };
+            let linker = prefix.as_bytes().get(ref_len..).unwrap_or_default();
+            ([local, mate], linker)
+        } else if !suffix.is_empty() {
+            // `]mate]t` or `[mate[t`: mate joined to local starting at `local_pos_0`.
+            let local = VrsTerminalLocation {
+                accession: local_acc.to_owned(),
+                start: Some(local_pos_0),
+                end: None,
+            };
+            let mate = if bracket == b']' {
+                VrsTerminalLocation {
+                    accession: mate_acc,
+                    start: None,
+                    end: Some(mate_pos_1based),
+                }
+            } else {
+                VrsTerminalLocation {
+                    accession: mate_acc,
+                    start: Some(mate_pos_1based.saturating_sub(1)),
+                    end: None,
+                }
+            };
+            let linker_len = suffix.len().saturating_sub(ref_len);
+            let linker = suffix.as_bytes().get(..linker_len).unwrap_or_default();
+            ([mate, local], linker)
+        } else {
+            return None;
+        };
+        let linker = (!raw_linker.is_empty()).then(|| raw_linker.to_ascii_uppercase());
+        Some(Self {
+            adjoined_sequences,
+            linker,
+        })
+    }
+
+    /// Computes the GA4GH VRS 2.0 `Adjacency` identifier (`ga4gh:AJ.<sha512t24u>`).
+    #[must_use]
+    pub fn identifier(&self) -> String {
+        let [d0, d1] = [
+            self.adjoined_sequences[0].digest(),
+            self.adjoined_sequences[1].digest(),
+        ];
+        let canonical = match &self.linker {
+            Some(seq) if !seq.is_empty() => format!(
+                r#"{{"adjoinedSequences":["{d0}","{d1}"],"linker":{{"sequence":"{}","type":"LiteralSequenceExpression"}},"type":"Adjacency"}}"#,
+                String::from_utf8_lossy(seq)
+            ),
+            _ => format!(r#"{{"adjoinedSequences":["{d0}","{d1}"],"type":"Adjacency"}}"#),
+        };
+        format!("ga4gh:AJ.{}", sha512t24u_b64url(canonical.as_bytes()))
+    }
+
+    /// Builds a structured GA4GH VRS 2.0 `Adjacency` JSON object.
+    #[must_use]
+    pub fn to_vrs2_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_owned(), self.identifier().into());
+        obj.insert("type".to_owned(), "Adjacency".into());
+        obj.insert(
+            "adjoinedSequences".to_owned(),
+            serde_json::Value::Array(vec![
+                self.adjoined_sequences[0].to_vrs2_json(),
+                self.adjoined_sequences[1].to_vrs2_json(),
+            ]),
+        );
+        if let Some(seq) = &self.linker
+            && !seq.is_empty()
+        {
+            obj.insert(
+                "linker".to_owned(),
+                serde_json::json!({
+                    "type": "LiteralSequenceExpression",
+                    "sequence": String::from_utf8_lossy(seq),
+                }),
+            );
+        }
+        serde_json::Value::Object(obj)
     }
 }
 
@@ -256,7 +485,7 @@ fn repeated_unit(old: &[u8], new: &[u8], inserted: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -339,5 +568,75 @@ mod tests {
         // Indels return None without reference FASTA (must never emit unjustified VRS IDs).
         assert!(vrs2_substitution_from_linear(100, b"A", b"AT").is_none());
         assert!(vrs2_substitution_from_linear(100, b"ATG", b"A").is_none());
+    }
+
+    #[test]
+    fn precise_symbolic_deletion_matches_explicit_vrs_allele() {
+        let seq = b"GGCACACATTT";
+        // Explicit deletion at pos 3 (0-based): REF="ACA", ALT="A" (span=3)
+        let explicit = VrsAllele::new(seq, 3, b"ACA", b"A").unwrap();
+        let symbolic = VrsAllele::from_precise_deletion(seq, 3, b"A", 3).unwrap();
+        let acc = refget_accession(seq);
+        assert_eq!(symbolic, explicit);
+        assert_eq!(symbolic.identifier(&acc), explicit.identifier(&acc));
+        // Non-repeat deletion: pos 0 REF="G", span=4 ("GGCA" -> "G")
+        let explicit2 = VrsAllele::new(seq, 0, b"GGCA", b"G").unwrap();
+        let symbolic2 = VrsAllele::from_precise_deletion(seq, 0, b"G", 4).unwrap();
+        assert_eq!(symbolic2.identifier(&acc), explicit2.identifier(&acc));
+        // Mismatched anchor or span <= 1 returns None.
+        assert!(VrsAllele::from_precise_deletion(seq, 3, b"T", 3).is_none());
+        assert!(VrsAllele::from_precise_deletion(seq, 3, b"A", 1).is_none());
+    }
+
+    #[test]
+    fn bnd_adjacency_digests_and_reciprocal_mates_match_vrs2() {
+        let acc1 = "SQ.F-LrLMe1SRpfUZHkQmvkVKFEGaoDeHul"; // chr7
+        let acc2 = "SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl"; // chr19
+        let resolve = |c: &str| match c {
+            "chr7" => Some(acc1.to_owned()),
+            "chr19" => Some(acc2.to_owned()),
+            _ => None,
+        };
+        // Mate 1 on chr7:100 (0-based 99): G[chr19:200[
+        let adj1 = VrsAdjacency::from_vcf_bnd(acc1, 99, b"G", b"G[chr19:200[", resolve).unwrap();
+        // Reciprocal mate 2 on chr19:200 (0-based 199): ]chr7:100]C
+        let adj2 = VrsAdjacency::from_vcf_bnd(acc2, 199, b"C", b"]chr7:100]C", resolve).unwrap();
+        assert_eq!(adj1, adj2);
+        assert_eq!(adj1.identifier(), adj2.identifier());
+        assert!(adj1.identifier().starts_with("ga4gh:AJ."));
+        // Verify exact canonical digest against manual VRS 2.0 SHA-512/24u calculation.
+        let loc0_json = format!(
+            r#"{{"end":100,"sequenceReference":{{"refgetAccession":"{acc1}","type":"SequenceReference"}},"type":"SequenceLocation"}}"#
+        );
+        let loc1_json = format!(
+            r#"{{"sequenceReference":{{"refgetAccession":"{acc2}","type":"SequenceReference"}},"start":199,"type":"SequenceLocation"}}"#
+        );
+        let d0 = sha512t24u_b64url(loc0_json.as_bytes());
+        let d1 = sha512t24u_b64url(loc1_json.as_bytes());
+        let expected_aj = format!(
+            "ga4gh:AJ.{}",
+            sha512t24u_b64url(
+                format!(r#"{{"adjoinedSequences":["{d0}","{d1}"],"type":"Adjacency"}}"#).as_bytes()
+            )
+        );
+        assert_eq!(adj1.identifier(), expected_aj);
+        // Linker sequence preserved in digest and JSON.
+        let with_linker =
+            VrsAdjacency::from_vcf_bnd(acc1, 99, b"G", b"GACT[chr19:200[", resolve).unwrap();
+        assert_eq!(with_linker.linker.as_deref(), Some(b"ACT".as_slice()));
+        let expected_linker_aj = format!(
+            "ga4gh:AJ.{}",
+            sha512t24u_b64url(
+                format!(
+                    r#"{{"adjoinedSequences":["{d0}","{d1}"],"linker":{{"sequence":"ACT","type":"LiteralSequenceExpression"}},"type":"Adjacency"}}"#
+                )
+                .as_bytes()
+            )
+        );
+        assert_eq!(with_linker.identifier(), expected_linker_aj);
+        let json_val = with_linker.to_vrs2_json();
+        assert_eq!(json_val["id"], expected_linker_aj);
+        assert_eq!(json_val["type"], "Adjacency");
+        assert_eq!(json_val["linker"]["sequence"], "ACT");
     }
 }

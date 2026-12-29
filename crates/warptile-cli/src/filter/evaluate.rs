@@ -61,6 +61,10 @@ pub trait SiteValues {
     fn number(&self, field: usize) -> f32;
     /// Values of a text field of the annotation by its index; empty if missing.
     fn texts(&self, field: usize) -> Vec<&str>;
+    /// Reference span in base pairs for symbolic alleles (`<DEL>`, `<DUP>`, `<INV>`, ...), if known.
+    fn symbolic_span(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Result of a [`SampleTest`] for one allele.
@@ -390,7 +394,10 @@ impl Leaf {
                 truth.unwrap_or(*absent)
             }
             Self::InBed(bed) => {
-                let length = u64::try_from(site.reference().len()).unwrap_or(u64::MAX);
+                let ref_len = u64::try_from(site.reference().len()).unwrap_or(u64::MAX);
+                let length = site
+                    .symbolic_span()
+                    .map_or(ref_len, |span| u64::from(span).max(ref_len));
                 Outcomes::of(bed.overlaps(site.chrom(), site.pos().into(), length))
             }
             Self::Count(test, limit) => count(test).map_or(Outcomes::TRUE_OR_FALSE, |count| {

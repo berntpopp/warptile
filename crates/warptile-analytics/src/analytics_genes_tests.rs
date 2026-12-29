@@ -232,18 +232,30 @@ fn spanning_deletions_count_as_missing_in_gene_alleles() {
         ..SiteGenotypes::default()
     };
     let allele = GeneAllele::new(&site, |s| Some((s, 2))).unwrap();
-    assert_eq!(allele.carriers, vec![(0, 1), (2, 2)]);
-    assert_eq!(allele.missing, vec![(1, 2), (3, 2), (4, 2)]);
+    // `1/*` (subject 1) stays a carrier and is marked `true_haploid` (biallelic); `0/*`/`*/*` stay missing.
+    assert_eq!(allele.carriers, vec![(0, 1), (1, 1), (2, 2)]);
+    assert_eq!(allele.missing, vec![(3, 2), (4, 2)]);
     assert_eq!(allele.haploid, vec![5]);
-    // If all carriers also carry `*`, the allele has no usable carriers left.
-    let all_star = SiteGenotypes {
+    assert_eq!(allele.true_haploid, vec![1]);
+    let only_star_carrier = SiteGenotypes {
         pos: 42,
         uid: Some(uid),
         carriers: vec![(1, 1)],
         star: vec![1],
         ..SiteGenotypes::default()
     };
-    assert!(GeneAllele::new(&all_star, |s| Some((s, 2))).is_none());
+    let star_allele = GeneAllele::new(&only_star_carrier, |s| Some((s, 2))).unwrap();
+    assert_eq!(
+        (star_allele.carriers, star_allele.true_haploid),
+        (vec![(1, 1)], vec![1])
+    );
+    let no_carriers = SiteGenotypes {
+        pos: 42,
+        uid: Some(uid),
+        star: vec![1],
+        ..SiteGenotypes::default()
+    };
+    assert!(GeneAllele::new(&no_carriers, |s| Some((s, 2))).is_none());
 }
 
 #[test]

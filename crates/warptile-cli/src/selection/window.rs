@@ -296,6 +296,10 @@ impl SiteValues for Site<'_> {
         let values = indices.map(|i| dictionary.get(usize::try_from(i).ok()?));
         values.flatten().map(|value| &**value).collect()
     }
+
+    fn symbolic_span(&self) -> Option<u32> {
+        self.label.symbolic_span()
+    }
 }
 
 /// Truth for an allele from the truths for its genes.

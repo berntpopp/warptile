@@ -121,7 +121,9 @@ W\tHG002\t1\tchr22\t0\t40\t>1>3>4>6>7
         assert_eq!(insp["variant_records"], 3);
     }
 
-    // Ingest native VG `.gbz` directly into a Warptile store.
+    // Multi-sample `.gbz` (CHM13 + HG002 with RS:Z:GRCh38) must fail loudly on `warptile ingest`
+    // rather than collapsing all walks into GlobalSubjectId(1) with AN=0 (single-sample `.gbz`
+    // ingest is verified in `vg_gbz_malicious_inputs_and_rgfa_allele_uid_parity`).
     let store = dir.path().join("vg_store");
     run_ok(&[
         "init",
@@ -131,18 +133,26 @@ W\tHG002\t1\tchr22\t0\t40\t>1>3>4>6>7
         "HPRC-v1.1",
         "--plaintext",
     ]);
-    let ing = run_json(&[
-        "ingest",
-        "--store",
-        store.to_str().unwrap(),
-        "--input",
-        gbz_path.to_str().unwrap(),
-        "--plaintext",
-    ]);
-    assert_eq!(ing["status"], "ingested");
-    assert_eq!(ing["format"], "gbz");
-    assert_eq!(ing["snarls"], 2);
-    assert_eq!(ing["records"], 3);
+    let ing_err = Command::new(warptile_bin())
+        .args([
+            "ingest",
+            "--store",
+            store.to_str().unwrap(),
+            "--input",
+            gbz_path.to_str().unwrap(),
+            "--plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !ing_err.status.success(),
+        "multi-sample GBZ ingest should fail loudly"
+    );
+    let err_msg = String::from_utf8_lossy(&ing_err.stderr);
+    assert!(
+        err_msg.contains("multi-sample GBZ ingest is not supported"),
+        "unexpected stderr: {err_msg}"
+    );
 
     // Truncated/corrupt VG `.gbz` must fail cleanly with actionable `vg view -g` hint.
     let mut bad = VG_GBZ_MAGIC_U32.to_le_bytes().to_vec();

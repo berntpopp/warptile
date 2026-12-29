@@ -1,6 +1,6 @@
 //! `rGFA` and `GAF` graph ingest handlers for `warptile ingest`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
 
@@ -103,6 +103,28 @@ pub(crate) async fn ingest_rgfa_file(
     } else {
         RgfaGraph::from_path(input_path, coord_system_of(engine))?
     };
+    if is_gbz {
+        let mut non_ref_samples: BTreeSet<&str> = BTreeSet::new();
+        let explicit_ref = args.reference_sample.as_deref();
+        for walk in &graph.walks {
+            let is_ref = explicit_ref.is_some_and(|r| r == walk.sample)
+                || graph.reference_samples.iter().any(|r| r == &walk.sample);
+            if !is_ref && !walk.sample.is_empty() {
+                non_ref_samples.insert(walk.sample.as_str());
+            }
+        }
+        if non_ref_samples.len() > 1 {
+            let preview: Vec<&str> = non_ref_samples.iter().take(5).copied().collect();
+            return Err(CoreError::Codec(format!(
+                "multi-sample GBZ ingest is not supported ({} non-reference samples found: {}); \
+                 refusing to collapse multiple samples into a single subject with AN=0. \
+                 Use `warptile gbz inspect` / `warptile gbz svqtl`, or export per-sample VCFs \
+                 and ingest them with `warptile ingest`",
+                non_ref_samples.len(),
+                preview.join(", ")
+            )));
+        }
+    }
     let (snarls, walk_records) =
         graph.walks_to_records_checked(args.reference_sample.as_deref())?;
     let (records, added_events, committed_seq) =

@@ -82,7 +82,7 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
             export_arrow(&engine, &meta, cryptor, args, chosen).await
         }
         (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args, chosen),
-        (ExportFormatArg::Vrs, _) => export_vrs(&meta, args, chosen),
+        (ExportFormatArg::Vrs | ExportFormatArg::VrsJsonl, _) => export_vrs(&meta, args, chosen),
         (ExportFormatArg::Vcz, _) => run_export_vcz(&engine, &meta, args, chosen),
     }?;
     if let Some(selected) = chosen {
@@ -102,7 +102,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
         ExportFormatArg::ArrowJson | ExportFormatArg::Parquet | ExportFormatArg::ArrowIpc
     );
     let vcz = format == ExportFormatArg::Vcz;
-    let vrs = format == ExportFormatArg::Vrs;
+    let vrs = matches!(format, ExportFormatArg::Vrs | ExportFormatArg::VrsJsonl);
     if args.callset_id.is_some() && args.filter.expression.is_some() {
         return Err(CoreError::Codec(
             "--where selects alleles of a cohort export; use --samples instead of --callset-id for \
@@ -117,6 +117,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
         ("--write-index", args.write_index.is_some(), vcf),
         ("--samples", !args.samples.is_empty(), !arrow && !vrs),
         ("--reference", args.reference.is_some(), vrs),
+        ("--precise-symbolic", args.precise_symbolic, vrs),
         ("--consequence", !args.consequence.is_empty(), arrow),
         ("--fields", !args.fields.is_empty(), arrow),
         ("--bitround", args.bitround.is_some(), vcz),
@@ -135,6 +136,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
                     ExportFormatArg::Pgen => "pgen",
                     ExportFormatArg::Vcz => "vcz",
                     ExportFormatArg::Vrs => "vrs",
+                    ExportFormatArg::VrsJsonl => "vrs-jsonl",
                 }
             )));
         }

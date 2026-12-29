@@ -14,7 +14,8 @@ pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, `pgen`, `vcz`, `vrs`).
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, `pgen`, `vcz`, `vrs`,
+    /// `vrs-jsonl`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
     /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
@@ -61,9 +62,13 @@ pub struct ExportArgs {
     /// Optional comma-separated column names for `arrow-json` projection.
     #[arg(long, value_delimiter = ',')]
     pub fields: Vec<String>,
-    /// Reference genome for `--format vrs`: FASTA, which can be compressed.
+    /// Reference genome for `--format vrs` / `vrs-jsonl`: FASTA, which can be compressed.
     #[arg(long, value_name = "FASTA")]
     pub reference: Option<PathBuf>,
+    /// Emit VRS 2.0 `ga4gh:VA.*` alleles for precise symbolic `<DEL>` variants using the loaded
+    /// reference FASTA and stored symbolic span (`--format vrs` / `vrs-jsonl`).
+    #[arg(long, default_value_t = false)]
+    pub precise_symbolic: bool,
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
     #[arg(long)]
     pub bitround: Option<u8>,
@@ -101,6 +106,8 @@ pub enum ExportFormatArg {
     Vcz,
     /// TSV of the alleles with their GA4GH `VRS` 2.0 identifiers.
     Vrs,
+    /// JSON Lines of GA4GH `VRS` 2.0 `Allele` and paired `BND` `Adjacency` objects.
+    VrsJsonl,
 }
 
 /// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].

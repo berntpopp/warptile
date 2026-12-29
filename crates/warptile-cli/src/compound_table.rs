@@ -5,11 +5,14 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
-use warptile_catalog::{AlleleCarrier, CarriedAllele, CarriedCopies};
+use warptile_catalog::{AlleleCarrier, CarriedAllele, CarriedCopies, allele_linear_locus};
 use warptile_core::{AlleleUid, CallsetId, GlobalSubjectId};
 
 use crate::annotation_layer::Gene;
-use crate::compound_pairs::{Counts, Evidence, Het, InParent, Origin, Pairs, Relation};
+use crate::compound_pairs::{
+    Counts, Evidence, Het, InParent, Origin, Pairs, Relation, is_spanned_by_del,
+    sv_reciprocal_overlap_80,
+};
 use crate::compound_phase::PhaseSource;
 
 /// Alleles that one line names. `--pairs` has all.
@@ -34,6 +37,10 @@ pub struct Site {
 impl Site {
     const fn uid(&self) -> &AlleleUid {
         &self.carried.allele_uid
+    }
+
+    fn span(&self) -> Option<u32> {
+        allele_linear_locus(self.uid()).map(|(_, _, span)| span)
     }
 
     fn write(&self, out: &mut String, separator: char) {
@@ -152,6 +159,80 @@ impl GeneCarriers {
                 }
             }
         }
+        for person in persons.values_mut() {
+            // 1. Deduplicate same-type symbolic SVs with >= 80% reciprocal overlap so they count
+            //    as 1 hit rather than a false compound-het double hit.
+            let mut deduped_hets: Vec<(usize, AlleleCarrier)> =
+                Vec::with_capacity(person.hets.len());
+            for &(nth, carrier) in &person.hets {
+                let Some(site) = sites.get(nth) else {
+                    continue;
+                };
+                let cur = (site.pos, site.alt_bases.as_slice(), site.span());
+                let dup = deduped_hets.iter().any(|&(prev_nth, _)| {
+                    sites.get(prev_nth).is_some_and(|prev| {
+                        sv_reciprocal_overlap_80(
+                            (prev.pos, prev.alt_bases.as_slice(), prev.span()),
+                            cur,
+                        )
+                    })
+                });
+                if !dup {
+                    deduped_hets.push((nth, carrier));
+                }
+            }
+            person.hets = deduped_hets;
+
+            // 2. A `1/1` SNV/indel under a heterozygous symbolic `<DEL>` is hemizygous in trans
+            //    with the deletion; promote it into `hets` (`other_deleted = true`) so it reports
+            //    a clean `trans` (`genotype`) SNV+DEL pair instead of hiding as `hom`.
+            if let Some(subject) = person.subject
+                && !person.hom.is_empty()
+                && !person.hets.is_empty()
+            {
+                let mut kept_hom = Vec::with_capacity(person.hom.len());
+                let mut promoted = Vec::new();
+                for &nth in &person.hom {
+                    let spanned = sites.get(nth).is_some_and(|site| {
+                        person.hets.iter().any(|&(h_nth, _)| {
+                            sites.get(h_nth).is_some_and(|del| {
+                                is_spanned_by_del(
+                                    site.pos,
+                                    &site.alt_bases,
+                                    del.pos,
+                                    &del.alt_bases,
+                                    del.span(),
+                                )
+                            })
+                        })
+                    });
+                    if spanned
+                        && let Some(site) = sites.get(nth)
+                        && let Ok(idx) = site
+                            .carried
+                            .carriers
+                            .binary_search_by_key(&subject, |c| c.subject)
+                        && let Some(&carrier) = site.carried.carriers.get(idx)
+                    {
+                        promoted.push((
+                            nth,
+                            AlleleCarrier {
+                                copies: CarriedCopies::One,
+                                other_deleted: true,
+                                ..carrier
+                            },
+                        ));
+                    } else {
+                        kept_hom.push(nth);
+                    }
+                }
+                if !promoted.is_empty() {
+                    person.hom = kept_hom;
+                    person.hets.extend(promoted);
+                    person.hets.sort_unstable_by_key(|&(nth, _)| nth);
+                }
+            }
+        }
         let has_two = |p: &Person| !p.hom.is_empty() || !p.hemi.is_empty() || p.hets.len() > 1;
         Self {
             gene,
@@ -209,6 +290,7 @@ impl GeneCarriers {
                 pos: site.pos,
                 ref_bases: &site.ref_bases,
                 alt_bases: &site.alt_bases,
+                span: site.span(),
                 origin: cohort.origin(carrier.subject, &site.carried),
                 phase: phase.phase(carrier, site.uid()),
                 other_deleted: carrier.other_deleted,

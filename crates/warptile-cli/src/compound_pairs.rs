@@ -140,6 +140,8 @@ pub struct Het<'a> {
     pub pos: u32,
     pub ref_bases: &'a [u8],
     pub alt_bases: &'a [u8],
+    /// Reference span in base pairs for symbolic alleles (`<DEL>`, `<DUP>`, `<INV>`, ...).
+    pub span: Option<u32>,
     pub origin: Origin,
     /// Phase set, and whether the allele is on the copy that is written first.
     pub phase: Option<(PhaseSet, bool)>,
@@ -296,6 +298,74 @@ fn keys(hets: &[Het<'_>]) -> Vec<Key> {
     out
 }
 
+/// Base symbolic SV type (e.g., `DEL` for `<DEL>` or `<DEL:ME>`), or `None` for non-symbolic
+/// alleles.
+#[must_use]
+pub fn symbolic_sv_kind(alt_bases: &[u8]) -> Option<&[u8]> {
+    let inner = alt_bases.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let kind = inner.split(|&b| b == b':').next()?;
+    (!kind.is_empty()).then_some(kind)
+}
+
+/// Returns `true` if `alt_bases` is a symbolic deletion (`<DEL>`, `<DEL:...>`).
+#[must_use]
+pub fn is_symbolic_del(alt_bases: &[u8]) -> bool {
+    symbolic_sv_kind(alt_bases).is_some_and(|k| k.eq_ignore_ascii_case(b"DEL"))
+}
+
+/// Deleted 0-based half-open reference interval `(start, end)` for a symbolic `<DEL>` (excluding
+/// the 1-bp VCF anchor base at `pos`), or `None` if not a symbolic `<DEL>` with `span > 1`.
+#[must_use]
+pub fn symbolic_del_interval(pos: u32, alt_bases: &[u8], span: Option<u32>) -> Option<(u64, u64)> {
+    let span = span.filter(|&s| s > 1 && is_symbolic_del(alt_bases))?;
+    let start = u64::from(pos).saturating_add(1);
+    let end = u64::from(pos).saturating_add(u64::from(span));
+    (start < end).then_some((start, end))
+}
+
+/// Returns `true` if a non-symbolic allele at `pos` lies strictly inside a symbolic `<DEL>`.
+#[must_use]
+pub fn is_spanned_by_del(
+    pos: u32,
+    alt_bases: &[u8],
+    del_pos: u32,
+    del_alt: &[u8],
+    del_span: Option<u32>,
+) -> bool {
+    if symbolic_sv_kind(alt_bases).is_some() {
+        return false;
+    }
+    symbolic_del_interval(del_pos, del_alt, del_span)
+        .is_some_and(|(start, end)| (start..end).contains(&u64::from(pos)))
+}
+
+/// Returns `true` if two same-type symbolic SVs share `>= 80%` reciprocal overlap.
+#[must_use]
+pub fn sv_reciprocal_overlap_80(
+    a: (u32, &[u8], Option<u32>),
+    b: (u32, &[u8], Option<u32>),
+) -> bool {
+    let (Some(kind_a), Some(kind_b)) = (symbolic_sv_kind(a.1), symbolic_sv_kind(b.1)) else {
+        return false;
+    };
+    if !kind_a.eq_ignore_ascii_case(kind_b) {
+        return false;
+    }
+    let (Some(span_a), Some(span_b)) = (a.2.filter(|&s| s > 1), b.2.filter(|&s| s > 1)) else {
+        return false;
+    };
+    let a_start = u64::from(a.0).saturating_add(1);
+    let a_end = u64::from(a.0).saturating_add(u64::from(span_a));
+    let b_start = u64::from(b.0).saturating_add(1);
+    let b_end = u64::from(b.0).saturating_add(u64::from(span_b));
+    let len_a = a_end.saturating_sub(a_start);
+    let len_b = b_end.saturating_sub(b_start);
+    let overlap = a_end.min(b_end).saturating_sub(a_start.max(b_start));
+    overlap > 0
+        && overlap.saturating_mul(5) >= len_a.saturating_mul(4)
+        && overlap.saturating_mul(5) >= len_b.saturating_mul(4)
+}
+
 /// The bases of `REF` that an allele replaces, and by what.
 struct Change<'a> {
     start: u64,
@@ -304,8 +374,16 @@ struct Change<'a> {
 }
 
 impl<'a> Change<'a> {
-    /// `None` for symbolic alleles.
+    /// Returns the replaced reference interval for sequence alleles and symbolic `<DEL>` spans;
+    /// `None` for other symbolic alleles (`<DUP>`, `<INV>`, etc.) or `<DEL>` without span.
     fn of(het: &Het<'a>) -> Option<Self> {
+        if let Some((start, end)) = symbolic_del_interval(het.pos, het.alt_bases, het.span) {
+            return Some(Self {
+                start,
+                end,
+                by: b"",
+            });
+        }
         let is_base = |b: &u8| b.is_ascii_alphabetic();
         if !het.alt_bases.iter().all(is_base) || !het.ref_bases.iter().all(is_base) {
             return None;
@@ -364,18 +442,34 @@ pub struct Pairs<'a> {
     keys: Vec<Key>,
     /// Pairs, smaller index first, that the genotype shows to be on different copies.
     apart: BTreeSet<(usize, usize)>,
+    /// `0/1` heterozygous alleles lying inside a heterozygous symbolic `<DEL>`.
+    sv_contradictions: u64,
     /// Whether another pair could be of one line.
     asks_for_lines: bool,
 }
 
 impl<'a> Pairs<'a> {
-    /// `hets` ascend by position.
+    /// `hets` ascend by position. Duplicate same-type symbolic SVs with `>= 80%` reciprocal
+    /// overlap are collapsed to a single hit.
     pub fn new(hets: Vec<Het<'a>>) -> Self {
-        let keys = keys(&hets);
+        let mut deduped: Vec<Het<'a>> = Vec::with_capacity(hets.len());
+        for het in hets {
+            let duplicate = deduped.iter().any(|prev| {
+                sv_reciprocal_overlap_80(
+                    (prev.pos, prev.alt_bases, prev.span),
+                    (het.pos, het.alt_bases, het.span),
+                )
+            });
+            if !duplicate {
+                deduped.push(het);
+            }
+        }
+        let keys = keys(&deduped);
         let mut out = Self {
-            hets,
+            hets: deduped,
             keys,
             apart: BTreeSet::new(),
+            sv_contradictions: 0,
             asks_for_lines: false,
         };
         out.compare_neighbours();
@@ -389,7 +483,8 @@ impl<'a> Pairs<'a> {
 
     fn compare_neighbours(&mut self) {
         let end = |het: &Het<'_>| {
-            let len = u64::try_from(het.ref_bases.len()).unwrap_or(u64::MAX);
+            let ref_len = u64::try_from(het.ref_bases.len()).unwrap_or(u64::MAX);
+            let len = het.span.map_or(ref_len, |s| u64::from(s).max(ref_len));
             u64::from(het.pos).saturating_add(len)
         };
         for (i, a) in self.hets.iter().enumerate() {
@@ -397,6 +492,13 @@ impl<'a> Pairs<'a> {
             let later = self.hets.iter().enumerate().skip(i.saturating_add(1));
             for (j, b) in later.take_while(|(_, b)| u64::from(b.pos) <= reach) {
                 let one_line = a.line.zip(b.line).is_some_and(|(a, b)| a.has_both(b));
+                if (!b.other_deleted
+                    && is_spanned_by_del(b.pos, b.alt_bases, a.pos, a.alt_bases, a.span))
+                    || (!a.other_deleted
+                        && is_spanned_by_del(a.pos, a.alt_bases, b.pos, b.alt_bases, b.span))
+                {
+                    self.sv_contradictions = self.sv_contradictions.saturating_add(1);
+                }
                 if one_line || exclude_each_other(a, b) {
                     self.apart.insert((i, j));
                 } else if self.relation(i, j).0 != Relation::Trans {
@@ -436,6 +538,7 @@ impl<'a> Pairs<'a> {
                 out.set_apart(a, b);
             }
         }
+        out.contradictions = out.contradictions.saturating_add(self.sv_contradictions);
         out
     }
 }

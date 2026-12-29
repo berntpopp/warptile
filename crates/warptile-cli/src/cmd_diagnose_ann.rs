@@ -142,10 +142,19 @@ fn merge_wann_window(
                     .effects
                     .get(usize::try_from(ge.effect).unwrap_or(usize::MAX))
                 {
-                    classes.extend(parse_consequence_list(&eff.terms).iter());
+                    let parsed = parse_consequence_list(&eff.terms);
+                    classes.extend(parsed.iter());
+                    let is_amplification = eff
+                        .terms
+                        .split([',', '&', '|'])
+                        .any(|t| t.trim().eq_ignore_ascii_case("transcript_amplification"));
                     // H4: Never map generic LOW/MODIFIER impacts to Synonymous/Intronic so
                     // splice_donor_5th_base/polypyrimidine/UTR variants stay eligible for comp-het.
+                    // Whole-gene `<DUP>` (`transcript_amplification`, VEP IMPACT=HIGH) is NOT LoF.
                     match eff.impact {
+                        Impact::High if is_amplification => {
+                            classes.push(ConsequenceClass::Structural);
+                        }
                         Impact::High => classes.push(ConsequenceClass::LossOfFunction),
                         Impact::Moderate => classes.push(ConsequenceClass::Missense),
                         Impact::Low | Impact::Modifier | Impact::Unknown => {}

@@ -140,7 +140,10 @@ pub(crate) async fn try_run_v9_lazy_region_export(
         || args.callset_id.is_some()
         || args.filter.expression.is_some()
         || !args.samples.is_empty()
-        || matches!(args.format, ExportFormatArg::Vcz | ExportFormatArg::Vrs)
+        || matches!(
+            args.format,
+            ExportFormatArg::Vcz | ExportFormatArg::Vrs | ExportFormatArg::VrsJsonl
+        )
     {
         return Ok(None);
     }
