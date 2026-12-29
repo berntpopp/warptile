@@ -387,27 +387,21 @@ impl WarptileStoreHandle {
     }
 
     /// Returns metadata summary for this store (refreshing if a newer snapshot was committed).
-    #[must_use]
-    pub fn summary(&self) -> StoreSummary {
-        let (engine, _) = if let Ok(pair) = self.current_snapshot() {
-            pair
-        } else {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (Arc::clone(&guard.engine), Arc::clone(&guard.contigs))
-        };
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if a pending GDPR erasure is present or the store cannot be refreshed.
+    pub fn summary(&self) -> Result<StoreSummary, CoreError> {
+        let (engine, _) = self.current_snapshot()?;
         let summary = engine.inspect_summary();
         let windows = Self::select_windows(&engine, None);
-        StoreSummary {
+        Ok(StoreSummary {
             store: self.store_path.display().to_string(),
             storage_profile: engine.storage_profile().as_str().to_owned(),
             coord_system: engine.coord_system().map(str::to_owned),
             callset_count: summary.active_callsets,
             window_count: windows.len(),
             committed_seq: summary.committed_seq.map_or(0, |s| s.0),
-        }
+        })
     }
 
     /// Scans cohort variant summaries (`contig`, `pos_0based`, `ref`, `alt`, `allele_uid`, `ac`,

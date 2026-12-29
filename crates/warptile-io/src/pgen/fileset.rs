@@ -384,7 +384,7 @@ fn ingest_pgen_variant(
         let (eff_ds, gt, hard_i) = resolve_pgen_sample_call(exp_ploidy, raw_hc, ds_opt);
         let called = gt.called_ploidy() > 0;
         eff_dosages.push(eff_ds);
-        ploidies.push(if called { exp_ploidy } else { 0 });
+        ploidies.push(if eff_ds.is_some() { exp_ploidy } else { 0 });
         let ploidy_override = if called {
             ploidy_exception(contig_kind, exp_ploidy)?
         } else {
@@ -399,7 +399,8 @@ fn ingest_pgen_variant(
             gt,
             ploidy_override,
         );
-        if let Some(ds) = eff_ds {
+        // Align with VCF `read_dosages`: only emit WDOS residuals for called genotypes.
+        if called && let Some(ds) = eff_ds {
             record_pgen_residual(
                 ds,
                 hard_i,
@@ -505,17 +506,21 @@ fn resolve_pgen_sample_call(
     ds_opt: Option<f64>,
 ) -> (Option<f64>, GenotypeCall, i32) {
     if exp_ploidy == 1 {
-        // Male/haploid het (0/1) or missing hardcall on non-PAR chrX is invalid -> missing.
-        if matches!(raw_hc, PgenGenotype::Missing | PgenGenotype::Het) {
+        // Male/haploid het (0/1) on non-PAR chrX is invalid -> missing GT and missing dosage.
+        if raw_hc == PgenGenotype::Het {
             return (None, GenotypeCall::haploid(None), 0);
         }
         // PLINK 2 encodes haploid dosages on the 0..2 scale; halve to 0..1.
         let ds_hap = ds_opt.map(|d| (d * 0.5).clamp(0.0, 1.0));
+        // Preserve explicit PGEN Missing hardcall while retaining continuous dosage for MaCH R2.
+        if raw_hc == PgenGenotype::Missing {
+            return (ds_hap, GenotypeCall::haploid(None), 0);
+        }
         let h = ds_hap.map(|d| u8::from(d >= 0.5));
         let gt = GenotypeCall::haploid(h.map(u16::from));
         return (ds_hap, gt, i32::from(h.unwrap_or(0)));
     }
-    // Preserve explicit PGEN Missing hardcall even when a dosage track value is present.
+    // Preserve explicit PGEN Missing hardcall while retaining continuous dosage for MaCH R2.
     if raw_hc == PgenGenotype::Missing {
         return (ds_opt, GenotypeCall::diploid(None, None, false), 0);
     }

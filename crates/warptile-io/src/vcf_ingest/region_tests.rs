@@ -72,6 +72,32 @@ fn region_parsing_disjoint_clipping_format_len_and_header_validation() {
         .collect();
     assert_eq!(emitted_pos, vec![200, 250, 300]);
 
+    // M1: First clipped fragment whose start moved forward (101->200) MUST defer past a 10-bp
+    // deletion at 195 overlapping region 200-350 so output order is strictly (195, 200).
+    let single_reg = IngestRegion::parse("chr1:200-350").unwrap();
+    let mut del_clip = RegionClipper::default();
+    let mut del_out: Vec<NumberedLine<'static>> = Vec::new();
+    del_clip.push_line(
+        1,
+        "chr1\t101\t.\tA\t<NON_REF>\t.\t.\tEND=400\tGT:GQ\t0/0:40",
+        None,
+        std::slice::from_ref(&single_reg),
+        &mut del_out,
+    );
+    del_clip.push_line(
+        2,
+        "chr1\t195\t.\tACGTACGTAC\tA,<NON_REF>\t50\tPASS\t.\tGT:GQ\t0/1:50",
+        None,
+        std::slice::from_ref(&single_reg),
+        &mut del_out,
+    );
+    del_clip.finish(&mut del_out);
+    let del_pos: Vec<u32> = del_out
+        .iter()
+        .map(|l| l.text.split('\t').nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(del_pos, vec![195, 200]);
+
     // Missing region contig fails header validation cleanly.
     assert!(validate_regions_against_header(&[r1], &["chr2".to_owned()]).is_err());
 }

@@ -107,7 +107,7 @@ pub struct PyWarptileStore {
 impl PyWarptileStore {
     /// Returns a dictionary describing the opened store's profile, sequence, and window counts.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let s = self.handle.summary();
+        let s = py.detach(|| self.handle.summary()).map_err(to_py_err)?;
         let dict = PyDict::new(py);
         dict.set_item("store", s.store)?;
         dict.set_item("storage_profile", s.storage_profile)?;

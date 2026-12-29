@@ -235,7 +235,8 @@ impl RegionClipper {
         regions: &[IngestRegion],
         out: &mut Vec<super::source::NumberedLine<'static>>,
     ) {
-        if let Some((chrom, pos)) = line_chrom_pos(text) {
+        let orig_chrom_pos = line_chrom_pos(text);
+        if let Some((chrom, pos)) = orig_chrom_pos {
             self.drain_ready(Some((chrom, pos)), out);
         }
         // For BCF reference blocks (`columns.is_some()`), materialize sample text before clipping
@@ -254,7 +255,11 @@ impl RegionClipper {
         let fragments = filter_and_clip_line(input_str, regions);
         for (idx, frag) in fragments.into_iter().enumerate() {
             let unmodified = matches!(frag, Cow::Borrowed(_));
-            if idx == 0 {
+            let moved_forward = !unmodified
+                && orig_chrom_pos.is_some_and(|(_, orig_pos)| {
+                    line_chrom_pos(&frag).is_some_and(|(_, new_pos)| new_pos > orig_pos)
+                });
+            if idx == 0 && !moved_forward {
                 let (line_text, line_cols) = if unmodified && columns.is_some() {
                     (Cow::Owned(text.to_owned()), columns.take())
                 } else {

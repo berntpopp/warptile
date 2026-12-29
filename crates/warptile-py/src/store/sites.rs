@@ -73,54 +73,70 @@ fn load_v4(
     index_path: &Path,
     windows: &BTreeSet<WindowId>,
 ) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
-    let bytes = std::fs::read(index_path)
-        .map_err(|e| CoreError::Storage(format!("read {}: {e}", index_path.display())))?;
-    let mut cur = WireCursor::new(&bytes);
-    let _magic = cur.read_array::<8>()?;
-    let list_len = usize::try_from(cur.read_u32()?).unwrap_or(0);
-    let crc = cur.read_u32()?;
-    let list_bytes = cur.read_slice(list_len)?;
-    verify_crc32(list_bytes, crc)?;
-    let count = list_len / V4_ENTRY_LEN;
-    let mut parts: Vec<(WindowId, String)> = Vec::with_capacity(count);
-    let mut lcur = WireCursor::new(list_bytes);
-    for _ in 0..count {
-        let contig = ContigId(lcur.read_u16()?);
-        let first_win = lcur.read_u32()?;
-        let _sites = lcur.read_u64()?;
-        let _len = lcur.read_u64()?;
-        let hash = lcur.read_array::<16>()?;
-        let name = format!(
-            "c{:05}_w{first_win:010}-{:032x}.wmeta",
-            contig.0,
-            u128::from_be_bytes(hash)
-        );
-        parts.push((
-            WindowId {
-                contig,
-                window_idx: first_win,
-            },
-            name,
-        ));
-    }
+    const MAX_ATTEMPTS: usize = 3;
     let parts_dir = meta_dir.join("alleles");
-    let mut needed_parts: BTreeSet<String> = BTreeSet::new();
-    for &w in windows {
-        let idx = parts.partition_point(|(first, _)| *first <= w);
-        if let Some(prev) = idx.checked_sub(1)
-            && let Some((_, name)) = parts.get(prev)
-        {
-            needed_parts.insert(name.clone());
+    for attempt in 0..MAX_ATTEMPTS {
+        let bytes = std::fs::read(index_path)
+            .map_err(|e| CoreError::Storage(format!("read {}: {e}", index_path.display())))?;
+        let mut cur = WireCursor::new(&bytes);
+        let _magic = cur.read_array::<8>()?;
+        let list_len = usize::try_from(cur.read_u32()?).unwrap_or(0);
+        let crc = cur.read_u32()?;
+        let list_bytes = cur.read_slice(list_len)?;
+        verify_crc32(list_bytes, crc)?;
+        let count = list_len / V4_ENTRY_LEN;
+        let mut parts: Vec<(WindowId, String)> = Vec::with_capacity(count);
+        let mut lcur = WireCursor::new(list_bytes);
+        for _ in 0..count {
+            let contig = ContigId(lcur.read_u16()?);
+            let first_win = lcur.read_u32()?;
+            let _sites = lcur.read_u64()?;
+            let _len = lcur.read_u64()?;
+            let hash = lcur.read_array::<16>()?;
+            let name = format!(
+                "c{:05}_w{first_win:010}-{:032x}.wmeta",
+                contig.0,
+                u128::from_be_bytes(hash)
+            );
+            parts.push((
+                WindowId {
+                    contig,
+                    window_idx: first_win,
+                },
+                name,
+            ));
         }
-    }
-    let mut out = BTreeMap::new();
-    for name in needed_parts {
-        let path = parts_dir.join(name);
-        if path.exists() {
+        let mut needed_parts: BTreeSet<String> = BTreeSet::new();
+        for &w in windows {
+            let idx = parts.partition_point(|(first, _)| *first <= w);
+            if let Some(prev) = idx.checked_sub(1)
+                && let Some((_, name)) = parts.get(prev)
+            {
+                needed_parts.insert(name.clone());
+            }
+        }
+        let mut out = BTreeMap::new();
+        let mut missing_part = None;
+        for name in needed_parts {
+            let path = parts_dir.join(&name);
+            if !path.exists() {
+                missing_part = Some(path);
+                break;
+            }
             out.extend(load_v3(&path, windows)?);
         }
+        if let Some(missing) = missing_part {
+            if attempt + 1 == MAX_ATTEMPTS {
+                return Err(CoreError::Storage(format!(
+                    "listed site sidecar part {} is missing",
+                    missing.display()
+                )));
+            }
+            continue;
+        }
+        return Ok(out);
     }
-    Ok(out)
+    Ok(BTreeMap::new())
 }
 
 fn load_v3(
@@ -205,11 +221,17 @@ fn decode_v2_payload(
 ) -> Result<Vec<CohortVariantSite>, CoreError> {
     let mut cur = WireCursor::new(bytes);
     let coord_ct = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
+    if coord_ct > cur.remaining() / 24 {
+        return Err(CoreError::WireEof {
+            needed: coord_ct.saturating_mul(24),
+            remaining: cur.remaining(),
+        });
+    }
     let mut coords = Vec::with_capacity(coord_ct);
     for _ in 0..coord_ct {
         coords.push(CoordSystemDigest(cur.read_array::<24>()?));
     }
-    let mut out = Vec::with_capacity(entry_count);
+    let mut out = Vec::with_capacity(entry_count.min(cur.remaining()));
     let (mut prev_contig, mut prev_pos) = (0_u16, 0_u32);
     for _ in 0..entry_count {
         let c_delta = u16::try_from(cur.read_varint_u64()?).unwrap_or(0);

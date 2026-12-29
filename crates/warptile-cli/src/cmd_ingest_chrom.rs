@@ -465,11 +465,17 @@ async fn submit_merged_sample(
 
 /// Merges actual source VCF header templates (preserving `##fileformat`, `##reference`,
 /// `##contig`, `##INFO`, `##FORMAT`, `##FILTER`, `##ALT`, etc.) in stable deduplicated order.
+///
+/// Deduplicates structured headers by `(kind, ID)` keeping the first definition, and rejects
+/// conflicting `##INFO`/`##FORMAT` `Number` or `Type` declarations before commit.
 pub(super) fn merge_header_templates(
     headers: &mut HeaderTemplateStore,
     shas: &[[u8; 32]],
 ) -> Result<Option<[u8; 32]>, CoreError> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_raw: BTreeSet<String> = BTreeSet::new();
+    let mut seen_ids: BTreeMap<(String, String), (Option<String>, Option<String>)> =
+        BTreeMap::new();
+    let mut seen_fileformat = false;
     let mut meta_lines: Vec<String> = Vec::new();
     let mut fixed_columns: Option<Vec<String>> = None;
     for sha in shas {
@@ -480,7 +486,31 @@ pub(super) fn merge_header_templates(
             fixed_columns = Some(tpl.fixed_columns().to_vec());
         }
         for line in tpl.meta_lines() {
-            if seen.insert(line.clone()) {
+            if line.starts_with("##fileformat=") {
+                if !seen_fileformat {
+                    seen_fileformat = true;
+                    meta_lines.push(line.clone());
+                }
+                continue;
+            }
+            if let Some((kind, id, num, ty)) = parse_structured_meta(line) {
+                let key = (kind.to_owned(), id.to_owned());
+                if let Some((prev_num, prev_ty)) = seen_ids.get(&key) {
+                    if matches!(kind, "INFO" | "FORMAT")
+                        && (prev_num.as_deref() != num || prev_ty.as_deref() != ty)
+                    {
+                        return Err(CoreError::Codec(format!(
+                            "conflicting ##{kind} definition for ID={id} across chromosome files \
+                             (Number={prev_num:?}/Type={prev_ty:?} vs Number={num:?}/Type={ty:?})"
+                        )));
+                    }
+                    continue;
+                }
+                seen_ids.insert(key, (num.map(str::to_owned), ty.map(str::to_owned)));
+                meta_lines.push(line.clone());
+                continue;
+            }
+            if seen_raw.insert(line.clone()) {
                 meta_lines.push(line.clone());
             }
         }
@@ -490,6 +520,45 @@ pub(super) fn merge_header_templates(
     };
     let merged = VcfHeaderTemplate::new(meta_lines, fixed)?;
     Ok(Some(headers.register(merged)))
+}
+
+fn parse_structured_meta(line: &str) -> Option<(&str, &str, Option<&str>, Option<&str>)> {
+    let body = line.strip_prefix("##")?;
+    let (kind, rest) = body.split_once("=<")?;
+    if !matches!(kind, "contig" | "INFO" | "FORMAT" | "FILTER" | "ALT") {
+        return None;
+    }
+    let inner = rest.strip_suffix('>')?;
+    let (mut id, mut number, mut ty) = (None, None, None);
+    let mut in_quotes = false;
+    let mut start = 0_usize;
+    let bytes = inner.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' && (idx == 0 || bytes.get(idx - 1) != Some(&b'\\')) {
+            in_quotes = !in_quotes;
+        } else if b == b',' && !in_quotes {
+            record_meta_kv(inner.get(start..idx)?, &mut id, &mut number, &mut ty);
+            start = idx + 1;
+        }
+    }
+    record_meta_kv(inner.get(start..)?, &mut id, &mut number, &mut ty);
+    Some((kind, id?, number, ty))
+}
+
+fn record_meta_kv<'a>(
+    field: &'a str,
+    id: &mut Option<&'a str>,
+    number: &mut Option<&'a str>,
+    ty: &mut Option<&'a str>,
+) {
+    if let Some((k, v)) = field.split_once('=') {
+        match k {
+            "ID" => *id = Some(v),
+            "Number" => *number = Some(v),
+            "Type" => *ty = Some(v),
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn collect_capsule_contigs(data: &WarpCapsuleData, out: &mut BTreeSet<ContigId>) {

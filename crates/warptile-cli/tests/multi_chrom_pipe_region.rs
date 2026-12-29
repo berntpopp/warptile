@@ -189,6 +189,75 @@ fn per_chromosome_ingest_matches_single_joined_file_and_rejects_overlap() {
         0
     );
 
+    // H1: Differing INFO Descriptions across per-chrom files deduplicate cleanly by (kind, ID)
+    // so per-callset VCF export succeeds; conflicting INFO Types fail cleanly before commit.
+    let hdr_store = Store::init(&["--plaintext"]);
+    let hdr_map = hdr_store.write("samples.tsv", SAMPLES_MAP);
+    let h1 = hdr_store.write(
+        "h1.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##INFO=<ID=TAGX,Number=1,Type=String,Description=\"Desc A\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr1\t100\trs1\tA\tG\t50\tPASS\tTAGX=v1\tGT\t0/1\t0/0\t1/1\n",
+    );
+    let h2_same_type = hdr_store.write(
+        "h2.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr2,length=242193529>\n\
+         ##INFO=<ID=TAGX,Number=1,Type=String,Description=\"Desc B\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr2\t200\trs2\tG\tA\t50\tPASS\tTAGX=v2\tGT\t1/1\t0/1\t0/0\n",
+    );
+    hdr_store.run(
+        "ingest",
+        &[
+            "--input",
+            &h1,
+            "--input",
+            &h2_same_type,
+            "--samples",
+            &hdr_map,
+        ],
+    );
+    let hdr_cs1 = hdr_store.path("hdr_cs1.vcf");
+    hdr_store.run(
+        "export",
+        &["--format", "vcf", "--callset-id", "1", "--output", &hdr_cs1],
+    );
+    let hdr_cs1_text = fs::read_to_string(&hdr_cs1).unwrap();
+    assert_eq!(hdr_cs1_text.matches("##INFO=<ID=TAGX,").count(), 1);
+    assert!(hdr_cs1_text.contains("TAGX=v1") && hdr_cs1_text.contains("TAGX=v2"));
+
+    let bad_hdr_store = Store::init(&["--plaintext"]);
+    let bad_hdr_map = bad_hdr_store.write("samples.tsv", SAMPLES_MAP);
+    let h2_conflict = bad_hdr_store.write(
+        "h2_bad.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr2,length=242193529>\n\
+         ##INFO=<ID=TAGX,Number=1,Type=Integer,Description=\"Wrong type\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr2\t200\trs2\tG\tA\t50\tPASS\tTAGX=7\tGT\t1/1\t0/1\t0/0\n",
+    );
+    let conflict_err = bad_hdr_store.fail(
+        "ingest",
+        &[
+            "--input",
+            &h1,
+            "--input",
+            &h2_conflict,
+            "--samples",
+            &bad_hdr_map,
+        ],
+    );
+    assert!(
+        conflict_err.contains("TAGX") && conflict_err.to_lowercase().contains("conflict"),
+        "expected conflicting INFO type error, got: {conflict_err}"
+    );
+
     // Mode B: repeated `--input` flags in one call.
     let multi_store = Store::init(&["--plaintext"]);
     let multi_map = multi_store.write("samples.tsv", SAMPLES_MAP);

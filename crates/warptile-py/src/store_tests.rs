@@ -106,7 +106,7 @@ fn store_handle_scans_uncompacted_wal_and_compacted_tiles_lazily() {
     });
 
     let handle = WarptileStoreHandle::open(&store_path, None, None, true).unwrap();
-    let summary = handle.summary();
+    let summary = handle.summary().unwrap();
     assert_eq!(summary.callset_count, 2);
     assert_eq!(summary.window_count, 3);
 
@@ -166,7 +166,7 @@ fn store_handle_scans_uncompacted_wal_and_compacted_tiles_lazily() {
         engine.flush().await.unwrap();
     });
     assert_eq!(
-        handle.summary().callset_count,
+        handle.summary().unwrap().callset_count,
         1,
         "long-lived handle must see post-open erasure without reopening"
     );
