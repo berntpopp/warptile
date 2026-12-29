@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 use warptile_io::ContigRegistry;
 
-use crate::annotation_formats::{Record, RecordFields};
+use crate::annotation_formats::{NumericField, Record, RecordFields};
 use crate::annotation_input::{AnnotationInput, Columns, InputOptions};
 
 /// What `CSQ` calls the fields that every import reads.
@@ -24,10 +24,13 @@ pub const CSQ_FIELDS: [&str; 7] = [
 pub const SITE_FIELDS: [&str; 3] = ["Uploaded_variation", "Location", "UPLOADED_ALLELE"];
 
 fn record_fields(columns: Columns, options: InputOptions) -> RecordFields {
+    let fields = options.fields.iter();
     let texts = options.text_fields.iter();
     RecordFields {
         columns,
-        fields: options.fields.to_vec(),
+        fields: fields
+            .map(|name| NumericField::new(name.clone(), String::new()))
+            .collect(),
         text_fields: texts.map(|name| (name.clone(), String::new())).collect(),
     }
 }

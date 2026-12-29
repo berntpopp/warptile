@@ -51,35 +51,72 @@ impl Definitions {
     }
 }
 
-/// Entries of a transcript field, which have `fields` fields each. In files such as those of gnomAD,
-/// LOFTEE's fields contain commas too, which do not end the entry.
+/// Entries of a transcript field, which have `fields` fields each. In files such as those of gnomAD
+/// or `vep-rs --plugin dbNSFP` / `--custom`, fields (including the trailing column) can contain
+/// commas, which do not end the entry.
 pub fn entries(text: &str, fields: usize) -> Vec<Vec<&str>> {
-    let plain = || text.split(',').filter(|t| !t.is_empty());
-    let count = |entry: &str| {
-        entry
-            .bytes()
-            .filter(|b| *b == b'|')
-            .count()
-            .saturating_add(1)
+    if text.is_empty() || fields == 0 {
+        return Vec::new();
+    }
+    let plain = || {
+        text.split(',')
+            .filter(|t| !t.is_empty())
+            .map(|entry| entry.split('|').collect::<Vec<&str>>())
+            .collect::<Vec<_>>()
     };
-    if plain().all(|entry| count(entry) == fields) {
-        return plain().map(|entry| entry.split('|').collect()).collect();
+    let pipes_per_entry = fields.saturating_sub(1);
+    if pipes_per_entry == 0 {
+        return plain();
+    }
+    let count_pipes = |entry: &str| entry.bytes().filter(|b| *b == b'|').count();
+    if text
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .all(|entry| count_pipes(entry) == pipes_per_entry)
+    {
+        return plain();
     }
     let mut joined = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        // The last comma before the entry has too many fields ends it.
-        let ends = rest.match_indices(',').map(|(at, _)| at);
-        let end = ends
-            .chain([rest.len()])
-            .take_while(|end| rest.get(..*end).is_some_and(|e| count(e) <= fields))
-            .last();
-        let entry = end.and_then(|end| rest.get(..end));
-        let Some(entry) = entry.filter(|e| count(e) == fields) else {
-            return plain().map(|entry| entry.split('|').collect()).collect();
+        // Scan forward to the (F - 1)-th pipe (end of penultimate field of this transcript)
+        // and the F-th pipe (end of the next transcript's Allele field).
+        let mut pipe_count = 0_usize;
+        let mut last_pipe_of_entry = None;
+        let mut first_pipe_of_next = None;
+        for (idx, byte) in rest.bytes().enumerate() {
+            if byte == b'|' {
+                pipe_count = pipe_count.saturating_add(1);
+                if pipe_count == pipes_per_entry {
+                    last_pipe_of_entry = Some(idx);
+                } else if pipe_count == fields {
+                    first_pipe_of_next = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(p_last) = last_pipe_of_entry else {
+            return plain();
+        };
+        let Some(p_next) = first_pipe_of_next else {
+            joined.push(rest.split('|').collect());
+            break;
+        };
+        // Walk backward from the F-th pipe to the last comma after the (F - 1)-th pipe.
+        // Because Allele never contains a comma, that comma is the exact transcript boundary.
+        let between_start = p_last.saturating_add(1);
+        let Some(between) = rest.get(between_start..p_next) else {
+            return plain();
+        };
+        let Some(rel_comma) = between.rfind(',') else {
+            return plain();
+        };
+        let split_at = between_start.saturating_add(rel_comma);
+        let Some(entry) = rest.get(..split_at) else {
+            return plain();
         };
         joined.push(entry.split('|').collect());
-        rest = rest.get(entry.len().saturating_add(1)..).unwrap_or("");
+        rest = rest.get(split_at.saturating_add(1)..).unwrap_or("");
     }
     joined
 }
@@ -105,6 +142,8 @@ enum Kind {
     Significance,
     /// `SIFT` and `PolyPhen` of VEP: a word and a score in parentheses.
     Prediction,
+    /// `VCF` `FILTER` column, which separates filter codes by `;`.
+    Filter,
 }
 
 /// How to divide the text of a field into terms.
@@ -121,7 +160,9 @@ impl TermRule {
         // Annotators put the name of the source before that of the field, as in ClinVar_CLNSIG.
         let last = name.rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
         let last = last.unwrap_or("");
-        let kind = if last == "CLNSIG"
+        let kind = if name == "VCF_FILTER" {
+            Kind::Filter
+        } else if last == "CLNSIG"
             || matches!(&*name, "CLIN_SIG" | "ONC" | "SCI")
             || name.ends_with("_CLIN_SIG")
         {
@@ -139,6 +180,7 @@ impl TermRule {
     /// Whether `c`, which `next` follows, stands between two terms.
     fn separates(self, c: char, next: Option<char>) -> bool {
         match (self.kind, self.origin) {
+            (Kind::Filter, _) => c == ';',
             (Kind::Significance, _) => matches!(c, '&' | '|' | '/' | ',' | ';'),
             (Kind::ClinVar, _) if c == '|' => true,
             (_, Origin::Transcript | Origin::Table) => c == '&',
@@ -180,7 +222,7 @@ impl TermRule {
     fn clean(self, term: &str) -> &str {
         let term = term.trim();
         match self.kind {
-            Kind::Plain => term,
+            Kind::Plain | Kind::Filter => term,
             Kind::ClinVar | Kind::Significance => term.trim_start_matches('_'),
             Kind::Prediction => {
                 let score = term.strip_suffix(')').and_then(|t| t.split_once('('));
@@ -335,6 +377,33 @@ mod tests {
         // Entries with another number of fields than the header says are taken as they are.
         assert_eq!(joined("A|x,T"), ["A|x", "T"]);
         assert_eq!(joined("A|x|y|z,T|y|z|a"), ["A|x|y|z", "T|y|z|a"]);
+        // Trailing column commas (e.g. vep-rs --plugin dbNSFP / --custom) do not swallow Allele.
+        assert_eq!(
+            joined("G|missense|.,0.027,G|synonymous|0.1"),
+            ["G|missense|.,0.027", "G|synonymous|0.1"]
+        );
+        assert_eq!(
+            joined("G|missense|.,0.027,0.85,T|stop_gained|0.9,.,0.95"),
+            ["G|missense|.,0.027,0.85", "T|stop_gained|0.9,.,0.95"]
+        );
+        assert_eq!(
+            joined("G|missense|,T|synonymous|.,0.1"),
+            ["G|missense|", "T|synonymous|.,0.1"]
+        );
+        assert_eq!(joined("G|missense|.,0.027"), ["G|missense|.,0.027"]);
+        assert_eq!(entries("A|x|y", 0), Vec::<Vec<&str>>::new());
+        assert_eq!(entries("A,B", 1), vec![vec!["A"], vec!["B"]]);
+    }
+
+    #[test]
+    fn vcf_filter_splits_on_semicolon() {
+        assert_eq!(terms("VCF_FILTER", Origin::Info, "PASS"), ["PASS"]);
+        assert_eq!(
+            terms("VCF_FILTER", Origin::Info, "RF;AC0;InbreedingCoeff"),
+            ["RF", "AC0", "InbreedingCoeff"]
+        );
+        assert_eq!(terms("VCF_FILTER", Origin::Info, "."), Vec::<String>::new());
+        assert_eq!(terms("VCF_FILTER", Origin::Info, ""), Vec::<String>::new());
     }
 
     fn terms(name: &str, origin: Origin, text: &str) -> Vec<String> {
