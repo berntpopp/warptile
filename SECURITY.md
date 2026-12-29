@@ -1,70 +1,51 @@
 # Security Policy
 
-Warptile stores and queries sensitive human genomic data. We take security,
-cryptographic integrity, and clinical data privacy seriously and appreciate
-responsible disclosure.
+## Supported versions
 
-## Supported Versions
+Only the latest minor series receives security fixes.
 
-Security fixes are released for the latest minor series only:
+| Version | Supported |
+| --- | --- |
+| 0.5.x | Yes |
+| < 0.5 | No |
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.5.x   | :white_check_mark: |
-| < 0.5   | :x:                |
+## Reporting a vulnerability
 
-## Reporting a Vulnerability
+Report vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/berntpopp/warptile/security/advisories/new). If that
+page is unavailable, write to `maintainer@example.invalid`. Do not open a public issue, discussion, or
+pull request.
 
-Please report security vulnerabilities privately through **GitHub Private
-Vulnerability Reporting** (available once enabled on the public repository):
+**Never send patient data, even in a private report.** This includes real VCF, BCF, PGEN, or BGEN
+files, sample IDs, pedigrees, and clinical phenotypes. Reproduce the problem with small synthetic
+files.
 
-- https://github.com/berntpopp/warptile/security/advisories/new
+Please include:
 
-If GitHub Private Vulnerability Reporting is unavailable, send a private report
-directly to the maintainer at `maintainer@example.invalid`. Do **not** open a public
-issue, public discussion, or public pull request describing an undisclosed
-security vulnerability.
+- the output of `warptile --version` (or commit SHA)
+- the command, component, or file format affected
+- steps to reproduce the problem
+- the security impact
 
-### What to Include
+We will confirm receipt, investigate, and coordinate a fix and publication date before public
+disclosure. To propose a patch, use the private fork created by GitHub for the advisory.
 
-- The affected Warptile version (`warptile --version` or commit SHA) and crate.
-- The component, command, or binary format involved.
-- Clear reproduction steps using **minimal synthetic inputs only**.
-- Impact assessment (e.g., confidentiality, integrity, denial of service,
-  access-control bypass, or information disclosure).
+## Scope
 
-### Response and Fix Workflow
+Examples of issues to report:
 
-We aim to acknowledge private reports promptly, investigate root cause and
-severity, and coordinate a fix and advisory publication before public
-disclosure. If you wish to submit a patch, use the temporary private fork
-created by the GitHub Security Advisory rather than a public pull request.
+- **Encryption**: Flaws in capsule encryption (`ChaCha20-Poly1305`) or Crypt4GH handling, such as
+  reused keys or nonces, or undetected tampering.
+- **Key management**: Wrong permissions on key files, keys remaining in memory, KMS wrapping flaws,
+  or credentials leaked into logs or run records.
+- **Malformed input**: Crashes, integer overflow, or excessive memory use when reading variant,
+  assembly, graph, or Warptile files, including from remote storage.
+- **SQL and Beacon**: `warptile sql` modifying data, reading other files, or running code; or
+  `warptile serve --beacon-v2` bypassing tokens, DUO consent rules, or `--min-count` suppression.
+- **Erasure**: Data or keys of an erased subject remaining in the store, its caches, or its
+  metadata, or unredacted local paths in run records.
 
-## Security and Clinical Data Scope
-
-Reports affecting any of the following areas are explicitly in scope:
-
-- **Envelope encryption and Crypt4GH**: `WARPENC1` segmented AEAD
-  (`ChaCha20-Poly1305`), AAD binding, GA4GH Crypt4GH (`.c4gh`) envelope
-  handling, and nonce/key reuse or authentication bypasses.
-- **KMS and DEK handling**: Keyring wrapping/unwrapping, per-stripe DEK
-  isolation, `0600` key-file permissions, key zeroization, and credential
-  leakage in logs or run records.
-- **Untrusted input decode bounds**: Memory exhaustion, integer overflow,
-  unchecked allocation, or parser panics when decoding hostile or malformed
-  VCF, gVCF, BCF, PGEN, BGEN, VG `.gbz`, rGFA/GAF/PAF, `WLOC`, `WHPG`, `.warp`,
-  `.wtl`, or remote HTTP/object-store range payloads.
-- **SQL read-only sandboxing and HTTP serving**: Sandbox escapes, unintended
-  filesystem reads/writes, or arbitrary code execution in `warptile sql`
-  (DataFusion), as well as DUO RBAC, bearer-token validation, and k-anonymity
-  suppression in `warptile serve --beacon-v2`.
-- **GDPR erasure and cryptographic shredding**: Incomplete key destruction,
-  residual plaintext leakage in headers/manifests/sidecars/caches, or path
-  redaction failures in exported run records.
-
-## Clinical Data Rule (Zero Patient Data)
-
-**Never** attach real patient VCF/BCF/PGEN/BGEN files, clinical sample IDs,
-pedigree identifiers, or patient phenotypes to security advisories, GitHub
-issues, or pull requests — even in private reports. Always construct minimal,
-fully synthetic inputs to reproduce an issue.
+Per-sample capsules (`.warp`) and repeat or methylation tracks are encrypted by default, and
+coverage, dosages, and `--share-names` metadata are encrypted when uploaded to `gs://`. Cohort
+genotype tiles (`.wtl`), the local sample table, and local coverage and dosage files are not
+encrypted; protect the store with filesystem permissions or disk encryption.

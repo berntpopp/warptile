@@ -1,54 +1,54 @@
-# Architecture & Workspace Map
+# Architecture and Workspace Map
 
-Warptile separates lossless per-sample archival from locus-major biobank analytics and exact
-callability accounting across three orthogonal axes, implemented in pure safe Rust
-(`#![forbid(unsafe_code)]`) with open binary specifications.
+Warptile keeps per-sample archives, cohort genotypes, and callability accounting in separate
+structures, called axes 1, 2, and 3. Each can be read and updated on its own. The codebase contains
+no unsafe Rust, and every on-disk format has an open specification under `docs/spec/`.
 
-## Three-Axis MVCC Architecture
+## Three-axis MVCC architecture
 
 ```mermaid
 flowchart TB
-    subgraph Ingest["Open-Standards Ingest (warptile-io)"]
-        VCF["VCFv4.2-v4.5 / GVCF / BCFv2.2 / PGEN / BGEN"]
-        ASM["PAF + FASTA / GAF de novo Assemblies"]
-        RGFA["rGFA / HPRC GFA v1.1 / VG .gbz Snarls"]
+    subgraph Ingest["Ingest (warptile-io)"]
+        VCF["VCF / gVCF / BCF / PGEN / BGEN"]
+        ASM["PAF + FASTA / GAF assemblies"]
+        RGFA["rGFA / GFA v1.1 / VG .gbz"]
     end
 
-    subgraph Axis1["Axis 1 — Immutable Capsules (.warp / .blob, WiscKey Tier)"]
-        WARP[".warp v1 Capsules (Lossless Clinical & Quantized Biobank)"]
-        HDR["SHA-256 HeaderTemplateStore & Provenance Diff"]
-        ENC["WARPENC1 AEAD + Crypt4GH Hooks & WKEYENC1 KMS Keyrings"]
-        PACK["Content-Addressed .blob Packs (64 Capsules, PutMode::Create)"]
-        DIFF["Streaming CapsuleDiffer O(|Ev1| + |Ev2|)"]
+    subgraph Axis1["Axis 1 — Per-sample capsules (.warp / .blob)"]
+        WARP["Callset capsules"]
+        HDR["Header templates"]
+        ENC["Encryption"]
+        PACK[".blob packs (64 capsules)"]
+        DIFF["Streaming CapsuleDiffer"]
     end
 
-    subgraph Catalog["V9 Lazy MVCC Catalog & Compaction (warptile-catalog)"]
-        MNF["V9 CAS Root Manifest (<4 KiB) + WMDR 2-Level Directory + WALP/WCSP"]
-        WAL["Durable ShardedMemWal (WWAL Segments + Bounded L0 Backpressure)"]
-        DV["StripeMvccVector (Inline <1 KiB / Puffin PFA1)"]
-        COMP["5%-Tombstone Batched StripeCompactor + Unreferenced Object GC"]
+    subgraph Catalog["V9 catalog and compaction (warptile-catalog)"]
+        MNF["V9 root manifest & WMDR directory"]
+        WAL["Sharded WAL"]
+        DV["MVCC deletion vectors"]
+        COMP["Stripe compactor & GC"]
     end
 
-    subgraph Axis2["Axis 2 — Locus-Major Super-Tiles (.wtl / WHMD, Unified Query Tier)"]
-        WTL[".wtl Super-Tiles + Zero-Copy SuperTileView (WTOC + SoA AlleleUid)"]
-        COI["Slim 16B-Node coitrees BoundaryIndex (Zero Lookback)"]
-        PLANES["Common (WSYL / 2W PBWT / 16-Hop LD) vs RareMiniBlock v2 (~2.78B/singleton)"]
-        COL["Detached .wtl.col Sub-Columns & RankCellOverlay"]
-        ANN["Co-Partitioned .wtl.ann & .wann Annotations"]
+    subgraph Axis2["Axis 2 — Cohort super-tiles (.wtl)"]
+        WTL[".wtl super-tiles"]
+        COI["coitrees boundary index"]
+        PLANES["Common and rare variants"]
+        COL["Call details (.wtl.col)"]
+        ANN["Annotations (.wtl.ann / .wann)"]
     end
 
-    subgraph Axis3["Axis 3 — Complement-BSI AN & Register-Fused Cascade (warptile-stripe)"]
-        BSI["Complement-Polarity 4-Band BSI (16 x 4 kb + XOR Deltas)"]
-        STAR["SpanningDeletion (*) & PAR/non-PAR Vectorized Ploidy"]
-        L1["Register-Fused 15:4 CSA + rayon Billion-Subject ANDNOT Cascade"]
-        SOM["Physically Disjoint Somatic Partition (WSOM)"]
+    subgraph Axis3["Axis 3 — Callability and allele counts (warptile-stripe)"]
+        BSI["4-band callability bitplanes"]
+        STAR["Spanning deletions & ploidy"]
+        L1["Allele counting"]
+        SOM["Somatic partition"]
     end
 
-    subgraph Query["Query, SQL, Analytics & Export Surface"]
-        ANOUT["Exact AC / AN_NON_STAR / STAR_AC / Concordance / Stats / QC"]
-        STAT["Biobank Analytics (GWAS / LOCO / Gene-Test / PCA / ROH / Trios)"]
-        SQL["Apache DataFusion SQL (warptile-sql) & PyO3 Arrow C Stream (warptile-py)"]
-        OUT["Lossless VCF/BCF, PLINK 2 PGEN, VCZ, Parquet/Arrow, VRS 2.0 & Beacon v2"]
+    subgraph Query["Query, SQL, analytics, and export"]
+        ANOUT["AC / AN / stats / QC"]
+        STAT["GWAS / gene-test / PCA / trios"]
+        SQL["DataFusion SQL & Python Arrow"]
+        OUT["VCF / BCF / PGEN / VCZ / Parquet / VRS / Beacon v2"]
     end
 
     VCF --> WARP
@@ -81,102 +81,86 @@ flowchart TB
     WARP --> OUT
 ```
 
-### Axis 1 — Immutable Callset & Assembly Capsules (`.warp` / `.blob`)
+### Axis 1 — Immutable callset and assembly capsules (`.warp` / `.blob`)
 
-- Self-contained `CallsetId(u64)` capsules packed up to `64` per content-addressed `.blob` pack
-  (`WPBL\x01`, `PutMode::Create`) for single-IOP `GetRange` reads.
-- Bounded streaming Zstd contig groups (`MAX_SECTION_BYTES = 128 MiB`) and SHA-256 deduplicated
-  `VcfHeaderTemplate`s.
-- Default-on `WARPENC1` 64-KiB segmented `ChaCha20-Poly1305` AEAD envelopes binding
-  `(callset_id, section_id)` in AAD (including encrypted contig directories), `Crypt4GH`-compatible
-  envelope DEK hooks, zeroizing `0600` `FileEnvelopeKeyring`, and KMS-wrapped per-stripe keyrings
-  (`WKEYENC1`) for irreversible GDPR crypto-shredding.
-- `LosslessClinical` and `QuantizedBiobank` modes, `PafGafAssemblyCapsule`, and an
+- Self-contained `CallsetId(u64)` capsules are packed up to 64 per content-addressed `.blob` pack
+  for single-range reads ([spec](spec/blob-pack-and-wal-v1.md)).
+- Contig sections use bounded streaming Zstd (`128 MiB` cap) and SHA-256 deduplicated VCF header
+  templates ([spec](spec/warp-capsule-v1.md)).
+- Capsules are encrypted by default with 64-KiB segmented ChaCha20-Poly1305 (`WARPENC1`) binding
+  `(callset_id, section_id)` in AAD, using a `0600` local keyring. Crypt4GH hooks and KMS-wrapped
+  per-stripe keyrings (`WKEYENC1`) are exposed in `warptile-capsule`.
+- Supports lossless clinical and quantized biobank modes, `PAF`/`GAF` assembly capsules, and an
   $O(|E_{v1}| + |E_{v2}|)$ streaming `CapsuleDiffer`.
 
-### Axis 2 — Locus-Major `SubjectStripe` Super-Tiles (`.wtl`)
+### Axis 2 — Locus-major `SubjectStripe` super-tiles (`.wtl`)
 
-- Partitions subjects by `SubjectStripeId = GlobalSubjectId >> 16` ($W = 65{,}536$ humans/stripe,
-  `LocalSubjectId(u16)`) and sparse `ModalitySlot(0..=7)` writing `0` bytes outside `AssayScope`.
-- Packs `64 kb` genomic / `rGFA`-snarl windows across up to `256` stripes per Super-Tile with
-  zero-copy `SuperTileView<Bytes>`, `WTOC` section directories, 6-column SoA `AlleleUid` tables
-  (`~66 µs` point query at `32,768` alleles), and slim `16 B`-node `coitrees` boundary-crossing
-  surrogates.
-- Splits alleles by stripe carrier count into **Common** (`k_stripe >= 512`: `WSYL` haplotype
-  syllables, `2W = 131,072` PBWT, 16-hop complement LD-difflist, or Portable Roaring +
-  `carriers \ pass` deficit) and columnar **Rare** (`k_stripe < 512`: `RareMiniBlock` v2 with
-  `32`-site checkpoints, FoR deltas, flat `u16` carriers, and cross-site bit/nibble planes at
-  **`~2.78 B/singleton`**).
-- Detached `.wtl.col` `FieldId(u32)` sub-columns, `SubthresholdAltWitness`, and co-partitioned
-  `.wtl.ann` `AlleleAnnotationTable`s using a canonical 9-class `ConsequenceClass`/`ConsequenceSet`.
+- Subjects are partitioned into stripes of `65,536` (`SubjectStripeId = GlobalSubjectId >> 16`,
+  `LocalSubjectId(u16)`) with sparse modality slots (`0..=7`) that write zero bytes outside a
+  modality's assay scope ([spec](spec/wtl-supertile-v1.md)).
+- Genomic `64 kb` windows (or `rGFA` snarl windows) are packed across up to `256` stripes per
+  super-tile with a `WTOC` directory, structure-of-arrays allele tables, and `16 B`-node `coitrees`
+  boundary-crossing surrogates.
+- Alleles are split by stripe carrier count into common (`>= 512` carriers: `WSYL` haplotype
+  syllables, PBWT, LD-difflist, or Portable Roaring) and rare (`< 512` carriers: columnar
+  `RareMiniBlock` v2 with 32-site checkpoints at ~2.78 B/singleton).
+- Per-call quality and depth sub-columns live in detached `.wtl.col` files alongside co-partitioned
+  `.wtl.ann` consequence tables. Finished `.wtl` and `.wtl.col` tiles are not encrypted on disk.
 
-### Axis 3 — Complement-Polarity BSI `AN`, Spanning Deletions (`*`) & Cascade
+### Axis 3 — Callability bitplanes, spanning deletions (`*`), and allele counting
 
-- Encodes window-clipped 4-band callability as complement-polarity Portable Roaring bitplanes with
-  per-subblock `is_complement` polarity flips, `16 × 4 kb` checkpoints, and sparse XOR deltas.
-- Combines `SpanningDeletion (*)` bitplanes (`star_het`, `star_hom`), vectorized `LocusPloidyMasks`
-  (`PAR`/`non-PAR` sex karyotypes + `PloidyException`), `chrM` `LogHeteroplasmy`, and a physically
-  disjoint Somatic partition (`WSOM\x01`).
-- Evaluates cohort allele counts via a zero-allocation register-fused `ANDNOT` precedence cascade
-  across `rayon` threads (**`~103 ms`** for `15,259` synthetic stripes = `1,000,013,824` slots at 4
-  modalities on 4 vCPUs; **`9.67 Gelem/s`**; see [Benchmarks](benchmarks-and-gcs.md)).
+- Window-clipped 4-band callability is stored as complement-polarity Roaring bitplanes with
+  per-subblock polarity flips, `16 × 4 kb` checkpoints, and sparse XOR deltas
+  ([spec](spec/wtl-packed-v1.md)).
+- Spanning-deletion (`*`) bitplanes, `PAR`/`non-PAR` sex-karyotype ploidy masks, `chrM`
+  heteroplasmy, and an isolated somatic partition (`WSOM\x01`) are stored separately.
+- Allele counts combine these masks without allocating memory. A CPU micro-benchmark evaluates one
+  synthetic stripe 15,259 times (`1,000,013,824` slots, 4 modalities) in about 103 ms on 4 vCPUs
+  (9.67 Gelem/s). It reads no store and no distinct subjects, so it does not measure query time on
+  a cohort of that size; see [Benchmarks](benchmarks-and-gcs.md).
 
-## Pure-Rust Roaring Compression & `WSYL`
+## Roaring bitmaps and `WSYL` haplotype compression
 
-- **Pure-Rust Portable Roaring**: `warptile-codec` implements a zero-unsafe Portable Roaring bitmap
-  (zero C/C++ `croaring` FFI; `Array`, `Bitmap`, and `Run` containers, 100% wire-compatible with
-  `CRoaring`) alongside zero-copy `RoaringStripeView`, stack-inline `InlineRareList` (`<= 8`
-  carriers with zero heap allocation), L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s`
-  decompress), and portable 15:4 Harley-Seal Carry-Save Adder (CSA) popcount kernels via
-  `fearless_simd` (AVX-512, AVX2, NEON).
-- **`WSYL` Haplotype Syllable Dictionary**: Groups up to 64 consecutive phased sites in a
-  `(WindowId, SubjectStripeId)` section into `u64` biological haplotype syllables (adaptively
-  splitting `64 -> 32` when unique patterns exceed `4,096`) with a Gray-rank XOR-delta Zstd
-  dictionary `D`, bit-packed `ceil(log2 U)` syllable IDs, $O(1)$ point/subset lookup without PBWT
-  prefix scans, $O(W + U)$ GDPR scrubbing, and L1d-factored $O((2W + \text{popcnt}(D)) \cdot T)$
-  Mailman matrix multiplication ($\mathbf{X}^T\mathbf{Y}$).
+- **Portable Roaring bitmaps**: `warptile-codec` implements the portable Roaring format in Rust
+  (no C/C++ `croaring` dependency; wire-compatible with `CRoaring`), with inline rare lists for
+  `<= 8` carriers, `FSST` string compression, and portable 15:4 Harley-Seal CSA SIMD popcount
+  kernels for AVX-512, AVX2, and NEON.
+- **`WSYL` haplotype syllables**: Groups up to 64 consecutive phased sites in a window/stripe
+  section (adaptively splitting to 32 when unique patterns exceed 4,096) and stores each distinct
+  haplotype pattern once in a compressed dictionary. Samples refer to a pattern by ID, enabling
+  $O(1)$ sample lookup, $O(W + U)$ GDPR scrubbing, and Mailman matrix products that scale with the
+  number of unique patterns.
 
-## V9 Million-Sample Lazy Catalog & Cloud Hoisting
+## V9 catalog and cloud reads
 
-- **2-Level Binary Directory (`WMDR\x01`)**: Replaces flat pointer maps in root manifests with an
-  L0 root (`< 4 KiB`; `60` L1 tile shards at `15,259` stripes = $10^9$ subjects) pointing to
-  Zstd-compressed L1 shards and content-addressed L2 leaf pages. Readers and writers load only the
-  shards intersecting their query or dirty windows.
-- **Unified In-Catalog Metadata (`WALP` / `WCSP`)**: Sharded allele pages (`WALP`) and AEAD-sealed
-  sample metadata pages (`WCSP`) commit atomically under the single MVCC root snapshot, upgraded
-  in place with `warptile migrate --to-v9`.
-- **2-RTT Cloud Envelopes (`WHMD\x01`)**: Hoists tile prefix indexes and `WSTP` directories in
-  front of `.wtl` payloads so cold object-store queries complete in `<= 2` RTTs (`1` RTT on absent
-  alleles).
+- **Two-level manifest directory (`WMDR\x01`)**: Replaces flat pointer maps in root manifests with
+  an L0 root (`< 4 KiB`) pointing to Zstd-compressed L1 shards and L2 leaf pages so commands load
+  only the shards intersecting their query or dirty windows.
+- **Catalog metadata (`WALP` / `WCSP`)**: Sharded allele pages (`WALP`) and AEAD-encrypted sample
+  pages (`WCSP`) commit under the same MVCC snapshot and are enabled with `warptile migrate --to-v9`.
+- **Cloud reads (`WHMD\x01`)**: Hoists tile prefix indexes ahead of `.wtl` payloads so cold
+  object-store queries finish in at most two round trips (one round trip for absent alleles).
 
-## 10-Crate Workspace Map
+## Workspace map
 
 | Crate | Responsibility |
 | --- | --- |
-| `warptile-core` | Fixed-width wire newtypes (`ByteOffset`, `ByteLen`, `CohortCount`, `LocalSubjectId`, `SubjectStripeId`), `AlleleUid` (hashed with GA4GH `sha512t24u`—Warptile's internal identifier, **not** a GA4GH VRS ID; use `export --format vrs` for VRS 2.0 IDs), unified 9-class `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, `Crypt4GH` & DUO consent primitives, panic-free `WireWriter`/`WireCursor`. |
-| `warptile-codec` | Pure-Rust Portable Roaring & `RoaringStripeView`, 15:4 Harley-Seal CSA SIMD, `WSYL` haplotype syllables & Mailman matmul, `AlleleSnvCodec`, `EpochDeltaStream`, `FsstSymbolTable`, `CommonPlaneBlock`, `RareMiniBlock` v2, `ComplementBsiWindow`, and `SpanningDeletionPlane`. |
-| `warptile-capsule` | `.warp` v1 reader/writer, `HeaderTemplateStore`, `WARPENC1` AEAD envelopes, `FileEnvelopeKeyring`, `Crypt4GH` streaming hooks, `WKEYENC1` KMS per-stripe keyrings, bounded Zstd decoder, `PafGafAssemblyCapsule`, and `CapsuleDiffer`. |
-| `warptile-stripe` | `.wtl` `SuperTile` & `SuperTileView<B>`, `WHMD\x01` hoisted envelopes, `coitrees` `BoundaryIndex`, `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, `WSYL` matmul, and `rayon` cascade kernels. |
-| `warptile-catalog` | CAS `ManifestSnapshot`, V9 `WMDR` 2-level directory + `WALP`/`WCSP` metadata, `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal`, batched `StripeCompactor`, lazy LRU `SuperTileView` cache, Beacon v2 engine, GDPR shred scrub & GC. |
-| `warptile-analytics` | Native analytics over `.wtl` tiles (`AnalyticsEngine`): linear/logistic/Firth/SPA/LOCO/SPACox/GxE GWAS, PRS, gene burden/SKAT/SKAT-O/ACAT-V/SBAT/STAAR-O/meta-analysis, PCA + OADP, KING relatedness, LD clump/prune/matrix, ROH, UPD, trios, sex-check, TR, methylation, somatic/CNA/COSMIC/PoN/SV-QTL, proband diagnostics. |
-| `warptile-io` | `noodles` `VCFv4.2`–`v4.5` / `GVCF` / `BCFv2.2`, streaming `PGEN` & `BGEN v1.2`, `PAF+FASTA`, `rGFA`/`GAF`/native VG `.gbz`/`WGBZ\x01`, `8,192`-row streaming Arrow `RecordBatchReader`, and `plink2`-conformant `.pgen` writer. |
-| `warptile-sql` | Read-only Apache `DataFusion` SQL `TableProvider` (`variants`, `annotations`, `subjects`, `genotypes`) with window/region pruning and `.wtl.ann` consequence-bitmap pushdown. |
-| `warptile-cli` | `warptile` CLI binary (`clap`), cluster-aware mount/flock/lease locking, annotation & filter pipelines, `RO-Crate` run records, HTTP Beacon v2 server, and store orchestration. |
+| `warptile-core` | Shared wire types, internal allele IDs (not GA4GH VRS IDs; use `export --format vrs` for VRS 2.0), 9-class consequences, and binary read/write helpers. |
+| `warptile-codec` | Pure-Rust Portable Roaring bitmaps, SIMD popcount kernels, `WSYL` haplotype syllables, `FSST`, rare/common variant blocks, and callability bitplanes. |
+| `warptile-capsule` | `.warp` capsule I/O, VCF header templates, `WARPENC1` AEAD encryption, Crypt4GH and KMS hooks, assembly capsules, and `CapsuleDiffer`. |
+| `warptile-stripe` | `.wtl` super-tiles, `WHMD\x01` hoisted envelopes, `coitrees` boundary index, `.wtl.col`/`.wtl.ann` layers, somatic plane, and allele-counting kernels. |
+| `warptile-catalog` | MVCC manifests, V9 `WMDR`/`WALP`/`WCSP` catalog, `.blob` packs, sharded WAL, compaction, Beacon v2 engine, and GDPR erasure/GC. |
+| `warptile-analytics` | GWAS (linear, logistic/Firth/SPA/LOCO/SPACox/GxE), PRS, gene tests and meta-analysis, PCA/OADP, KING kinship, LD, ROH, UPD, trios, sex-check, TR, methylation, somatic, and `diagnose`. |
+| `warptile-io` | VCF/gVCF/BCF, streaming PGEN and BGEN, PAF+FASTA, rGFA/GAF/VG `.gbz`, Tabix/CSI indexing, Arrow/Parquet export, and `.pgen` writing. |
+| `warptile-sql` | Read-only Apache DataFusion SQL over `variants`, `annotations`, `subjects`, and `genotypes`. |
+| `warptile-cli` | `warptile` CLI binary, cluster filesystem locking, annotation and filter pipelines, RO-Crate run records, and HTTP Beacon v2 server. |
 | `warptile-py` | Zero-copy PyO3 Arrow C Stream (`__arrow_c_stream__`) bindings for Polars, DuckDB, and PyArrow (`--features python`). |
 
-## Verification Contract
+## Verification
 
-Warptile enforces `#![forbid(unsafe_code)]`, strict Clippy lints (`all`, `pedantic`, `unwrap_used`,
-`expect_used`, `panic`, `cast_possible_truncation`, `indexing_slicing` denied outside tests),
-release `overflow-checks = true`, and a `< 650`-line file size gate (`scripts/check_file_size.sh`).
+Repository invariants (no `unsafe` code, strict Clippy lints, `<= 649` lines per file, fixed-width
+wire types, and open specs) are defined in the
+[Engineering contract](../CONTRIBUTING.md#engineering-contract). Run `make ci-check` to verify
+formatting, lints, the file-size gate, workspace tests, and rustdoc.
 
-```bash
-make dev        # Verify toolchain and fetch locked dependencies
-make quality    # rustfmt check, clippy --all-targets -D warnings, <=649-line gate
-make test-fast  # Unit tests for libraries and binaries
-make ci-check   # quality + full workspace tests (proptest & differential oracle) + rustdoc -D warnings
-make bench      # Quick Criterion smoke run across all benchmark suites
-```
-
-For all 32 open specifications (binary wire formats, filter grammar, and statistical methods), see
-the [Documentation Hub](README.md#open-specifications).
+For all 32 open specifications, see the [Documentation hub](README.md#open-specifications).

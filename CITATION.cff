@@ -5,15 +5,18 @@ message: >-
 type: software
 title: Warptile
 abstract: >-
-  Warptile is an open-standards, pure-Rust genomic variant and pangenome
-  storage, query, and statistical genetics engine built on a Three-Axis MVCC
-  architecture. It combines immutable encrypted callset and assembly capsules
-  (.warp), locus-major SubjectStripe super-tiles (.wtl) with pure-Rust Roaring
-  bitmaps and WSYL haplotype compression, and complement-polarity callability
-  cascades for exact cohort allele counts, clinical diagnostics, read-only SQL,
-  and biobank-scale association analyses (GWAS, REGENIE Step-1/LOCO, gene
-  tests, PCA, LD, and federated meta-analysis) across VCF/gVCF/BCF, PGEN/BGEN,
-  VG GBZ/rGFA/PAF, and Apache Arrow/Parquet ecosystems.
+  Cohort variant data are often stored in multi-sample files that must be
+  rewritten when samples are added, replaced, or removed, and that do not
+  always distinguish reference genotypes from missing data. Warptile is an
+  open-source command-line program and Rust library that stores each sample's
+  calls separately from a cohort-wide genotype index. Samples can be updated
+  individually, and allele counts account for uncalled positions, ploidy, and
+  spanning deletions. Warptile reads VCF, gVCF, BCF, PGEN, BGEN, and pangenome
+  formats. It supports annotation, filtering, and read-only SQL queries,
+  single-variant and gene-based association tests, polygenic scores,
+  relatedness and ancestry analysis, and family-based rare-disease analysis.
+  Results can be exported to VCF, BCF, PGEN, VCF Zarr, Parquet, Arrow, and
+  GA4GH VRS 2.0. File formats and statistical methods are publicly specified.
 authors:
   - family-names: Popp
     given-names: Bernt
