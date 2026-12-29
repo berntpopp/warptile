@@ -2,18 +2,23 @@
 //! 16-bit) ingestion directly into 64-kb columnar window chunks + sparse-residual `WDOS` dosages
 //! (`< 1 GiB` RAM, no `64M` call cap).
 
-use std::collections::{BTreeMap, BTreeSet};
+#[path = "bgen_stream_helpers.rs"]
+mod helpers;
+#[cfg(test)]
+#[path = "bgen_stream_tests.rs"]
+mod tests;
+
 use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use warptile_capsule::HeaderTemplateStore;
-use warptile_catalog::{Carrier, CoverFact, Fact, SharedFact, StarFact, split_by_window};
-use warptile_codec::bitmap_from_u16s;
-use warptile_core::{
-    AlleleUid, ContigId, ContigPloidyKind, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    LocalSubjectId, ModalitySlot, SexKaryotype, SubjectStripeId, VariantClass, WindowId,
+use warptile_core::{ContigPloidyKind, CoreError, EnvelopeCryptor, SexKaryotype, VariantClass};
+
+pub(crate) use self::helpers::{
+    add_deletion_stars, build_coverage_positions, compute_inline_mach_r2, coverage_facts,
+    coverage_runs, run_over_slice, synthetic_imputed_header, update_ploidy_run,
 };
 
 use crate::bgen::{
@@ -95,7 +100,7 @@ pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>
         let take = remaining.min(batch_size);
         raw_batch.clear();
         for _ in 0..take {
-            raw_batch.push(read_raw_bgen_variant(&mut reader, comp)?);
+            raw_batch.push(read_raw_bgen_variant(&mut reader, comp, file_len)?);
         }
         remaining = remaining.saturating_sub(take);
 
@@ -139,7 +144,7 @@ pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>
                 let (hard_dosage, ploidy) = best_guess_hardcall(prob);
                 let ds_opt = prob.expected_dosage();
                 let called = ds_opt.is_some();
-                let ploidy_override = if called && contig_kind != ContigPloidyKind::Autosome {
+                let ploidy_override = if called {
                     ploidy_exception(contig_kind, ploidy)?
                 } else {
                     None
@@ -177,8 +182,10 @@ pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>
                 allele_uid: allele.uid,
                 variant_class: VariantClass::Snv,
             };
+            let coalesce_ploidy_gaps =
+                matches!(contig_kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY);
             stream.push_variant(
-                site,
+                (site, coalesce_ploidy_gaps),
                 &allele,
                 &resolved,
                 diffs,
@@ -241,6 +248,12 @@ fn read_bgen_stream_header(
         .ok_or(CoreError::IntegerOverflow {
             context: "BGEN header size",
         })?;
+    if total_hdr > file_len {
+        return Err(CoreError::WireEof {
+            needed: total_hdr,
+            remaining: file_len,
+        });
+    }
     let mut hdr_buf = vec![0_u8; total_hdr];
     if let Some(dst) = hdr_buf.get_mut(..8) {
         dst.copy_from_slice(&prefix);
@@ -261,6 +274,13 @@ fn read_bgen_stream_header(
         let l_si_usize = usize::try_from(l_si).map_err(|_| CoreError::IntegerOverflow {
             context: "BGEN sample block length",
         })?;
+        let rem_file = remaining_file_bytes(reader, file_len)?;
+        if l_si_usize.saturating_sub(4) > rem_file {
+            return Err(CoreError::WireEof {
+                needed: l_si_usize.saturating_sub(4),
+                remaining: rem_file,
+            });
+        }
         let mut sb = vec![0_u8; l_si_usize];
         if let Some(dst) = sb.get_mut(..4) {
             dst.copy_from_slice(&l_si_bytes);
@@ -284,6 +304,7 @@ fn read_bgen_stream_header(
 fn read_raw_bgen_variant(
     reader: &mut BufReader<File>,
     comp: u32,
+    file_len: usize,
 ) -> Result<RawBgenVariant, CoreError> {
     let _variant_id = read_stream_str_u16(reader)?;
     let rsid = read_stream_str_u16(reader)?;
@@ -297,7 +318,7 @@ fn read_raw_bgen_variant(
     }
     let mut alleles = Vec::with_capacity(usize::from(k_alleles));
     for _ in 0..k_alleles {
-        alleles.push(read_stream_str_u32(reader)?);
+        alleles.push(read_stream_str_u32(reader, file_len)?);
     }
     let c_len = read_stream_u32(reader)?;
     let (uncompressed_len, payload_len) = if comp == BGEN_FLAG_ZLIB || comp == BGEN_FLAG_ZSTD {
@@ -322,6 +343,13 @@ fn read_raw_bgen_variant(
     let payload_usize = usize::try_from(payload_len).map_err(|_| CoreError::IntegerOverflow {
         context: "BGEN payload length",
     })?;
+    let rem_file = remaining_file_bytes(reader, file_len)?;
+    if payload_usize > rem_file {
+        return Err(CoreError::WireEof {
+            needed: payload_usize,
+            remaining: rem_file,
+        });
+    }
     let mut payload_bytes = vec![0_u8; payload_usize];
     read_exact_bgen(reader, &mut payload_bytes)?;
     Ok(RawBgenVariant {
@@ -409,7 +437,15 @@ fn read_stream_str_u16(reader: &mut BufReader<File>) -> Result<String, CoreError
     String::from_utf8(buf).map_err(|e| CoreError::Codec(format!("invalid BGEN UTF-8 string: {e}")))
 }
 
-fn read_stream_str_u32(reader: &mut BufReader<File>) -> Result<String, CoreError> {
+fn remaining_file_bytes(reader: &mut BufReader<File>, file_len: usize) -> Result<usize, CoreError> {
+    let pos = reader
+        .stream_position()
+        .map_err(|e| CoreError::Storage(format!("tell BGEN: {e}")))?;
+    let pos_usize = usize::try_from(pos).unwrap_or(file_len);
+    Ok(file_len.saturating_sub(pos_usize))
+}
+
+fn read_stream_str_u32(reader: &mut BufReader<File>, file_len: usize) -> Result<String, CoreError> {
     let len =
         usize::try_from(read_stream_u32(reader)?).map_err(|_| CoreError::IntegerOverflow {
             context: "BGEN allele string length",
@@ -419,155 +455,14 @@ fn read_stream_str_u32(reader: &mut BufReader<File>) -> Result<String, CoreError
             "BGEN allele string exceeds 16 MiB cap".to_owned(),
         ));
     }
+    let rem = remaining_file_bytes(reader, file_len)?;
+    if len > rem {
+        return Err(CoreError::WireEof {
+            needed: len,
+            remaining: rem,
+        });
+    }
     let mut buf = vec![0_u8; len];
     read_exact_bgen(reader, &mut buf)?;
     String::from_utf8(buf).map_err(|e| CoreError::Codec(format!("invalid BGEN UTF-8 string: {e}")))
-}
-
-pub(crate) fn add_deletion_stars(
-    (contig, window, uid): (ContigId, WindowId, AlleleUid),
-    (del_start, del_end): (u32, u32),
-    (stripe, modality): (SubjectStripeId, ModalitySlot),
-    carriers: &[Carrier],
-    window_shared: Option<&mut Vec<SharedFact>>,
-    spillover: &mut BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
-) -> Result<(), CoreError> {
-    let pieces = split_by_window(contig, del_start, del_end)?;
-    let (mut het_ids, mut hom_ids) = (Vec::new(), Vec::new());
-    for c in carriers {
-        if c.is_hom() {
-            hom_ids.push(c.local().0);
-        } else {
-            het_ids.push(c.local().0);
-        }
-    }
-    let mut shared_ref = window_shared;
-    for (w, s, e) in pieces {
-        for (is_hom, ids) in [(false, &het_ids), (true, &hom_ids)] {
-            if ids.is_empty() {
-                continue;
-            }
-            if w == window {
-                if let Some(sh) = shared_ref.as_deref_mut() {
-                    let any = GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(0));
-                    sh.push(SharedFact {
-                        fact: Fact::Star(StarFact {
-                            subject: any,
-                            modality,
-                            start_0based: s,
-                            end_0based_excl: e,
-                            is_hom,
-                            origin_allele: uid,
-                            written_first: false,
-                            called_ploidy: None,
-                        }),
-                        subjects: bitmap_from_u16s(ids),
-                    });
-                }
-            } else {
-                let spill = spillover.entry((stripe, w)).or_default();
-                for &local_u16 in ids {
-                    spill.push(Fact::Star(StarFact {
-                        subject: GlobalSubjectId::from_stripe_and_local(
-                            stripe,
-                            LocalSubjectId(local_u16),
-                        ),
-                        modality,
-                        start_0based: s,
-                        end_0based_excl: e,
-                        is_hom,
-                        origin_allele: uid,
-                        written_first: false,
-                        called_ploidy: None,
-                    }));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn compute_inline_mach_r2(n: u64, an: u64, sum_d: f64, sum_d2: f64) -> Option<f64> {
-    if an == 0 || an != n.saturating_mul(2) || n == 0 {
-        return None;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let an_f = an as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let n_f = n as f64;
-    let p = sum_d / an_f;
-    let expected = 2.0 * p * (1.0 - p);
-    let mean = sum_d / n_f;
-    let var = mean.mul_add(-mean, sum_d2 / n_f).max(0.0);
-    (expected > 0.0).then_some(var / expected)
-}
-
-pub(crate) fn synthetic_imputed_header() -> String {
-    let names: BTreeSet<&str> = [
-        "chr1", "chr2", "chr3", "chr4", "chr5", "chr6", "chr7", "chr8", "chr9", "chr10", "chr11",
-        "chr12", "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19", "chr20", "chr21",
-        "chr22", "chrX", "chrY", "chrM",
-    ]
-    .into_iter()
-    .collect();
-    let mut out = String::from("##fileformat=VCFv4.2\n");
-    for c in names {
-        out.push_str("##contig=<ID=");
-        out.push_str(c);
-        out.push_str(">\n");
-    }
-    out.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
-    out.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n");
-    out
-}
-
-pub(crate) fn build_coverage_positions(raw: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let mut all = raw.to_vec();
-    all.sort_unstable();
-    all.chunk_by(|a, b| a == b)
-        .filter_map(|g| Some((*g.first()?, u32::try_from(g.len()).ok()?)))
-        .unzip()
-}
-
-pub(crate) fn run_over_slice(positions: &[u32]) -> Option<(u32, u32)> {
-    Some((*positions.first()?, positions.last()?.saturating_add(1)))
-}
-
-pub(crate) fn coverage_runs(positions: &[u32], counts: &[u32], missing: &[u32]) -> Vec<(u32, u32)> {
-    let mut runs = Vec::new();
-    let mut rest = positions;
-    let mut rest_counts = counts;
-    for same in missing.chunk_by(|a, b| a == b) {
-        let Some(pos) = same.first() else {
-            continue;
-        };
-        let before = rest.partition_point(|p| p < pos);
-        let cnt = rest_counts.get(before).copied().unwrap_or(u32::MAX);
-        if rest.get(before) != Some(pos) || u32::try_from(same.len()).is_ok_and(|n| n < cnt) {
-            continue;
-        }
-        if let Some(prefix) = rest.get(..before)
-            && let Some(run) = run_over_slice(prefix)
-        {
-            runs.push(run);
-        }
-        rest = rest.get(before + 1..).unwrap_or(&[]);
-        rest_counts = rest_counts.get(before + 1..).unwrap_or(&[]);
-    }
-    if let Some(run) = run_over_slice(rest) {
-        runs.push(run);
-    }
-    runs
-}
-
-pub(crate) fn coverage_facts(
-    positions: &[u32],
-    stripe: SubjectStripeId,
-    modality: ModalitySlot,
-) -> Vec<Fact> {
-    positions
-        .chunk_by(|a, b| a.saturating_add(1) == *b)
-        .filter_map(|g| Some((*g.first()?, g.last()?.saturating_add(1))))
-        .map(|(start, end)| Fact::Cover(CoverFact::new(stripe, modality, start, end)))
-        .collect()
 }

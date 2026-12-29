@@ -149,6 +149,11 @@ impl DecodeBudget {
     pub(crate) fn charge_filter(&mut self, filter: &[String]) -> Result<(), CoreError> {
         self.copied.charge(charged_copy(filter_bytes(filter)))
     }
+
+    /// Charges one copy of interned columnar tag data (`shared_blocks`, interned strings/keys).
+    pub(crate) fn charge_copied_bytes(&mut self, bytes: u64) -> Result<(), CoreError> {
+        self.copied.charge(charged_copy(bytes))
+    }
 }
 
 const fn charged_copy(bytes: u64) -> u64 {

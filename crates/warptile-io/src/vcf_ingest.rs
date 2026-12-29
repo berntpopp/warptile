@@ -55,7 +55,7 @@ pub use self::bulk_stream::{
     WindowFactChunk, stream_vcf_bulk, stream_vcf_bulk_collapsing,
     stream_vcf_reader_bulk_collapsing,
 };
-pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::collapse::{collapse_hom_ref_blocks, collapse_hom_ref_blocks_with_min_ad};
 pub use self::dosages::{
     AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
 };
@@ -139,10 +139,6 @@ pub struct VcfIngestOptions {
     /// When `None`, defaults to `2` on `StorageProfile::LocusBcf` (#69) and `1` on dual-axis
     /// profiles (`clinical-dual`, `biobank-dual`).
     pub min_witness_ad: Option<u16>,
-    /// When `true`, encode SNVs and short linear indels (`REF, ALT <= 14 bp`) using versioned
-    /// tagged inline `AlleleUid`s instead of `SHA-512t24u` (#23). Defaults to `false` for 100%
-    /// cross-version store compatibility.
-    pub inline_allele_uid: bool,
 }
 
 impl VcfIngestOptions {
@@ -181,7 +177,6 @@ impl Default for VcfIngestOptions {
             reference: None,
             regions: Vec::new(),
             min_witness_ad: None,
-            inline_allele_uid: false,
         }
     }
 }

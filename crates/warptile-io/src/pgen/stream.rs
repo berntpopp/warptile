@@ -189,7 +189,7 @@ pub fn stream_pgen_fileset<F: FnMut(StreamedImputedChunk) -> Result<(), CoreErro
                     sum_d += d;
                     sum_d2 = d.mul_add(d, sum_d2);
                 }
-                let ploidy_override = if called && contig_kind != ContigPloidyKind::Autosome {
+                let ploidy_override = if called {
                     ploidy_exception(contig_kind, exp_ploidy)?
                 } else {
                     None
@@ -214,8 +214,10 @@ pub fn stream_pgen_fileset<F: FnMut(StreamedImputedChunk) -> Result<(), CoreErro
             }
 
             let r2 = compute_inline_mach_r2(n_r2, an_r2, sum_d, sum_d2);
+            let coalesce_ploidy_gaps =
+                matches!(contig_kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY);
             stream.push_variant(
-                site,
+                (site, coalesce_ploidy_gaps),
                 &allele,
                 &resolved,
                 diffs,

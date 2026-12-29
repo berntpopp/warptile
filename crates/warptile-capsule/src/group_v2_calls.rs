@@ -333,7 +333,7 @@ fn lossless_calls(
         call.phase = phase;
         if has_tags {
             call.tags = if let Some(reader) = col_tags.as_mut() {
-                reader.next_record()?
+                reader.next_record(None)?
             } else {
                 get_ext_tags(&mut tags)?
             };

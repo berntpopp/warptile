@@ -13,13 +13,13 @@ use warptile_codec::bitmap_from_u16s;
 use warptile_core::bits::set_bit;
 use warptile_core::{
     AlleleUidHashSet, CallabilityBand, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    LocalSubjectId, PloidyException, SexKaryotype, SubjectStripeId, WindowId,
+    LocalSubjectId, PartitionKind, PloidyException, SexKaryotype, SubjectStripeId, WindowId,
 };
 
 use crate::bgen_ingest::{ImputedAllele, bgen_genotype_call, init_capsules};
 use crate::bgen_stream::{
     add_deletion_stars, build_coverage_positions, coverage_facts, coverage_runs, run_over_slice,
-    synthetic_imputed_header,
+    synthetic_imputed_header, update_ploidy_run,
 };
 use crate::bgen_write::push_imputed_call;
 use crate::vcf_export::CohortVariantSite;
@@ -98,6 +98,9 @@ struct OpenImputedWindow {
     seen_alleles: AlleleUidHashSet,
     columns: Vec<Vec<CallColumn>>,
     facts: Vec<Vec<Fact>>,
+    /// Per-stripe open run-encoded ploidy exceptions (`local -> (copies, start, end_excl)`)
+    /// bounding chrX/chrY memory to O(1) fact per subject per 64-kb window (H5).
+    ploidy_runs: Vec<BTreeMap<LocalSubjectId, (u8, u32, u32)>>,
     shared: Vec<Vec<SharedFact>>,
     missing_rows: Vec<(u32, Vec<u64>)>,
     sites: Vec<CohortVariantSite>,
@@ -112,6 +115,7 @@ impl OpenImputedWindow {
             seen_alleles: AlleleUidHashSet::default(),
             columns: (0..stripe_count).map(|_| Vec::new()).collect(),
             facts: (0..stripe_count).map(|_| Vec::new()).collect(),
+            ploidy_runs: (0..stripe_count).map(|_| BTreeMap::new()).collect(),
             shared: (0..stripe_count).map(|_| Vec::new()).collect(),
             missing_rows: Vec::new(),
             sites: Vec::new(),
@@ -151,6 +155,12 @@ impl ImputedWindowStream {
         spool_dir: Option<PathBuf>,
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<Self, CoreError> {
+        if options.partition != PartitionKind::GermlineDiploid {
+            return Err(CoreError::Codec(
+                "--partition somatic is not supported with --format bgen or --format pgen"
+                    .to_owned(),
+            ));
+        }
         let header_text = synthetic_imputed_header();
         let (header_sha, _) = header_store.ingest_vcf_header(&header_text)?;
 
@@ -220,7 +230,7 @@ impl ImputedWindowStream {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn push_variant<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>(
         &mut self,
-        site: CohortVariantSite,
+        (site, coalesce_ploidy_gaps): (CohortVariantSite, bool),
         allele: &ImputedAllele,
         calls: &[ResolvedSampleCall],
         diffs: Vec<(u32, i32)>,
@@ -252,6 +262,7 @@ impl ImputedWindowStream {
             (0..stripe_count).map(|_| Vec::new()).collect();
         let mut missing_row: Vec<u64> = Vec::new();
         let mut variant_records = 0_usize;
+        let mut capsule_items_added = 0_usize;
 
         let open = self
             .open_windows
@@ -274,17 +285,19 @@ impl ImputedWindowStream {
                     }
                     variant_records = variant_records.saturating_add(1);
                 }
-                if let Some(exc) = call.ploidy_override
-                    && let Some(subject) = self.slots.subject(sample_u32)
-                    && let Some(fvec) = open.facts.get_mut(stripe_idx)
-                {
-                    fvec.push(Fact::Ploidy(PloidyFact {
-                        subject,
-                        modality: self.slots.modality,
-                        start_0based: norm_pos,
-                        end_0based_excl: norm_pos.saturating_add(1),
-                        copies: exc.copy_count(),
-                    }));
+                let end_pos = norm_pos.saturating_add(1);
+                if let (Some(runs), Some(fvec), Some(subject)) = (
+                    open.ploidy_runs.get_mut(stripe_idx),
+                    open.facts.get_mut(stripe_idx),
+                    self.slots.subject(sample_u32),
+                ) {
+                    update_ploidy_run(
+                        runs,
+                        fvec,
+                        (subject, local, self.slots.modality),
+                        (norm_pos, end_pos, call.ploidy_override),
+                        coalesce_ploidy_gaps,
+                    );
                 }
             }
 
@@ -292,6 +305,7 @@ impl ImputedWindowStream {
                 && (call.called || call.ploidy > 0)
                 && let Some((_, cap)) = self.capsules.get_mut(s_idx)
             {
+                let before = cap.records.len().saturating_add(cap.ref_blocks.len());
                 let gt = bgen_genotype_call(call.called, call.ploidy, call.hard_dosage);
                 push_imputed_call(
                     cap,
@@ -302,6 +316,9 @@ impl ImputedWindowStream {
                     gt,
                     call.ploidy_override,
                 );
+                let after = cap.records.len().saturating_add(cap.ref_blocks.len());
+                capsule_items_added =
+                    capsule_items_added.saturating_add(after.saturating_sub(before));
             }
         }
 
@@ -318,7 +335,9 @@ impl ImputedWindowStream {
         open.positions.push(norm_pos);
         open.missing_rows.push((norm_pos, missing_row));
         open.record_count = open.record_count.saturating_add(variant_records);
-        self.open_carriers = self.open_carriers.saturating_add(variant_records);
+        self.open_carriers = self
+            .open_carriers
+            .saturating_add(capsule_items_added.max(variant_records));
 
         for (stripe_idx, mut list) in stripe_carriers.into_iter().enumerate() {
             if list.is_empty() {
@@ -454,6 +473,23 @@ impl ImputedWindowStream {
         let stripe_count = self.slots.stripes.len();
         let mut whole_by_stripe: Vec<Vec<u16>> = (0..stripe_count).map(|_| Vec::new()).collect();
         let mut stripe_facts = open.facts;
+        for ((stripe, runs), fvec) in self
+            .slots
+            .stripes
+            .iter()
+            .zip(open.ploidy_runs)
+            .zip(stripe_facts.iter_mut())
+        {
+            for (local, (copies, start_0based, end_0based_excl)) in runs {
+                fvec.push(Fact::Ploidy(PloidyFact {
+                    subject: GlobalSubjectId::from_stripe_and_local(*stripe, local),
+                    modality: self.slots.modality,
+                    start_0based,
+                    end_0based_excl,
+                    copies,
+                }));
+            }
+        }
         let stripe_shared = open.shared;
         let mut ref_block_count = 0_usize;
 

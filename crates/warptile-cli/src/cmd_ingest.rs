@@ -115,7 +115,6 @@ pub(crate) fn build_vcf_options(
         reference,
         regions,
         min_witness_ad: args.min_witness_ad,
-        inline_allele_uid: false,
     })
 }
 

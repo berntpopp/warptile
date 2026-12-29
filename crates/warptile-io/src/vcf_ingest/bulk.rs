@@ -50,7 +50,7 @@ pub(super) struct ParsedLine<'a> {
     /// The line has nothing that a plain call could carry besides quality and depth.
     pub(super) fast_eligible: bool,
     /// Its other fields are of no use for plain hom-ref calls.
-    has_plain_refs: bool,
+    pub(super) has_plain_refs: bool,
     /// Usual hom-ref genotype of the line, for lines of a site list.
     pub(super) usual_ref: Gt,
     /// Number of the line in the site list.
@@ -369,6 +369,7 @@ fn finish_line<'a>(
         .roles
         .iter()
         .any(|role| matches!(role, Role::Gq | Role::Dp | Role::MinDp | Role::Ad))
+        && !format.has_local_alleles()
         && format.dp.is_none()
         && site.info_dp.is_none();
     let keeps_genotypes_only = ctx.list_cells

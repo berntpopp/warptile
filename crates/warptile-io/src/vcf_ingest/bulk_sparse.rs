@@ -55,16 +55,27 @@ impl RefPlan {
         capsule: &mut WarpCapsuleData,
         run: &mut CallabilityRun,
     ) {
+        self.extend_blocks(lines, range, &mut capsule.ref_blocks, run);
+    }
+
+    /// Same as [`Self::extend`] writing directly into a [`Vec<ReferenceBlockInterval>`] (#69).
+    pub(super) fn extend_blocks(
+        &self,
+        lines: &[ParsedLine<'_>],
+        range: Range<usize>,
+        blocks: &mut Vec<warptile_core::ReferenceBlockInterval>,
+        run: &mut CallabilityRun,
+    ) {
         let mut at = range.start;
         while at < range.end {
             let Some(line) = lines.get(at) else { return };
             let Some(usual) = line.usual else { return };
-            run.push_call(&line.site, usual, capsule, |_| false);
+            run.push_call_blocks(&line.site, usual, blocks, |_| false);
             let last = self.last.get(at).copied().unwrap_or(at).min(range.end - 1);
             let gap = self.gaps.get(last) > self.gaps.get(at);
             if last > at
                 && let Some(end) = lines.get(last)
-                && run.jump(&end.site, gap, capsule)
+                && run.jump_blocks(&end.site, gap, blocks)
             {
                 at = last;
             }

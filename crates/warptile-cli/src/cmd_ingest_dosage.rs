@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use warptile_catalog::{BulkWindowIngestSession, WarptileEngine};
-use warptile_core::{CoreError, EnvelopeCryptor, SexKaryotype};
+use warptile_core::{CoreError, EnvelopeCryptor, PartitionKind, SexKaryotype};
 use warptile_io::{
     CohortVariantSite, DosageField, HeldCapsules, StreamedCallsetMeta, StreamedImputedChunk,
     StreamedImputedOutput, stream_bgen_file, stream_pgen_fileset,
@@ -57,6 +57,11 @@ pub(crate) async fn ingest_imputed_file(
             )));
         }
     }
+    if params.partition != PartitionKind::GermlineDiploid {
+        return Err(CoreError::Codec(
+            "--partition somatic is not supported with --format bgen or --format pgen".to_owned(),
+        ));
+    }
     let input = ImportedFile::new(input_path, args.label.as_deref());
     let values = ImportValues::read(&args.values, meta)?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
@@ -64,9 +69,6 @@ pub(crate) async fn ingest_imputed_file(
     let options = build_vcf_options(engine, args, params, sample_map.as_ref(), None)?;
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
     let spool_dir = Some(held_capsules_spool_dir(&args.access));
-
-    apply_scope_and_sync(engine, meta, args, params.modality)?;
-    commit_scope_first(engine, args).await?;
 
     let mut dosages_store = Dosages::open(&meta.dosages_dir())?;
     let mut state = StreamState {
@@ -184,6 +186,12 @@ pub(crate) async fn ingest_imputed_file(
         upload_bulk_capsules(&mut active_session, engine, &mut held, cap_cryptor).await?;
     }
 
+    // Scope/QC changes apply only after streaming + callset validation have succeeded so truncated
+    // inputs or duplicate callsets never mutate the store before failing (H8).
+    apply_scope_and_sync(engine, meta, args, params.modality)?;
+    commit_scope_first(engine, args).await?;
+    // Note: `meta.index_sites` stages the cohort site index (~64 B/site) once at commit; during
+    // streaming, genotype tiles and dosages flush per 64-kb window in bounded RAM (M5).
     meta.index_sites(state.all_sites);
     register_samples(
         engine,
@@ -225,6 +233,7 @@ pub(crate) async fn ingest_imputed_file(
         "format": format_label,
         "storage_profile": params.storage_profile.as_str(),
         "streaming_chunks": output.stats.chunks_emitted,
+        "total_added_events": report.total_added_events,
         "variants": output.stats.variant_count,
         "samples": planned.len(),
         "committed_seq": report.committed_seq,

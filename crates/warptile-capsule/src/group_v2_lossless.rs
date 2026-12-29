@@ -573,7 +573,7 @@ pub(crate) fn decode_lossless_lanes(
         };
         let ext_tags = if has(9) {
             if let Some(reader) = col_tags_reader.as_mut() {
-                reader.next_record()?
+                reader.next_record(Some(budget))?
             } else {
                 get_ext_tags(&mut opt_cursors[9])?
             }

@@ -265,7 +265,8 @@ struct Totals {
 ///
 /// When `lines` and `samples` are large enough to benefit from bit-matrix transposition, packs
 /// per-line missingness into 64-line slabs and applies [`transpose_rows_to_cols`] (`64x64` SWAR)
-/// so no-calls are produced directly in ascending `(sample, line)` order without sorting (#23).
+/// to emit each 64-line slab in ascending `(sample, line)` order (merged by `no_calls.sort_unstable()`
+/// when a window exceeds 64 lines) (#23).
 fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u32, usize)>) {
     if lines.len() >= 16 && samples >= 64 {
         return sort_samples_swar(lines, samples);

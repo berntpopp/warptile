@@ -345,13 +345,13 @@ impl StreamChunkState {
         on_chunk(parsed)
     }
 
-    /// Packs the records of unfinished windows if they take too much memory.
+    /// Packs or drains open records of unfinished windows if they exceed `max_open_records`.
     ///
     /// On locus-only profiles (`skip_sealing == true`), never packs discarded `CapsuleVariantRecord`s
-    /// into Zstd buffers (#69).
+    /// into Zstd buffers, and bounds rare exotic fallback records directly into facts (#69).
     fn bound_records(&mut self) -> Result<(), CoreError> {
-        if self.storage_profile.is_locus_only() {
-            return Ok(());
+        if let Some(direct) = &mut self.locus_direct {
+            return direct.bound_fallback(self.max_open_records, self.min_dp);
         }
         let open: usize = self.capsules.iter().map(|(_, c)| c.records.len()).sum();
         if open <= self.max_open_records {

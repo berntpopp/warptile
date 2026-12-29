@@ -19,31 +19,33 @@
 //!   - `int_vecs`: length-prefixed `len (varint)` + `ZigZag` elements
 //!   - `float_vecs`: length-prefixed `len (varint)` + `f32` LE elements
 
+#[path = "group_v2_lossless_tags_read.rs"]
+mod read;
+pub(crate) use self::read::ColumnarExtTagsReader;
+
 use std::collections::HashMap;
 
-use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::wire::WireWriter;
 use warptile_core::{CapsuleVariantRecord, CoreError, ExtTagValue};
 
 use crate::shared_tags::SharedTags;
-use crate::wire_ext::{
-    get_bytes, get_len, get_str, len_u64, put_bytes, put_len, put_str, zigzag_decode, zigzag_encode,
-};
+use crate::wire_ext::{len_u64, put_bytes, put_len, put_str, zigzag_encode};
 
-const TFLAG_HAS_SHARED: u8 = 0x01;
-const TFLAG_UNIFORM_AT_ZERO: u8 = 0x02;
-const TFLAG_HAS_OWN: u8 = 0x04;
-const TFLAG_HAS_INT: u8 = 0x08;
-const TFLAG_HAS_FLOAT: u8 = 0x10;
-const TFLAG_HAS_STR: u8 = 0x20;
-const TFLAG_HAS_INT_VEC: u8 = 0x40;
-const TFLAG_HAS_FLOAT_VEC: u8 = 0x80;
+pub(super) const TFLAG_HAS_SHARED: u8 = 0x01;
+pub(super) const TFLAG_UNIFORM_AT_ZERO: u8 = 0x02;
+pub(super) const TFLAG_HAS_OWN: u8 = 0x04;
+pub(super) const TFLAG_HAS_INT: u8 = 0x08;
+pub(super) const TFLAG_HAS_FLOAT: u8 = 0x10;
+pub(super) const TFLAG_HAS_STR: u8 = 0x20;
+pub(super) const TFLAG_HAS_INT_VEC: u8 = 0x40;
+pub(super) const TFLAG_HAS_FLOAT_VEC: u8 = 0x80;
 
-const KIND_FLAG: u8 = 0;
-const KIND_INT: u8 = 1;
-const KIND_FLOAT: u8 = 2;
-const KIND_STR: u8 = 3;
-const KIND_INT_VEC: u8 = 4;
-const KIND_FLOAT_VEC: u8 = 5;
+pub(super) const KIND_FLAG: u8 = 0;
+pub(super) const KIND_INT: u8 = 1;
+pub(super) const KIND_FLOAT: u8 = 2;
+pub(super) const KIND_STR: u8 = 3;
+pub(super) const KIND_INT_VEC: u8 = 4;
+pub(super) const KIND_FLOAT_VEC: u8 = 5;
 
 fn is_info_key(key: &str) -> bool {
     key.starts_with("INFO:")
@@ -375,267 +377,4 @@ pub(crate) fn encode_columnar_ext_tags<'a>(
         }
     }
     put_bytes(w, sub.as_slice())
-}
-
-/// Streaming decoder for `LFLAG_COLUMNAR_EXT_TAGS` bit-9 lanes.
-pub(crate) struct ColumnarExtTagsReader<'a> {
-    keys: Vec<String>,
-    strs: Vec<String>,
-    shared_blocks: Vec<Vec<(String, ExtTagValue)>>,
-    shared_ids: Option<WireCursor<'a>>,
-    shared_ats: Option<WireCursor<'a>>,
-    own_counts: Option<WireCursor<'a>>,
-    key_ids: WireCursor<'a>,
-    kinds: WireCursor<'a>,
-    ints: WireCursor<'a>,
-    floats: WireCursor<'a>,
-    str_idxs: WireCursor<'a>,
-    int_vecs: WireCursor<'a>,
-    float_vecs: WireCursor<'a>,
-}
-
-impl<'a> ColumnarExtTagsReader<'a> {
-    /// Opens a columnar `ext_tags` lane slice.
-    pub(crate) fn open(bytes: &'a [u8]) -> Result<Self, CoreError> {
-        let mut cur = WireCursor::new(bytes);
-        let tflags = cur.read_u8()?;
-        let n_keys = get_len(&mut cur, 1)?;
-        let mut keys = Vec::with_capacity(n_keys);
-        for _ in 0..n_keys {
-            keys.push(get_str(&mut cur)?);
-        }
-        let strs = if tflags & TFLAG_HAS_STR != 0 {
-            let n_strs = get_len(&mut cur, 1)?;
-            let mut v = Vec::with_capacity(n_strs);
-            for _ in 0..n_strs {
-                v.push(get_str(&mut cur)?);
-            }
-            v
-        } else {
-            Vec::new()
-        };
-        let (shared_lens, shared_ids, shared_ats) = if tflags & TFLAG_HAS_SHARED != 0 {
-            let n_shared = get_len(&mut cur, 1)?;
-            let mut lens = Vec::with_capacity(n_shared);
-            for _ in 0..n_shared {
-                lens.push(get_len(&mut cur, 0)?);
-            }
-            let ids = WireCursor::new(get_bytes(&mut cur)?);
-            let ats = if tflags & TFLAG_UNIFORM_AT_ZERO != 0 {
-                None
-            } else {
-                Some(WireCursor::new(get_bytes(&mut cur)?))
-            };
-            (lens, Some(ids), ats)
-        } else {
-            (Vec::new(), None, None)
-        };
-        let opt_lane = |c: &mut WireCursor<'a>, flag: u8| -> Result<WireCursor<'a>, CoreError> {
-            Ok(WireCursor::new(if tflags & flag != 0 {
-                get_bytes(c)?
-            } else {
-                &[]
-            }))
-        };
-        let own_counts = (tflags & TFLAG_HAS_OWN != 0)
-            .then(|| get_bytes(&mut cur).map(WireCursor::new))
-            .transpose()?;
-        let key_ids = WireCursor::new(get_bytes(&mut cur)?);
-        let kinds = WireCursor::new(get_bytes(&mut cur)?);
-        let ints = opt_lane(&mut cur, TFLAG_HAS_INT)?;
-        let floats = opt_lane(&mut cur, TFLAG_HAS_FLOAT)?;
-        let str_idxs = opt_lane(&mut cur, TFLAG_HAS_STR)?;
-        let int_vecs = opt_lane(&mut cur, TFLAG_HAS_INT_VEC)?;
-        let float_vecs = opt_lane(&mut cur, TFLAG_HAS_FLOAT_VEC)?;
-        if !cur.is_eof() {
-            return Err(CoreError::Codec(
-                "trailing bytes in columnar ext_tags container".to_owned(),
-            ));
-        }
-        let mut reader = Self {
-            keys,
-            strs,
-            shared_blocks: Vec::with_capacity(shared_lens.len()),
-            shared_ids,
-            shared_ats,
-            own_counts,
-            key_ids,
-            kinds,
-            ints,
-            floats,
-            str_idxs,
-            int_vecs,
-            float_vecs,
-        };
-        for len in shared_lens {
-            let mut block = Vec::with_capacity(len);
-            for _ in 0..len {
-                block.push(reader.read_one_tag()?);
-            }
-            reader.shared_blocks.push(block);
-        }
-        Ok(reader)
-    }
-
-    fn read_one_tag(&mut self) -> Result<(String, ExtTagValue), CoreError> {
-        let key_idx = usize::try_from(self.key_ids.read_varint_u64()?).map_err(|_| {
-            CoreError::IntegerOverflow {
-                context: "ext_tag key index",
-            }
-        })?;
-        let key = self
-            .keys
-            .get(key_idx)
-            .ok_or_else(|| CoreError::Codec(format!("ext_tag key index {key_idx} out of range")))?
-            .clone();
-        let kind = self.kinds.read_u8()?;
-        let val = match kind {
-            KIND_FLAG => ExtTagValue::Flag,
-            KIND_INT => ExtTagValue::Int(zigzag_decode(self.ints.read_varint_u64()?)),
-            KIND_FLOAT => ExtTagValue::Float(f64::from_le_bytes(self.floats.read_array::<8>()?)),
-            KIND_STR => {
-                let sid = usize::try_from(self.str_idxs.read_varint_u64()?).map_err(|_| {
-                    CoreError::IntegerOverflow {
-                        context: "ext_tag str index",
-                    }
-                })?;
-                let s = self
-                    .strs
-                    .get(sid)
-                    .ok_or_else(|| {
-                        CoreError::Codec(format!("ext_tag str index {sid} out of range"))
-                    })?
-                    .clone();
-                ExtTagValue::Str(s)
-            }
-            KIND_INT_VEC => {
-                let n = get_len(&mut self.int_vecs, 1)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(zigzag_decode(self.int_vecs.read_varint_u64()?));
-                }
-                ExtTagValue::IntVec(v)
-            }
-            KIND_FLOAT_VEC => {
-                let n = get_len(&mut self.float_vecs, 4)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(f32::from_le_bytes(self.float_vecs.read_array::<4>()?));
-                }
-                ExtTagValue::FloatVec(v)
-            }
-            other => {
-                return Err(CoreError::Codec(format!(
-                    "unknown columnar ext_tag value kind {other}"
-                )));
-            }
-        };
-        Ok((key, val))
-    }
-
-    fn skip_one_tag(&mut self) -> Result<(), CoreError> {
-        let _ = self.key_ids.read_varint_u64()?;
-        match self.kinds.read_u8()? {
-            KIND_FLAG => Ok(()),
-            KIND_INT => self.ints.read_varint_u64().map(|_| ()),
-            KIND_FLOAT => self.floats.read_array::<8>().map(|_| ()),
-            KIND_STR => self.str_idxs.read_varint_u64().map(|_| ()),
-            KIND_INT_VEC => {
-                let n = get_len(&mut self.int_vecs, 1)?;
-                for _ in 0..n {
-                    let _ = self.int_vecs.read_varint_u64()?;
-                }
-                Ok(())
-            }
-            KIND_FLOAT_VEC => {
-                let n = get_len(&mut self.float_vecs, 4)?;
-                let bytes = n.checked_mul(4).ok_or(CoreError::IntegerOverflow {
-                    context: "ext_tag float vec skip",
-                })?;
-                self.float_vecs.read_slice(bytes).map(|_| ())
-            }
-            other => Err(CoreError::Codec(format!(
-                "unknown columnar ext_tag value kind {other}"
-            ))),
-        }
-    }
-
-    fn read_shared_id(&mut self) -> Result<usize, CoreError> {
-        match self.shared_ids.as_mut() {
-            Some(c) => {
-                usize::try_from(c.read_varint_u64()?).map_err(|_| CoreError::IntegerOverflow {
-                    context: "ext_tag shared_id",
-                })
-            }
-            None => Ok(0),
-        }
-    }
-
-    /// Reads the next record's complete `ext_tags` in exact original order.
-    pub(crate) fn next_record(&mut self) -> Result<Vec<(String, ExtTagValue)>, CoreError> {
-        let shared_id = self.read_shared_id()?;
-        let shared_at = if shared_id > 0 {
-            self.shared_ats.as_mut().map_or(Ok(0), |c| get_len(c, 0))?
-        } else {
-            0
-        };
-        let own_len = self.own_counts.as_mut().map_or(Ok(0), |c| get_len(c, 0))?;
-        if shared_id > 0 && shared_at > own_len {
-            return Err(CoreError::Codec(format!(
-                "ext_tag shared_at {shared_at} exceeds own tag count {own_len}"
-            )));
-        }
-        let shared_len = if shared_id > 0 {
-            self.shared_blocks
-                .get(shared_id - 1)
-                .ok_or_else(|| {
-                    CoreError::Codec(format!("ext_tag shared_id {shared_id} out of range"))
-                })?
-                .len()
-        } else {
-            0
-        };
-        let mut out = Vec::with_capacity(own_len.saturating_add(shared_len));
-        for _ in 0..shared_at {
-            out.push(self.read_one_tag()?);
-        }
-        if shared_id > 0
-            && let Some(block) = self.shared_blocks.get(shared_id - 1)
-        {
-            out.extend(block.iter().cloned());
-        }
-        for _ in shared_at..own_len {
-            out.push(self.read_one_tag()?);
-        }
-        Ok(out)
-    }
-
-    /// Skips the next record's `ext_tags` without allocating strings or vectors.
-    pub(crate) fn skip_record(&mut self) -> Result<(), CoreError> {
-        let shared_id = self.read_shared_id()?;
-        if shared_id > 0
-            && let Some(c) = self.shared_ats.as_mut()
-        {
-            let _ = get_len(c, 0)?;
-        }
-        let own_len = self.own_counts.as_mut().map_or(Ok(0), |c| get_len(c, 0))?;
-        for _ in 0..own_len {
-            self.skip_one_tag()?;
-        }
-        Ok(())
-    }
-
-    /// Verifies that every sub-lane has been completely consumed.
-    pub(crate) fn is_eof(&self) -> bool {
-        self.shared_ids.as_ref().is_none_or(WireCursor::is_eof)
-            && self.shared_ats.as_ref().is_none_or(WireCursor::is_eof)
-            && self.own_counts.as_ref().is_none_or(WireCursor::is_eof)
-            && self.key_ids.is_eof()
-            && self.kinds.is_eof()
-            && self.ints.is_eof()
-            && self.floats.is_eof()
-            && self.str_idxs.is_eof()
-            && self.int_vecs.is_eof()
-            && self.float_vecs.is_eof()
-    }
 }

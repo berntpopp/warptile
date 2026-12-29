@@ -121,6 +121,12 @@ impl IndexedBgzfBody {
             let read_len = u64::try_from(max_raw.max(65_536 + 64)).unwrap_or(u64::MAX);
             (&self.file).take(read_len).read_to_end(&mut self.raw_buf)?;
             if self.raw_buf.is_empty() {
+                if self.cur_comp < end_comp || (self.cur_comp == end_comp && end_uncomp > 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BGZF file before indexed region chunk end",
+                    ));
+                }
                 self.advance_chunk();
                 continue;
             }

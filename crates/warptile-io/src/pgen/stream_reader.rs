@@ -15,9 +15,9 @@ use super::{
 
 /// File-backed streaming `.pgen` reader supporting fixed modes (`0x02`, `0x03`) and variable mode
 /// (`0x10`) by streaming one 65,536-variant vblock header table at a time (`<= 320 KiB` RAM).
-pub(super) struct PgenFileStreamer {
-    pub(super) variant_ct: u32,
-    pub(super) sample_ct: u32,
+pub(crate) struct PgenFileStreamer {
+    pub(crate) variant_ct: u32,
+    pub(crate) sample_ct: u32,
     kind: PgenStreamKind,
     data_reader: BufReader<File>,
     emitted: u32,
@@ -44,7 +44,7 @@ enum PgenStreamKind {
 
 impl PgenFileStreamer {
     #[allow(clippy::too_many_lines)]
-    pub(super) fn open(path: &Path) -> Result<Self, CoreError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, CoreError> {
         let mut header_file = File::open(path)
             .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
         let file_len = header_file
@@ -217,7 +217,14 @@ impl PgenFileStreamer {
         })
     }
 
-    pub(super) fn next_record(&mut self) -> Result<(u8, Vec<u8>), CoreError> {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn next_record(&mut self) -> Result<(u8, Vec<u8>), CoreError> {
+        if self.emitted >= self.variant_ct {
+            return Err(CoreError::WireEof {
+                needed: 1,
+                remaining: 0,
+            });
+        }
         let idx = self.emitted;
         self.emitted = self.emitted.saturating_add(1);
         match &mut self.kind {

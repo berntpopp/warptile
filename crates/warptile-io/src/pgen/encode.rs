@@ -198,7 +198,7 @@ pub(super) fn encode_dense_genovec(
 /// 3. `extra_byte_cts`: `G - 1` single `u8` values equal to `group_delta_byte_len - 63`
 /// 4. `raregeno`: `ceil(L / 4)` bytes of packed 2-bit exception genotypes (trailing bits zeroed)
 /// 5. `group_deltas`: `L - G` base-128 varints of `sample_id[k] - sample_id[k - 1]` (`>= 1`)
-pub(super) fn encode_difflist_record(
+pub(crate) fn encode_difflist_record(
     sample_ct: u32,
     exceptions: &[(u32, PgenGenotype)],
 ) -> Result<Vec<u8>, CoreError> {
