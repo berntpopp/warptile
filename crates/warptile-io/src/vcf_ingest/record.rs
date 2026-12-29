@@ -466,7 +466,11 @@ fn emit_alt_record(
         gt: fields.gt.clone(),
         phase: fields.phase.clone(),
         filter: site.filter.clone(),
-        gq: fields.gq.unwrap_or(0),
+        gq: if mode.options.storage_profile.is_gt_only() {
+            0
+        } else {
+            fields.gq.unwrap_or(0)
+        },
         dp: depth,
         alt_depth,
         somatic_vaf,
