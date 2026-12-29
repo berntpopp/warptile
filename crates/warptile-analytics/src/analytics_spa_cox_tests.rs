@@ -152,7 +152,10 @@ fn spacox_discrete_support_bound_and_lru_refit_cache() {
         "got {p_at_bound}, expected {expected}"
     );
     let p_beyond = model.empirical_tail(&grouped, 0.0, 3.0 * model.m_var, max_bound + 0.5, true);
-    assert_eq!(p_beyond, 0.0);
+    assert!(
+        (p_beyond - expected).abs() < 1e-12 && p_beyond > 0.0,
+        "beyond-support tail should floor at discrete boundary mass {expected}, got {p_beyond}"
+    );
 
     // Bounded LRU refit cache does not thrash on alternating WES missingness patterns.
     let mut cache = CoxRefitCache::with_model_bytes(1024);

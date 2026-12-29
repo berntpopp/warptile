@@ -129,22 +129,27 @@ impl Clan {
         free: u64,
     ) -> Result<(), CoreError> {
         let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
-        // Fail fast if even matrix-free CSR exceeds `free` — zero AMD work wasted.
-        let min_pcg_total = clans
-            .iter()
-            .fold(0_usize, |acc, c| acc.saturating_add(c.pcg_bytes(traits)));
-        if min_pcg_total > free_usize {
+        // Fail fast only if even the lower bound across BOTH PCG and Cholesky exceeds `free`.
+        let min_possible = clans.iter().fold(0_usize, |acc, c| {
+            let pcg = c.pcg_bytes(traits);
+            let chol_lb = c
+                .min_factor_bytes()
+                .saturating_mul(2)
+                .saturating_mul(traits);
+            acc.saturating_add(pcg.min(chol_lb))
+        });
+        if min_possible > free_usize {
             let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
             let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
             return Err(CoreError::Codec(format!(
-                "{largest} subjects are linked by relatives of relatives. Even sparse PCG needs \
-                 {:.2} GB for {traits} traits, above the {:.2} GB limit",
-                gigabytes(min_pcg_total),
+                "{largest} subjects are linked by relatives of relatives. Even the smallest \
+                 sparse solver needs {:.2} GB for {traits} traits, above the {:.2} GB limit",
+                gigabytes(min_possible),
                 gigabytes(free_usize),
             )));
         }
-        // Pre-emptively switch clans whose Cholesky lower bound alone exceeds `free` so we never
-        // run symbolic AMD + fill-in on them.
+        // Pre-emptively switch clans whose Cholesky lower bound alone exceeds `free` (or exceeds
+        // their PCG cost when already above `free`) so we never run symbolic AMD + fill-in on them.
         for clan in clans {
             let lb = clan
                 .min_factor_bytes()
@@ -154,13 +159,15 @@ impl Clan {
                 clan.enable_pcg();
             }
         }
-        // Build symbolic Cholesky for remaining non-PCG clans from smallest to largest; once the
-        // budget is reached, switch the remaining largest clans to PCG without running AMD.
+        // Build symbolic Cholesky for remaining non-PCG clans from smallest to largest; keep
+        // whichever backend (Cholesky vs PCG) fits best within `free`.
         let mut active: Vec<usize> = (0..clans.len())
             .filter(|&i| clans.get(i).is_some_and(|c| !c.uses_pcg()))
             .collect();
         active.sort_unstable_by_key(|&i| clans.get(i).map_or(0, |c| c.min_factor_bytes()));
-        let mut total = min_pcg_total;
+        let mut total = clans
+            .iter()
+            .fold(0_usize, |acc, c| acc.saturating_add(c.pcg_bytes(traits)));
         for &idx in &active {
             let Some(clan) = clans.get(idx) else {
                 continue;
@@ -170,7 +177,9 @@ impl Clan {
                 .min_factor_bytes()
                 .saturating_mul(2)
                 .saturating_mul(traits);
-            if total.saturating_sub(pcg_cost).saturating_add(cholesky_lb) > free_usize {
+            if cholesky_lb >= pcg_cost
+                && total.saturating_sub(pcg_cost).saturating_add(cholesky_lb) > free_usize
+            {
                 clan.enable_pcg();
                 continue;
             }
@@ -180,11 +189,21 @@ impl Clan {
                 .saturating_mul(2)
                 .saturating_mul(traits);
             let candidate = total.saturating_sub(pcg_cost).saturating_add(exact_cost);
-            if candidate <= free_usize {
+            if exact_cost <= pcg_cost || candidate <= free_usize {
                 total = candidate;
             } else {
                 clan.enable_pcg();
             }
+        }
+        if total > free_usize {
+            let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
+            let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
+            return Err(CoreError::Codec(format!(
+                "{largest} subjects are linked by relatives of relatives. Neither Cholesky nor \
+                 sparse PCG fits within the {:.2} GB limit ({:.2} GB needed for {traits} traits)",
+                gigabytes(free_usize),
+                gigabytes(total),
+            )));
         }
         Ok(())
     }

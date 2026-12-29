@@ -14,11 +14,13 @@ use warptile_stripe::{ModalitySection, SectionPhase, TileView};
 
 use crate::call_filter::RejectedHere;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{Fact, allele_scan_locus, fold_facts, is_fact_live};
+use crate::facts::{Fact, allele_linear_locus, allele_scan_locus, fold_facts, is_fact_live};
 use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
-use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
+use crate::query_eval::{
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+};
 use crate::query_overlay::{HotOverlay, add_hot_calls, wal_subjects};
 use crate::query_own::SharedLocus;
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
@@ -213,7 +215,9 @@ impl<'a> StripeScan<'a> {
         }
         let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
         let with_band0 = min_band == CallabilityBand::Band0Uncallable;
-        let band0_aux = aux.as_deref().filter(|_| with_band0);
+        let band0_aux = aux
+            .as_deref()
+            .filter(|_| with_band0 || ctx.assume_hom_ref.is_some());
         let (mut cold, mut evidence) = (Vec::new(), Vec::new());
         for ((modality, active), section) in modalities.into_iter().zip(sections) {
             if section.is_none()
@@ -224,7 +228,7 @@ impl<'a> StripeScan<'a> {
             }
             cold.push(
                 section
-                    .map(|s| ColdSection::new(s, words, band0_aux))
+                    .map(|s| ColdSection::new(s, words, band0_aux, with_band0))
                     .transpose()?,
             );
             let active = Bits::from_bitmap(words, &active);
@@ -302,7 +306,36 @@ impl<'a> StripeScan<'a> {
         self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);
         let min_band = self.ctx.policy.min_ref_band;
-        let assume_hom_ref = self.ctx.assume_hom_ref_at(self.contig, pos);
+        let max_ref_len = if self
+            .ctx
+            .assume_hom_ref
+            .is_some_and(crate::query_eval::AssumeHomRef::has_targets)
+        {
+            let mut len = 1_u32;
+            if let Some(view) = &self.view {
+                for &idx in tile_alleles {
+                    if let Ok(Some(entry)) = view.allele(idx)
+                        && entry.uid.anchor_sort_key.first() != Some(&3)
+                        && let Some((_, _, bases)) = allele_linear_locus(&entry.uid)
+                    {
+                        len = len.max(bases);
+                    }
+                }
+            }
+            if let Some(hot) = &self.hot {
+                for (_, call) in hot.calls_at(pos) {
+                    if call.allele_uid.anchor_sort_key.first() != Some(&3)
+                        && let Some((_, _, bases)) = allele_linear_locus(&call.allele_uid)
+                    {
+                        len = len.max(bases);
+                    }
+                }
+            }
+            len
+        } else {
+            1
+        };
+        let assume_hom_ref = self.ctx.assume_hom_ref_span(self.contig, pos, max_ref_len);
         for (ev, cold) in self.evidence.iter_mut().zip(&mut self.cold) {
             ev.reset();
             ev.in_scope = self.ctx.locus_in_scope(ev.modality, self.contig, pos);
@@ -322,9 +355,9 @@ impl<'a> StripeScan<'a> {
             if let Some(hot) = &mut self.hot {
                 hot.add_to(pos, ev.modality, ev);
             }
-            if assume_hom_ref {
-                ev.apply_assume_hom_ref();
-            }
+        }
+        if assume_hom_ref {
+            apply_assume_hom_ref_all(&mut self.evidence);
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);

@@ -208,11 +208,25 @@ impl GeneFiles {
         let (masks, of_category) = self.masks()?;
         let mut sets = self.sets()?;
         if !wanted.is_empty() {
-            let missing = |name: &&String| sets.iter().all(|set| set.name != *name);
-            if let Some(name) = wanted.iter().find(missing) {
-                return Err(CoreError::NotFound(format!("set {name:?} in --set-list")));
-            }
+            let missing: Vec<&str> = wanted
+                .iter()
+                .filter(|name| sets.iter().all(|set| set.name != **name))
+                .map(String::as_str)
+                .collect();
             sets.retain(|set| wanted.iter().any(|name| name == set.name));
+            if sets.is_empty() {
+                return Err(CoreError::NotFound(format!(
+                    "none of the requested --genes ({}) were found in --set-list",
+                    missing.join(", ")
+                )));
+            }
+            if !missing.is_empty() {
+                warn!(
+                    "ignoring {} set(s) not found in --set-list: {}",
+                    missing.len(),
+                    missing.join(", ")
+                );
+            }
         }
         let mut set_names: Vec<String> = sets.iter().map(|set| set.name.to_owned()).collect();
         let mut index: HashMap<String, u32> = set_names.iter().cloned().zip(0_u32..).collect();

@@ -12,7 +12,7 @@ pub fn plain_chrom(name: &str) -> &str {
 
 /// Disjoint 0-based half-open intervals per chromosome, in ascending order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Bed {
+pub(crate) struct Bed {
     chroms: BTreeMap<String, Vec<(u64, u64)>>,
     /// The chromosomes as first written in the file, in its order.
     written: Vec<String>,

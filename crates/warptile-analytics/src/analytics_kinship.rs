@@ -349,8 +349,9 @@ fn summarise(plan: &KinshipPlan, levels: &[Level], usable_sites: usize) -> Kinsh
                 let [het_i, het_j] = shared.het;
                 let min_het = het_i.min(het_j);
                 let kinship = if min_het == 0 {
-                    // Guard `min(het_i, het_j) == 0` against `NaN`/`-inf` in `--pedigree` (`#67.5`).
-                    0.0
+                    // Undefined KING kinship when `min(het_i, het_j) == 0`; formatted as `NA` in
+                    // `--pedigree` tables rather than a synthetic `0.0` or `-inf` (`#67.5`).
+                    f64::NAN
                 } else {
                     let least = f64::from(min_het);
                     // Sum of the squared differences of the dosages.

@@ -164,10 +164,10 @@ impl QueryContext<'_> {
         stripes
     }
 
-    /// Returns `true` when `--assume-hom-ref` applies at `(contig, pos)`.
-    pub(crate) fn assume_hom_ref_at(&self, contig: ContigId, pos: u32) -> bool {
+    /// Returns `true` when `--assume-hom-ref` applies to the half-open span `[pos, pos + len)`.
+    pub(crate) fn assume_hom_ref_span(&self, contig: ContigId, pos: u32, len: u32) -> bool {
         self.assume_hom_ref
-            .is_some_and(|mode| mode.covers(contig, pos))
+            .is_some_and(|mode| mode.covers_span(contig, pos, len))
     }
 
     /// `true` when `modality` may contribute at `(contig, pos)`: inside its assay scope and not

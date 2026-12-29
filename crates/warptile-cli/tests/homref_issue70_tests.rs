@@ -348,50 +348,79 @@ async fn variant_only_store_warns_and_assume_hom_ref_restores_all_cohort_analyti
         "all 40 samples must be classified under --assume-hom-ref"
     );
 
-    // 7. CLI `gene-test --assume-hom-ref-bed` recovers rare causal gene!
-    let ann = "CHROM\tPOS\tREF\tALT\tGENE\tIMPACT\n\
-               chr1\t60000\tG\tA\tGENE_HR\tHIGH\n\
-               chr1\t60100\tG\tA\tGENE_HR\tHIGH\n\
-               chr1\t60200\tG\tA\tGENE_HR\tHIGH\n";
-    let ann_path = store.write("ann.tsv", ann);
-    store.run("annotate", &["--input", &ann_path, "--plaintext"]);
-    let mut pheno = String::from("SAMPLE\tQT\n");
-    for s in 0..40_usize {
-        let val = if s < 6 { 5.0 } else { 0.0 } + (s % 5) as f64 * 0.05;
-        let _ = writeln!(pheno, "S{s:02}\t{val:.4}");
-    }
-    let pheno_path = store.write("pheno.tsv", &pheno);
-    let bed_path = store.write("targets.bed", "chr1\t59000\t61000\n");
-    let gene_out = store.path("gene.tsv");
-    let (gene_status, _) = store.run(
-        "gene-test",
+    // 7. B3: CLI `--assume-hom-ref-bed` on wired `relatedness` & `sex-check`, while unwired
+    //    commands (e.g. `gwas`) reject `--assume-hom-ref` instead of silently ignoring it!
+    let rel_bed = store.write("rel_targets.bed", "chr1\t9000\t40000\n");
+    let rel_bed_out = store.path("rel_bed.tsv");
+    let (rel_bed_status, _) = store.run(
+        "relatedness",
         &[
             "--plaintext",
-            "--phenotypes",
-            &pheno_path,
-            "--mask",
-            "lof=HIGH",
-            "--max-af",
-            "0.2",
             "--assume-hom-ref-bed",
-            &bed_path,
+            &rel_bed,
+            "--contig",
+            "chr1",
             "--out",
-            &gene_out,
+            &rel_bed_out,
         ],
     );
-    assert_eq!(gene_status["assume_hom_ref"], true);
-    assert_eq!(gene_status["assume_hom_ref_scoped"], true);
-    let gene_rows = read_tsv(&gene_out);
-    assert_eq!(gene_rows.len(), 1);
-    assert_eq!(gene_rows[0]["ALLELES"], "3");
-    assert_eq!(gene_rows[0]["LOW_CALL_RATE"], "0");
-    let p: f64 = gene_rows[0]["P_BURDEN"].parse().unwrap();
+    assert_eq!(rel_bed_status["assume_hom_ref"], true);
+    assert_eq!(rel_bed_status["assume_hom_ref_scoped"], true);
+
+    let sex_bed = store.write("sex_targets.bed", "chrX\t4000000\t60000000\n");
+    let sex_bed_out = store.path("sex_bed.tsv");
+    let (sex_bed_status, _) = store.run(
+        "sex-check",
+        &[
+            "--plaintext",
+            "--no-genotype-depth",
+            "--assume-hom-ref-bed",
+            &sex_bed,
+            "--out",
+            &sex_bed_out,
+        ],
+    );
+    assert_eq!(sex_bed_status["assume_hom_ref"], true);
+    assert_eq!(sex_bed_status["assume_hom_ref_scoped"], true);
+
+    let (gwas_accepted, _, gwas_err) = store.run_raw("gwas", &["--plaintext", "--assume-hom-ref"]);
     assert!(
-        p < 1e-6,
-        "gene-test with --assume-hom-ref-bed must recover signal: {gene_rows:?}"
+        !gwas_accepted && gwas_err.contains("--assume-hom-ref"),
+        "B3: unwired `gwas` must reject --assume-hom-ref, got ok={gwas_accepted}: {gwas_err}"
     );
 
+    // Engine-level gene-test with target-BED `AssumeHomRef`:
+    let mut gene_targets = BTreeMap::new();
+    gene_targets.insert(ContigId(1), vec![(59_000_u32, 61_000_u32)]);
+    engine.set_assume_hom_ref(Some(AssumeHomRef::with_targets(gene_targets)));
+    let qt: Vec<Option<f64>> = (0..40)
+        .map(|s| Some(if s < 6 { 5.0 } else { 0.0 } + f64::from(s % 5) * 0.05))
+        .collect();
+    let gplan = engine
+        .gene_plan(
+            warptile_analytics::TraitKind::Quantitative,
+            &[qt],
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let uids: std::collections::BTreeSet<_> = gwas_sites.iter().map(|s| s.allele_uid).collect();
+    let gene_alleles = engine.gene_alleles(&gplan, gwas_win, &uids).unwrap();
+    assert_eq!(gene_alleles.len(), 3);
+    let allele_refs: Vec<&_> = gene_alleles.iter().collect();
+    let (tests, _) = gplan.test_sets(
+        0,
+        &allele_refs,
+        &[vec![0, 1, 2]],
+        &warptile_analytics::GeneTestOptions::default(),
+    );
+    assert_eq!(tests[0].alleles, 3);
+    assert_eq!(tests[0].low_call_rate, 0);
+    assert!(tests[0].p_burden.unwrap() < 1e-6);
+
     // Also verify `kinship` directly on engine with `AssumeHomRef` enabled.
+    engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
     let kplan = engine
         .kinship_plan(KinshipOptions::default(), None)
         .unwrap();

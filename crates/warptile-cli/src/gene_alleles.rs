@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
+use tracing::warn;
 use warptile_analytics::GwasRegion;
 use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, CoreError, WindowId};
@@ -241,6 +242,9 @@ fn check_names(names: &[String]) -> Result<(), CoreError> {
 }
 
 /// Indices of the genes with these symbols or identifiers; `None` for all.
+///
+/// Missing gene symbols emit a warning and are skipped as long as at least one requested gene
+/// exists in the annotation, matching `gene in (...)` in `--where` (`#73`).
 fn selected_genes(
     layer: &AnnotationLayer,
     wanted: &[String],
@@ -249,17 +253,30 @@ fn selected_genes(
         return Ok(None);
     }
     let mut out = BTreeSet::new();
+    let mut missing = Vec::new();
     for name in wanted {
         let genes = (0_u32..).zip(&layer.header.genes);
         let same = genes.filter(|(_, g)| g.symbol == *name || g.id == *name);
         let mut same = same.map(|(i, _)| i).peekable();
         if same.peek().is_none() {
-            return Err(CoreError::NotFound(format!(
-                "gene {name:?} in the annotation"
-            )));
+            missing.push(name.as_str());
+            continue;
         }
         // It may be known already, by the same or its other name.
         out.extend(same);
+    }
+    if out.is_empty() {
+        return Err(CoreError::NotFound(format!(
+            "none of the requested --genes ({}) were found in the annotation",
+            missing.join(", ")
+        )));
+    }
+    if !missing.is_empty() {
+        warn!(
+            "ignoring {} gene(s) not found in the annotation: {}",
+            missing.len(),
+            missing.join(", ")
+        );
     }
     Ok(Some(out))
 }

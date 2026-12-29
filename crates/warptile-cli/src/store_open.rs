@@ -20,7 +20,7 @@ use warptile_io::ContigRegistry;
 use crate::args::StoreAccessArgs;
 use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
-use crate::filter::plain_chrom;
+use crate::filter::{Bed, plain_chrom};
 use crate::sample_values;
 use crate::shared_read::{before_reading, busy};
 use crate::shared_state::SharedState;
@@ -414,46 +414,35 @@ pub fn load_assume_hom_ref_bed(
 ) -> Result<AssumeHomRef, CoreError> {
     let text = fs::read_to_string(path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let bed =
+        Bed::parse(&text, 0).map_err(|e| CoreError::Codec(format!("{}: {e}", path.display())))?;
     let known: BTreeMap<&str, ContigId> = contigs
         .iter()
         .map(|(id, name)| (plain_chrom(name), id))
         .collect();
     let mut intervals: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
     let mut total = 0_usize;
-    for (idx, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("track ")
-            || trimmed.starts_with("browser ")
-        {
+    for (chrom, start, end) in bed.intervals() {
+        let Some(&contig) = known.get(chrom) else {
             continue;
-        }
-        let line_no = idx.saturating_add(1);
-        let mut cols = trimmed.split_ascii_whitespace();
-        let (Some(chrom), Some(s_str), Some(e_str)) = (cols.next(), cols.next(), cols.next())
-        else {
+        };
+        let Ok(start_u32) = u32::try_from(start) else {
             return Err(CoreError::Codec(format!(
-                "{}:{line_no}: expected at least 3 BED columns (CHROM START END)",
+                "{}: BED start {start} exceeds u32::MAX",
                 path.display()
             )));
         };
-        let (Ok(start), Ok(end)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) else {
+        let Ok(end_u32) = u32::try_from(end) else {
             return Err(CoreError::Codec(format!(
-                "{}:{line_no}: invalid BED coordinates",
+                "{}: BED end {end} exceeds u32::MAX",
                 path.display()
             )));
         };
-        if start >= end {
-            return Err(CoreError::Codec(format!(
-                "{}:{line_no}: BED start ({start}) must be < end ({end})",
-                path.display()
-            )));
-        }
-        if let Some(&contig) = known.get(plain_chrom(chrom)) {
-            intervals.entry(contig).or_default().push((start, end));
-            total = total.saturating_add(1);
-        }
+        intervals
+            .entry(contig)
+            .or_default()
+            .push((start_u32, end_u32));
+        total = total.saturating_add(1);
     }
     if total == 0 {
         return Err(CoreError::Codec(format!(
@@ -478,6 +467,12 @@ pub fn apply_assume_hom_ref(
         engine.set_assume_hom_ref(Some(load_assume_hom_ref_bed(path, &meta.contigs)?));
     } else if enabled {
         engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
+    }
+    if (enabled || bed_path.is_some()) && engine.storage_profile().is_locus_only() {
+        warn!(
+            "--assume-hom-ref on a locus-only store cannot distinguish explicit `./.` no-calls \
+             from absent sites because Band0 no-call intervals are not stored in this profile"
+        );
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::args::{ModalityArg, StoreAccessArgs};
-use crate::args_filter::{FilterArgs, USES_GROUPS};
+use crate::args_filter::{AssumeHomRefArgs, FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile sex-check` (sex of the samples from genotypes and depth).
 #[derive(Debug, Args)]
@@ -26,9 +26,12 @@ pub struct SexCheckArgs {
         group = USES_GROUPS
     )]
     pub samples: Vec<String>,
-    /// Which alleles to include (`--where`, `--group`, `--define`, `--assume-hom-ref`).
+    /// Which alleles to include (`--where`, `--group`, `--define`).
     #[command(flatten)]
     pub filter: FilterArgs,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: AssumeHomRefArgs,
     /// Annotation layer name used when `--where` refers to annotation fields (default: `default`).
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,

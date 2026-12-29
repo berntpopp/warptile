@@ -73,9 +73,10 @@ pub fn warn_about_variant_only(engine: &WarptileEngine) {
         warn!(
             "this store has no called reference blocks (total_ref_blocks == 0, e.g. single-sample \
              variant-only VCF ingest): non-carriers are stored as uncallable (./.), which corrupts \
-             cohort AF, AN, HWE, call rate, GWAS, gene-test, PCA, relatedness, and sex-check \
-             statistics. Re-ingest with gVCF reference blocks or pass --assume-hom-ref (optionally \
-             scoped with --assume-hom-ref-bed <BED>) to treat uncalled sites as 0/0"
+             cohort AF, AN, HWE, call rate, and downstream cohort statistics. Re-ingest with gVCF \
+             reference blocks, or pass --assume-hom-ref (optionally scoped with \
+             --assume-hom-ref-bed <BED>) on supported commands (`sex-check`, `relatedness`) to \
+             treat absent sites as 0/0"
         );
     }
 }

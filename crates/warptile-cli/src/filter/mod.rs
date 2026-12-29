@@ -23,6 +23,7 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bed::Bed;
 pub use bed::plain_chrom;
 pub use definitions::{is_name, is_word_of_language, parse_definition, parse_definitions};
 pub use error::nearest;

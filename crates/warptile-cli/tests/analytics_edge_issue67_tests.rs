@@ -288,9 +288,9 @@ async fn issue67_5_relatedness_zero_het_pedigree_and_pca_zero_eigenvalue_loading
         .iter()
         .find(|r| r["IID1"] == "M00" && r["IID2"] == "M01")
         .expect("pedigree pair (M00, M01) must be present");
-    let kin: f64 = pair["KINSHIP"].parse().unwrap();
-    assert!(kin.is_finite() && kin == 0.0, "{pair:?}");
-    assert_eq!(pair["RELATION"], "unrelated", "{pair:?}");
+    assert_eq!(pair["KINSHIP"], "NA", "{pair:?}");
+    assert_eq!(pair["RELATION"], "NA", "{pair:?}");
+    assert_eq!(pair["DIFFERS"], "NA", "{pair:?}");
 
     // `pca_loadings` with trailing zero / negative-roundoff eigenvalues must emit finite 0.0
     // instead of NaN or inf (`#67.5`).
@@ -559,4 +559,82 @@ fn issue72_1_and_72_3_merged_zero_wes_relatedness_and_sex_check() {
     );
     assert_eq!(status_bed["sexes"]["male"], 30, "{status_bed}");
     assert_eq!(status_bed["sexes"]["female"], 20, "{status_bed}");
+}
+
+#[test]
+fn issue72_3_sex_check_detects_bimodal_y_called_in_97_to_3_imbalanced_cohort() {
+    // M3: 100 samples (97 females with Y_CALLED=0, 3 males with Y_CALLED=1.0). Even with a 3%
+    // minority sex (< 5%), `tail_pair_f64` must detect bimodality on Y_CALLED and classify all 3
+    // males without emitting a false 0/0-padding warning.
+    let n = 100_usize;
+    let store = Store::new_with_profile("locus-gt");
+    let mut vcf = String::from(
+        "##fileformat=VCFv4.3\n\
+         ##contig=<ID=chrX,length=160000000>\n\
+         ##contig=<ID=chrY,length=60000000>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for s in 0..n {
+        let _ = write!(vcf, "\tP{s:03}");
+    }
+    vcf.push('\n');
+    for site in 0..120_usize {
+        let pos = 5_000_000 + site * 400_000;
+        let _ = write!(vcf, "chrX\t{pos}\t.\tA\tG\t50\tPASS\t.\tGT");
+        for s in 0..n {
+            let a0 = usize::from(mix(site + 11, s * 2) % 100 < 35);
+            let a1 = if s < 3 {
+                a0
+            } else {
+                usize::from(mix(site + 11, s * 2 + 1) % 100 < 35)
+            };
+            let gt = ["0/0", "0/1", "1/1"][a0 + a1];
+            let _ = write!(vcf, "\t{gt}");
+        }
+        vcf.push('\n');
+    }
+    for site in 0..40_usize {
+        let pos = 3_000_000 + site * 100_000;
+        let _ = write!(vcf, "chrY\t{pos}\t.\tC\tT\t50\tPASS\t.\tGT");
+        for s in 0..n {
+            let gt = if s < 3 {
+                if mix(site + 99, s).is_multiple_of(2) {
+                    "1/1"
+                } else {
+                    "0/0"
+                }
+            } else {
+                "./."
+            };
+            let _ = write!(vcf, "\t{gt}");
+        }
+        vcf.push('\n');
+    }
+    let vcf_path = store.write("imbalanced97_3.vcf", &vcf);
+    store.run("ingest", &["--input", &vcf_path, "--plaintext"]);
+
+    let out = store.path("sex97_3.tsv");
+    let raw = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args([
+            "sex-check",
+            "--store",
+            &store.path("store"),
+            "--plaintext",
+            "--no-genotype-depth",
+            "--out",
+            &out,
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&raw.stderr);
+    assert!(raw.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("uniformly high"),
+        "97:3 bimodal chrY must not trigger 0/0-padded warning: {stderr}"
+    );
+    let rows = read_tsv(&out);
+    let males = rows.iter().filter(|r| r["SEX"] == "male").count();
+    let females = rows.iter().filter(|r| r["SEX"] == "female").count();
+    assert_eq!((males, females), (3, 97));
 }

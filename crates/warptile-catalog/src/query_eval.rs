@@ -15,10 +15,8 @@
 //! * the copies of the queried allele come first, `*` of another record only has what they leave;
 //! * explicit ploidy exceptions win over the karyotype-derived ploidy.
 
-use std::collections::BTreeMap;
-
 use warptile_core::{
-    ContigId, ContigPloidyKind, CoreError, ModalitySlot, SexKaryotype, SubjectStripeId, WindowId,
+    ContigId, ContigPloidyKind, CoreError, ModalitySlot, SexKaryotype, SubjectStripeId,
     expected_ploidy,
 };
 
@@ -26,82 +24,10 @@ use crate::query::QueryContext;
 use crate::query_bits::Bits;
 use crate::query_overlay::PlaneKind;
 
-/// Opt-in policy treating uncalled (`Band0Uncallable`) positions as homozygous-reference (`0/0`),
-/// matching `bcftools merge -0` semantics genome-wide or within target BED intervals (`#70`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssumeHomRef {
-    /// Optional sorted, merged 0-based half-open intervals `[start, end)` per contig.
-    /// `None` applies genome-wide across all contigs and positions.
-    targets: Option<BTreeMap<ContigId, Vec<(u32, u32)>>>,
-}
-
-impl AssumeHomRef {
-    /// Treats `Band0Uncallable` as hom-ref (`0/0`) across all contigs and positions.
-    #[must_use]
-    pub const fn genome_wide() -> Self {
-        Self { targets: None }
-    }
-
-    /// Treats `Band0Uncallable` as hom-ref (`0/0`) only at positions overlapping `targets`.
-    #[must_use]
-    pub fn with_targets(mut targets: BTreeMap<ContigId, Vec<(u32, u32)>>) -> Self {
-        for spans in targets.values_mut() {
-            spans.sort_unstable();
-            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
-            for (start, end) in spans.drain(..) {
-                if start >= end {
-                    continue;
-                }
-                if let Some(last) = merged.last_mut()
-                    && start <= last.1
-                {
-                    last.1 = last.1.max(end);
-                } else {
-                    merged.push((start, end));
-                }
-            }
-            *spans = merged;
-        }
-        Self {
-            targets: Some(targets),
-        }
-    }
-
-    /// Returns `true` when `(contig, pos)` lies within the assume-hom-ref scope.
-    #[must_use]
-    pub fn covers(&self, contig: ContigId, pos: u32) -> bool {
-        let Some(targets) = &self.targets else {
-            return true;
-        };
-        let Some(spans) = targets.get(&contig) else {
-            return false;
-        };
-        let idx = spans.partition_point(|&(start, _)| start <= pos);
-        idx > 0 && spans.get(idx - 1).is_some_and(|&(_, end)| pos < end)
-    }
-
-    /// Returns `true` when scoped to explicit target BED intervals rather than genome-wide.
-    #[must_use]
-    pub const fn has_targets(&self) -> bool {
-        self.targets.is_some()
-    }
-
-    /// Returns `true` when `window` overlaps at least one target interval (always `true` if
-    /// genome-wide).
-    #[must_use]
-    pub fn overlaps_window(&self, window: WindowId) -> bool {
-        let Some(targets) = &self.targets else {
-            return true;
-        };
-        let Some(spans) = targets.get(&window.contig) else {
-            return false;
-        };
-        let win_start = u32::try_from(window.start_pos_0based()).unwrap_or(u32::MAX);
-        let win_end = u32::try_from(window.end_pos_0based()).unwrap_or(u32::MAX);
-        let idx = spans.partition_point(|&(_, end)| end <= win_start);
-        spans.get(idx).is_some_and(|&(start, _)| start < win_end)
-    }
-}
+#[path = "query_homref.rs"]
+mod homref;
+pub use homref::AssumeHomRef;
+pub(crate) use homref::apply_assume_hom_ref_all;
 
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
 #[derive(Debug, Clone)]
@@ -132,10 +58,14 @@ pub struct ModEvidence {
     /// Subjects whose inferred `*` comes from a deletion called on one / two copies.
     pub(crate) star_hap: Bits,
     pub(crate) star_dip: Bits,
+    /// Explicit `./.` (`Band0Uncallable`) no-call intervals that must stay missing even under
+    /// `--assume-hom-ref` (`bcftools merge -0` semantics).
+    pub(crate) explicit_missing: Bits,
     pub(crate) has_star: bool,
     pub(crate) has_inferred: bool,
     pub(crate) has_ploidy: bool,
     pub(crate) has_star_ploidy: bool,
+    pub(crate) has_explicit_missing: bool,
 }
 
 impl ModEvidence {
@@ -157,10 +87,12 @@ impl ModEvidence {
             ploidy_dip: empty(),
             star_hap: empty(),
             star_dip: empty(),
+            explicit_missing: empty(),
             has_star: false,
             has_inferred: false,
             has_ploidy: false,
             has_star_ploidy: false,
+            has_explicit_missing: false,
         }
     }
 
@@ -186,6 +118,9 @@ impl ModEvidence {
             self.star_hap.clear_all();
             self.star_dip.clear_all();
         }
+        if std::mem::take(&mut self.has_explicit_missing) {
+            self.explicit_missing.clear_all();
+        }
     }
 
     /// Drops every subject outside `mask` from the locus evidence.
@@ -210,6 +145,9 @@ impl ModEvidence {
             self.star_hap.and(mask);
             self.star_dip.and(mask);
         }
+        if self.has_explicit_missing {
+            self.explicit_missing.and(mask);
+        }
     }
 
     /// Records a ploidy exception of one subject.
@@ -232,34 +170,33 @@ impl ModEvidence {
         self.has_star_ploidy = true;
     }
 
-    /// Promotes uncalled (`Band0Uncallable`) active subjects in this modality to passing hom-ref
-    /// (`0/0`), while preserving inferred spanning deletions (`*`) and explicit low-GQ ref calls
-    /// that failed `--min-gq` (`called & !ref_pass`).
-    pub(crate) fn apply_assume_hom_ref(&mut self) {
+    pub(crate) fn any_evidence_word(&self, w: usize) -> u64 {
         if !self.in_scope {
-            return;
+            return 0;
         }
-        let words = self.ref_pass.as_words().len();
-        for w in 0..words {
-            let active = self.active.as_words().get(w).copied().unwrap_or(0);
-            let ref_pass = self.ref_pass.as_words().get(w).copied().unwrap_or(0);
-            let called = self.called.as_words().get(w).copied().unwrap_or(0);
-            let inferred = if self.has_inferred {
-                self.inferred_het.as_words().get(w).copied().unwrap_or(0)
-                    | self.inferred_hom.as_words().get(w).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            // Only subjects that are truly uncalled (`!called`) and not covered by an inferred
-            // spanning deletion (`!inferred`) are promoted to `0/0`.
-            let promote = active & !called & !inferred;
-            if let Some(slot) = self.ref_pass.words_mut().get_mut(w) {
-                *slot = ref_pass | promote;
-            }
-            if let Some(slot) = self.called.words_mut().get_mut(w) {
-                *slot = called | promote;
-            }
+        let active = self.active.as_words().get(w).copied().unwrap_or(0);
+        if active == 0 {
+            return 0;
         }
+        let mut mask = self.called.as_words().get(w).copied().unwrap_or(0)
+            | self.carriers.as_words().get(w).copied().unwrap_or(0);
+        if self.has_star {
+            mask |= self.star_het.as_words().get(w).copied().unwrap_or(0)
+                | self.star_hom.as_words().get(w).copied().unwrap_or(0);
+        }
+        if self.has_inferred {
+            mask |= self.inferred_het.as_words().get(w).copied().unwrap_or(0)
+                | self.inferred_hom.as_words().get(w).copied().unwrap_or(0);
+        }
+        if self.has_explicit_missing {
+            mask |= self
+                .explicit_missing
+                .as_words()
+                .get(w)
+                .copied()
+                .unwrap_or(0);
+        }
+        active & mask
     }
 
     fn explicit(&self, out: &mut Bits) {

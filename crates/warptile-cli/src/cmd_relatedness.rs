@@ -62,8 +62,8 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     apply_assume_hom_ref(
         &mut engine,
         &meta,
-        args.filter.assume_hom_ref,
-        args.filter.assume_hom_ref_bed.as_deref(),
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
     )?;
     warn_about_basis(&engine, args.min_gq.is_some());
     warn_if_unused(&meta, "relatedness compares")?;
@@ -172,10 +172,14 @@ pub fn name_of(meta: &StoreMeta, subject: GlobalSubjectId) -> String {
     entry.map_or_else(|| format!("id:{}", subject.0), |e| e.name().to_owned())
 }
 
-/// Canonical human autosome contigs (`1..=22` / `chr1..=chr22`), excluding unplaced/decoy contigs
-/// (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`, `HLA*`, `hs37d5`, `#72.1`). If the registry has
-/// no numbered `1..=22` contigs (e.g. a non-human organism), keeps all non-decoy contigs.
+/// Canonical autosome contigs (`1..=22` / `chr1..=chr22` on human assemblies), excluding
+/// unplaced/decoy contigs (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`, `HLA*`, `hs37d5`,
+/// `#72.1`). Non-human assemblies containing numbered autosomes `>= 23` (or lacking `1..=22`) keep
+/// all non-decoy contigs; excluded contigs are logged with a hint to pass `--all-contigs` (`M7`).
 fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
+    let has_over_22 = contigs
+        .iter()
+        .any(|(_, name)| plain_chrom(name).parse::<u16>().is_ok_and(|n| n > 22));
     let numbered: BTreeSet<ContigId> = contigs
         .iter()
         .filter(|(_, name)| {
@@ -185,14 +189,32 @@ fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
         })
         .map(|(id, _)| id)
         .collect();
-    if !numbered.is_empty() {
-        return numbered;
-    }
-    contigs
+    let kept: BTreeSet<ContigId> = if !numbered.is_empty() && !has_over_22 {
+        numbered
+    } else {
+        contigs
+            .iter()
+            .filter(|(_, name)| !is_decoy_or_unplaced(name))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let excluded: Vec<&str> = contigs
         .iter()
-        .filter(|(_, name)| !is_decoy_or_unplaced(name))
-        .map(|(id, _)| id)
-        .collect()
+        .filter(|(id, name)| {
+            !kept.contains(id) && !matches!(plain_chrom(name), "X" | "Y" | "MT" | "M")
+        })
+        .map(|(_, name)| name)
+        .collect();
+    if !excluded.is_empty() {
+        let preview: Vec<&str> = excluded.iter().copied().take(5).collect();
+        tracing::info!(
+            "relatedness excluded {} non-canonical/decoy contig(s) ({}{}); pass --all-contigs to include them",
+            excluded.len(),
+            preview.join(", "),
+            if excluded.len() > 5 { ", ..." } else { "" }
+        );
+    }
+    kept
 }
 
 fn is_decoy_or_unplaced(name: &str) -> bool {
@@ -267,10 +289,13 @@ impl Report<'_> {
         self.kinship
             .pairs
             .iter()
-            .filter(|p| p.kinship >= self.least)
+            .filter(|p| p.kinship.is_finite() && p.kinship >= self.least)
     }
 
     fn relation(&self, pair: &KinshipPair) -> &'static str {
+        if !pair.kinship.is_finite() {
+            return "NA";
+        }
         let relation = LIMITS
             .get(degree(pair.kinship))
             .map_or("unrelated", |l| l.1);
@@ -292,6 +317,9 @@ impl Report<'_> {
     /// Whether the pedigree states another relationship. Neighbouring degrees overlap from the second
     /// on, so that these pairs count only if they differ by more than one.
     fn differs(&self, pair: &KinshipPair) -> Option<bool> {
+        if !pair.kinship.is_finite() {
+            return None;
+        }
         let stated = self.stated?.get(&pair.pair).copied().unwrap_or(0.0);
         let (found, stated) = (degree(pair.kinship), degree(stated));
         let allowed = usize::from(found.min(stated) > 1);
@@ -310,26 +338,36 @@ impl Report<'_> {
             let name = |i: usize| self.names.get(i).map_or(".", String::as_str);
             let part = |count: u32| {
                 if pair.sites == 0 {
-                    0.0
+                    "NA".to_owned()
                 } else {
-                    f64::from(count) / f64::from(pair.sites)
+                    format!("{:.6}", f64::from(count) / f64::from(pair.sites))
                 }
+            };
+            let kinship_str = if pair.kinship.is_finite() {
+                format!("{:.6}", pair.kinship)
+            } else {
+                "NA".to_owned()
             };
             // Formatting into a `String` cannot fail.
             let _ = write!(
                 out,
-                "{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 name(a),
                 name(b),
                 pair.sites,
                 part(pair.het_het),
                 part(pair.ibs0),
-                pair.kinship,
+                kinship_str,
                 self.relation(pair),
             );
-            if let (Some(stated), Some(differs)) = (self.stated, self.differs(pair)) {
+            if let Some(stated) = self.stated {
                 let stated = stated.get(&pair.pair).copied().unwrap_or(0.0);
-                let _ = write!(out, "\t{stated}\t{}", if differs { "yes" } else { "no" });
+                let differs = match self.differs(pair) {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "NA",
+                };
+                let _ = write!(out, "\t{stated}\t{differs}");
             }
             out.push('\n');
         }

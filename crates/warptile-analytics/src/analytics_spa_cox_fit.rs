@@ -77,21 +77,14 @@ impl EmpiricalSupport {
             }
         }
         let tol = 1e-12 * bound.abs().max(1.0);
-        if upper {
-            if target > bound + tol {
-                Some(0.0)
-            } else if target >= bound - tol {
-                Some(log_p.exp().clamp(f64::MIN_POSITIVE, 1.0))
-            } else {
-                None
-            }
-        } else if target < bound - tol {
-            Some(0.0)
-        } else if target <= bound + tol {
-            Some(log_p.exp().clamp(f64::MIN_POSITIVE, 1.0))
+        let at_or_beyond = if upper {
+            target >= bound - tol
         } else {
-            None
-        }
+            target <= bound + tol
+        };
+        // Floor at the finite discrete boundary probability mass rather than `0.0` so extreme
+        // scores never emit `P = 0` / `z = inf` (`#67.4` M6).
+        at_or_beyond.then(|| log_p.exp().clamp(f64::MIN_POSITIVE, 1.0))
     }
 }
 

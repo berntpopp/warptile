@@ -421,12 +421,10 @@ pub fn load_staar_weights(
                         .entry((set_id, mat.allele_uid))
                         .or_insert_with(|| vec![None; total_tracks]);
                     for (offset, &(field_idx, _, _)) in parsed_specs.iter().enumerate() {
-                        let raw = window.number(field_idx, site_idx, pos_idx);
-                        let val = if raw.is_finite() || pos_idx.is_none() {
-                            f64::from(raw)
-                        } else {
-                            f64::from(window.number(field_idx, site_idx, None))
-                        };
+                        // Use per-gene score when `pos_idx` is `Some(_)`, falling back to the
+                        // site-level score ONLY when `pos_idx` is `None` (noncoding `--mask-bed`
+                        // variants without gene rows, `#71` M2).
+                        let val = f64::from(window.number(field_idx, site_idx, pos_idx));
                         if val.is_finite()
                             && let Some(dst) = slot_vec.get_mut(base_slot.saturating_add(offset))
                         {

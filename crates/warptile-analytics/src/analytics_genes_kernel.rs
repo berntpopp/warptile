@@ -17,12 +17,16 @@ use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa};
 use crate::analytics_staar::AnnotationScale;
 use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 
-/// Attaches tile-decoded phased heterozygous haplotype bits to `alleles` using `sentinel_ps`.
+/// Attaches tile-decoded phased heterozygous haplotype bits to `alleles`, assigning
+/// `Some(sentinel_ps)` ONLY to subjects for which `is_contig_wide(subject)` returns `true`
+/// (`#71` B2: callsets declaring explicit `PS`/`PSL`/`PID` receive `None` so distinct `PS` blocks
+/// are never collapsed into confirmed cis).
 pub(super) fn attach_phased_hets(
     index: &SubjectIndex,
     phased_hets: &BTreeMap<AlleleUid, Vec<(GlobalSubjectId, u8)>>,
     alleles: &mut [GeneAllele],
     sentinel_ps: u64,
+    is_contig_wide: impl Fn(GlobalSubjectId) -> bool,
 ) {
     for allele in alleles {
         let Some(hets) = phased_hets.get(&allele.allele_uid) else {
@@ -33,7 +37,8 @@ pub(super) fn attach_phased_hets(
             if let Ok(idx) = index.subjects.binary_search(&subject)
                 && let Ok(sub_idx) = u32::try_from(idx)
             {
-                entries.push((sub_idx, hap_bit, Some(sentinel_ps)));
+                let ps = is_contig_wide(subject).then_some(sentinel_ps);
+                entries.push((sub_idx, hap_bit, ps));
             }
         }
         entries.sort_unstable_by_key(|&(sub, _, _)| sub);
@@ -140,6 +145,7 @@ impl GenePlan {
             modality: None,
             traits,
             constant_covariates: vec![Vec::new(); n],
+            phase_mode: super::GenePhaseMode::Off,
         }
     }
 

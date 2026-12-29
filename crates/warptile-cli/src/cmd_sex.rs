@@ -49,8 +49,8 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
     apply_assume_hom_ref(
         &mut engine,
         &meta,
-        args.filter.assume_hom_ref,
-        args.filter.assume_hom_ref_bed.as_deref(),
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
     )?;
     warn_about_basis(&engine, args.min_gq.is_some());
     meta.ensure_samples_loaded()?;
@@ -103,17 +103,31 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
     y_parts.sort_unstable_by(f64::total_cmp);
     let mut y_alts: Vec<u32> = evidence.genotypes.iter().map(|g| g.y_alt).collect();
     y_alts.sort_unstable();
-    let cohort = Cohort {
+    let mut cohort = Cohort {
         samples: evidence.subjects.len(),
         y_sites: evidence.y_sites,
-        y_called: quantile_pair_f64(&y_parts),
-        y_alt: quantile_pair_u32(&y_alts),
+        y_called: tail_pair_f64(&y_parts),
+        y_alt: tail_pair_u32(&y_alts),
+        has_x_female: false,
+        has_two_x_clusters: false,
     };
+    let mut has_x_male = false;
+    let mut has_x_female = false;
+    for g in &evidence.genotypes {
+        match cohort.looks_like_one_x(g) {
+            Some(true) => has_x_male = true,
+            Some(false) => has_x_female = true,
+            None => {}
+        }
+    }
+    cohort.has_x_female = has_x_female;
+    cohort.has_two_x_clusters = has_x_male && has_x_female;
     if cohort.y_called_is_uniformly_high() {
         warn!(
-            "chrY call rate is uniformly high across the cohort ({:.2}..{:.2}), likely 0/0-padded \
-             from `bcftools merge -0` or `--assume-hom-ref`; using chrY non-ref alternate counts \
-             (`Y_ALT`) instead of `Y_CALLED`",
+            "chrY call rate is uniformly high across the cohort ({:.2}..{:.2}) despite diploid \
+             chrX samples, likely 0/0-padded from `bcftools merge -0` or `--assume-hom-ref`; \
+             ignoring uniform `Y_CALLED` and using chrY non-ref alternate counts (`Y_ALT`) when \
+             supported by chrX clusters",
             cohort.y_called.0, cohort.y_called.1
         );
     }
@@ -231,28 +245,33 @@ impl Sample {
     }
 }
 
-fn quantile_pair_f64(sorted: &[f64]) -> (f64, f64) {
+/// Outlier-resistant lower/upper tail pair: trims a single extreme sample on each side when
+/// `n >= 40` so 1 outlier cannot spoof bimodality, while still detecting `< 5%` minority sexes
+/// (e.g. a 97:3 cohort has 3 minority samples, `#72.3` M3).
+fn tail_pair_f64(sorted: &[f64]) -> (f64, f64) {
     let n = sorted.len();
     if n == 0 {
         return (1.0, 0.0);
     }
-    let lo = sorted.get(n / 20).copied().unwrap_or(1.0);
+    let trim = usize::from(n >= 40);
+    let lo = sorted.get(trim).copied().unwrap_or(1.0);
     let hi = sorted
-        .get(n.saturating_mul(19) / 20)
+        .get(n.saturating_sub(1 + trim))
         .or_else(|| sorted.last())
         .copied()
         .unwrap_or(0.0);
     (lo, hi)
 }
 
-fn quantile_pair_u32(sorted: &[u32]) -> (u32, u32) {
+fn tail_pair_u32(sorted: &[u32]) -> (u32, u32) {
     let n = sorted.len();
     if n == 0 {
         return (0, 0);
     }
-    let lo = sorted.get(n / 20).copied().unwrap_or(0);
+    let trim = usize::from(n >= 40);
+    let lo = sorted.get(trim).copied().unwrap_or(0);
     let hi = sorted
-        .get(n.saturating_mul(19) / 20)
+        .get(n.saturating_sub(1 + trim))
         .or_else(|| sorted.last())
         .copied()
         .unwrap_or(0);
@@ -263,7 +282,7 @@ fn table(samples: &[Sample], y_sites: u32) -> String {
     let number = |value: Option<f64>| value.map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}"));
     let mut out = String::from(
         "#IID\tSEX\tKARYOTYPE\tSTATED\tDIFFERS\tX_CALLED\tX_F\tX_HET_PER_HOMALT\tX_HAPLOID\t\
-         Y_CALLED\tY_ALT\tDEPTH_SOURCE\tX_DEPTH\tY_DEPTH\tY_READS\n",
+         Y_CALLED\tDEPTH_SOURCE\tX_DEPTH\tY_DEPTH\tY_READS\tY_ALT\n",
     );
     for sample in samples {
         let genotypes = &sample.genotypes;
@@ -285,11 +304,11 @@ fn table(samples: &[Sample], y_sites: u32) -> String {
             number(het_ratio(genotypes)),
             number(part(genotypes.x_haploid, genotypes.x_called)),
             number(part(genotypes.y_called, y_sites)),
-            genotypes.y_alt,
             sample.depth.map_or("NA", |d| d.source),
             number(sample.depth.and_then(|d| d.x)),
             number(sample.depth.and_then(|d| d.y)),
             number(sample.depth.and_then(|d| d.y_reads)),
+            genotypes.y_alt,
         );
     }
     out

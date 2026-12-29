@@ -390,7 +390,7 @@ impl CoxNullModel {
         target: f64,
         upper: bool,
     ) -> f64 {
-        if v0 <= 1e-15
+        if v0 <= 1e-12 * variance.max(1e-30)
             && let Some(boundary_p) = self
                 .support
                 .discrete_boundary_tail(grouped_g, target, upper)

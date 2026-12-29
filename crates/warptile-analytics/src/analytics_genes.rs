@@ -17,7 +17,9 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use warptile_core::{AlleleUid, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId};
+use warptile_core::{
+    AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
+};
 
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::{Trait, TraitKind, fit_traits};
@@ -90,6 +92,18 @@ impl Default for GeneTestOptions {
     }
 }
 
+/// Phase-loading mode for [`GenePlan`]: off by default so non-recessive gene tests do not decode
+/// tile `PhasePlane` (`M1`), or enabled for subjects whose callsets declare no explicit phase sets
+/// (`PS`/`PSL`/`PID`) so contig-wide phased contigs can exclude confirmed cis pairs without
+/// falsely collapsing distinct read-backed `PS` blocks (`B2`).
+#[derive(Debug, Clone, Default)]
+pub(super) enum GenePhaseMode {
+    #[default]
+    Off,
+    ContigWideAll,
+    ContigWideSubjects(BTreeSet<GlobalSubjectId>),
+}
+
 /// Subjects, traits and covariates of gene tests.
 pub struct GenePlan {
     pub(crate) index: SubjectIndex,
@@ -97,6 +111,23 @@ pub struct GenePlan {
     pub(crate) traits: Vec<Trait>,
     /// Per trait, the covariates left out because all its subjects share one value.
     pub constant_covariates: Vec<Vec<String>>,
+    pub(super) phase_mode: GenePhaseMode,
+}
+
+impl GenePlan {
+    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, treating all subjects as
+    /// contig-wide phased (callsets with no explicit `PS`/`PSL`/`PID` headers, `#71` B2 + M1).
+    pub fn enable_contig_wide_phase_all(&mut self) {
+        self.phase_mode = GenePhaseMode::ContigWideAll;
+    }
+
+    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, assigning the contig-wide
+    /// phase-set sentinel ONLY to subjects in `subjects` (those whose active callsets declare no
+    /// `PS`/`PSL`/`PID` headers; subjects with explicit `PS` headers remain unphased here so
+    /// cross-`PS` `0|1` pairs are never falsely excluded as cis, `#71` B2 + M1).
+    pub fn enable_contig_wide_phase(&mut self, subjects: BTreeSet<GlobalSubjectId>) {
+        self.phase_mode = GenePhaseMode::ContigWideSubjects(subjects);
+    }
 }
 
 /// Genotypes of an allele, to be tested with others.
@@ -200,6 +231,7 @@ pub(crate) fn gene_plan(
         modality,
         traits,
         constant_covariates,
+        phase_mode: GenePhaseMode::Off,
     })
 }
 
@@ -221,6 +253,7 @@ pub(crate) fn gene_alleles(
         only: plan.modality,
         alleles: Some(alleles),
     };
+    let need_phase = !matches!(plan.phase_mode, GenePhaseMode::Off);
     let ctx = engine.query_context();
     let phased_hets = engine.leaving_tile_cache(window, || {
         for_each_site(ctx, &plan.index, window, &request, |site| {
@@ -231,7 +264,7 @@ pub(crate) fn gene_alleles(
             out.extend(GeneAllele::new(site, copies));
             Ok(())
         })?;
-        if out.is_empty() {
+        if !need_phase || out.is_empty() {
             return Ok(std::collections::BTreeMap::new());
         }
         window_phased_hets(ctx, window, request.order, plan.modality, alleles)
@@ -242,6 +275,11 @@ pub(crate) fn gene_alleles(
             &phased_hets,
             &mut out,
             CONTIG_PHASE_SET_SENTINEL,
+            |subject| match &plan.phase_mode {
+                GenePhaseMode::Off => false,
+                GenePhaseMode::ContigWideAll => true,
+                GenePhaseMode::ContigWideSubjects(set) => set.contains(&subject),
+            },
         );
     }
     Ok(out)
@@ -467,6 +505,11 @@ impl<'a> Fitted<'a> {
             // Pure biallelic recessive / compound-het burden test without mixing additive SKAT/ACAT
             // into `P` (#35 Part B M9), tallying biallelic carriers directly (#71).
             let (entries, biallelic_carriers) = self.combine_recessive(&all);
+            if biallelic_carriers.is_empty() {
+                // Never emit a BETA / P-value purely from imputed missingness probabilities when
+                // zero observed biallelic carriers exist (`#71` H3).
+                return (out, None);
+            }
             for group in biallelic_carriers.iter().filter_map(|&s| self.group(s)) {
                 let group = if group == 0 {
                     &mut out.cases

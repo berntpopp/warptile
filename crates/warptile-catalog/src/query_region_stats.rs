@@ -251,17 +251,25 @@ fn plane_has_called_ref_blocks(plane: &warptile_stripe::CallabilityPlane) -> boo
 
 impl WarptileEngine {
     /// Returns `true` when this store contains live variant data and zero called reference blocks
-    /// (`Band1Low..=Band3HighPass`) across WAL and sampled compacted tiles (`total_ref_blocks == 0`,
-    /// e.g. single-sample variant-only VCF ingest without gVCF reference blocks, `#70`).
+    /// (`Band1Low..=Band3HighPass`) across bounded WAL samples (up to 64 windows/stripe) and up to
+    /// 8 compacted tiles (`total_ref_blocks == 0`, e.g. single-sample variant-only VCF ingest
+    /// without gVCF reference blocks, `#70`).
+    ///
+    /// Lazy read-only directory handles return `false` without hydrating tiles.
     #[must_use]
     pub fn is_variant_only_store(&self) -> bool {
+        const MAX_WAL_WINDOWS_PER_STRIPE: usize = 64;
         if self.lazy_readonly || self.vectors.is_empty() {
             return false;
         }
         let mut saw_data = false;
         let wal = self.wal.view();
         for &stripe in self.vectors.keys() {
-            for window in wal.windows_of_stripe(stripe) {
+            for window in wal
+                .windows_of_stripe(stripe)
+                .into_iter()
+                .take(MAX_WAL_WINDOWS_PER_STRIPE)
+            {
                 let facts = fold_facts(Vec::new(), window, wal.entries(window, stripe), false);
                 for fact in &facts {
                     if !is_fact_live(fact, self.vectors.get(&stripe)) {
@@ -310,7 +318,14 @@ impl WarptileEngine {
                     Ok((false, found_sites))
                 });
             match probe {
-                Ok((true, _)) | Err(_) => return false,
+                Ok((true, _)) => return false,
+                Err(err) => {
+                    tracing::warn!(
+                        window = ?tile_id.window,
+                        "could not inspect compacted tile for reference blocks: {err}"
+                    );
+                    return false;
+                }
                 Ok((false, found_sites)) => saw_data |= found_sites,
             }
         }

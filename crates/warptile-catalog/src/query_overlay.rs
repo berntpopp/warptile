@@ -54,9 +54,11 @@ pub(crate) enum PlaneKind {
     StarDip = 13,
     /// Inferred `*` of a deletion whose ploidy is the usual one, or not recorded.
     StarUsual = 14,
+    /// Explicit `./.` (`Band0Uncallable`) interval blocking `--assume-hom-ref` promotion.
+    ExplicitMissing = 15,
 }
 
-const PLANE_KINDS: usize = 15;
+const PLANE_KINDS: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 struct CountedPlane {
@@ -228,6 +230,7 @@ impl IntervalSweep {
         ev.has_ploidy |= merge(PlaneKind::PloidyDip, &mut ev.ploidy_dip);
         ev.has_star_ploidy |= merge(PlaneKind::StarHap, &mut ev.star_hap);
         ev.has_star_ploidy |= merge(PlaneKind::StarDip, &mut ev.star_dip);
+        ev.has_explicit_missing |= merge(PlaneKind::ExplicitMissing, &mut ev.explicit_missing);
         if let Some(usual) = bits(PlaneKind::StarUsual) {
             // One copy is never more than the usual number.
             ev.star_hap.andnot(usual);
@@ -324,7 +327,8 @@ impl HotOverlay {
                     out.calls.push((pos, c));
                 }
                 Fact::Band(b) | Fact::Run(b) => {
-                    let (pass, called) = if matches!(fact, Fact::Run(_)) {
+                    let is_run = matches!(fact, Fact::Run(_));
+                    let (pass, called) = if is_run {
                         (PlaneKind::RunPass, PlaneKind::RunCalled)
                     } else {
                         (PlaneKind::RefPass, PlaneKind::Called)
@@ -335,6 +339,8 @@ impl HotOverlay {
                     }
                     if b.band.meets(CallabilityBand::Band1Low) {
                         push(called, span);
+                    } else if !is_run {
+                        push(PlaneKind::ExplicitMissing, span);
                     }
                 }
                 Fact::Star(s) => {

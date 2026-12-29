@@ -344,3 +344,171 @@ chr1\t20200\tC\tT\t.\tMODIFIER\t1.0\t10.0\n";
     let p_bin: f64 = bin_ur["P_STAAR_O"].parse().unwrap();
     assert!(p_bin.is_finite() && p_bin < 1e-2, "{bin_ur:?}");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn issue71_b2_h3_m2_cross_ps_stays_biallelic_zero_obs_skips_and_two_gene_no_score_leak() {
+    // B2: Read-backed phased VCF declaring `##FORMAT=<ID=PS,...>`:
+    //   - S000..S010 (10 cases) carry `0|1` at v1 (PS=100) and `0|1` at v2 (PS=200) -> DIFFERENT PS
+    //     blocks with same hap bit! Must NOT be falsely excluded as cis; stays biallelic!
+    // H3: GENE_MISS has case-only `./.` at v4 and monoallelic het at v3 -> 0 observed biallelic
+    //     carriers! Must emit `CARRIERS_CASES=0`, `CARRIERS_CONTROLS=0`, `BETA=NA`, `P=NA`.
+    // M2: 2-gene site (pos 5000) annotated for both GENE_SCORE (CADD=40.0) and GENE_NOSCORE
+    //     (CADD=NA). `GENE_NOSCORE` must NOT inherit `GENE_SCORE`'s CADD=40.0 score!
+    let n = 80_usize;
+    let store = Store::new();
+    let mut vcf = String::from(
+        "##fileformat=VCFv4.3\n\
+         ##contig=<ID=chr1,length=240000000>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         ##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for i in 0..n {
+        let _ = write!(vcf, "\tS{i:03}");
+    }
+    vcf.push('\n');
+
+    for &(pos, ps) in &[(1000_u32, 100_u32), (1200, 200)] {
+        let _ = write!(vcf, "chr1\t{pos}\t.\tA\tG\t50\tPASS\t.\tGT:GQ:PS");
+        for s in 0..n {
+            let cell = if s < 10 {
+                format!("0|1:50:{ps}")
+            } else {
+                "0|0:50:.".to_owned()
+            };
+            let _ = write!(vcf, "\t{cell}");
+        }
+        vcf.push('\n');
+    }
+
+    let _ = write!(vcf, "chr1\t3000\t.\tC\tT\t50\tPASS\t.\tGT:GQ:PS");
+    for s in 0..n {
+        let cell = if s < 2 { "0/1:50:." } else { "0/0:50:." };
+        let _ = write!(vcf, "\t{cell}");
+    }
+    vcf.push('\n');
+    let _ = write!(vcf, "chr1\t3200\t.\tC\tT\t50\tPASS\t.\tGT:GQ:PS");
+    for s in 0..n {
+        let cell = if s < 4 {
+            "./.:0:."
+        } else if s == 40 {
+            "0/1:50:."
+        } else {
+            "0/0:50:."
+        };
+        let _ = write!(vcf, "\t{cell}");
+    }
+    vcf.push('\n');
+
+    for &(pos, lo, hi) in &[(5000_u32, 0_usize, 10_usize), (5200, 40, 48)] {
+        let _ = write!(vcf, "chr1\t{pos}\t.\tG\tA\t50\tPASS\t.\tGT:GQ:PS");
+        for s in 0..n {
+            let cell = if (lo..hi).contains(&s) {
+                "0/1:50:."
+            } else {
+                "0/0:50:."
+            };
+            let _ = write!(vcf, "\t{cell}");
+        }
+        vcf.push('\n');
+    }
+
+    let vcf_path = store.write("b2_h3_m2.vcf", &vcf);
+    store.run("ingest", &["--input", &vcf_path, "--plaintext"]);
+
+    let ann = "CHROM\tPOS\tREF\tALT\tGENE\tIMPACT\tCADD\n\
+               chr1\t1000\tA\tG\tGENE_PS\tHIGH\t25.0\n\
+               chr1\t1200\tA\tG\tGENE_PS\tHIGH\t25.0\n\
+               chr1\t3000\tC\tT\tGENE_MISS\tHIGH\t25.0\n\
+               chr1\t3200\tC\tT\tGENE_MISS\tHIGH\t25.0\n\
+               chr1\t5000\tG\tA\tGENE_SCORE\tHIGH\t40.0\n\
+               chr1\t5000\tG\tA\tGENE_NOSCORE\tHIGH\tNA\n\
+               chr1\t5200\tG\tA\tGENE_SCORE\tHIGH\t0.01\n\
+               chr1\t5200\tG\tA\tGENE_NOSCORE\tHIGH\t0.01\n";
+    let ann_path = store.write("ann_b2.tsv", ann);
+    store.run(
+        "annotate",
+        &["--input", &ann_path, "--fields", "CADD", "--plaintext"],
+    );
+
+    let mut pheno = String::from("SAMPLE\tCASE\n");
+    for s in 0..n {
+        let _ = writeln!(pheno, "S{s:03}\t{}", usize::from(s < 40));
+    }
+    let pheno_path = store.write("pheno_b2.tsv", &pheno);
+
+    let rec_out = store.path("rec_b2.tsv");
+    store.run(
+        "gene-test",
+        &[
+            "--plaintext",
+            "--phenotypes",
+            &pheno_path,
+            "--case-control",
+            "--recessive-compound-het",
+            "--genes",
+            "GENE_PS,GENE_MISS",
+            "--mask",
+            "lof=HIGH",
+            "--max-af",
+            "0.5",
+            "--out",
+            &rec_out,
+        ],
+    );
+    let rec_rows = read_tsv(&rec_out);
+    let ps_row = rec_rows.iter().find(|r| r["GENE"] == "GENE_PS").unwrap();
+    assert_eq!(
+        ps_row["CARRIERS_CASES"], "10",
+        "B2: cross-PS 0|1 pairs must stay biallelic, not excluded as cis: {ps_row:?}"
+    );
+    let miss_row = rec_rows.iter().find(|r| r["GENE"] == "GENE_MISS").unwrap();
+    assert_eq!(miss_row["CARRIERS_CASES"], "0");
+    assert_eq!(miss_row["CARRIERS_CONTROLS"], "0");
+    assert_eq!(
+        miss_row["BETA"], "NA",
+        "H3: zero observed biallelic carriers must not emit BETA from missingness: {miss_row:?}"
+    );
+    assert_eq!(miss_row["P_BURDEN"], "NA");
+    assert_eq!(miss_row["P"], "NA");
+
+    let staar_out = store.path("staar_m2.tsv");
+    store.run(
+        "gene-test",
+        &[
+            "--plaintext",
+            "--phenotypes",
+            &pheno_path,
+            "--case-control",
+            "--genes",
+            "GENE_SCORE,GENE_NOSCORE",
+            "--mask",
+            "lof=HIGH",
+            "--max-af",
+            "0.5",
+            "--staar-weights",
+            "CADD:phred",
+            "--out",
+            &staar_out,
+        ],
+    );
+    let staar_rows = read_tsv(&staar_out);
+    let p_score: f64 = staar_rows
+        .iter()
+        .find(|r| r["GENE"] == "GENE_SCORE")
+        .unwrap()["P_STAAR_O"]
+        .parse()
+        .unwrap();
+    let p_noscore: f64 = staar_rows
+        .iter()
+        .find(|r| r["GENE"] == "GENE_NOSCORE")
+        .unwrap()["P_STAAR_O"]
+        .parse()
+        .unwrap();
+    assert!(
+        p_score < p_noscore * 0.5,
+        "M2: GENE_NOSCORE leaked GENE_SCORE's CADD score ({p_score:.4e} vs {p_noscore:.4e})"
+    );
+}

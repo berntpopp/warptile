@@ -1,5 +1,6 @@
 //! `warptile gene-test`: tests of all rare alleles of a gene together.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,8 +10,8 @@ use serde_json::json;
 use warptile_analytics::{
     GeneAllele, GenePlan, GeneTestOptions, GwasRegion, relatives_memory_budget,
 };
-use warptile_catalog::WarptileEngine;
-use warptile_core::{ContigId, CoreError, ModalitySlot, WindowId};
+use warptile_catalog::{CallsetStatus, WarptileEngine};
+use warptile_core::{ContigId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, WindowId};
 
 use crate::args_analytics::GeneTestArgs;
 use crate::cmd_analytics::{finish, region, set};
@@ -25,7 +26,8 @@ use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
 use crate::selection::{describe_rejected, reject_genotypes};
-use crate::store_open::apply_assume_hom_ref;
+use crate::store_meta::StoreMeta;
+use crate::store_open::open_store_for_read;
 use crate::traits::Traits;
 
 /// Genotypes read so far of a gene.
@@ -43,14 +45,16 @@ pub(super) struct Gathered {
 pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let mut options = options(args)?;
-    let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    let (mut engine, mut meta, _keyring) = if options.recessive_compound_het {
+        // Load callset headers so `--recessive-compound-het` can distinguish contig-wide phased
+        // callsets (no `PS`/`PSL`/`PID`) from read-backed phased callsets (`#71` B2).
+        let (e, mut m, k) = open_store_for_read(&args.access).await?;
+        m.ensure_headers_loaded()?;
+        (e, m, k)
+    } else {
+        open_store_for_query(&args.access).await?
+    };
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.filter.assume_hom_ref,
-        args.filter.assume_hom_ref_bed.as_deref(),
-    )?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);
@@ -70,6 +74,9 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     if let Some(f) = call_filter.filter(|_| args.loco.loco) {
         f.reset_for_region(&mut engine, region)?;
     }
+    let contig_wide_phase = options
+        .recessive_compound_het
+        .then(|| contig_wide_phased_subjects(&engine, &meta, modality));
     let relatives_budget = relatives_memory_budget();
     let mut first: Option<Described> = None;
     let mut plan = |contig: Option<ContigId>| {
@@ -81,6 +88,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
             depth.as_ref(),
             relatives_budget,
             contig,
+            contig_wide_phase.as_ref(),
             &mut first,
         )
     };
@@ -264,6 +272,7 @@ fn build_gene_plan(
     depth: Option<&warptile_analytics::DepthFilter>,
     relatives_budget: u64,
     contig: Option<ContigId>,
+    contig_wide_phase: Option<&BTreeSet<GlobalSubjectId>>,
     first: &mut Option<Described>,
 ) -> Result<GenePlan, CoreError> {
     let (columns, own) = loco.of(contig);
@@ -274,6 +283,9 @@ fn build_gene_plan(
         &own,
         modality,
     )?;
+    if let Some(subjects) = contig_wide_phase {
+        plan.enable_contig_wide_phase(subjects.clone());
+    }
     let reports = traits
         .related
         .as_ref()
@@ -284,6 +296,46 @@ fn build_gene_plan(
         plan.require_depth(depth.clone());
     }
     Ok(plan)
+}
+
+/// Subjects whose active germline callset headers declare NO phase-set tags (`PS`, `PSL`, `PID`),
+/// matching `compound_phase.rs` `Sets::None`: only these subjects may treat tile `PhasePlane`
+/// `0|1`/`1|0` order as contig-wide cis/trans (`#71` B2).
+fn contig_wide_phased_subjects(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    modality: Option<ModalitySlot>,
+) -> BTreeSet<GlobalSubjectId> {
+    let mut contig_wide = BTreeSet::new();
+    let mut has_phase_sets = BTreeSet::new();
+    for (_, callset) in engine.callsets() {
+        if callset.status != CallsetStatus::Active
+            || callset.partition != PartitionKind::GermlineDiploid
+            || modality.is_some_and(|m| callset.modality != m)
+        {
+            continue;
+        }
+        let declares_ps = callset
+            .header_template_sha256
+            .as_ref()
+            .and_then(|digest| meta.headers.get(digest))
+            .is_none_or(|header| {
+                ["PS", "PSL", "PID"].into_iter().any(|key| {
+                    let prefix = format!("##FORMAT=<ID={key},");
+                    header.meta_lines().iter().any(|l| l.starts_with(&prefix))
+                })
+            });
+        if declares_ps {
+            has_phase_sets.insert(callset.subject);
+        } else {
+            contig_wide.insert(callset.subject);
+        }
+    }
+    // If a subject has multiple modalities and any declares explicit PS, do not merge them as cis.
+    for subj in has_phase_sets {
+        contig_wide.remove(&subj);
+    }
+    contig_wide
 }
 
 fn setup_call_filter(
