@@ -78,7 +78,10 @@ pub struct GeneTestOptions {
 impl Default for GeneTestOptions {
     fn default() -> Self {
         Self {
-            collapse_copies: 10,
+            // Collapse singletons (`MAC == 1`) only by default so `MAC >= 2` bidirectional signals
+            // are preserved on clinical WES cohorts (`0` disables collapsing; `10` reproduces
+            // legacy biobank collapsing, `#76`).
+            collapse_copies: 1,
             weights: [1.0, 25.0],
             min_call_rate: 0.9,
             max_call_rate_difference: 1.0,

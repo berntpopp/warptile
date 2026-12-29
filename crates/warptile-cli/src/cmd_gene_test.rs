@@ -23,7 +23,9 @@ use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::gene_alleles::TestedAlleles;
-use crate::gene_sets::Pick;
+use crate::gene_ergonomics::{
+    CollapseDiagnostics, ExcludedTableConfig, prepare_gene_test_args, run_table_excluding_masks,
+};
 use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
@@ -44,8 +46,9 @@ pub(super) struct Gathered {
 /// Returns [`CoreError::NotFound`] on unknown contigs, genes and annotations, [`CoreError::Codec`] on
 /// malformed masks and traits, or propagates query and write errors.
 #[allow(clippy::too_many_lines)]
-pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, CoreError> {
+pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
+    let prepared = prepare_gene_test_args(args)?;
     let mut options = options(args)?;
     let (mut engine, mut meta, _keyring) = if options.recessive_compound_het {
         // Load callset headers so `--recessive-compound-het` can distinguish contig-wide phased
@@ -72,6 +75,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let call_filter = setup_call_filter(args, region, &mut engine, &mut meta)?;
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
+    let excluded = prepared.resolve_excluded(&alleles.masks)?;
     // Auto-enable STAAR-O when scored BED enhancer masks are provided (`#35 Part B M5`).
     if alleles.extra.has_bed_scores && !options.recessive_compound_het {
         options.staar_o = true;
@@ -137,13 +141,14 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     } else {
         None
     };
-    let tested_sets = run_gene_table(
+    let (tested_sets, diagnostics) = run_gene_table(
         args,
         region,
         &engine,
         &meta,
         &table,
-        &alleles.picks,
+        &alleles,
+        &excluded,
         allele_labels.as_ref(),
         exporter.as_mut(),
         &mut plan,
@@ -164,6 +169,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         &names,
         options,
         tested_sets,
+        diagnostics,
         region,
         exported_summary,
         loco_desc,
@@ -178,13 +184,16 @@ fn run_gene_table(
     engine: &WarptileEngine,
     meta: &crate::store_meta::StoreMeta,
     table: &Table<'_>,
-    all_picks: &[(WindowId, Vec<Pick>)],
+    alleles: &TestedAlleles,
+    excluded: &BTreeSet<String>,
     allele_labels: Option<&crate::store_meta::WindowAlleles>,
     mut exporter: Option<&mut SummaryExporter>,
     plan: &mut impl FnMut(Option<ContigId>) -> Result<GenePlan, CoreError>,
-) -> Result<usize, CoreError> {
+) -> Result<(usize, CollapseDiagnostics), CoreError> {
     let mut file = OutputFile::create(&args.out)?;
+    let mut diagnostics = CollapseDiagnostics::default();
     let mut write = |text: &str| {
+        diagnostics.observe_tsv_chunk(text);
         file.write_all(text.as_bytes())
             .map_err(|e| CoreError::Storage(format!("write {}: {e}", args.out.display())))
     };
@@ -205,8 +214,22 @@ fn run_gene_table(
             exp.write_trait_metadata(engine, p, table.traits, region.contig, &meta.contigs)?;
         }
     }
+    let excluded_cfg = (!excluded.is_empty())
+        .then(|| {
+            Ok::<_, CoreError>(ExcludedTableConfig {
+                sets: alleles.sets()?,
+                masks: table.masks,
+                excluded_masks: excluded,
+                max_af: table.max_af,
+                traits: table.traits,
+                case_control: table.case_control,
+                options: table.options,
+                extra: table.extra,
+            })
+        })
+        .transpose()?;
     let mut tested_sets = 0_usize;
-    for picks in all_picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
+    for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
         let of_contig = if one.is_none() {
             Some(plan(contig)?)
@@ -214,20 +237,33 @@ fn run_gene_table(
             None
         };
         if let Some(plan) = one.as_ref().or(of_contig.as_ref()) {
-            let sets = table.run(
-                engine,
-                plan,
-                picks,
-                name,
-                allele_labels,
-                exporter.as_deref_mut(),
-                &mut write,
-            )?;
+            let sets = if let Some(cfg) = excluded_cfg.as_ref() {
+                run_table_excluding_masks(
+                    cfg,
+                    engine,
+                    plan,
+                    picks,
+                    name,
+                    allele_labels,
+                    exporter.as_deref_mut(),
+                    &mut write,
+                )?
+            } else {
+                table.run(
+                    engine,
+                    plan,
+                    picks,
+                    name,
+                    allele_labels,
+                    exporter.as_deref_mut(),
+                    &mut write,
+                )?
+            };
             tested_sets = tested_sets.saturating_add(sets);
         }
     }
     file.commit()?;
-    Ok(tested_sets)
+    Ok((tested_sets, diagnostics))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,6 +275,7 @@ fn finalize_gene_test_result(
     names: &[&str],
     options: GeneTestOptions,
     tested_sets: usize,
+    diagnostics: CollapseDiagnostics,
     region: GwasRegion,
     exported_summary: Option<(String, String, usize)>,
     loco_desc: Option<serde_json::Value>,
@@ -256,6 +293,7 @@ fn finalize_gene_test_result(
         "options": options,
         "out": args.out.display().to_string(),
     });
+    diagnostics.finish(&mut result, options);
     if let Some(rss_mib) = peak_rss_mib() {
         set(&mut result, "peak_rss_mib", json!(rss_mib));
     }
@@ -393,6 +431,7 @@ fn options(args: &GeneTestArgs) -> Result<GeneTestOptions, CoreError> {
     }
     let staar_o = !args.staar_weights.is_empty();
     Ok(GeneTestOptions {
+        collapse_copies: u64::from(args.ergonomics.collapse_copies),
         weights: [a, b],
         min_call_rate: args.min_call_rate,
         max_call_rate_difference: args.max_call_rate_difference,

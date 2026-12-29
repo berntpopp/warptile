@@ -301,6 +301,9 @@ pub struct GwasArgs {
     /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
     #[command(flatten)]
     pub hom_ref: crate::args_filter::AssumeHomRefArgs,
+    /// Convenience `--include-bed` / `--exclude-bed` 0-based BED interval filters (`#76`).
+    #[command(flatten)]
+    pub beds: crate::args_gene_ergonomics::BedFilterArgs,
 }
 
 /// Arguments for `warptile gene-test` (tests of all rare alleles of a gene together).
@@ -426,6 +429,9 @@ pub struct GeneTestArgs {
     /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
     #[command(flatten)]
     pub hom_ref: crate::args_filter::AssumeHomRefArgs,
+    /// Collapsing, negative-control masks, and BED interval filters (`#76`).
+    #[command(flatten)]
+    pub ergonomics: Box<crate::args_gene_ergonomics::GeneTestErgonomicsArgs>,
 }
 
 /// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).

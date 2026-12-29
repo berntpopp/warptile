@@ -58,6 +58,19 @@ pub fn check_mask_name(name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Splits `NAME=TERM[,TERM...]` and validates the mask name.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on malformed specs or unusable mask names.
+pub fn split_mask_spec(text: &str) -> Result<(&str, &str), CoreError> {
+    let (name, terms) = text
+        .split_once('=')
+        .filter(|(name, terms)| !name.contains(['>', '<']) && !terms.is_empty())
+        .ok_or_else(|| problem(text, "a mask is written as NAME=TERM[,TERM...]"))?;
+    check_mask_name(name)?;
+    Ok((name, terms))
+}
+
 impl Mask {
     /// A mask that all effects pass.
     pub fn everything(name: &str) -> Self {
@@ -73,11 +86,7 @@ impl Mask {
     /// Returns [`CoreError::Codec`] on malformed text and on fields and consequences that the
     /// annotation does not have, which are probably misspelt.
     pub fn parse(text: &str, header: &LayerHeader) -> Result<Self, CoreError> {
-        let (name, terms) = text
-            .split_once('=')
-            .filter(|(name, terms)| !name.contains(['>', '<']) && !terms.is_empty())
-            .ok_or_else(|| problem(text, "a mask is written as NAME=TERM[,TERM...]"))?;
-        check_mask_name(name)?;
+        let (name, terms) = split_mask_spec(text)?;
         let terms = terms.split(',').map(|term| {
             let conditions = term.split('+').map(|c| Condition::parse(c.trim(), header));
             conditions.collect()
