@@ -268,6 +268,7 @@ impl WarptileEngine {
         }
         Self {
             query_override: None,
+            assume_hom_ref: None,
             call_filter: None,
             store,
             manifests,

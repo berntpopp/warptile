@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::args::{ModalityArg, StoreAccessArgs};
+use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile relatedness` (kinship of all pairs of samples).
 #[derive(Debug, Args)]
@@ -15,12 +16,29 @@ pub struct RelatednessArgs {
     /// Compare only these persons, who also decide which positions are used: samples or groups between
     /// commas, `@FILE` with a sample per line, or a condition on the sample table such as 'ukb and not
     /// withdrawn'.
-    #[arg(long, value_name = "LIST|EXPR|@FILE")]
+    #[arg(
+        long,
+        value_name = "LIST|EXPR|@FILE",
+        allow_hyphen_values = true,
+        group = USES_GROUPS
+    )]
     pub samples: Vec<String>,
-    /// Names a group for `--samples` by a condition on the sample table, as in 'old=age >= 60'. Can be
-    /// repeated.
-    #[arg(long, value_name = "NAME=EXPR", requires = "samples")]
-    pub group: Vec<String>,
+    /// Which alleles to include (`--where`, `--group`, `--define`, `--assume-hom-ref`).
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// Annotation layer name used when `--where` refers to annotation fields (default: `default`).
+    #[arg(long, value_name = "NAME")]
+    pub annotation: Option<String>,
+    /// Restrict kinship sites to 0-based BED target intervals (e.g., exome capture targets).
+    #[arg(long, value_name = "FILE", visible_alias = "regions")]
+    pub bed: Option<PathBuf>,
+    /// Use only alleles listed in this TSV (`CHROM`, `POS`, `REF`, `ALT`), such as `warptile ld --out`.
+    #[arg(long, value_name = "FILE")]
+    pub alleles: Option<PathBuf>,
+    /// Include all non-sex contigs (including unplaced/decoy contigs such as `GL*`/`KI*`) instead
+    /// of restricting to canonical autosomes (`1..=22` / `chr1..=chr22`) by default.
+    #[arg(long, default_value_t = false)]
+    pub all_contigs: bool,
     /// Table of related pairs, for `--related` of `gwas` and `gene-test`: columns of
     /// `plink2 --make-king-table`, and the relationship.
     #[arg(long, visible_alias = "output")]

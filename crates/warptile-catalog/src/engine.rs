@@ -41,6 +41,7 @@ use crate::packed::PackLimits;
 pub(crate) use crate::packed::read_stored as fetch;
 use crate::partitions::{CatalogPartitions, DirtyPartitions};
 use crate::query::{QueryContext, ScanSubjects};
+use crate::query_eval::AssumeHomRef;
 use crate::tile_cache::{
     DEFAULT_TILE_CACHE_CAPACITY, DEFAULT_TILE_CACHE_MAX_BYTES, LruSuperTileCache,
 };
@@ -148,6 +149,8 @@ pub struct WarptileEngine {
     pub(crate) config: EngineConfig,
     /// Policy used by queries instead of the stored one; never persisted.
     pub(crate) query_override: Option<QueryPolicy>,
+    /// Optional opt-in policy treating `Band0Uncallable` as hom-ref (`0/0`), never persisted.
+    pub(crate) assume_hom_ref: Option<Arc<AssumeHomRef>>,
     pub(crate) call_filter: Option<Box<CallFilter>>,
     pub(crate) writer: WriterState,
     pub(crate) redactions: Option<Box<Redactions>>,
@@ -532,6 +535,18 @@ impl WarptileEngine {
         Ok(raw)
     }
 
+    /// Sets or clears the opt-in [`AssumeHomRef`] callability override on this handle (`#70`).
+    /// Nothing is persisted.
+    pub fn set_assume_hom_ref(&mut self, mode: Option<AssumeHomRef>) {
+        self.assume_hom_ref = mode.map(Arc::new);
+    }
+
+    /// Returns the active [`AssumeHomRef`] override on this handle, if any.
+    #[must_use]
+    pub fn assume_hom_ref(&self) -> Option<&AssumeHomRef> {
+        self.assume_hom_ref.as_deref()
+    }
+
     /// Returns a borrowed [`QueryContext`] over the current staged catalog state.
     #[must_use]
     pub fn query_context(&self) -> QueryContext<'_> {
@@ -545,6 +560,7 @@ impl WarptileEngine {
             wal: self.wal.view(),
             scanned: ScanSubjects::All,
             call_filter: self.call_filter.as_deref(),
+            assume_hom_ref: self.assume_hom_ref.as_deref(),
             lazy_readonly: self.lazy_readonly,
         }
     }

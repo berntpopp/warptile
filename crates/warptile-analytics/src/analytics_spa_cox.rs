@@ -18,8 +18,8 @@ use warptile_core::{
 };
 
 use self::fit::{
-    EmpiricalCgfTable, breslow_martingale, build_design_cholesky, fit_cox_beta,
-    standardise_covariates,
+    CoxRefitCache, EmpiricalCgfTable, EmpiricalSupport, breslow_martingale, build_design_cholesky,
+    fit_cox_beta, standardise_covariates,
 };
 use crate::analytics::usize_to_f64;
 use crate::analytics_gwas::GwasRegion;
@@ -57,6 +57,8 @@ pub struct CoxNullModel {
     xm_all: Vec<f64>,
     /// Participating martingale residuals for exact out-of-grid CGF fallback.
     active_m: Vec<f64>,
+    /// Empirical support extremes for exact discrete boundary tails when `v0 == 0` (`#67.4`).
+    support: EmpiricalSupport,
     /// Precomputed empirical CGF lookup table (`O(1)` per evaluation).
     cgf_table: EmpiricalCgfTable,
     /// Original inputs stored to refit the null cleanly on sites with `> 10%` missingness/absence.
@@ -146,6 +148,7 @@ impl CoxNullModel {
                 }
             }
         }
+        let support = EmpiricalSupport::of(&active_m);
         let cgf_table = EmpiricalCgfTable::build(&active_m, m_var);
 
         Some(Self {
@@ -161,11 +164,31 @@ impl CoxNullModel {
             lower,
             xm_all,
             active_m,
+            support,
             cgf_table,
             raw_time: time.to_vec(),
             raw_event: event.to_vec(),
             raw_covs: covariates.to_vec(),
         })
+    }
+
+    /// Drops retained raw inputs on cached refitted null models (which never refit again) so each
+    /// cached slot uses ~65% less RAM.
+    fn strip_raw_inputs(&mut self) {
+        self.raw_time = Vec::new();
+        self.raw_event = Vec::new();
+        self.raw_covs = Vec::new();
+    }
+
+    /// Approximate heap footprint of a stripped refitted null model in bytes.
+    fn stripped_bytes(&self) -> usize {
+        self.rows
+            .len()
+            .saturating_add(self.martingale.len())
+            .saturating_add(self.active_m.len())
+            .saturating_mul(size_of::<f64>())
+            .saturating_add(self.taking_part.len())
+            .max(1)
     }
 
     /// Tests a single variant with no missing/absent subjects among those in the null model.
@@ -185,7 +208,7 @@ impl CoxNullModel {
         carriers: &[(usize, f64)],
         excluded: &[usize],
     ) -> Option<SpaCoxResult> {
-        let mut cache = None;
+        let mut cache = CoxRefitCache::with_model_bytes(self.stripped_bytes());
         self.test_site_carriers_cached(carriers, excluded, &mut cache)
     }
 
@@ -193,7 +216,7 @@ impl CoxNullModel {
         &self,
         carriers: &[(usize, f64)],
         excluded: &[usize],
-        refit_cache: &mut Option<(Vec<usize>, Option<Self>)>,
+        refit_cache: &mut CoxRefitCache<Self>,
     ) -> Option<SpaCoxResult> {
         let mut active_excl: Vec<usize> = excluded
             .iter()
@@ -203,21 +226,18 @@ impl CoxNullModel {
         active_excl.sort_unstable();
         active_excl.dedup();
         if active_excl.len().saturating_mul(10) > self.n_subjects {
-            // Bounded 1-slot cache (like `NullCache`) prevents OOM at 500k scale (`#65 H1`).
-            let hit = refit_cache
-                .as_ref()
-                .is_some_and(|(prev, _)| prev == &active_excl);
-            if !hit {
+            let refitted = refit_cache.get_or_insert(active_excl, |excl| {
                 let mut sub_time = self.raw_time.clone();
-                for &s in &active_excl {
+                for &s in excl {
                     if let Some(slot) = sub_time.get_mut(s) {
                         *slot = None;
                     }
                 }
-                let fitted = Self::fit(&sub_time, &self.raw_event, &self.raw_covs);
-                *refit_cache = Some((active_excl, fitted));
-            }
-            return refit_cache.as_ref()?.1.as_ref()?.test_carriers(carriers);
+                let mut fitted = Self::fit(&sub_time, &self.raw_event, &self.raw_covs)?;
+                fitted.strip_raw_inputs();
+                Some(fitted)
+            })?;
+            return refitted.test_carriers(carriers);
         }
         let n_called = self.n_subjects.saturating_sub(active_excl.len());
         if n_called < 4 {
@@ -370,6 +390,13 @@ impl CoxNullModel {
         target: f64,
         upper: bool,
     ) -> f64 {
+        if v0 <= 1e-15
+            && let Some(boundary_p) = self
+                .support
+                .discrete_boundary_tail(grouped_g, target, upper)
+        {
+            return boundary_p;
+        }
         let eval = |zeta: f64| {
             let mut k = 0.5 * v0 * zeta * zeta;
             let mut k1 = v0 * zeta;
@@ -388,6 +415,60 @@ impl CoxNullModel {
         };
         let (k, _, k2) = eval(zeta);
         lugannani_rice(zeta, target, k, k2, upper).unwrap_or_else(fallback)
+    }
+}
+
+/// Reusable `SPACox` survival scan plan hoisting `SubjectIndex` once across all windows (`#67.4`).
+pub struct SurvivalPlan {
+    null: CoxNullModel,
+    index: SubjectIndex,
+    modality: Option<ModalitySlot>,
+}
+
+impl SurvivalPlan {
+    /// Builds a [`SurvivalPlan`] once for `null`, avoiding per-window `SubjectIndex` rebuilds.
+    ///
+    /// # Errors
+    /// Returns catalog subject-registry errors.
+    pub fn new(
+        engine: &WarptileEngine,
+        null: CoxNullModel,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Self, CoreError> {
+        let index = SubjectIndex::live(engine, modality)?;
+        Ok(Self {
+            null,
+            index,
+            modality,
+        })
+    }
+
+    /// Underlying fitted Cox proportional-hazards null model.
+    #[must_use]
+    pub const fn null(&self) -> &CoxNullModel {
+        &self.null
+    }
+
+    /// Scans `window` with this plan's hoisted `SubjectIndex` and bounded per-window refit cache.
+    ///
+    /// # Errors
+    /// Returns `.wtl` storage or decoding errors.
+    pub fn scan_window(
+        &self,
+        engine: &WarptileEngine,
+        region: GwasRegion,
+        window: WindowId,
+        alleles: Option<&BTreeSet<AlleleUid>>,
+    ) -> Result<Vec<GwasSurvivalSite>, CoreError> {
+        scan_survival_window(
+            engine,
+            &self.null,
+            &self.index,
+            region,
+            window,
+            alleles,
+            self.modality,
+        )
     }
 }
 
@@ -426,6 +507,18 @@ pub(crate) fn gwas_survival_window(
     modality: Option<ModalitySlot>,
 ) -> Result<Vec<GwasSurvivalSite>, CoreError> {
     let index = SubjectIndex::live(engine, modality)?;
+    scan_survival_window(engine, null, &index, region, window, alleles, modality)
+}
+
+fn scan_survival_window(
+    engine: &WarptileEngine,
+    null: &CoxNullModel,
+    index: &SubjectIndex,
+    region: GwasRegion,
+    window: WindowId,
+    alleles: Option<&BTreeSet<AlleleUid>>,
+    modality: Option<ModalitySlot>,
+) -> Result<Vec<GwasSurvivalSite>, CoreError> {
     let request = RegionRequest {
         contig: window.contig,
         range: region.range(),
@@ -435,9 +528,9 @@ pub(crate) fn gwas_survival_window(
     };
     let ctx = engine.query_context();
     let mut out = Vec::new();
-    let mut refit_cache: Option<(Vec<usize>, Option<CoxNullModel>)> = None;
+    let mut refit_cache = CoxRefitCache::with_model_bytes(null.stripped_bytes());
     engine.leaving_tile_cache(window, || {
-        for_each_site(ctx, &index, window, &request, |site| {
+        for_each_site(ctx, index, window, &request, |site| {
             let Some(uid) = site.uid else {
                 return Ok(());
             };
@@ -493,138 +586,5 @@ pub(crate) fn gwas_survival_window(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::cast_precision_loss
-)]
-mod tests {
-    use super::*;
-
-    fn hash01(seed: usize) -> f64 {
-        (((seed as f64 + 1.0) * 12.9898).sin() * 43_758.545)
-            .fract()
-            .abs()
-    }
-
-    #[test]
-    fn spacox_controls_null_and_detects_hazard_signal() {
-        let n = 400_usize;
-        let mut time = Vec::with_capacity(n);
-        let mut event = Vec::with_capacity(n);
-        let mut cov = Vec::with_capacity(n);
-        let mut causal_carriers = Vec::new();
-        let mut null_carriers = Vec::new();
-        for i in 0..n {
-            let fi = i as f64;
-            let age = ((fi * 1.37).sin() * 43_758.5).fract().abs();
-            cov.push(Some(age));
-            let is_causal = i % 20 == 0;
-            if is_causal {
-                causal_carriers.push((i, 1.0));
-            }
-            if i % 17 == 3 {
-                null_carriers.push((i, 1.0));
-            }
-            let t = if is_causal {
-                0.2 + 0.1 * age
-            } else {
-                2.0 + 3.0 * ((fi * 2.91).cos() * 9_123.7).fract().abs() + 0.5 * age
-            };
-            let ev = is_causal || (i % 10 == 0);
-            time.push(Some(t));
-            event.push(Some(ev));
-        }
-        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
-        let causal = model.test_carriers(&causal_carriers).unwrap();
-        let null = model.test_carriers(&null_carriers).unwrap();
-        assert!(causal.used_spa);
-        assert!(causal.p_value < 1e-6, "{causal:?}");
-        assert!(null.p_value > 0.05, "{null:?}");
-    }
-
-    #[test]
-    fn spacox_null_calibration_with_differential_missingness_and_absent() {
-        let n = 400_usize;
-        let cov: Vec<_> = (0..n).map(|i| Some(hash01(i + 10))).collect();
-        let event: Vec<_> = (0..n).map(|i| Some(i % 6 == 0)).collect();
-        let time: Vec<_> = (0..n)
-            .map(|i| {
-                Some(if i % 6 == 0 {
-                    0.5 + 2.0 * hash01(i + 500)
-                } else {
-                    1.5 + 3.0 * hash01(i + 900)
-                })
-            })
-            .collect();
-        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
-        let mut excl: Vec<usize> = (0..n).filter(|&i| i % 6 == 0 && (i / 6) % 3 == 0).collect();
-        excl.extend(300..n);
-        excl.sort_unstable();
-        excl.dedup();
-        let called: Vec<usize> = (0..n).filter(|i| excl.binary_search(i).is_err()).collect();
-        let (mut fp_01, mut fp_extreme) = (0_usize, 0_usize);
-        for rep in 0..200_usize {
-            let carriers: Vec<(usize, f64)> = called
-                .iter()
-                .copied()
-                .filter(|&s| hash01(rep * 1009 + s * 37 + 11) < 0.08)
-                .map(|s| (s, 1.0))
-                .collect();
-            if let Some(res) = model.test_site_carriers(&carriers, &excl) {
-                if res.p_value < 0.01 {
-                    fp_01 += 1;
-                }
-                if res.p_value < 5e-8 {
-                    fp_extreme += 1;
-                }
-            }
-        }
-        assert_eq!(fp_extreme, 0, "differential missingness inflated SPACox!");
-        assert!(fp_01 <= 8, "SPACox null FP at 0.01 too high: {fp_01}/200");
-    }
-
-    #[test]
-    fn spacox_low_missingness_projects_covariates_and_hermite_cgf_is_accurate() {
-        // 5% covariate-correlated missingness + covariate-correlated genotype (`#51 A-B2`)
-        // plus cubic Hermite CGF `< 1e-8` (`#51 A-H1`) and CGF variance ratio scaling (`#65 M3`).
-        let n = 400_usize;
-        let (mut time, mut event, mut cov) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..n {
-            let x: f64 = if i < n / 2 { -1.0 } else { 1.0 };
-            cov.push(Some(x));
-            let t_ev = -hash01(i * 13 + 7).clamp(1e-4, 0.9999).ln() / (1.5 * x).exp();
-            let t_cens = 0.8 + 1.2 * hash01(i * 17 + 19);
-            time.push(Some(t_ev.min(t_cens)));
-            event.push(Some(t_ev <= t_cens));
-        }
-        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
-        for u in [-2.37, -0.41, 0.17, 1.83, 5.12] {
-            let (k0, k1, k2) = model.cgf_table.eval(&model.active_m, model.m_var, u);
-            let (e0, e1, e2) = fit::exact_emp_cgf(&model.active_m, model.m_var, u);
-            assert!((k0 - e0).abs() < 1e-8 && (k1 - e1).abs() < 1e-7 && (k2 - e2).abs() < 1e-5);
-        }
-        let excl: Vec<usize> = (n / 2..n)
-            .filter(|&i| event[i] == Some(true))
-            .take(20)
-            .collect();
-        let called: Vec<usize> = (0..n).filter(|i| excl.binary_search(i).is_err()).collect();
-        let (mut z_sum, mut tested, mut fp_01) = (0.0_f64, 0_usize, 0_usize);
-        for rep in 0..200_usize {
-            let carriers: Vec<(usize, f64)> = called
-                .iter()
-                .copied()
-                .filter(|&s| hash01(rep * 997 + s * 31 + 3) < if s < n / 2 { 0.05 } else { 0.45 })
-                .map(|s| (s, 1.0))
-                .collect();
-            if let Some(r) = model.test_site_carriers(&carriers, &excl) {
-                z_sum += r.z;
-                tested += 1;
-                fp_01 += usize::from(r.p_value < 0.01);
-            }
-        }
-        let mean_z = z_sum / (tested as f64);
-        assert!(mean_z.abs() < 0.35, "biased mean Z={mean_z:.3} ({tested})");
-        assert!(fp_01 <= 8, "cov-correlated missingness FP={fp_01}/{tested}");
-    }
-}
+#[path = "analytics_spa_cox_tests.rs"]
+mod tests;

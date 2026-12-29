@@ -2,9 +2,11 @@
 //! [`crate::WarptileEngine::query_region_summary`].
 
 use serde::{Deserialize, Serialize};
-use warptile_core::AlleleUid;
 use warptile_core::popgen::SitePopgenStats;
+use warptile_core::{AlleleUid, CallabilityBand};
 
+use crate::engine::WarptileEngine;
+use crate::facts::{Fact, fold_facts, is_fact_live};
 use crate::query_eval::{AlleleDose, LocusState};
 
 /// Per-allele summary row produced by [`crate::WarptileEngine::query_region_summary`].
@@ -215,5 +217,103 @@ impl RegionSiteSummary {
             &mut self.hwe_hom_ref,
             state.hwe_subjects.saturating_sub(het).saturating_sub(hom),
         );
+    }
+}
+
+/// Returns `true` if `plane` records any called reference block (`>= Band1Low`) for any active
+/// subject in the `64 kb` window.
+fn plane_has_called_ref_blocks(plane: &warptile_stripe::CallabilityPlane) -> bool {
+    let bsi = plane.bsi();
+    let active = bsi.active();
+    if active.is_empty() {
+        return false;
+    }
+    for idx in 0..16 {
+        let Some(sb) = bsi.sub_block(idx) else {
+            continue;
+        };
+        if !sb.transitions.is_empty() {
+            return true;
+        }
+        for (is_direct, stored) in sb.is_direct.into_iter().zip(sb.stored) {
+            let has_ones = if is_direct {
+                !stored.is_empty()
+            } else {
+                active.andnot_cardinality(stored) > 0
+            };
+            if has_ones {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl WarptileEngine {
+    /// Returns `true` when this store contains live variant data and zero called reference blocks
+    /// (`Band1Low..=Band3HighPass`) across WAL and sampled compacted tiles (`total_ref_blocks == 0`,
+    /// e.g. single-sample variant-only VCF ingest without gVCF reference blocks, `#70`).
+    #[must_use]
+    pub fn is_variant_only_store(&self) -> bool {
+        if self.lazy_readonly || self.vectors.is_empty() {
+            return false;
+        }
+        let mut saw_data = false;
+        let wal = self.wal.view();
+        for &stripe in self.vectors.keys() {
+            for window in wal.windows_of_stripe(stripe) {
+                let facts = fold_facts(Vec::new(), window, wal.entries(window, stripe), false);
+                for fact in &facts {
+                    if !is_fact_live(fact, self.vectors.get(&stripe)) {
+                        continue;
+                    }
+                    match fact {
+                        Fact::Band(b) if b.band != CallabilityBand::Band0Uncallable => {
+                            return false;
+                        }
+                        Fact::Call(_) => saw_data = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for tile_id in self.partitions.super_tiles.keys().take(8) {
+            let Some(stripe) = self
+                .partitions
+                .compacted_stripes_in_window(tile_id.window)
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let Some(sref) = self.partitions.tile_stripe_ref(tile_id.window, stripe) else {
+                continue;
+            };
+            let probe: Result<(bool, bool), warptile_core::CoreError> =
+                self.leaving_tile_cache(tile_id.window, || {
+                    let view = self.tile_cache.get_or_load_view(sref)?;
+                    let mut found_sites = false;
+                    for entry in view.section_directory()? {
+                        if entry.stripe != stripe {
+                            continue;
+                        }
+                        let Some(section) = view.decode_section(stripe, entry.modality)? else {
+                            continue;
+                        };
+                        if !section.sites.is_empty() {
+                            found_sites = true;
+                        }
+                        if plane_has_called_ref_blocks(&section.callability) {
+                            return Ok((true, found_sites));
+                        }
+                    }
+                    Ok((false, found_sites))
+                });
+            match probe {
+                Ok((true, _)) | Err(_) => return false,
+                Ok((false, found_sites)) => saw_data |= found_sites,
+            }
+        }
+        saw_data
     }
 }

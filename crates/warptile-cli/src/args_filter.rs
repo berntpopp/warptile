@@ -35,4 +35,11 @@ pub struct FilterArgs {
     /// File with one such definition per line. Can be repeated.
     #[arg(long, value_name = "FILE", requires = USES_DEFINITIONS)]
     pub definitions: Vec<PathBuf>,
+    /// Opt in to treating uncalled (`Band0Uncallable`) sites as homozygous-reference (`0/0`) on
+    /// variant-only stores (`total_ref_blocks == 0`, matching `bcftools merge -0`).
+    #[arg(long, default_value_t = false)]
+    pub assume_hom_ref: bool,
+    /// Scope `--assume-hom-ref` to 0-based target BED intervals (implies `--assume-hom-ref`).
+    #[arg(long, value_name = "BED")]
+    pub assume_hom_ref_bed: Option<PathBuf>,
 }

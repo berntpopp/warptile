@@ -1,14 +1,15 @@
 //! `warptile relatedness`: kinship of all pairs of samples.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
-use warptile_analytics::{GwasRegion, Kinship, KinshipOptions, KinshipPair};
-use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_analytics::{AllelesByWindow, GwasRegion, Kinship, KinshipOptions, KinshipPair};
+use warptile_core::{ContigId, CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_io::ContigRegistry;
 
 use crate::args_relatedness::RelatednessArgs;
 use crate::cmd_analytics::{finish, set};
@@ -17,10 +18,13 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
+use crate::filter::plain_chrom;
 use crate::output::OutputFile;
+use crate::pca_loadings::read_alleles;
 use crate::pedigree::{groups, stated_kinship, unlinked};
-use crate::selection::chosen_samples;
+use crate::selection::{SelectedAlleles, chosen_samples};
 use crate::store_meta::StoreMeta;
+use crate::store_open::{apply_assume_hom_ref, load_assume_hom_ref_bed};
 
 /// Smallest kinship of each degree of relatives, from identical genomes on.
 const LIMITS: [(f64, &str); 4] = [
@@ -44,6 +48,7 @@ const LISTED: usize = 10;
 /// # Errors
 /// Returns [`CoreError::NotFound`] on an unknown contig, [`CoreError::Codec`] on wrong limits, a
 /// malformed pedigree, or a store without suitable sites, or propagates query and write errors.
+#[allow(clippy::too_many_lines)]
 pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let part = |v: f64| (0.0..=1.0).contains(&v);
@@ -54,6 +59,12 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     }
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.filter.assume_hom_ref,
+        args.filter.assume_hom_ref_bed.as_deref(),
+    )?;
     warn_about_basis(&engine, args.min_gq.is_some());
     warn_if_unused(&meta, "relatedness compares")?;
     meta.ensure_samples_loaded()?;
@@ -72,10 +83,34 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
         min_kinship: args.min_kinship,
     };
     let mut plan = engine.kinship_plan(options, args.modality.map(ModalitySlot::from))?;
-    if let Some(chosen) = chosen_samples(&args.samples, &args.group, &engine, &mut meta)? {
+    if let Some(chosen) = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)? {
         plan.keep_only(&chosen)?;
     }
     plan.restrict(region);
+    if !args.all_contigs && args.contig.is_none() && args.bed.is_none() && args.alleles.is_none() {
+        plan.restrict_contigs(canonical_autosome_contigs(&meta.contigs));
+    }
+    if let Some(bed_path) = &args.bed {
+        plan.restrict_intervals(load_assume_hom_ref_bed(bed_path, &meta.contigs)?);
+    }
+    let selected = SelectedAlleles::find(
+        &args.filter,
+        args.annotation.as_deref(),
+        region,
+        None,
+        &engine,
+        &mut meta,
+    )?;
+    let listed = args
+        .alleles
+        .as_deref()
+        .map(|p| read_alleles(p, &mut meta))
+        .transpose()?;
+    if let Some(alleles) =
+        intersect_alleles(selected.as_ref().map(SelectedAlleles::by_window), listed)
+    {
+        plan.keep_alleles(alleles);
+    }
     if let Some(depth) = args.min_depth {
         let subjects = plan.subjects().iter().copied();
         let filter = depth_filter(&meta, depth, subjects)?;
@@ -137,6 +172,64 @@ pub fn name_of(meta: &StoreMeta, subject: GlobalSubjectId) -> String {
     entry.map_or_else(|| format!("id:{}", subject.0), |e| e.name().to_owned())
 }
 
+/// Canonical human autosome contigs (`1..=22` / `chr1..=chr22`), excluding unplaced/decoy contigs
+/// (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`, `HLA*`, `hs37d5`, `#72.1`). If the registry has
+/// no numbered `1..=22` contigs (e.g. a non-human organism), keeps all non-decoy contigs.
+fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
+    let numbered: BTreeSet<ContigId> = contigs
+        .iter()
+        .filter(|(_, name)| {
+            plain_chrom(name)
+                .parse::<u8>()
+                .is_ok_and(|n| (1..=22).contains(&n))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if !numbered.is_empty() {
+        return numbered;
+    }
+    contigs
+        .iter()
+        .filter(|(_, name)| !is_decoy_or_unplaced(name))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn is_decoy_or_unplaced(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("GL")
+        || upper.starts_with("KI")
+        || upper.starts_with("CHRUN")
+        || upper.starts_with("UN_")
+        || upper.starts_with("HLA")
+        || upper.contains("_RANDOM")
+        || upper.contains("_ALT")
+        || upper.contains("_DECOY")
+        || upper == "HS37D5"
+        || upper == "EBV"
+}
+
+fn intersect_alleles(
+    selected: Option<&AllelesByWindow>,
+    listed: Option<AllelesByWindow>,
+) -> Option<AllelesByWindow> {
+    match (selected, listed) {
+        (None, None) => None,
+        (Some(sel), None) => Some(sel.clone()),
+        (None, Some(list)) => Some(list),
+        (Some(sel), Some(mut list)) => {
+            list.retain(|win, uids| {
+                let Some(kept) = sel.get(win) else {
+                    return false;
+                };
+                uids.retain(|u| kept.contains(u));
+                !uids.is_empty()
+            });
+            Some(list)
+        }
+    }
+}
+
 pub fn read(path: &Path) -> Result<String, CoreError> {
     std::fs::read_to_string(path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))
@@ -184,7 +277,11 @@ impl Report<'_> {
         if relation != "first" {
             return relation;
         }
-        let without_shared = f64::from(pair.ibs0) / f64::from(pair.sites);
+        let without_shared = if pair.sites == 0 {
+            0.0
+        } else {
+            f64::from(pair.ibs0) / f64::from(pair.sites)
+        };
         if without_shared < SIBLINGS_FROM * self.kinship.expected_ibs0 {
             "parent_child"
         } else {
@@ -211,7 +308,13 @@ impl Report<'_> {
         for pair in &self.kinship.pairs {
             let (a, b) = ends(pair);
             let name = |i: usize| self.names.get(i).map_or(".", String::as_str);
-            let part = |count: u32| f64::from(count) / f64::from(pair.sites);
+            let part = |count: u32| {
+                if pair.sites == 0 {
+                    0.0
+                } else {
+                    f64::from(count) / f64::from(pair.sites)
+                }
+            };
             // Formatting into a `String` cannot fail.
             let _ = write!(
                 out,

@@ -25,6 +25,7 @@ use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
 use crate::selection::{describe_rejected, reject_genotypes};
+use crate::store_open::apply_assume_hom_ref;
 use crate::traits::Traits;
 
 /// Genotypes read so far of a gene.
@@ -38,11 +39,18 @@ pub(super) struct Gathered {
 /// # Errors
 /// Returns [`CoreError::NotFound`] on unknown contigs, genes and annotations, [`CoreError::Codec`] on
 /// malformed masks and traits, or propagates query and write errors.
+#[allow(clippy::too_many_lines)]
 pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let mut options = options(args)?;
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.filter.assume_hom_ref,
+        args.filter.assume_hom_ref_bed.as_deref(),
+    )?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);

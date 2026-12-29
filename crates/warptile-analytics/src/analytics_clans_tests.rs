@@ -127,7 +127,7 @@ fn a_covariance_that_does_not_fit_is_refused() {
     let factor_bytes: usize = relatives
         .clans
         .iter()
-        .map(|c| c.shared.bytes_of_factor())
+        .map(|c| c.shared().bytes_of_factor())
         .sum();
     let one_and_half = u64::try_from(factor_bytes + factor_bytes / 2).unwrap();
     let two_times = u64::try_from(factor_bytes * 2).unwrap();
@@ -183,10 +183,27 @@ fn pcg_fallback_matches_cholesky_for_mixed_model_scores_and_covariance() {
         b.add_relatives(&entries, &mut cov_b).unwrap();
         assert_close(cov_a[0][0], cov_b[0][0], 1e-6);
     }
-    // Tight memory triggers automatic PCG fallback instead of hard-aborting.
+    // Tight memory triggers automatic PCG fallback instead of hard-aborting, AND lazy AMD means
+    // symbolic Cholesky is never constructed when a clan is switched to PCG upfront (`#67.5`).
+    let pre_pcg = Relatives::with_limit(&pairs, n, 1);
+    for clan in &pre_pcg.clans {
+        clan.enable_pcg();
+        assert!(clan.shared.get().is_none(), "PCG must skip symbolic AMD");
+    }
     let tight = Relatives::with_limit(&pairs, n, 1);
-    let factor_bytes: usize = tight.clans.iter().map(|c| c.shared.bytes_of_factor()).sum();
-    let tight_budget = u64::try_from(factor_bytes * 5).unwrap();
+    let tight_budget = u64::try_from(
+        tight
+            .clans
+            .iter()
+            .map(|c| c.pcg_bytes(10))
+            .sum::<usize>()
+            .saturating_add(1_024),
+    )
+    .unwrap();
     assert!(Clan::fit_or_use_pcg(&tight.clans, 10, tight_budget).is_ok());
     assert!(tight.clans.iter().all(|c| c.uses_pcg()));
+    assert!(
+        tight.clans.iter().all(|c| c.shared.get().is_none()),
+        "clans exceeding budget on lower bound must switch to PCG before symbolic AMD"
+    );
 }

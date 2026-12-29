@@ -11,7 +11,7 @@ use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_analytics::{CoxNullModel, GwasRegion};
+use warptile_analytics::{CoxNullModel, GwasRegion, SurvivalPlan};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, ModalitySlot};
 use warptile_io::encode_uid_hex;
@@ -278,6 +278,9 @@ fn run_gwas_survival(
                 .to_owned(),
         )
     })?;
+    let n_subjects = cox_null.n_subjects;
+    let n_events = cox_null.n_events;
+    let survival_plan = SurvivalPlan::new(engine, cox_null, modality)?;
     meta.region_sites()?;
     let labels = meta.window_alleles()?;
     let mut file = TableFile::create(out_path)?;
@@ -290,8 +293,7 @@ fn run_gwas_survival(
             .par_iter()
             .map(|&window| {
                 let alleles = selected.and_then(|s| s.in_window(window));
-                let sites =
-                    engine.gwas_survival_window(&cox_null, region, window, alleles, modality)?;
+                let sites = survival_plan.scan_window(engine, region, window, alleles)?;
                 let chrom = meta.contigs.name_or_fallback(window.contig);
                 let by_uid = window_ref_alt(&labels, window)?;
                 let mut buf = String::new();
@@ -322,8 +324,8 @@ fn run_gwas_survival(
         "model": "spacox",
         "survival_time": time_col,
         "survival_event": event_col,
-        "n_subjects": cox_null.n_subjects,
-        "n_events": cox_null.n_events,
+        "n_subjects": n_subjects,
+        "n_events": n_events,
         "sites": sites_count,
         "out": out_path.display().to_string(),
     });

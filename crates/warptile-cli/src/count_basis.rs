@@ -57,6 +57,26 @@ pub fn state_basis(engine: &WarptileEngine, out: &mut serde_json::Value) {
             "ingest_rules_version".to_owned(),
             json!(oldest_rules(engine)),
         );
+        if let Some(mode) = engine.assume_hom_ref() {
+            map.insert("assume_hom_ref".to_owned(), json!(true));
+            if mode.has_targets() {
+                map.insert("assume_hom_ref_scoped".to_owned(), json!(true));
+            }
+        }
+    }
+}
+
+/// Emits an actionable warning when running cohort analytics or count queries against a
+/// variant-only store (`total_ref_blocks == 0`) without `--assume-hom-ref` (`#70`).
+pub fn warn_about_variant_only(engine: &WarptileEngine) {
+    if engine.assume_hom_ref().is_none() && engine.is_variant_only_store() {
+        warn!(
+            "this store has no called reference blocks (total_ref_blocks == 0, e.g. single-sample \
+             variant-only VCF ingest): non-carriers are stored as uncallable (./.), which corrupts \
+             cohort AF, AN, HWE, call rate, GWAS, gene-test, PCA, relatedness, and sex-check \
+             statistics. Re-ingest with gVCF reference blocks or pass --assume-hom-ref (optionally \
+             scoped with --assume-hom-ref-bed <BED>) to treat uncalled sites as 0/0"
+        );
     }
 }
 
@@ -64,6 +84,7 @@ pub fn state_basis(engine: &WarptileEngine, out: &mut serde_json::Value) {
 /// would give. `chosen` says that the user gave the policy on the command line.
 pub fn warn_about_basis(engine: &WarptileEngine, chosen: bool) {
     warn_about_old_rules(engine);
+    warn_about_variant_only(engine);
     let min_gq = min_gq(engine.effective_query_policy());
     if min_gq > 0 && !chosen {
         warn!(

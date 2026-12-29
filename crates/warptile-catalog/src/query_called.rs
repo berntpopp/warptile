@@ -18,6 +18,7 @@ impl StripeScan<'_> {
         self.hot.is_none()
             && self.cold_mask.is_none()
             && self.phase.is_none()
+            && self.ctx.assume_hom_ref.is_none()
             && self.expected.is_autosome()
             && cold.ploidy.is_none()
             && cold.band0.is_none()

@@ -434,10 +434,16 @@ impl QueryContext<'_> {
             aux,
             ..
         } = tile;
-        let mut present: Vec<(ModalitySlot, Bitmap, &LocusSectionSlice)> = Vec::new();
+        let assume_hom_ref = self.assume_hom_ref_at(locus.contig, locus.pos);
+        let mut present: Vec<(ModalitySlot, Bitmap, Option<&LocusSectionSlice>)> = Vec::new();
         for modality in order.0 {
             if let Some((_, slice)) = slices.iter().find(|(m, _)| *m == modality) {
-                present.push((modality, vector.effective_active(modality), slice));
+                present.push((modality, vector.effective_active(modality), Some(slice)));
+            } else if assume_hom_ref && self.locus_in_scope(modality, locus.contig, locus.pos) {
+                let active = vector.effective_active(modality);
+                if !active.is_empty() {
+                    present.push((modality, active, None));
+                }
             }
         }
         let words = present.iter().map(|(_, a, _)| words_for(a)).max();
@@ -448,7 +454,9 @@ impl QueryContext<'_> {
         let mut planes = Vec::with_capacity(present.len());
         for (modality, active, slice) in &present {
             let mut ev = ModEvidence::new(*modality, Bits::from_bitmap(words, active), words);
-            slice_evidence(slice, &mut ev);
+            if let Some(slice) = slice {
+                slice_evidence(slice, &mut ev);
+            }
             if band0 && let Some(aux) = aux.as_deref() {
                 for &(m, local, start, end) in &aux.band0_intervals {
                     if m == *modality && (start..end).contains(&locus.pos) {
@@ -456,11 +464,12 @@ impl QueryContext<'_> {
                     }
                 }
             }
-            let site = target.and_then(|idx| slice.site(idx));
-            if let Some(own) = slice
-                .own_calls
-                .iter()
-                .find(|o| Some(o.allele_idx) == *target)
+            if assume_hom_ref {
+                ev.apply_assume_hom_ref();
+            }
+            let site = slice.and_then(|s| target.and_then(|idx| s.site(idx)));
+            if let Some(own) =
+                slice.and_then(|s| s.own_calls.iter().find(|o| Some(o.allele_idx) == *target))
             {
                 ev.apply_own_calls(Some(own), None, &[]);
             }

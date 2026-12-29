@@ -292,6 +292,27 @@ impl Filter {
         })
     }
 
+    /// Whether the expression depends on cohort-level denominator statistics (`an`, `af`, `hwe`,
+    /// or `callrate`) that are affected by variant-only stores (`total_ref_blocks == 0`, `#70`).
+    #[allow(dead_code)]
+    pub fn uses_cohort_counts(&self) -> bool {
+        self.leaves.iter().any(|leaf| {
+            matches!(
+                leaf,
+                Leaf::Number(NumberField::An | NumberField::Af | NumberField::Hwe, _)
+                    | Leaf::NumberMissing(NumberField::An | NumberField::Af | NumberField::Hwe)
+                    | Leaf::GroupNumber(
+                        _,
+                        GroupNumber::An
+                            | GroupNumber::Af
+                            | GroupNumber::Hwe
+                            | GroupNumber::CallRate,
+                        _
+                    )
+            )
+        })
+    }
+
     /// Where selected alleles can be, or `None` if anywhere. An allele that no region
     /// [admits](Region::admits) is never selected, and the expression is not unknown for it.
     pub fn regions(&self) -> Option<Vec<Region>> {

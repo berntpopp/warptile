@@ -7,14 +7,15 @@ use crate::AnalyticsEngine;
 use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{
-    AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder,
-    VariantClass, WindowId,
+    AlleleUid, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot,
+    PrecedenceOrder, VariantClass, WindowId,
 };
 
 use crate::analytics::usize_to_f64;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_loco_memory::as_u64;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
+use warptile_catalog::AssumeHomRef;
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::facts::allele_linear_locus;
 use warptile_catalog::query_window::RegionRequest;
@@ -132,6 +133,10 @@ pub struct SitePlan {
     region: GwasRegion,
     /// All if `None`.
     pub(crate) alleles: Option<AllelesByWindow>,
+    /// Optional whitelist of contigs (e.g. canonical human autosomes `1..=22`, `#72.1`).
+    allowed_contigs: Option<BTreeSet<ContigId>>,
+    /// Optional 0-based BED intervals restricting which loci are visited (`#72.1`).
+    intervals: Option<AssumeHomRef>,
     /// Whether positions with several of the alleles are used.
     shared_positions: bool,
 }
@@ -152,6 +157,8 @@ impl SitePlan {
             modality,
             region: GwasRegion::default(),
             alleles: None,
+            allowed_contigs: None,
+            intervals: None,
             shared_positions: false,
         })
     }
@@ -165,6 +172,16 @@ impl SitePlan {
     /// Reads only these of the alleles in its region.
     pub fn keep_alleles(&mut self, alleles: AllelesByWindow) {
         self.alleles = Some(alleles);
+    }
+
+    /// Restricts scanning to contigs contained in `contigs` (e.g. canonical autosomes `1..=22`).
+    pub fn restrict_contigs(&mut self, contigs: BTreeSet<ContigId>) {
+        self.allowed_contigs = Some(contigs);
+    }
+
+    /// Restricts scanning to loci covered by `intervals` (parsed from a `--bed` / `--regions` file).
+    pub fn restrict_intervals(&mut self, intervals: AssumeHomRef) {
+        self.intervals = Some(intervals);
     }
 
     /// Also uses positions with several of the alleles.
@@ -206,6 +223,12 @@ pub(crate) fn common_windows(
     ctx.ensure_hydrated()?;
     let mut windows = engine.gwas_windows(plan.region);
     windows.retain(|w| ctx.manifest.contig_kind(w.contig) == ContigPloidyKind::Autosome);
+    if let Some(allowed) = &plan.allowed_contigs {
+        windows.retain(|w| allowed.contains(&w.contig));
+    }
+    if let Some(intervals) = &plan.intervals {
+        windows.retain(|w| intervals.overlaps_window(*w));
+    }
     if let Some(alleles) = &plan.alleles {
         windows.retain(|w| alleles.contains_key(w));
     }
@@ -249,6 +272,11 @@ pub(crate) fn common_sites<T>(
             window,
             &request,
             |site| {
+                if let Some(intervals) = &plan.intervals
+                    && !intervals.covers(window.contig, site.pos)
+                {
+                    return Ok(());
+                }
                 if !plan.shared_positions
                     && let Some((pos, kept)) = &mut before
                     && *pos == site.pos

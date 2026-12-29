@@ -1,19 +1,26 @@
 //! Opening a store for reading, querying or writing.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
-use warptile_core::{
-    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, WindowId,
-    assembly_names,
+use warptile_catalog::{
+    AssumeHomRef, EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine,
 };
+use warptile_core::{
+    ContigId, CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile,
+    WindowId, assembly_names,
+};
+use warptile_io::ContigRegistry;
 
 use crate::args::StoreAccessArgs;
 use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
+use crate::filter::plain_chrom;
 use crate::sample_values;
 use crate::shared_read::{before_reading, busy};
 use crate::shared_state::SharedState;
@@ -392,6 +399,85 @@ pub fn settle_coord_system(
             coord_system = %name,
             "unknown assembly: chrX is treated as if it had no pseudoautosomal regions"
         );
+    }
+    Ok(())
+}
+
+/// Parses a 3+-column 0-based half-open target BED file into [`AssumeHomRef`] (`#70`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O failure or [`CoreError::Codec`] on malformed BED lines or
+/// if no intervals match any contig registered in `contigs`.
+pub fn load_assume_hom_ref_bed(
+    path: &Path,
+    contigs: &ContigRegistry,
+) -> Result<AssumeHomRef, CoreError> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let known: BTreeMap<&str, ContigId> = contigs
+        .iter()
+        .map(|(id, name)| (plain_chrom(name), id))
+        .collect();
+    let mut intervals: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut total = 0_usize;
+    for (idx, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("track ")
+            || trimmed.starts_with("browser ")
+        {
+            continue;
+        }
+        let line_no = idx.saturating_add(1);
+        let mut cols = trimmed.split_ascii_whitespace();
+        let (Some(chrom), Some(s_str), Some(e_str)) = (cols.next(), cols.next(), cols.next())
+        else {
+            return Err(CoreError::Codec(format!(
+                "{}:{line_no}: expected at least 3 BED columns (CHROM START END)",
+                path.display()
+            )));
+        };
+        let (Ok(start), Ok(end)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) else {
+            return Err(CoreError::Codec(format!(
+                "{}:{line_no}: invalid BED coordinates",
+                path.display()
+            )));
+        };
+        if start >= end {
+            return Err(CoreError::Codec(format!(
+                "{}:{line_no}: BED start ({start}) must be < end ({end})",
+                path.display()
+            )));
+        }
+        if let Some(&contig) = known.get(plain_chrom(chrom)) {
+            intervals.entry(contig).or_default().push((start, end));
+            total = total.saturating_add(1);
+        }
+    }
+    if total == 0 {
+        return Err(CoreError::Codec(format!(
+            "{}: no BED intervals matched any contig in this store",
+            path.display()
+        )));
+    }
+    Ok(AssumeHomRef::with_targets(intervals))
+}
+
+/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` on `engine` (`#70`).
+///
+/// # Errors
+/// Propagates BED reading or validation errors from [`load_assume_hom_ref_bed`].
+pub fn apply_assume_hom_ref(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    enabled: bool,
+    bed_path: Option<&Path>,
+) -> Result<(), CoreError> {
+    if let Some(path) = bed_path {
+        engine.set_assume_hom_ref(Some(load_assume_hom_ref_bed(path, &meta.contigs)?));
+    } else if enabled {
+        engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
     }
     Ok(())
 }
