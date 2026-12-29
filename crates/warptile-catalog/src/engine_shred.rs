@@ -248,6 +248,9 @@ impl WarptileEngine {
             };
             for (window, rec) in window_records {
                 let is_sole_carrier = candidates.remove(&rec.allele_uid);
+                if !is_sole_carrier && live_other.contains(&rec.allele_uid) {
+                    continue;
+                }
                 let witnesses = self.query_subthreshold_witnesses(
                     rec.contig,
                     rec.pos_0based,
@@ -257,8 +260,7 @@ impl WarptileEngine {
                 if has_other_witness {
                     continue;
                 }
-                let is_sole_witness = witnesses.iter().any(|w| w.subject == subject)
-                    && !live_other.contains(&rec.allele_uid);
+                let is_sole_witness = witnesses.iter().any(|w| w.subject == subject);
                 if is_sole_carrier || is_sole_witness {
                     store_wide_gone.push((window, rec.allele_uid));
                 }
@@ -266,6 +268,12 @@ impl WarptileEngine {
         }
 
         let newly_shredded = self.shred_subject(subject)?;
+        // Stage store-wide WALP removals immediately after `shred_subject()` (which already
+        // tombstoned `subject` and scrubbed its WAL entries) so any retry after transient I/O
+        // errors during pack/segment redaction still carries the staged WALP removals (M1).
+        if !store_wide_gone.is_empty() {
+            self.remove_catalog_alleles(store_wide_gone)?;
+        }
         if let Some(listed) = listed.filter(|_| can_scrub_stripe_inplace(self, stripe)) {
             // First the summaries lose the person, then the tiles.
             let windows: BTreeSet<WindowId> =
@@ -282,12 +290,6 @@ impl WarptileEngine {
         redactions.segments = self
             .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
             .await?;
-
-        // Stage store-wide WALP removals BEFORE `commit_scrubbed_stripe` so scrubbed tiles,
-        // WCSP, and WALP commit atomically in one single CAS.
-        if !store_wide_gone.is_empty() {
-            self.remove_catalog_alleles(store_wide_gone)?;
-        }
 
         self.redactions = Some(Box::new(redactions));
         let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;

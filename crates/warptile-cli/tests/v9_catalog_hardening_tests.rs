@@ -178,6 +178,11 @@ async fn v9_directory_preserves_live_packs_on_gc_and_lazy_open_does_zero_l1_gets
     assert!(lazy.score_prs_cohort(&[], Some(&[s2])).is_err());
     let cols = warptile_catalog::CohortColumns::new(&[s2]).unwrap();
     assert!(lazy.genotype_scanner(&cols).cells(&[]).is_err());
+    assert!(
+        lazy.proband_carried_windows(s2, warptile_catalog::GwasRegion::default())
+            .is_err()
+    );
+    assert!(lazy.mitochondrial_fractions(&[], None, 0.01).is_err());
 }
 
 #[tokio::test]

@@ -327,6 +327,7 @@ impl WarptileEngine {
             partitions: &partitions,
             ..self.query_context()
         };
+        ctx.ensure_hydrated()?;
         let kind = |w: &WindowId| ctx.manifest.contig_kind(w.contig);
         let mut windows = self.gwas_windows(GwasRegion::default());
         windows.retain(|w| matches!(kind(w), ContigPloidyKind::ChrX | ContigPloidyKind::ChrY));

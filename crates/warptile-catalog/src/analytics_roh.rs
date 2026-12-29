@@ -567,6 +567,7 @@ impl WarptileEngine {
             }
         }
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let (mut out, mut covered, mut sites, mut w_sum, mut skipped_ld) = (
             vec![Vec::new(); subjects.len()],
             0_u64,

@@ -48,6 +48,7 @@ impl WarptileEngine {
         least: f64,
     ) -> Result<Vec<PairFractions>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut stripes: BTreeMap<SubjectStripeId, Bitmap> = BTreeMap::new();
         let mut pairs_of: BTreeMap<GlobalSubjectId, Vec<u32>> = BTreeMap::new();
         for (pair, nth) in pairs.iter().zip(0_u32..) {
