@@ -115,6 +115,16 @@ impl CaseControlCounts {
         }
     }
 
+    pub(crate) fn skipped_relatives_report() -> crate::analytics_relatives::RelativesReport {
+        crate::analytics_relatives::RelativesReport {
+            subjects_with_relatives: 0,
+            largest_group: 0,
+            polygenic_share: 0.0,
+            backend: "skipped".to_owned(),
+            pcg_slq_probes: None,
+        }
+    }
+
     /// Subjects, allele count and allele number of both groups.
     pub(crate) const fn both(&self) -> (u64, u64, u64) {
         let (a, b) = (&self.cases, &self.controls);

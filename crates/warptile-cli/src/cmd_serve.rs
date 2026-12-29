@@ -451,8 +451,8 @@ pub async fn handle_connection(
 }
 
 /// Opens the Beacon v2 engine using V9 `lazy_directory: true` (0 L1 shard GETs on startup, `< 10 ms`
-/// cold open at 1M+ samples, `#29`) when the store is a quiescent V9 catalog, falling back to
-/// standard read-only query open for legacy stores or active WALs.
+/// cold open at 1M+ samples, `#29`) through full reader + shared-file + pending-erasure guards
+/// (`B2`), falling back to standard read-only query open for legacy stores or active WALs.
 async fn open_beacon_engine(
     args: &ServeArgs,
     uri: &StoreUri,
@@ -463,6 +463,7 @@ async fn open_beacon_engine(
             .clone()
             .ok_or_else(|| CoreError::Codec("missing disk_cache_dir".to_owned()))?;
         let shared = crate::shared_read::before_reading(&args.access).await?;
+        let reader = crate::cleanup::announce_reader(&args.access)?;
         let state_root = args.access.local_state_root()?;
         let meta = crate::store_meta::StoreMeta::load_minimal(&state_root)?;
         let opts = StoreUriOptions {
@@ -475,7 +476,8 @@ async fn open_beacon_engine(
             lazy_directory: true,
             ..EngineConfig::default()
         };
-        let eng = WarptileEngine::open_existing_with(store, kv, cfg).await?;
+        let mut eng = WarptileEngine::open_existing_with(store, kv, cfg).await?;
+        eng.hold(Box::new(reader));
         crate::erasure::ensure_none_pending(&state_root, &eng)?;
         if !shared.covers(&eng).await? {
             return Err(CoreError::Storage(
@@ -486,23 +488,11 @@ async fn open_beacon_engine(
         let contigs = beacon_contigs(&eng, &meta).await?;
         return Ok((eng, contigs));
     }
-    let state_root = args.access.local_state_root()?;
-    if !state_root
-        .join("warptile_meta/pending_erasure.bin")
-        .exists()
-        && let Ok(meta) = crate::store_meta::StoreMeta::load_minimal(&state_root)
+    if let Some((eng, meta, _keyring)) =
+        crate::cmd_migrate_export::open_v9_lazy_root_guarded(&args.access).await?
     {
-        let cfg = EngineConfig {
-            contig_kinds: meta.contigs.ploidy_kind_map(),
-            lazy_directory: true,
-            ..EngineConfig::default()
-        };
-        if let Ok(eng) = WarptileEngine::open_readonly_uri(uri, cfg).await
-            && eng.is_lazy_readonly()
-        {
-            let contigs = beacon_contigs(&eng, &meta).await?;
-            return Ok((eng, contigs));
-        }
+        let contigs = beacon_contigs(&eng, &meta).await?;
+        return Ok((eng, contigs));
     }
     let (eng, meta, _keyring) = open_store_for_query(&args.access).await?;
     let contigs = beacon_contigs(&eng, &meta).await?;

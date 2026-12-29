@@ -126,7 +126,28 @@ impl ExtractedPredicates {
         true
     }
 
+    /// Returns the restricted set of allowed `SubjectStripeId.0` values derived from pushed
+    /// `stripe_id` and `subject_id` (`subject_id >> 16`) filters, or `None` when unrestricted (`M11`).
+    #[must_use]
+    pub fn allowed_stripes(&self) -> Option<BTreeSet<u32>> {
+        let from_subjects = self.subject_ids.as_ref().map(|ids| {
+            ids.iter()
+                .filter_map(|&sid| u32::try_from(sid >> 16).ok())
+                .collect::<BTreeSet<u32>>()
+        });
+        match (&self.stripe_ids, from_subjects) {
+            (Some(s), Some(from_s)) => Some(s.intersection(&from_s).copied().collect()),
+            (Some(s), None) => Some(s.clone()),
+            (None, Some(from_s)) => Some(from_s),
+            (None, None) => None,
+        }
+    }
+
     fn apply_expr(&mut self, expr: &Expr) {
+        if let Some(classes) = extract_pure_consequence_or(expr) {
+            intersect_set(&mut self.consequences, classes, &mut self.unsatisfiable);
+            return;
+        }
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
                 Operator::And => {
@@ -328,14 +349,20 @@ impl ExtractedPredicates {
 
 /// Classifies each `DataFusion` filter expression for `supports_filters_pushdown`.
 ///
-/// Marks region (`contig`, `pos_0based`, `pos_1based`), `consequence`, `subject_id`, and
-/// `stripe_id` filters as `Inexact` so `DataFusion` both passes them into `TableProvider::scan` for
-/// window/bitmap/stripe pruning AND retains exact SQL residual evaluation.
+/// - Pure `consequence` membership predicates (`=`, `IN`, or pure `OR` of known consequence
+///   names/aliases such as `'lof'`) are classified as `Exact` so `.wtl.ann` bitmap matching
+///   accurately resolves both `'lof'` aliases and multi-class alleles (`M12`).
+/// - Region (`contig`, `pos_0based`, `pos_1based`), `subject_id`, and `stripe_id` filters are
+///   classified as `Inexact` so `DataFusion` passes them for window/stripe pruning while
+///   retaining exact SQL residual evaluation.
 #[must_use]
 pub fn classify_filters(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
     filters
         .iter()
         .map(|expr| {
+            if is_exact_consequence_filter(expr) {
+                return TableProviderFilterPushDown::Exact;
+            }
             let mut probe = ExtractedPredicates::default();
             probe.apply_expr(expr);
             let pushed = probe.contigs.is_some()
@@ -352,6 +379,83 @@ pub fn classify_filters(filters: &[&Expr]) -> Vec<TableProviderFilterPushDown> {
             }
         })
         .collect()
+}
+
+/// Returns `true` when `expr` is strictly a `consequence` `=`/`IN`/pure-`OR` filter handled
+/// exactly by `.wtl.ann` consequence-bitmap matching (`M12`).
+fn is_exact_consequence_filter(expr: &Expr) -> bool {
+    if extract_pure_consequence_or(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => {
+            (extract_col(left) == Some("consequence")
+                && extract_lit(right).and_then(scalar_as_str).is_some())
+                || (extract_col(right) == Some("consequence")
+                    && extract_lit(left).and_then(scalar_as_str).is_some())
+        }
+        Expr::InList(in_list) if !in_list.negated => {
+            extract_col(&in_list.expr) == Some("consequence")
+                && in_list
+                    .list
+                    .iter()
+                    .all(|e| extract_lit(e).and_then(scalar_as_str).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the union of [`ConsequenceClass`]es from a pure `OR` tree over `consequence = ...`
+/// or `consequence IN (...)` predicates (`M12`).
+fn extract_pure_consequence_or(expr: &Expr) -> Option<BTreeSet<ConsequenceClass>> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Or,
+            right,
+        }) => {
+            let mut l = extract_pure_consequence_or(left)?;
+            let r = extract_pure_consequence_or(right)?;
+            l.extend(r);
+            Some(l)
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => {
+            let lit = if extract_col(left) == Some("consequence") {
+                extract_lit(right).and_then(scalar_as_str)?
+            } else if extract_col(right) == Some("consequence") {
+                extract_lit(left).and_then(scalar_as_str)?
+            } else {
+                return None;
+            };
+            let mut set = BTreeSet::new();
+            if let Some(cls) = parse_consequence_name(lit) {
+                set.insert(cls);
+            }
+            Some(set)
+        }
+        Expr::InList(in_list) if !in_list.negated => {
+            if extract_col(&in_list.expr) != Some("consequence") {
+                return None;
+            }
+            let mut set = BTreeSet::new();
+            for item in &in_list.list {
+                let lit = extract_lit(item).and_then(scalar_as_str)?;
+                if let Some(cls) = parse_consequence_name(lit) {
+                    set.insert(cls);
+                }
+            }
+            Some(set)
+        }
+        _ => None,
+    }
 }
 
 /// Maps a consequence string literal to a [`ConsequenceClass`].

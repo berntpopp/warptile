@@ -7,12 +7,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{EngineConfig, QueryPolicy, StoreUri, WarptileEngine};
+use warptile_catalog::{
+    CatalogContigRegistry, EngineConfig, QueryPolicy, StoreUri, WarptileEngine,
+};
 use warptile_core::{
     AlleleUid, CallabilityBand, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
     SubjectStripeId, VariantClass, WindowId,
 };
 use warptile_io::{CohortVariantSite, ContigRegistry};
+
+/// Preloaded per-window legacy variant site metadata (for pre-V9 `.wmeta` / `alleles.json` stores,
+/// loaded once per session rather than per window, `H10`).
+pub type LegacyWindowSites = BTreeMap<WindowId, BTreeMap<AlleleUid, CohortVariantSite>>;
+
+/// Preloaded legacy sample names keyed by `GlobalSubjectId` (`H10`).
+pub type LegacySampleNames = BTreeMap<GlobalSubjectId, String>;
 
 /// Options controlling how [`SqlStoreContext`] opens a Warptile store.
 #[derive(Debug, Clone, Default)]
@@ -36,7 +45,7 @@ pub struct SqlScanMetrics {
     pub windows_pruned_consequence: AtomicU64,
     /// `.wtl` tile views actually decoded during scan execution.
     pub tiles_decoded: AtomicU64,
-    /// Stripes eliminated by `subject_id`/`stripe_id` pushdown.
+    /// Stripes eliminated by `subject_id`/`stripe_id` pushdown before tile decode (`M11`).
     pub stripes_pruned: AtomicU64,
 }
 
@@ -80,12 +89,15 @@ impl SqlScanMetrics {
 
 /// Shared read-only store context passed to all `DataFusion` `TableProvider`s.
 pub struct SqlStoreContext {
-    /// Opened read-only Warptile catalog engine.
+    /// Opened read-only Warptile catalog engine (holds any CLI reader guard).
     pub engine: Arc<WarptileEngine>,
-    /// Contig registry resolved from V9 `meta_catalog` or `warptile_meta/contigs.json`.
+    /// Contig registry resolved from V9 `meta_catalog` (preserving exact `ContigId`s, `H11`)
+    /// or `warptile_meta/contigs.json`.
     pub contigs: Arc<ContigRegistry>,
-    /// Optional local `warptile_meta/` directory for legacy sidecar fallback.
-    pub meta_dir: Option<PathBuf>,
+    /// Session-cached legacy allele metadata (`None` on V9 stores with `WALP`).
+    legacy_sites: Option<Arc<LegacyWindowSites>>,
+    /// Session-cached legacy sample names (`None` on V9 stores with `WCSP`).
+    legacy_samples: Option<Arc<LegacySampleNames>>,
     /// Pushdown & tile-decode telemetry.
     pub metrics: Arc<SqlScanMetrics>,
 }
@@ -94,16 +106,49 @@ impl std::fmt::Debug for SqlStoreContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlStoreContext")
             .field("contigs", &self.contigs.len())
-            .field("has_meta_dir", &self.meta_dir.is_some())
+            .field("has_legacy_sites", &self.legacy_sites.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl SqlStoreContext {
-    /// Opens an existing Warptile store URI for read-only `DataFusion` SQL queries.
+    /// Wraps an already-opened, guarded [`WarptileEngine`] (e.g., from CLI `open_store_for_query`
+    /// with reader guard, shared-state sync, pending erasure checks, and preloaded `.wmeta`
+    /// metadata on pre-V9 stores, `H10`/`H11`).
     ///
     /// # Errors
-    /// Returns [`CoreError`] on missing store, pending GDPR erasure, or catalog errors.
+    /// Returns catalog errors if V9 catalog contigs cannot be read.
+    pub async fn from_opened(
+        mut engine: WarptileEngine,
+        mut contigs: ContigRegistry,
+        legacy_sites: Option<LegacyWindowSites>,
+        legacy_samples: Option<LegacySampleNames>,
+    ) -> Result<Self, CoreError> {
+        let policy = QueryPolicy {
+            min_ref_band: CallabilityBand::Band1Low,
+            ..engine.effective_query_policy()
+        };
+        engine.set_query_override(Some(policy));
+        if let Some(cat_reg) = engine.catalog_contigs_opt().await? {
+            contigs = merge_catalog_contigs(&contigs, &cat_reg)?;
+        }
+        Ok(Self {
+            engine: Arc::new(engine),
+            contigs: Arc::new(contigs),
+            legacy_sites: legacy_sites.map(Arc::new),
+            legacy_samples: legacy_samples.map(Arc::new),
+            metrics: Arc::new(SqlScanMetrics::default()),
+        })
+    }
+
+    /// Opens an existing Warptile store URI for read-only `DataFusion` SQL queries.
+    ///
+    /// Note: CLI callers should prefer [`Self::from_opened`] over `open_store_for_query` so
+    /// remote shared-file sync, reader locks, and legacy `.wmeta` metadata are loaded cleanly.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on missing store, pending GDPR erasure, unmigrated `.wmeta`-only
+    /// store without preloaded metadata (`H10`), or catalog errors.
     pub async fn open(store_uri: &str, options: SqlOpenOptions) -> Result<Self, CoreError> {
         let parsed = StoreUri::parse(store_uri)?;
         let meta_dir = match (&parsed, &options.local_state_dir) {
@@ -146,28 +191,30 @@ impl SqlStoreContext {
             let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(&kr);
             engine.set_cryptor(Some(dyn_cryptor));
         }
-        // Match CLI `count_every_call` so SQL queries report all called alleles consistently.
-        let policy = QueryPolicy {
-            min_ref_band: CallabilityBand::Band1Low,
-            ..engine.effective_query_policy()
-        };
-        engine.set_query_override(Some(policy));
 
-        // Prefer V9 unified in-catalog contigs when present.
-        let mut contigs = sidecar_contigs;
-        if let Some(cat_reg) = engine.catalog_contigs_opt().await? {
-            for entry in cat_reg.entries.into_values() {
-                if contigs.id_of(&entry.name).is_none() {
-                    let _ = contigs.register(&entry.name);
-                }
+        // H10: Load legacy `alleles.json` ONCE per session (never per window), and refuse
+        // unmigrated `.wmeta`-only stores cleanly when opened directly without CLI metadata.
+        let legacy_sites = if engine.has_catalog_metadata() {
+            None
+        } else if let Some(ref md) = meta_dir {
+            let json_path = md.join("alleles.json");
+            let wmeta_path = md.join("alleles.wmeta");
+            if json_path.exists() {
+                Some(load_legacy_alleles_json(&json_path)?)
+            } else if wmeta_path.exists() {
+                return Err(CoreError::Storage(
+                    "unmigrated pre-V9 store uses binary `alleles.wmeta`; open via `warptile sql` \
+                     CLI (`SqlStoreContext::from_opened`) or upgrade with `warptile migrate --to-v9`"
+                        .to_owned(),
+                ));
+            } else {
+                None
             }
-        }
-        Ok(Self {
-            engine: Arc::new(engine),
-            contigs: Arc::new(contigs),
-            meta_dir,
-            metrics: Arc::new(SqlScanMetrics::default()),
-        })
+        } else {
+            None
+        };
+
+        Self::from_opened(engine, sidecar_contigs, legacy_sites, None).await
     }
 
     /// Lists all `64 kb` windows currently populated in compacted `.wtl` tiles or live WAL.
@@ -189,17 +236,17 @@ impl SqlStoreContext {
         windows.into_iter().collect()
     }
 
-    /// Loads `REF`/`ALT` allele metadata for `window` from V9 `WALP` pages when available, falling
-    /// back to legacy `warptile_meta/alleles.json` if present.
+    /// Loads `REF`/`ALT` allele metadata for `window` from V9 `WALP` pages when available, or
+    /// from the session-cached preloaded legacy index (`H10`).
     ///
     /// # Errors
-    /// Returns KV, storage, or decoding errors if the allele page or JSON sidecar cannot be read.
+    /// Returns KV, storage, or decoding errors if the V9 `WALP` page cannot be read.
     pub async fn window_allele_meta(
         &self,
         window: WindowId,
     ) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
-        let mut out = BTreeMap::new();
         if self.engine.has_catalog_metadata() {
+            let mut out = BTreeMap::new();
             for rec in self.engine.query_catalog_alleles_in_window(window).await? {
                 out.insert(
                     rec.allele_uid,
@@ -216,26 +263,16 @@ impl SqlStoreContext {
             }
             return Ok(out);
         }
-        if let Some(ref md) = self.meta_dir {
-            let json_path = md.join("alleles.json");
-            if json_path.exists() {
-                let text = std::fs::read_to_string(&json_path).map_err(|e| {
-                    CoreError::Storage(format!("read {}: {e}", json_path.display()))
-                })?;
-                let all: Vec<CohortVariantSite> = serde_json::from_str(&text)
-                    .map_err(|e| CoreError::Codec(format!("parse {}: {e}", json_path.display())))?;
-                for s in all {
-                    if WindowId::from_linear_pos(s.contig, s.pos_0based).0 == window {
-                        out.insert(s.allele_uid, s);
-                    }
-                }
-            }
-        }
-        Ok(out)
+        Ok(self
+            .legacy_sites
+            .as_ref()
+            .and_then(|by_win| by_win.get(&window))
+            .cloned()
+            .unwrap_or_default())
     }
 
-    /// Loads sample names for `stripe` from V9 `WCSP` sample pages (when present), falling back to
-    /// `S<subject_id>`.
+    /// Loads sample names for `stripe` from V9 `WCSP` sample pages (when present) or from the
+    /// session-cached legacy sample table (`H10`), falling back to `S<subject_id>`.
     ///
     /// # Errors
     /// Returns KV, decryption, or decoding errors if the sample page cannot be read.
@@ -243,18 +280,73 @@ impl SqlStoreContext {
         &self,
         stripe: SubjectStripeId,
     ) -> Result<BTreeMap<GlobalSubjectId, String>, CoreError> {
-        let mut out = BTreeMap::new();
         if self.engine.has_catalog_metadata() {
+            let mut out = BTreeMap::new();
             let page = self.engine.query_catalog_samples_in_stripe(stripe).await?;
             for rec in page.entries.into_values() {
                 out.insert(rec.subject, rec.sample_name);
+            }
+            return Ok(out);
+        }
+        let mut out = BTreeMap::new();
+        if let Some(ref legacy) = self.legacy_samples {
+            for (&sid, name) in legacy.as_ref() {
+                if sid.stripe_id().ok() == Some(stripe) {
+                    out.insert(sid, name.clone());
+                }
             }
         }
         Ok(out)
     }
 }
 
-/// Fallback [`CohortVariantSite`] when neither `WALP` nor legacy `alleles.json` has base strings.
+/// Preserves exact stored [`ContigId`]s from V9 `CatalogContigRegistry` (`H11`), preventing
+/// custom contigs from being renumbered when merged into a [`ContigRegistry`].
+fn merge_catalog_contigs(
+    base: &ContigRegistry,
+    cat_reg: &CatalogContigRegistry,
+) -> Result<ContigRegistry, CoreError> {
+    if cat_reg.entries.is_empty() {
+        return Ok(base.clone());
+    }
+    let mut id_to_name: BTreeMap<ContigId, String> = base
+        .iter()
+        .map(|(id, name)| (id, name.to_owned()))
+        .collect();
+    let mut name_to_id: BTreeMap<String, ContigId> = base
+        .iter()
+        .map(|(id, name)| (name.to_owned(), id))
+        .collect();
+    let mut max_id = id_to_name.keys().map(|c| c.0).max().unwrap_or(25);
+    for (&id, entry) in &cat_reg.entries {
+        id_to_name.insert(id, entry.name.clone());
+        name_to_id.insert(entry.name.clone(), id);
+        max_id = max_id.max(id.0);
+    }
+    let next_dynamic = max_id.saturating_add(1).max(26);
+    let value = serde_json::json!({
+        "name_to_id": name_to_id,
+        "id_to_name": id_to_name,
+        "next_dynamic": next_dynamic,
+    });
+    serde_json::from_value(value)
+        .map_err(|e| CoreError::Codec(format!("merge catalog contig registry: {e}")))
+}
+
+fn load_legacy_alleles_json(path: &Path) -> Result<LegacyWindowSites, CoreError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let all: Vec<CohortVariantSite> = serde_json::from_str(&text)
+        .map_err(|e| CoreError::Codec(format!("parse {}: {e}", path.display())))?;
+    let mut by_win: LegacyWindowSites = BTreeMap::new();
+    for site in all {
+        let win = WindowId::from_linear_pos(site.contig, site.pos_0based).0;
+        by_win.entry(win).or_default().insert(site.allele_uid, site);
+    }
+    Ok(by_win)
+}
+
+/// Fallback [`CohortVariantSite`] when neither `WALP` nor legacy metadata has base strings.
 #[must_use]
 pub const fn fallback_site(contig: ContigId, pos_0based: u32, uid: AlleleUid) -> CohortVariantSite {
     CohortVariantSite {

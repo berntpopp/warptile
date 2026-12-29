@@ -41,8 +41,11 @@ pub(crate) struct Sites<'a> {
     by_contig: Vec<(ContigId, Vec<Site>)>,
     /// Genotypes by contig, if there is enough memory.
     genotypes: Option<Vec<Vec<Variant>>>,
-    /// Total usable biallelic sites within the frequency and call-rate limits across autosomes.
+    /// Total usable biallelic sites within the frequency and call-rate limits across autosomes;
+    /// `None` when sites were thinned to preserve legacy `LocoPrediction::usable_sites` contract.
     pub(crate) usable: Option<usize>,
+    /// Exact count of usable biallelic autosomal sites discovered prior to thinning (`M7`).
+    pub(crate) total_usable: usize,
 }
 
 /// Selects `min(total, max_sites)` evenly spaced indices from `0..total` (or all when
@@ -117,6 +120,7 @@ fn thin_by_usable_sites(
 
 impl<'a> Sites<'a> {
     /// Finds the sites. Their genotypes are kept if they need at most `memory` bytes.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn find(
         engine: &'a WarptileEngine,
         index: &'a SubjectIndex,
@@ -138,10 +142,14 @@ impl<'a> Sites<'a> {
             by_contig: Vec::new(),
             genotypes: None,
             usable: None,
+            total_usable: 0,
         };
         let mut by_contig: Vec<(ContigId, Vec<Site>)> = Vec::new();
         let mut genotypes: Vec<Vec<Variant>> = Vec::new();
-        let (keep, mut used) = (AtomicBool::new(memory > 0), 0_u64);
+        // M7: When `max_sites > 0`, discover usable positions FIRST without buffering millions of
+        // unthinned WGS genotypes in RAM; load genotypes ONLY for the thinned subset if it fits!
+        let defer_genotypes = options.max_sites > 0;
+        let (keep, mut used) = (AtomicBool::new(!defer_genotypes && memory > 0), 0_u64);
         let per_window = as_u64(folds.n_words())
             .saturating_mul(24)
             .saturating_mul(1_000)
@@ -195,10 +203,42 @@ impl<'a> Sites<'a> {
         let total_usable: usize = by_contig.iter().map(|(_, s)| s.len()).sum();
         let thinned = options.max_sites > 0 && total_usable > options.max_sites;
         let kept_opt = keep.into_inner().then_some(genotypes);
-        let (thinned_sites, thinned_genos) =
+        let (thinned_sites, mut thinned_genos) =
             thin_by_usable_sites(by_contig, kept_opt, options.max_sites);
         out.by_contig = thinned_sites;
         out.usable = (!thinned).then_some(total_usable);
+        out.total_usable = total_usable;
+
+        // If genotypes were deferred during thinning, check whether the thinned subset fits in
+        // `memory` and cache ONLY those selected sites so we never overshoot RAM on WGS cohorts.
+        if defer_genotypes && memory > 0 && thinned_genos.is_none() {
+            let selected_count = out.count();
+            let est_bytes =
+                as_u64(selected_count).saturating_mul(as_u64(folds.n_words()).saturating_mul(24));
+            if selected_count > 0 && est_bytes <= memory {
+                let mut cached_by_contig: Vec<Vec<Variant>> =
+                    Vec::with_capacity(out.by_contig.len());
+                let mut cached_bytes = 0_u64;
+                let mut fits = true;
+                for contig_idx in 0..out.by_contig.len() {
+                    let count = out
+                        .by_contig
+                        .get(contig_idx)
+                        .map_or(0, |(_, sites)| sites.len());
+                    let loaded = out.genotypes(folds, contig_idx, &(0..count))?.into_owned();
+                    cached_bytes =
+                        cached_bytes.saturating_add(loaded.iter().map(Variant::bytes).sum::<u64>());
+                    if cached_bytes > memory {
+                        fits = false;
+                        break;
+                    }
+                    cached_by_contig.push(loaded);
+                }
+                if fits {
+                    thinned_genos = Some(cached_by_contig);
+                }
+            }
+        }
         out.genotypes = thinned_genos;
         Ok(out)
     }

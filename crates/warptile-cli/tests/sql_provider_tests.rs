@@ -2,6 +2,7 @@
 //! `annotations`, `subjects`, `genotypes`), window/region & `.wtl.ann` consequence-bitmap
 //! pushdown (`0` `.wtl` decodes on pruned windows), and `warptile sql` CLI formats.
 
+#![cfg(feature = "sql")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 
 use std::fs::{self, File};
@@ -207,6 +208,234 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(join_rows.len(), 1);
     assert_eq!(join_rows[0]["sample_name"], "CAROL");
     assert_eq!(join_rows[0]["dosage"], 2);
+
+    // 5. H8: DDL, DML, COPY, CREATE EXTERNAL TABLE, and SET must all be strictly rejected!
+    for forbidden in [
+        "COPY (SELECT * FROM variants) TO '/tmp/exfil.csv'",
+        "CREATE EXTERNAL TABLE ext STORED AS CSV LOCATION '/etc/passwd'",
+        "INSERT INTO variants VALUES ('chr1',0,1,'A','G','0',1,2,2,0,0.5,1,0,1,'missense')",
+        "SET datafusion.execution.batch_size = 1",
+    ] {
+        assert!(
+            session.execute_sql(forbidden).await.is_err(),
+            "forbidden statement must fail closed: {forbidden}"
+        );
+    }
+
+    // 6. H9: `EXPLAIN` must perform ZERO window scans and ZERO tile decodes!
+    session.reset_metrics();
+    let explain = session
+        .execute_sql("EXPLAIN SELECT contig, pos_1based FROM variants WHERE contig = 'chr1'")
+        .await
+        .unwrap();
+    assert_ne!(explain.len(), 0);
+    let em = session.metrics();
+    assert_eq!(em.windows_total, 0);
+    assert_eq!(em.tiles_decoded, 0);
+
+    // 7. M12: `'lof'` alias matches `LossOfFunction` accurately via Exact bitmap pushdown!
+    session.reset_metrics();
+    let lof_alias = session
+        .execute_sql("SELECT contig, pos_1based FROM variants WHERE consequence = 'lof'")
+        .await
+        .unwrap();
+    let lof_rows = warptile_sql::format_batches_json(&lof_alias).unwrap();
+    assert_eq!(lof_rows.len(), 1);
+    assert_eq!(lof_rows[0]["pos_1based"], 200_001);
+    assert_eq!(session.metrics().tiles_decoded, 1);
+
+    // 8. LOW: Empty SQL result preserves schema headers!
+    let (empty_schema, empty_batches) = session
+        .execute_sql_with_schema("SELECT contig, pos_1based, ac FROM variants WHERE 1 = 0")
+        .await
+        .unwrap();
+    assert_eq!(empty_schema.fields().len(), 3);
+    assert!(empty_batches.iter().all(|b| b.num_rows() == 0));
+    let empty_tsv = warptile_sql::format_batches_tsv(&empty_schema, &empty_batches).unwrap();
+    assert_eq!(empty_tsv, "contig\tpos_1based\tac\n");
+}
+
+#[tokio::test]
+async fn sql_pre_v9_wmeta_multiclass_stripe_prune_custom_contig_and_deactivated_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("pre_v9_store");
+    let store_s = store.to_str().unwrap();
+    let vcf1 = dir.path().join("s1.vcf");
+    let vcf2 = dir.path().join("s2.vcf");
+    // Subject 1 (stripe 0) carries a private allele on custom contig `chrCustom` + shared chr1 allele.
+    fs::write(
+        &vcf1,
+        concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=248956422>\n",
+            "##contig=<ID=chrCustom,length=1000000>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE_PRE\n",
+            "chr1\t501\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+            "chrCustom\t701\t.\tC\tT\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+        ),
+    )
+    .unwrap();
+    // Subject 65537 (stripe 1!) carries chr1:501 so we have 2 distinct stripes for M11!
+    fs::write(
+        &vcf2,
+        concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=248956422>\n",
+            "##contig=<ID=chrCustom,length=1000000>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tBOB_STRIPE1\n",
+            "chr1\t501\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t1/1:50:30\n",
+        ),
+    )
+    .unwrap();
+    run_json(&["init", "--store", store_s, "--plaintext"]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "1",
+        "--input",
+        vcf1.to_str().unwrap(),
+    ]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--subject-id",
+        "65537",
+        "--input",
+        vcf2.to_str().unwrap(),
+    ]);
+    // M12: Assign BOTH missense AND loss_of_function to chr1:501!
+    let uid_chr1 = run_json(&[
+        "an",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--contig",
+        "chr1",
+        "--pos",
+        "500",
+    ])["allele_uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_json(&[
+        "annotate",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--allele",
+        &uid_chr1,
+        "--contig",
+        "chr1",
+        "--pos",
+        "500",
+        "--consequence",
+        "missense,loss-of-function",
+    ]);
+    run_json(&["compact", "--store", store_s, "--plaintext", "--force"]);
+
+    // H10: Pre-V9 store (binary `alleles.wmeta`, NOT migrated!) via `warptile sql` CLI returns
+    // real REF/ALT bases, real sample names, and exact custom contig name (`H11`).
+    let pre_v9_vars = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT contig, pos_1based, ref, alt, ac FROM variants ORDER BY contig, pos_1based",
+    ]);
+    assert_eq!(pre_v9_vars["row_count"], 2);
+    assert_eq!(pre_v9_vars["rows"][0]["contig"], "chr1");
+    assert_eq!(pre_v9_vars["rows"][0]["ref"], "A");
+    assert_eq!(pre_v9_vars["rows"][0]["alt"], "G");
+    assert_eq!(pre_v9_vars["rows"][1]["contig"], "chrCustom");
+    assert_eq!(pre_v9_vars["rows"][1]["ref"], "C");
+    assert_eq!(pre_v9_vars["rows"][1]["alt"], "T");
+
+    let pre_v9_subjs = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT subject_id, sample_name FROM subjects ORDER BY subject_id",
+    ]);
+    assert_eq!(pre_v9_subjs["rows"][0]["sample_name"], "ALICE_PRE");
+    assert_eq!(pre_v9_subjs["rows"][1]["sample_name"], "BOB_STRIPE1");
+
+    // M12: Multi-class allele matches BOTH `'lof'` AND `'missense'` in variants & annotations!
+    for q in [
+        "SELECT pos_1based FROM variants WHERE consequence = 'lof'",
+        "SELECT pos_1based FROM variants WHERE consequence = 'missense'",
+        "SELECT pos_1based FROM annotations WHERE consequence = 'lof'",
+        "SELECT pos_1based FROM annotations WHERE consequence = 'missense'",
+    ] {
+        let r = run_json(&[
+            "sql",
+            "--store",
+            store_s,
+            "--plaintext",
+            "--format",
+            "json",
+            q,
+        ]);
+        assert_eq!(
+            r["row_count"], 1,
+            "query failed for multi-class allele: {q}"
+        );
+        assert_eq!(r["rows"][0]["pos_1based"], 501);
+    }
+
+    // M11: Stripe pushdown in `genotypes` prunes untouched stripe BEFORE decoding tiles!
+    let pruned_gt = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT subject_id, stripe_id, dosage FROM genotypes WHERE contig = 'chr1' AND stripe_id = 1",
+    ]);
+    assert_eq!(pruned_gt["row_count"], 1);
+    assert_eq!(pruned_gt["rows"][0]["subject_id"], 65537);
+    assert_eq!(pruned_gt["rows"][0]["dosage"], 2);
+    assert_eq!(pruned_gt["pushdown"]["stripes_pruned"], 1);
+    assert_eq!(pruned_gt["pushdown"]["tiles_decoded"], 1);
+
+    // M10: Retract ALICE_PRE's callset -> her private `chrCustom:701` allele (`ac == 0`) MUST NOT
+    // appear in SQL `variants`!
+    run_json(&[
+        "delete",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--callset-id",
+        "1",
+    ]);
+    let after_del = run_json(&[
+        "sql",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--format",
+        "json",
+        "SELECT contig, pos_1based, ac FROM variants ORDER BY contig, pos_1based",
+    ]);
+    assert_eq!(after_del["row_count"], 1);
+    assert_eq!(after_del["rows"][0]["contig"], "chr1");
+    assert_eq!(after_del["rows"][0]["ac"], 2);
 }
 
 #[test]

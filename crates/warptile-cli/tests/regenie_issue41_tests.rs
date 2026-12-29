@@ -237,6 +237,8 @@ fn issue25_issue41_condition_with_related_and_loco_save_load() {
         "--condition",
         "chr1:1000:A:G",
         "--loco",
+        "--loco-sites",
+        "1000",
         "--load-loco",
         loco_file.to_str().unwrap(),
         "--out",
@@ -246,6 +248,226 @@ fn issue25_issue41_condition_with_related_and_loco_save_load() {
     assert_eq!(
         fs::read_to_string(&out1).unwrap(),
         fs::read_to_string(&out2).unwrap()
+    );
+
+    // 3. H2: `--load-loco` MUST reject mismatched phenotypes, covariates, `--loco-sites`, or
+    //    store snapshot mutations!
+    let alt_pheno = dir.path().join("pheno_alt.tsv");
+    let mut alt_text = String::from("sample\tqt1\n");
+    for s in 0..80_u32 {
+        let _ = writeln!(alt_text, "S{s}\t{:.3}", f64::from(s) * 0.5 + 1.0);
+    }
+    fs::write(&alt_pheno, alt_text).unwrap();
+    let bad_pheno = Command::new(warptile_bin())
+        .args([
+            "gwas",
+            "--store",
+            &store_s,
+            "--plaintext",
+            "--phenotypes",
+            alt_pheno.to_str().unwrap(),
+            "--loco",
+            "--load-loco",
+            loco_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_pheno.status.success(),
+        "--load-loco must reject changed phenotype values"
+    );
+
+    let bad_sites = Command::new(warptile_bin())
+        .args([
+            "gwas",
+            "--store",
+            &store_s,
+            "--plaintext",
+            "--phenotypes",
+            pheno_path.to_str().unwrap(),
+            "--loco",
+            "--loco-sites",
+            "500",
+            "--load-loco",
+            loco_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sites.status.success(),
+        "--load-loco must reject changed --loco-sites"
+    );
+
+    let cov_path = dir.path().join("cov_mismatch.tsv");
+    let mut cov_txt = String::from("sample\tcov1\n");
+    for s in 0..80_u32 {
+        let _ = writeln!(cov_txt, "S{s}\t{}", f64::from(s % 5));
+    }
+    fs::write(&cov_path, cov_txt).unwrap();
+    let bad_cov = Command::new(warptile_bin())
+        .args([
+            "gwas",
+            "--store",
+            &store_s,
+            "--plaintext",
+            "--phenotypes",
+            pheno_path.to_str().unwrap(),
+            "--covariates",
+            cov_path.to_str().unwrap(),
+            "--loco",
+            "--load-loco",
+            loco_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_cov.status.success(),
+        "--load-loco must reject changed covariates"
+    );
+}
+
+#[test]
+fn issue41_chry_related_budget_multitrait_related_skip_and_strict_gene_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let store_s = store.to_str().unwrap();
+    let vcf = dir.path().join("chry_cohort.vcf");
+    let n_samples = 60_usize;
+    let mut vcf_txt = String::from(
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##contig=<ID=chrY,length=57227415>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for s in 0..n_samples {
+        let _ = write!(vcf_txt, "\tS{s}");
+    }
+    vcf_txt.push('\n');
+    for i in 0..4_u32 {
+        let pos = 1000 + i * 100;
+        let _ = write!(vcf_txt, "chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP");
+        for s in 0..n_samples {
+            let gt = if (s + i as usize).is_multiple_of(3) {
+                "0/1"
+            } else {
+                "0/0"
+            };
+            let _ = write!(vcf_txt, "\t{gt}:50:30");
+        }
+        vcf_txt.push('\n');
+    }
+    let _ = write!(vcf_txt, "chrY\t5000\t.\tC\tT\t.\tPASS\t.\tGT:GQ:DP");
+    for s in 0..n_samples {
+        let gt = if s % 2 == 0 {
+            if s % 4 == 0 { "1" } else { "0" }
+        } else {
+            "."
+        };
+        let _ = write!(vcf_txt, "\t{gt}:50:30");
+    }
+    vcf_txt.push('\n');
+    fs::write(&vcf, vcf_txt).unwrap();
+
+    let samples_tsv = dir.path().join("samples.tsv");
+    let mut stxt = String::from("sample\tsubject_id\tsex\n");
+    for s in 0..n_samples {
+        let sex = if s % 2 == 0 { "M" } else { "F" };
+        let _ = writeln!(stxt, "S{s}\t{}\t{sex}", s + 1);
+    }
+    fs::write(&samples_tsv, stxt).unwrap();
+
+    run_json(&["init", "--store", store_s, "--plaintext"]);
+    run_json(&[
+        "ingest",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--samples",
+        samples_tsv.to_str().unwrap(),
+        "--input",
+        vcf.to_str().unwrap(),
+    ]);
+    run_json(&["compact", "--store", store_s, "--plaintext", "--force"]);
+
+    let pheno = dir.path().join("pheno.tsv");
+    let cov = dir.path().join("cov.tsv");
+    let kin = dir.path().join("kin.tsv");
+    let mut ptxt = String::from("sample\tgood_cc\tsep_cc\n");
+    let mut ctxt = String::from("sample\tsep_cov\n");
+    let mut ktxt = String::from("ID1\tID2\tKINSHIP\n");
+    for s in 0..n_samples {
+        let good = u8::from(s % 3 == 0);
+        let sep = u8::from(s < n_samples / 2);
+        let _ = writeln!(ptxt, "S{s}\t{good}\t{sep}");
+        let _ = writeln!(ctxt, "S{s}\t{sep}");
+    }
+    for pair in 0..6_usize {
+        let _ = writeln!(ktxt, "S{}\tS{}\t0.25", pair * 2, pair * 2 + 1);
+    }
+    fs::write(&pheno, ptxt).unwrap();
+    fs::write(&cov, ctxt).unwrap();
+    fs::write(&kin, ktxt).unwrap();
+
+    // H5 + M8: Multi-trait `--related` on a store containing `chrY` applies chrY budget AND
+    // skips the separated trait cleanly instead of aborting the batch!
+    let out_tsv = dir.path().join("related_chry.tsv");
+    let res = run_json(&[
+        "gwas",
+        "--store",
+        store_s,
+        "--plaintext",
+        "--phenotypes",
+        pheno.to_str().unwrap(),
+        "--covariates",
+        cov.to_str().unwrap(),
+        "--case-control",
+        "--related",
+        kin.to_str().unwrap(),
+        "--out",
+        out_tsv.to_str().unwrap(),
+    ]);
+    assert!(
+        res["relatives_chry_budget_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected chrY relatives budget to be wired and reported: {res}"
+    );
+    assert!(
+        res["skipped_traits"]["sep_cc"]
+            .as_str()
+            .unwrap()
+            .contains("separate"),
+        "expected separation skip reason in JSON: {res}"
+    );
+    assert!(
+        fs::read_to_string(&out_tsv)
+            .unwrap()
+            .contains("NA_SEPARATED")
+    );
+
+    // H1: `gene-test` MUST stay strict on separated traits (never emit unfitted P-values)!
+    let set_list = dir.path().join("sets.tsv");
+    fs::write(&set_list, "G1\tchr1:1000:A:G,chr1:1100:A:G\n").unwrap();
+    let bad_gene = Command::new(warptile_bin())
+        .args([
+            "gene-test",
+            "--store",
+            store_s,
+            "--plaintext",
+            "--set-list",
+            set_list.to_str().unwrap(),
+            "--phenotypes",
+            pheno.to_str().unwrap(),
+            "--covariates",
+            cov.to_str().unwrap(),
+            "--case-control",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_gene.status.success(),
+        "gene-test must fail strictly on separated traits rather than emitting unfitted P-values"
     );
 }
 
@@ -260,16 +482,18 @@ fn parallel_meta_gene_parses_multi_gene_cov_deterministically() {
     let header_sum = "GENE\tGENE_ID\tMASK\tTRAIT\tTRAIT_TYPE\tCOHORT_N\tCOHORT_AN\tCHROM\tPOS\t\
         REF\tALT\tVARIANT_ID\tN\tN_CASES\tN_CONTROLS\tAC\tAN\tAF\tSCORE\tVAR\tEXCESS_4\tSE\tP\t\
         DISPERSION\n";
-    let header_cov = "GENE\tGENE_ID\tMASK\tTRAIT\tVAR1\tVAR2\tCOV\n";
+    // LOW: Exercise > 4 MiB multi-chunk parallel parser with CRLF (`\r\n`) line endings & UTF-8!
+    let header_cov = "GENE\tGENE_ID\tMASK\tTRAIT\tVAR1\tVAR2\tCOV\r\n";
 
     let mut s1 = String::from(header_sum);
     let mut k1 = String::from(header_cov);
     let mut s2 = String::from(header_sum);
     let mut k2 = String::from(header_cov);
 
-    for g in 0..20_u32 {
-        let gene = format!("GENE{g:02}");
-        for v in 0..8_u32 {
+    // 700 genes x 15 variants x (15*14/2 = 105 pairs) = 73,500 cov lines (~5.5 MiB > 4 MiB chunk!).
+    for g in 0..700_u32 {
+        let gene = format!("GÈNE{g:03}");
+        for v in 0..15_u32 {
             let pos = 10_000 + g * 1_000 + v * 10;
             let vid = format!("chr1:{pos}:A:G");
             let _ = writeln!(
@@ -283,21 +507,25 @@ fn parallel_meta_gene_parses_multi_gene_cov_deterministically() {
                  {vid}\t1000\t1000\t0\t6\t2000\t0.0030\t3.0\t4.5\t0.0\t0.47\t0.15\t1.0"
             );
         }
-        for v1 in 0..8_u32 {
+        for v1 in 0..15_u32 {
             let p1 = 10_000 + g * 1_000 + v1 * 10;
-            for v2 in (v1 + 1)..8_u32 {
+            for v2 in (v1 + 1)..15_u32 {
                 let p2 = 10_000 + g * 1_000 + v2 * 10;
-                let _ = writeln!(
+                let _ = write!(
                     k1,
-                    "{gene}\tENSG{g:04}\thigh\tqt\tchr1:{p1}:A:G\tchr1:{p2}:A:G\t0.05"
+                    "{gene}\tENSG{g:04}\thigh\tqt\tchr1:{p1}:A:G\tchr1:{p2}:A:G\t0.05\r\n"
                 );
-                let _ = writeln!(
+                let _ = write!(
                     k2,
-                    "{gene}\tENSG{g:04}\thigh\tqt\tchr1:{p1}:A:G\tchr1:{p2}:A:G\t0.04"
+                    "{gene}\tENSG{g:04}\thigh\tqt\tchr1:{p1}:A:G\tchr1:{p2}:A:G\t0.04\r\n"
                 );
             }
         }
     }
+    assert!(
+        k1.len() > 4 * 1024 * 1024,
+        "cov file must exceed 4 MiB chunk size"
+    );
     fs::write(&sum1, s1).unwrap();
     fs::write(&cov1, k1).unwrap();
     fs::write(&sum2, s2).unwrap();
@@ -318,7 +546,7 @@ fn parallel_meta_gene_parses_multi_gene_cov_deterministically() {
             out.to_str().unwrap(),
         ]);
         assert_eq!(res["cohorts"], 2);
-        assert_eq!(res["gene_masks_tested"], 20);
+        assert_eq!(res["gene_masks_tested"], 700);
     }
     assert_eq!(
         fs::read_to_string(&out_a).unwrap(),

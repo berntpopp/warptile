@@ -4310,11 +4310,9 @@ name = "warptile-sql"
 version = "0.4.0"
 dependencies = [
  "arrow-array",
- "arrow-ipc",
  "arrow-schema",
  "async-trait",
  "datafusion",
- "parquet",
  "serde",
  "serde_json",
  "tempfile",
@@ -4323,7 +4321,6 @@ dependencies = [
  "warptile-catalog",
  "warptile-core",
  "warptile-io",
- "warptile-stripe",
 ]
 
 [[package]]

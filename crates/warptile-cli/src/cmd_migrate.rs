@@ -1,13 +1,15 @@
 //! `warptile migrate --to-v9`: atomic, zero-data-loss V9 catalog upgrade with rollback safety
 //! (`#29`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::json;
 use warptile_catalog::{
     CatalogAlleleRecord, CatalogSampleRecord, MigrationContig, V9MigrationMetadata,
-    migrate_engine_to_v9, plan_v9_migration, rollback_v9_to_flat,
+    migrate_engine_to_v9, plan_v9_migration, plan_v9_rollback, rollback_v9_to_flat,
 };
 use warptile_core::{CoreError, GlobalSubjectId};
 
@@ -34,54 +36,80 @@ pub async fn run_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
 async fn dry_run_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, _keyring) = crate::store_open::open_store_for_read(&args.access).await?;
-    let payload = collect_migration_metadata(&engine, &mut meta)?;
-    let plan = plan_v9_migration(&engine, &payload);
-    let result = json!({
-        "status": "dry_run",
-        "store": args.access.store,
-        "target": if args.rollback_to_flat { "flat" } else { "v9" },
-        "plan": plan,
-    });
+    let result = if args.rollback_to_flat {
+        let plan = plan_v9_rollback(&engine);
+        json!({
+            "status": "dry_run",
+            "store": args.access.store,
+            "target": "flat",
+            "plan": plan,
+        })
+    } else {
+        let payload = collect_migration_metadata(&engine, &mut meta)?;
+        let plan = plan_v9_migration(&engine, &payload);
+        json!({
+            "status": "dry_run",
+            "store": args.access.store,
+            "target": "v9",
+            "plan": plan,
+        })
+    };
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+fn write_synced_backup(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            CoreError::Storage(format!("create backup parent {}: {e}", parent.display()))
+        })?;
+    }
+    let mut f = File::create(path).map_err(|e| {
+        CoreError::Storage(format!("create backup manifest {}: {e}", path.display()))
+    })?;
+    f.write_all(bytes).map_err(|e| {
+        CoreError::Storage(format!("write backup manifest {}: {e}", path.display()))
+    })?;
+    f.sync_all()
+        .map_err(|e| CoreError::Storage(format!("sync backup manifest {}: {e}", path.display())))?;
+    Ok(())
 }
 
 async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let (mut engine, mut meta, _keyring) = open_store_for_write(&args.access).await?;
+
+    // M4: Write and fsync `--backup-manifest` strictly BEFORE any CAS commit so a crash or
+    // operator rollback always has an intact pre-change manifest snapshot on disk. When a backup
+    // is requested we skip immediate post-commit cleanup so all L2 pages referenced by the backup
+    // remain intact until an explicit `warptile gc`.
+    let pre_snap = engine.current_snapshot();
+    let pre_seq = pre_snap.seq.0;
+    let pre_bytes = pre_snap.encode()?;
+    if let Some(backup_path) = &args.backup_manifest {
+        write_synced_backup(backup_path, &pre_bytes)?;
+    }
+
     if args.rollback_to_flat {
-        let pre_seq = engine.current_snapshot().seq.0;
-        let pre_bytes = engine.current_snapshot().encode()?;
-        if let Some(backup_path) = &args.backup_manifest {
-            fs::write(backup_path, &pre_bytes).map_err(|e| {
-                CoreError::Storage(format!(
-                    "write backup manifest {}: {e}",
-                    backup_path.display()
-                ))
-            })?;
-        }
         let post_seq = rollback_v9_to_flat(&mut engine).await?.0;
-        cleanup::after_change(&mut engine, &args.access).await;
+        if args.backup_manifest.is_none() {
+            cleanup::after_change(&mut engine, &args.access).await;
+        }
         let result = json!({
             "status": "rolled_back_to_flat",
             "store": args.access.store,
             "pre_seq": pre_seq,
             "post_seq": post_seq,
             "backup_manifest": args.backup_manifest.as_ref().map(|p| p.display().to_string()),
+            "pages_preserved_for_backup": args.backup_manifest.is_some(),
         });
         return Ok(finish(result, started, engine.range_fetch_stats()));
     }
 
     let payload = collect_migration_metadata(&engine, &mut meta)?;
     let report = migrate_engine_to_v9(&mut engine, payload, !args.no_verify).await?;
-    if let Some(backup_path) = &args.backup_manifest {
-        fs::write(backup_path, &report.pre_manifest_bytes).map_err(|e| {
-            CoreError::Storage(format!(
-                "write backup manifest {}: {e}",
-                backup_path.display()
-            ))
-        })?;
-    }
-    if !report.already_v9 {
+    if !report.already_v9 && args.backup_manifest.is_none() {
         cleanup::after_change(&mut engine, &args.access).await;
     }
     let result = json!({
@@ -96,6 +124,7 @@ async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
         "v9_manifest_bytes": report.v9_manifest_bytes,
         "verification": report.verification,
         "backup_manifest": args.backup_manifest.as_ref().map(|p| p.display().to_string()),
+        "pages_preserved_for_backup": args.backup_manifest.is_some(),
     });
     Ok(finish(result, started, engine.range_fetch_stats()))
 }

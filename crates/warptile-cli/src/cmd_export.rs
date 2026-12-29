@@ -48,7 +48,7 @@ const TILES_NOTE: &str = "tiles: one record per allele, only fields kept by the 
 /// capsule, scan, encoding and write errors. A failed export leaves an existing output unchanged.
 pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
     check_options(args)?;
-    if let Some(status) = try_run_v9_lazy_region_export(args).await? {
+    if let Some(status) = Box::pin(try_run_v9_lazy_region_export(args)).await? {
         return Ok(status);
     }
     let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;

@@ -1,34 +1,50 @@
 //! Apache `DataFusion` SQL `TableProvider` for Warptile (`#31`).
 //!
-//! Registers four logical SQL tables over any Warptile store (V9 `WMDR`/`WALP`/`WCSP` or legacy
-//! v0.2–v0.4):
+//! Registers four read-only logical SQL tables over any Warptile store (V9 `WMDR`/`WALP`/`WCSP`
+//! or legacy v0.2–v0.4):
 //! - `variants`: cohort variant summaries with `(contig, pos_0based, pos_1based)` window pruning
 //!   and `consequence` `.wtl.ann` bitmap pushdown (`0` `.wtl` tile decodes on pruned windows).
-//! - `annotations`: per-allele consequence annotations directly from `.wtl.ann` (`0` `.wtl` tile
-//!   decodes).
-//! - `subjects`: registered cohort subjects from V9 `WCSP` sample pages / catalog karyotypes with
-//!   `subject_id` and `stripe_id` pushdown.
-//! - `genotypes`: per-carrier genotype calls with `(contig, pos_0based, pos_1based, subject_id)`
-//!   window & stripe pushdown.
+//! - `annotations`: normalized per-`(allele, consequence)` annotations directly from `.wtl.ann`
+//!   (`0` `.wtl` tile decodes).
+//! - `subjects`: registered cohort subjects from V9 `WCSP` sample pages / preloaded legacy
+//!   metadata with `subject_id` and `stripe_id` pushdown.
+//! - `genotypes`: per-carrier genotype calls with `(contig, pos_0based, pos_1based, subject_id,
+//!   stripe_id)` window & stripe pushdown.
+//!
+//! Security contract (`H8`): DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements are
+//! strictly disabled via `SQLOptions`.
 #![forbid(unsafe_code)]
 
+mod provider_genotypes;
 mod provider_tables;
 mod provider_variants;
 mod pushdown;
 mod store_ctx;
+mod stream_exec;
 
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use datafusion::prelude::SessionContext;
+use arrow_schema::SchemaRef;
+use datafusion::prelude::{SQLOptions, SessionContext};
 use warptile_core::CoreError;
 
-pub use provider_tables::{
-    AnnotationsTableProvider, GenotypesTableProvider, SubjectsTableProvider,
-};
+pub use provider_genotypes::GenotypesTableProvider;
+pub use provider_tables::{AnnotationsTableProvider, SubjectsTableProvider};
 pub use provider_variants::VariantsTableProvider;
 pub use pushdown::{ExtractedPredicates, parse_consequence_name};
-pub use store_ctx::{SqlOpenOptions, SqlScanMetrics, SqlScanSnapshot, SqlStoreContext};
+pub use store_ctx::{
+    LegacySampleNames, LegacyWindowSites, SqlOpenOptions, SqlScanMetrics, SqlScanSnapshot,
+    SqlStoreContext,
+};
+
+/// Strict read-only `DataFusion` SQL execution options disabling DDL, DML, `COPY`, and statements.
+fn readonly_sql_options() -> SQLOptions {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+}
 
 /// `DataFusion` SQL query session backed by an opened Warptile store.
 pub struct WarptileSqlSession {
@@ -38,7 +54,7 @@ pub struct WarptileSqlSession {
 
 impl WarptileSqlSession {
     /// Opens an existing Warptile store and registers `variants`, `annotations`, `subjects`, and
-    /// `genotypes` in a `DataFusion` [`SessionContext`].
+    /// `genotypes` in a read-only `DataFusion` [`SessionContext`].
     ///
     /// # Errors
     /// Returns [`CoreError`] if the store does not exist, has a pending GDPR erasure, or fails
@@ -78,20 +94,40 @@ impl WarptileSqlSession {
         Ok(Self { ctx, store })
     }
 
-    /// Executes an arbitrary read-only SQL query against the registered Warptile tables and
-    /// collects the resulting Arrow [`RecordBatch`]es.
+    /// Executes a read-only SQL query against the registered Warptile tables and returns the
+    /// output Arrow [`SchemaRef`] alongside all collected [`RecordBatch`]es (preserving schema
+    /// even when 0 rows match).
+    ///
+    /// Rejects DDL, DML, `COPY`, `CREATE EXTERNAL TABLE`, and `SET` statements (`H8`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Codec`] on SQL parse, planning, or execution errors.
-    pub async fn execute_sql(&self, sql: &str) -> Result<Vec<RecordBatch>, CoreError> {
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning/execution
+    /// errors.
+    pub async fn execute_sql_with_schema(
+        &self,
+        sql: &str,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), CoreError> {
         let df = self
             .ctx
-            .sql(sql)
+            .sql_with_options(sql, readonly_sql_options())
             .await
             .map_err(|e| CoreError::Codec(format!("SQL planning failed: {e}")))?;
-        df.collect()
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let batches = df
+            .collect()
             .await
-            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))
+            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
+        Ok((schema, batches))
+    }
+
+    /// Executes a read-only SQL query against the registered Warptile tables and collects the
+    /// resulting Arrow [`RecordBatch`]es.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on disallowed statements or SQL parse/planning/execution
+    /// errors.
+    pub async fn execute_sql(&self, sql: &str) -> Result<Vec<RecordBatch>, CoreError> {
+        Ok(self.execute_sql_with_schema(sql).await?.1)
     }
 
     /// Returns cumulative pushdown & tile-decode telemetry for this session.
@@ -118,24 +154,26 @@ impl WarptileSqlSession {
     }
 }
 
-/// Formats Arrow [`RecordBatch`]es as tab-separated values with a header row (`NA` for nulls).
+/// Formats Arrow [`RecordBatch`]es as tab-separated values with a header row (`NA` for nulls),
+/// preserving column headers even when `batches` is empty (`schema` is used).
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if an Arrow cell cannot be formatted.
-pub fn format_batches_tsv(batches: &[RecordBatch]) -> Result<String, CoreError> {
+pub fn format_batches_tsv(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<String, CoreError> {
     use arrow_array::array::Array as _;
     let mut out = String::new();
-    let Some(first) = batches.first() else {
-        return Ok(out);
-    };
-    let schema = first.schema();
     for (idx, field) in schema.fields().iter().enumerate() {
         if idx > 0 {
             out.push('\t');
         }
         out.push_str(field.name());
     }
-    out.push('\n');
+    if !schema.fields().is_empty() {
+        out.push('\n');
+    }
     for batch in batches {
         for row in 0..batch.num_rows() {
             for col in 0..batch.num_columns() {

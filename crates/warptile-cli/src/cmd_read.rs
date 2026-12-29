@@ -5,12 +5,10 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::GRAPH_CONTIG;
-use warptile_catalog::{
-    EngineConfig, LocusQuery, LocusQueryResult, QueryPolicy, StoreUri, WarptileEngine,
-};
+use warptile_catalog::{LocusQuery, LocusQueryResult, QueryPolicy, WarptileEngine};
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    ModalitySlot, STRIPE_WIDTH, VariantClass, WindowId,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, ModalitySlot, STRIPE_WIDTH,
+    VariantClass, WindowId,
 };
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
@@ -277,36 +275,20 @@ async fn open_an_region_lazy(
     ),
     CoreError,
 > {
-    let uri = StoreUri::parse(&access.store)?;
-    if matches!(&uri, StoreUri::Local(p) if !p.is_dir()) {
-        let (e, m, k) = open_store_for_region(access, contig_name, &at(pos)).await?;
-        return Ok((e, m, k, false));
-    }
-    let state_root = access.local_state_root()?;
-    let pending_erasure = state_root
-        .join("warptile_meta/pending_erasure.bin")
-        .exists();
-    if !pending_erasure
-        && let Ok(meta) = StoreMeta::load_minimal(&state_root)
-        && let Some(cid) = meta.contigs.id_of(contig_name)
-    {
-        let win = WindowId::from_linear_pos(cid, pos).0;
-        let cfg = EngineConfig {
-            contig_kinds: meta.contigs.ploidy_kind_map(),
-            ..EngineConfig::default()
-        };
-        if let Ok((mut eng, stats)) =
-            WarptileEngine::open_lazy_windows(&uri, cfg, vec![win..=win]).await
-            && stats.used_v9_directory
-        {
-            let keyring = crate::store_lock::open_keyring_for_read(access)?;
-            if let Some(ref kr) = keyring {
-                let dyn_cryptor: std::sync::Arc<dyn EnvelopeCryptor> =
-                    std::sync::Arc::<warptile_capsule::FileEnvelopeKeyring>::clone(kr);
-                eng.set_cryptor(Some(dyn_cryptor));
+    // B2: Open V9 lazy windows through full reader guard, shared-file sync, and erasure checks.
+    if let Some((eng, meta, keyring, _stats)) =
+        crate::cmd_migrate_export::open_v9_lazy_windows_guarded(access, |meta| {
+            if let Some(cid) = meta.contigs.id_of(contig_name) {
+                let win = WindowId::from_linear_pos(cid, pos).0;
+                Ok(vec![win..=win])
+            } else {
+                Ok(Vec::new())
             }
-            return Ok((eng, meta, keyring, true));
-        }
+        })
+        .await?
+        && meta.contigs.id_of(contig_name).is_some()
+    {
+        return Ok((eng, meta, keyring, true));
     }
     let (e, m, k) = open_store_for_region(access, contig_name, &at(pos)).await?;
     Ok((e, m, k, false))

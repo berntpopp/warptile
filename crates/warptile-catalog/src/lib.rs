@@ -227,8 +227,8 @@ pub use meta_catalog::{
     StagedCatalogMeta,
 };
 pub use migrate_v9::{
-    MigrationContig, V9MigrationMetadata, V9MigrationPlan, V9MigrationReport, V9VerifyReport,
-    migrate_engine_to_v9, plan_v9_migration, rollback_v9_to_flat,
+    MigrationContig, V9MigrationMetadata, V9MigrationPlan, V9MigrationReport, V9RollbackPlan,
+    V9VerifyReport, migrate_engine_to_v9, plan_v9_migration, plan_v9_rollback, rollback_v9_to_flat,
 };
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
