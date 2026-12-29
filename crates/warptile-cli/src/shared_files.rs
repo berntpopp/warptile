@@ -34,7 +34,7 @@ const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
 const SHARED_FILES: [&str; 3] = [CONTIGS_FILE, ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE];
-const SHARED_DIRS: [&str; 7] = [
+const SHARED_DIRS: [&str; 9] = [
     PARTS_DIR,
     ANNOTATIONS_DIR,
     COVERAGE_DIR,
@@ -42,6 +42,8 @@ const SHARED_DIRS: [&str; 7] = [
     REGIONS_DIR,
     SITE_LISTS_DIR,
     SITE_NAMES_DIR,
+    crate::cmd_tr::TR_DIR,
+    crate::cmd_meth::METH_DIR,
 ];
 /// Files that can hold the name of a person.
 const NAME_FILES: [&str; 6] = [
@@ -374,11 +376,16 @@ pub fn is_named_by_content(name: &str) -> bool {
     dir.is_some_and(|dir| dir == SHARDS_DIR || dir == PARTS_DIR)
 }
 
-/// Whether a shared file holds per-subject data (`coverage/` or `dosages/`) that must be encrypted
-/// in the bucket whenever the store is encrypted.
+/// Whether a shared file holds per-subject data (`coverage/`, `dosages/`, `tr/`, or `meth/`)
+/// that must be encrypted in the bucket whenever the store is encrypted.
 pub fn is_encrypted_shared(name: &str) -> bool {
     let dir = name.split_once('/').map(|(dir, _)| dir);
-    dir.is_some_and(|dir| dir == COVERAGE_DIR || dir == DOSAGES_DIR)
+    dir.is_some_and(|dir| {
+        dir == COVERAGE_DIR
+            || dir == DOSAGES_DIR
+            || dir == crate::cmd_tr::TR_DIR
+            || dir == crate::cmd_meth::METH_DIR
+    })
 }
 
 /// Binds an encrypted part to its place.

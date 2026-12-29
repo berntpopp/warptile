@@ -299,6 +299,10 @@ impl PendingErasure {
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
         coverage.retain(|subject| !meta.samples.was_removed(subject.0))?;
         crate::dosage_import::erase(engine, meta)?;
+        let keyring = crate::store_lock::open_keyring_for_read(access)?;
+        let keep = |subject: GlobalSubjectId| !meta.samples.was_removed(subject.0);
+        crate::cmd_tr::erase_subjects(meta, &keep, keyring.as_deref())?;
+        crate::cmd_meth::erase_subjects(meta, &keep, keyring.as_deref())?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars).await?;

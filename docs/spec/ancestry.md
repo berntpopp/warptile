@@ -115,13 +115,27 @@ any choice), none of them a reference person. It took 7.1 s of CPU time and 360 
 | Middle East | 157 | 0 | all |
 | Oceania | 30 | 0 | all |
 
+## Coordinate harmonization, sparse assays, and neighbouring populations
+
+- **GRCh37 / hg19 / b37 harmonization**: `warptile ancestry` (via `pca_loadings::read_loadings`) treats
+  coordinate-system aliases from `warptile_core::assembly_names` (`GRCh37` = `hg19` = `b37`, `GRCh38` =
+  `hg38`) as equivalent and harmonizes `1..22` <-> `chr1..chr22` contig prefixes against the store, while
+  still rejecting cross-assembly mismatches (`GRCh37` vs `GRCh38`).
+- **`--hierarchical`**: Applies per-population leave-one-out NLL-calibrated temperature scaling within
+  each superpopulation group so overlapping neighbouring populations (such as GBR/CEU or ITU/STU) receive
+  calibrated probabilities while well-separated siblings (such as FIN) keep temperature `1.0`.
+- **`--assay wgs|exome|array` & `--min-sites`**: For sparse exome/array projections (`genotypes < 0.25`),
+  `exome` and `array` enforce a variance-adjusted Mahalanobis group separation ratio guard (`>= 1.25` /
+  `>= 1.35`) and stricter group probability (`>= 0.92` / `>= 0.95`) to reject admixed samples while
+  preserving sensitivity on true sparse group members. `--min-sites` sets an absolute called-site floor
+  (errors if larger than the reference allele count).
+
 ## Limits
 
-- All data were whole genomes. Arrays and real exomes, with other errors and missing genotypes, were not measured.
+- All data in the 1000 Genomes / HGDP benchmarks above were whole genomes; real capture/array biases
+  vary by kit and should be validated with `--assay exome|array`.
 - People of a region without reference people, or whose population drifted apart, are mostly `unassigned`
   although they have a clear origin.
-- The coding alleles of a real exome were simulated by leaving out all others.
-- The reference is only for GRCh38, and only for autosomes.
 - A person of the reference is recognised by the name of the sample.
 
 ## Sources of the reference

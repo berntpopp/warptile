@@ -2,9 +2,20 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 use crate::args::{ModalityArg, StoreAccessArgs};
+
+/// Assay density profile for `warptile ancestry` sparse-site admixed guarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AncestryAssayArg {
+    /// Whole-genome sequencing defaults.
+    Wgs,
+    /// Whole-exome sequencing (~5–20% of reference sites): enables uninflated typicality & separation guard.
+    Exome,
+    /// Sparse SNP genotyping array (~1–5% of reference sites): enables strict separation guard against admixed false calls.
+    Array,
+}
 
 /// Arguments for `warptile ancestry` (genetic similarity to reference groups).
 ///
@@ -47,4 +58,14 @@ pub struct AncestryArgs {
     /// Treat homozygous-reference genotypes with a quality below this value as missing, as for `gwas`.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Use two-stage hierarchical sub-population calibration (tempers overconfident probabilities
+    /// between neighbouring populations such as GBR/CEU or ITU/STU).
+    #[arg(long, default_value_t = false)]
+    pub hierarchical: bool,
+    /// Assay density profile (`wgs`, `exome`, or `array`) enabling sparse-site admixed guarding.
+    #[arg(long, value_enum, default_value_t = AncestryAssayArg::Wgs)]
+    pub assay: AncestryAssayArg,
+    /// Minimum number of genotyped reference sites required per sample (`0` uses the 1% default).
+    #[arg(long, default_value_t = 0)]
+    pub min_sites: usize,
 }

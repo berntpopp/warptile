@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{AncestryModel, AncestryPlace, AncestryReference, Projection, SitePlan};
+use warptile_catalog::{
+    AncestryModel, AncestryPlace, AncestryReference, HierarchicalPlace, Projection, SitePlan,
+};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
-use crate::args_ancestry::AncestryArgs;
+use crate::args_ancestry::{AncestryArgs, AncestryAssayArg};
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_ld::those;
 use crate::cmd_pca::place;
@@ -38,6 +40,7 @@ const FEWEST_GENOTYPES: f64 = 0.01;
 struct Row {
     subject: GlobalSubjectId,
     place: Option<AncestryPlace>,
+    hierarchical: Option<HierarchicalPlace>,
     /// Name of the assigned group.
     group: String,
     /// `projected`, `reference`, or why there is no place.
@@ -130,12 +133,26 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
         subjects = those(&subjects, &kept, true);
     }
     let fitted = read_loadings(&args.reference, &engine, &mut meta)?;
+    let total_ref_alleles = fitted.loadings.count;
+    if args.min_sites > total_ref_alleles {
+        return Err(bad(&format!(
+            "--min-sites ({}) exceeds the {} alleles in the reference file",
+            args.min_sites, total_ref_alleles
+        )));
+    }
     let mut result = json!({});
     let plan = SitePlan::new(subjects, modality)?;
     let (subjects, found) = place(plan, &fitted, true, &engine, &meta, &mut result)?;
 
-    let rows = compare(&model, &reference, (&subjects, &found), args, &meta)?;
-    write_file(&args.out, &table(&rows, &model, &meta))?;
+    let rows = compare(
+        &model,
+        &reference,
+        (&subjects, &found),
+        total_ref_alleles,
+        args,
+        &meta,
+    )?;
+    write_file(&args.out, &table(&rows, &model, args, &meta))?;
     if let Some(column) = &args.save {
         let values = rows.iter().map(|row| (row.subject, row.group.clone()));
         save_column(&args.access, column, &values.collect::<Vec<_>>()).await?;
@@ -170,6 +187,7 @@ fn compare(
     model: &AncestryModel,
     reference: &Reference,
     (subjects, found): (&[GlobalSubjectId], &Projection),
+    total_ref_alleles: usize,
     args: &AncestryArgs,
     meta: &StoreMeta,
 ) -> Result<Vec<Row>, CoreError> {
@@ -183,22 +201,33 @@ fn compare(
     let scores = scores.zip(found.variances.chunks_exact(width));
     let people = subjects.iter().zip(scores);
     let people = people.zip(found.called.iter().zip(&found.means));
+    let min_fraction = if args.min_sites > 0 && total_ref_alleles > 0 {
+        let min_s = f64::from(u32::try_from(args.min_sites).unwrap_or(u32::MAX));
+        let tot_s = f64::from(u32::try_from(total_ref_alleles).unwrap_or(u32::MAX));
+        (min_s / tot_s).min(1.0)
+    } else {
+        FEWEST_GENOTYPES
+    };
     let mut rows: Vec<Row> = Vec::with_capacity(subjects.len());
     for ((subject, (scores, variances)), (called, mean)) in people {
-        let basis = if *called < FEWEST_GENOTYPES {
+        let basis = if *called < min_fraction {
             "too_few_genotypes"
         } else if mean.abs() > MOST_MEAN {
             "reference_genotypes_missing"
         } else {
             "projected"
         };
-        let place = model
-            .place(scores, variances)
-            .filter(|_| basis == "projected");
+        let hierarchical = if basis == "projected" {
+            model.place_hierarchical(scores, variances)
+        } else {
+            None
+        };
+        let place = hierarchical.as_ref().map(|h| h.flat.clone());
         let mut row = Row {
             subject: *subject,
-            group: assigned(model, place.as_ref(), args),
+            group: assigned(model, place.as_ref(), hierarchical.as_ref(), *called, args),
             place,
+            hierarchical,
             basis,
             called: *called,
         };
@@ -236,17 +265,39 @@ fn compare(
 }
 
 /// The group that a place is in, or [`UNASSIGNED`].
-fn assigned(model: &AncestryModel, place: Option<&AncestryPlace>, args: &AncestryArgs) -> String {
+fn assigned(
+    model: &AncestryModel,
+    place: Option<&AncestryPlace>,
+    hierarchical: Option<&HierarchicalPlace>,
+    called: f64,
+    args: &AncestryArgs,
+) -> String {
     let group = place.and_then(|place| {
         let (best, probability) = largest(&place.groups);
         let typical = place.typical.get(best).copied().unwrap_or(0.0);
-        let is_inside = probability >= args.min_probability && typical >= args.min_typical;
+        let mut is_inside = probability >= args.min_probability && typical >= args.min_typical;
+        // B-H4: Sparse exome/array admixed guard accounting for projection variance.
+        // Uses variance-adjusted `typical` (already checked above), stricter group probability,
+        // and variance-adjusted Mahalanobis `separation_ratio` so true sparse members stay
+        // assigned while admixed samples equidistant between groups become `unassigned`.
+        if is_inside
+            && args.assay != AncestryAssayArg::Wgs
+            && called < 0.25
+            && let Some(h) = hierarchical
+        {
+            let (min_prob, min_ratio) = match args.assay {
+                AncestryAssayArg::Wgs => (args.min_probability, 1.0),
+                AncestryAssayArg::Exome => (args.min_probability.max(0.92), 1.25),
+                AncestryAssayArg::Array => (args.min_probability.max(0.95), 1.35),
+            };
+            is_inside = probability >= min_prob && h.separation_ratio >= min_ratio;
+        }
         model.groups.get(best).filter(|_| is_inside)
     });
     group.map_or(UNASSIGNED, String::as_str).to_owned()
 }
 
-fn table(rows: &[Row], model: &AncestryModel, meta: &StoreMeta) -> String {
+fn table(rows: &[Row], model: &AncestryModel, args: &AncestryArgs, meta: &StoreMeta) -> String {
     let mut text = String::from(
         "sample\tancestry\tprobability\ttypical\tnearest_population\tpopulation_probability\tbasis\tgenotypes",
     );
@@ -261,7 +312,14 @@ fn table(rows: &[Row], model: &AncestryModel, meta: &StoreMeta) -> String {
         if let Some(place) = &row.place {
             let (best, probability) = largest(&place.groups);
             let typical = place.typical.get(best).copied().unwrap_or(0.0);
-            let (nearest, share) = largest(&place.populations);
+            let pop_probs = if args.hierarchical {
+                row.hierarchical
+                    .as_ref()
+                    .map_or(place.populations.as_slice(), |h| h.populations.as_slice())
+            } else {
+                place.populations.as_slice()
+            };
+            let (nearest, share) = largest(pop_probs);
             let nearest = model.populations.get(nearest).map_or("NA", String::as_str);
             let _ = write!(
                 text,
