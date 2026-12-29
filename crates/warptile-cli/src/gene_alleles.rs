@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
-use warptile_catalog::{GwasRegion, WarptileEngine, allele_linear_locus};
+use warptile_analytics::GwasRegion;
+use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};

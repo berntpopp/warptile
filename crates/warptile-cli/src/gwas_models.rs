@@ -1,10 +1,12 @@
 //! The models of `warptile gwas`: one for all alleles or, with `--loco`, one for each chromosome.
 
 use tracing::warn;
-use warptile_catalog::{
+use warptile_analytics::AnalyticsEngine;
+use warptile_analytics::{
     DepthFilter, DosageSource, FirthAccuracy, GeneticModel, GwasPlan, RelativesReport, TraitKind,
-    WarptileEngine, relatives_memory_budget,
+    relatives_memory_budget,
 };
+use warptile_catalog::WarptileEngine;
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
 use crate::args_analytics::{GeneticModelArg, GwasArgs};

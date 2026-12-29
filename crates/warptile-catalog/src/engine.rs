@@ -532,7 +532,9 @@ impl WarptileEngine {
         Ok(raw)
     }
 
-    pub(crate) fn query_context(&self) -> QueryContext<'_> {
+    /// Returns a borrowed [`QueryContext`] over the current staged catalog state.
+    #[must_use]
+    pub fn query_context(&self) -> QueryContext<'_> {
         QueryContext {
             manifest: &self.staged,
             policy: self.query_override.unwrap_or(self.staged.policy),

@@ -24,7 +24,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
 http.workspace = true
 object_store.workspace = true
-fearless_simd.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
 serde.workspace = true

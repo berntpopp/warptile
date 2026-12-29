@@ -16,7 +16,7 @@ use std::fs;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use warptile_catalog::PhasedHaplotypeGraph;
+use warptile_analytics::PhasedHaplotypeGraph;
 use warptile_core::{AllelePayload, AlleleUid, CoordSystemDigest, LocusAnchor, OrientedNodeStep};
 use warptile_io::{GbzGraph, MAGIC_WARP_GBZ_V1, RgfaGraph, VG_GBZ_MAGIC_U32};
 

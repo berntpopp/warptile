@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use tracing::warn;
-use warptile_catalog::RelatedPair;
+use warptile_analytics::RelatedPair;
 use warptile_core::{CoreError, GlobalSubjectId};
 
 use crate::sample_lookup::SampleLookup;

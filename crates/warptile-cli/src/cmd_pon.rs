@@ -4,7 +4,7 @@
 use std::fs;
 
 use serde_json::{Value, json};
-use warptile_catalog::{NormalSiteObservation, PanelOfNormals, PonBuildConfig};
+use warptile_analytics::{NormalSiteObservation, PanelOfNormals, PonBuildConfig};
 use warptile_core::{ContigId, CoreError};
 
 use crate::args_somatic::{PonArgs, PonCommand};

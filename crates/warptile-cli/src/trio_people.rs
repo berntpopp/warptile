@@ -1,7 +1,8 @@
 //! The trios that a command looks at.
 
 use serde_json::Value;
-use warptile_catalog::{Trio, WarptileEngine};
+use warptile_analytics::Trio;
+use warptile_catalog::WarptileEngine;
 use warptile_core::CoreError;
 
 use crate::args_filter::FilterArgs;

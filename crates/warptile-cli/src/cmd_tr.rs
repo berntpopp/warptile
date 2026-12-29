@@ -16,8 +16,8 @@ use clap::{Args, Subcommand};
 use flate2::read::MultiGzDecoder;
 use serde_json::{Value, json};
 use tempfile::Builder;
+use warptile_analytics::{TrCatalog, TrOutlierQuery, parse_trgt_vcf_reader};
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{TrCatalog, TrOutlierQuery, parse_trgt_vcf_reader};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor as _, GlobalSubjectId, SexKaryotype};
 use warptile_io::ContigRegistry;
 

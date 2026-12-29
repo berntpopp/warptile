@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use warptile_catalog::{AllelesByWindow, PcaLoadings, WarptileEngine, allele_window};
+use warptile_analytics::{AllelesByWindow, PcaLoadings, allele_window};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, assembly_names};
 
 use crate::analytics_input::{Found, find_named};

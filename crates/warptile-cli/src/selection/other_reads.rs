@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use warptile_catalog::{CallsetDescriptor, KnownReads, KnownReadsByAllele, WarptileEngine};
+use warptile_analytics::{KnownReads, KnownReadsByAllele};
+use warptile_catalog::{CallsetDescriptor, WarptileEngine};
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, CallsetId, ContigId, CoordSystemDigest, CoreError, LocalSubjectId,
     ModalitySlot, SubjectStripeId, WINDOW_SIZE_BP, WindowId,

@@ -11,9 +11,9 @@ use warptile_core::{
     SubjectStripeId, VariantClass, WindowId,
 };
 
-use crate::analytics_sites::expected_copies;
 use crate::engine::WarptileEngine;
 use crate::facts::allele_linear_locus;
+use crate::query::expected_copies;
 use crate::query_bits::Bits;
 use crate::query_genotypes::GenotypeCell;
 use crate::query_stripe::{ScanRequest, StripeScan};

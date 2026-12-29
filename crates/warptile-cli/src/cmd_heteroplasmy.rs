@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::{Value, json};
 use tracing::warn;
+use warptile_analytics::{NewAllele, PairFractions, Trio};
 use warptile_capsule::{CallReads, ReadCount, ReadShare};
-use warptile_catalog::{NewAllele, PairFractions, PersonCall, Trio, WarptileEngine};
+use warptile_catalog::{PersonCall, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, LogHeteroplasmy, WindowId};
 
 use crate::args_trios::HeteroplasmyArgs;

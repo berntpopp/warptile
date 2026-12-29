@@ -4,12 +4,12 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use clap::ValueEnum;
 use serde_json::json;
-use warptile_catalog::{
-    BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions, WarptileEngine, allele_linear_locus,
-};
+use warptile_analytics::{BatchPrsOutput, FirthAccuracy, GwasRegion, PrsOptions};
+use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics_input::{named_alleles, parse_prs_weights_tsv};

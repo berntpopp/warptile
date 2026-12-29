@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::SexGenotypes;
+use warptile_analytics::SexGenotypes;
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, SexKaryotype};
 
 use crate::args_sex::SexCheckArgs;

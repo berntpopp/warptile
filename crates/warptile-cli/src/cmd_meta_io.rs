@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use warptile_catalog::{AnnotationScale, CovEntry, GeneSummary, TraitKind, VariantSummary};
+use warptile_analytics::{AnnotationScale, CovEntry, GeneSummary, TraitKind, VariantSummary};
 use warptile_core::CoreError;
 
 use super::GroupKey;

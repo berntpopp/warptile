@@ -10,7 +10,8 @@ use rayon::prelude::*;
 use warptile_capsule::GRAPH_CONTIG;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
-    GlobalSubjectId, LocusAnSummary, ModalitySlot, SubjectStripeId, WindowId,
+    GlobalSubjectId, LocusAnSummary, ModalitySlot, SexKaryotype, SubjectStripeId, WindowId,
+    expected_ploidy,
 };
 use warptile_stripe::TileView;
 
@@ -173,7 +174,8 @@ impl QueryContext<'_> {
     }
 
     /// `true` when `(contig, pos)` lies in a pseudoautosomal region.
-    pub(crate) fn in_par(&self, contig: ContigId, pos: u32) -> bool {
+    #[must_use]
+    pub fn in_par(&self, contig: ContigId, pos: u32) -> bool {
         match self.manifest.contig_kind(contig) {
             ContigPloidyKind::ChrX => self.manifest.par.is_x_par(pos),
             ContigPloidyKind::ChrY => self.manifest.par.is_y_par(pos),
@@ -193,13 +195,24 @@ impl QueryContext<'_> {
 
     /// Fails closed when the engine was opened with `lazy_directory: true` so genotype/locus
     /// queries never silently return empty (`AC=0, AN=0`) results from unhydrated partitions.
-    pub(crate) fn ensure_hydrated(&self) -> Result<(), CoreError> {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when partitions have not been hydrated.
+    pub fn ensure_hydrated(&self) -> Result<(), CoreError> {
         if self.lazy_readonly {
             return Err(CoreError::Storage(
                 "genotype/locus queries require a hydrated WarptileEngine (reopen with lazy_directory: false)".to_owned(),
             ));
         }
         Ok(())
+    }
+
+    /// Fails if a karyotype metadata page failed to load during this query.
+    ///
+    /// # Errors
+    /// Returns the first deferred karyotype storage/codec error, if any.
+    pub fn ensure_karyotypes_read(&self) -> Result<(), CoreError> {
+        self.partitions.karyotypes.ensure_read()
     }
 
     fn resolve_inner(
@@ -479,5 +492,28 @@ impl WarptileEngine {
     #[must_use]
     pub fn effective_query_policy(&self) -> QueryPolicy {
         self.query_override.unwrap_or(self.staged.policy)
+    }
+}
+
+/// Copies of the locus expected for each subject, used to impute missing genotypes. They can be
+/// wrong if a page of karyotypes cannot be read; callers should check
+/// [`QueryContext::ensure_karyotypes_read`].
+#[must_use]
+pub fn expected_copies(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    pos: u32,
+    subject: GlobalSubjectId,
+) -> u8 {
+    match ctx.manifest.contig_kind(window.contig) {
+        ContigPloidyKind::Autosome => 2,
+        kind => expected_ploidy(
+            ctx.partitions
+                .karyotype(subject)
+                .unwrap_or(SexKaryotype::Unknown),
+            kind,
+            pos,
+            &ctx.manifest.par,
+        ),
     }
 }

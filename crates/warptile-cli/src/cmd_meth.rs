@@ -14,11 +14,11 @@ use std::time::Instant;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{
+use warptile_analytics::{
     HaplotypeTrack, MethCatalog, MethModKind, MethQueryOptions, MethRegion, MethSampleTrack,
     parse_bedmethyl_reader,
 };
+use warptile_capsule::FileEnvelopeKeyring;
 use warptile_core::{ContigId, CoreError, GlobalSubjectId, SexKaryotype};
 
 use crate::args::StoreAccessArgs;

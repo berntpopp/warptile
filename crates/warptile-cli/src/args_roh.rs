@@ -18,7 +18,7 @@ pub enum RohPresetArg {
     ShortRun,
 }
 
-impl From<RohPresetArg> for warptile_catalog::RohPreset {
+impl From<RohPresetArg> for warptile_analytics::RohPreset {
     fn from(v: RohPresetArg) -> Self {
         match v {
             RohPresetArg::Wgs => Self::Wgs,

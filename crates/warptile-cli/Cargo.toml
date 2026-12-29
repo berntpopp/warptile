@@ -39,6 +39,7 @@ tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+warptile-analytics.workspace = true
 warptile-capsule.workspace = true
 warptile-catalog.workspace = true
 warptile-codec.workspace = true

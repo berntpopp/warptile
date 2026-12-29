@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use warptile_catalog::{
+use warptile_analytics::{
     CnaCallerConfig, CnaMarkerBin, FilteredSomaticCall, PanelOfNormals, SomaticCallEvidence,
     SomaticFilterConfig, builtin_cosmic_sbs96, call_cna_segments, compute_tmb,
     decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, filter_somatic_calls,

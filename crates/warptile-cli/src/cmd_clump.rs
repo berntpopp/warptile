@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{ClumpRule, SitePlan, WarptileEngine};
+use warptile_analytics::{ClumpRule, SitePlan};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError};
 
 use crate::analytics_input::find_named;

@@ -6,7 +6,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_catalog::{BatchPrsTraitSpec, allele_linear_locus, map_in_order};
+use warptile_analytics::BatchPrsTraitSpec;
+use warptile_catalog::{allele_linear_locus, map_in_order};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor, WindowId,
     normalize_linear_allele,

@@ -2,9 +2,8 @@
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{
-    DepthFilter, GwasCovariates, RelatedPair, RelativesReport, TraitKind, WarptileEngine,
-};
+use warptile_analytics::{DepthFilter, GwasCovariates, RelatedPair, RelativesReport, TraitKind};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_analytics::TraitArgs;

@@ -19,8 +19,8 @@ use warptile_core::{
     VariantClass, WindowId,
 };
 
-use crate::analytics_group_condition::{GenotypeCondition, GroupVerdict};
 use crate::engine::WarptileEngine;
+use crate::genotype_condition::{GenotypeCondition, GroupVerdict};
 use crate::query::{QueryContext, ScanSubjects};
 use crate::query_bits::Bits;
 use crate::query_eval::{ExpectedPloidy, LocusState};

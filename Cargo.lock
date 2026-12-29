@@ -2892,6 +2892,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "warptile-analytics"
+version = "0.4.0"
+dependencies = [
+ "crc32fast",
+ "croaring",
+ "fastrand",
+ "fearless_simd",
+ "proptest",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "warptile-catalog",
+ "warptile-codec",
+ "warptile-core",
+ "warptile-stripe",
+ "zstd",
+]
+
+[[package]]
 name = "warptile-capsule"
 version = "0.4.0"
 dependencies = [
@@ -2922,7 +2944,6 @@ dependencies = [
  "crc32fast",
  "croaring",
  "fastrand",
- "fearless_simd",
  "futures-util",
  "getrandom 0.4.4",
  "http",
@@ -2971,6 +2992,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "warptile-analytics",
  "warptile-capsule",
  "warptile-catalog",
  "warptile-codec",

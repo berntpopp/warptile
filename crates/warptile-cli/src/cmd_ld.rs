@@ -2,12 +2,14 @@
 
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_catalog::{
-    AllelesByWindow, GwasRegion, PruneWindow, Pruned, Pruning, SiteLimits, SitePlan, WarptileEngine,
+use warptile_analytics::{
+    AllelesByWindow, GwasRegion, PruneWindow, Pruned, Pruning, SiteLimits, SitePlan,
 };
+use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_pca::{CommonSiteArgs, LdArgs};

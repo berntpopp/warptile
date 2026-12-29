@@ -5,7 +5,7 @@ use std::fs;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use warptile_catalog::{SvQtlAlleleInput, SvQtlTrait, run_dark_gene_svqtl};
+use warptile_analytics::{SvQtlAlleleInput, SvQtlTrait, run_dark_gene_svqtl};
 use warptile_core::CoreError;
 use warptile_io::{GbzGraph, RgfaGraph};
 

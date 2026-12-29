@@ -1,6 +1,6 @@
 //! Estimates the sex and the number of sex chromosomes from genotypes and depth.
 
-use warptile_catalog::SexGenotypes;
+use warptile_analytics::SexGenotypes;
 
 use crate::chromosome_depth::{CalledDepth, ChromosomeDepth};
 

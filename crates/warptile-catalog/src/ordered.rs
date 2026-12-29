@@ -62,7 +62,11 @@ pub fn map_in_order<T: Sync, R: Send, E: Send>(
 }
 
 /// [`map_in_order`] that holds at most `most` results, for results that take much memory.
-pub(crate) fn map_few_in_order<T: Sync, R: Send, E: Send>(
+/// Like [`map_in_order`], with an explicit bound on in-flight items ahead of the oldest pending one.
+///
+/// # Errors
+/// Returns the first error of `map` or `take`. Items after it can have been started.
+pub fn map_few_in_order<T: Sync, R: Send, E: Send>(
     items: &[T],
     most: usize,
     map: impl Fn(&T) -> Result<R, E> + Sync,

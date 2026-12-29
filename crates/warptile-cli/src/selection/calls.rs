@@ -1,14 +1,16 @@
 //! `--genotypes`: calls that fail a condition count as missing in an association test.
 
 use std::collections::BTreeMap;
+use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
+use warptile_analytics::GwasRegion;
 use warptile_capsule::CallReads;
 use warptile_catalog::{
-    CallConditions, CallFilter, GroupVerdict, GwasRegion, RejectedCall, RejectedCalls,
-    UndecidedCall, WarptileEngine,
+    CallConditions, CallFilter, GroupVerdict, RejectedCall, RejectedCalls, UndecidedCall,
+    WarptileEngine,
 };
 use warptile_core::{AlleleUid, CoreError, WindowId};
 

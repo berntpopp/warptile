@@ -1,8 +1,8 @@
 //! Conditions on genotypes and the samples they count.
 
 use super::*;
+use warptile_analytics::AlleleTally;
 use warptile_capsule::{CallReads, ReadCount, ReadShare};
-use warptile_catalog::AlleleTally;
 
 fn condition(text: &str) -> GenotypeCondition {
     let filter = compile(&format!("any(everyone, {text})"));

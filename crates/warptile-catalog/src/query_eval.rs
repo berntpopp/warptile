@@ -15,14 +15,13 @@
 //! * the copies of the queried allele come first, `*` of another record only has what they leave;
 //! * explicit ploidy exceptions win over the karyotype-derived ploidy.
 
-use croaring::Bitmap;
 use warptile_core::{
     ContigId, ContigPloidyKind, CoreError, ModalitySlot, SexKaryotype, SubjectStripeId,
     expected_ploidy,
 };
 
 use crate::query::QueryContext;
-use crate::query_bits::{Bits, Locals};
+use crate::query_bits::Bits;
 use crate::query_overlay::PlaneKind;
 
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
@@ -31,8 +30,9 @@ use crate::query_overlay::PlaneKind;
     clippy::struct_excessive_bools,
     reason = "each flag says independently whether a mask below can be skipped"
 )]
-pub(crate) struct ModEvidence {
-    pub(crate) modality: ModalitySlot,
+pub struct ModEvidence {
+    /// Modality slot.
+    pub modality: ModalitySlot,
     /// Live subjects of this modality.
     pub(crate) active: Bits,
     /// `false` when assay scope or site QC excludes the locus.
@@ -175,7 +175,7 @@ impl ModEvidence {
 
 /// Karyotype-derived ploidy of one stripe on one contig.
 #[derive(Debug, Clone)]
-pub(crate) struct ExpectedPloidy {
+pub struct ExpectedPloidy {
     kind: ContigPloidyKind,
     par: PloidyMasks,
     non_par: PloidyMasks,
@@ -196,7 +196,8 @@ impl ExpectedPloidy {
 
     /// Mask of the subjects without a copy of the locus, inside or outside the pseudoautosomal
     /// regions. Empty if there are none.
-    pub(crate) fn without_copy(&self, par: bool) -> Vec<u64> {
+    #[must_use]
+    pub fn without_copy(&self, par: bool) -> Vec<u64> {
         if self.is_autosome() {
             return Vec::new();
         }
@@ -209,7 +210,11 @@ impl ExpectedPloidy {
         words
     }
 
-    pub(crate) fn new(
+    /// Loads karyotype-derived ploidy masks for one stripe on one contig.
+    ///
+    /// # Errors
+    /// Returns storage or codec errors if karyotype pages cannot be read.
+    pub fn new(
         ctx: QueryContext<'_>,
         contig: ContigId,
         stripe: SubjectStripeId,
@@ -274,31 +279,39 @@ impl ExpectedPloidy {
 
 /// Resolved genotype state of one stripe at one locus, shared by all alleles there.
 #[derive(Debug, Clone)]
-pub(crate) struct LocusState {
+pub struct LocusState {
     /// Subjects claimed by each evidence entry (non-zero ploidy), in the order of the entries.
-    pub(crate) claimed: Vec<Bits>,
-    pub(crate) hap: Bits,
-    pub(crate) dip: Bits,
-    /// Subjects with exactly one / two `*` copies.
-    pub(crate) star_one: Bits,
-    pub(crate) star_two: Bits,
+    pub claimed: Vec<Bits>,
+    /// Haploid called subjects.
+    pub hap: Bits,
+    /// Diploid called subjects.
+    pub dip: Bits,
+    /// Subjects with exactly one `*` copy.
+    pub star_one: Bits,
+    /// Subjects with exactly two `*` copies.
+    pub star_two: Bits,
     /// Subjects whose inferred `*` has a called ploidy of one / two copies.
     inferred_hap: Bits,
     inferred_dip: Bits,
-    pub(crate) has_star: bool,
-    pub(crate) has_hap: bool,
+    /// Whether any `*` copy is present.
+    pub has_star: bool,
+    /// Whether any haploid call is present.
+    pub has_hap: bool,
     pub(crate) callable: u64,
-    pub(crate) an_total: u64,
-    pub(crate) star_ac: u64,
-    pub(crate) zero_ploidy: u64,
+    /// Total allele number (including `*`).
+    pub an_total: u64,
+    /// Allele count of `*`.
+    pub star_ac: u64,
+    /// Number of subjects with zero expected ploidy.
+    pub zero_ploidy: u64,
     /// Subjects counted for Hardy-Weinberg statistics (diploid, no `*`, not a known male on X).
-    pub(crate) hwe: Bits,
+    pub hwe: Bits,
     pub(crate) hwe_subjects: u64,
     /// Every subject with evidence, including those without a gene copy (`zero`).
-    pub(crate) taken: Bits,
+    pub taken: Bits,
     explicit: Vec<Bits>,
     /// Subjects with evidence but ploidy 0; meaningful when `zero_ploidy > 0`.
-    pub(crate) zero: Bits,
+    pub zero: Bits,
     tmp: Bits,
 }
 
@@ -501,137 +514,6 @@ fn clamp_stars(one: &mut Bits, two: &mut Bits, dip: &Bits, hap: Option<&Bits>, t
 }
 
 /// Allele counts of one stripe.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DoseCounts {
-    pub(crate) ac: u64,
-    pub(crate) ac_pass: u64,
-    pub(crate) carriers: u64,
-    pub(crate) hom_alt: u64,
-}
-
-/// Dosage of one allele across the subjects of one stripe.
-#[derive(Debug, Clone)]
-pub(crate) struct AlleleDose {
-    pub(crate) one: Bits,
-    pub(crate) two: Bits,
-    pub(crate) pass: Bits,
-    raw: Bits,
-    hom: Bits,
-}
-
-impl AlleleDose {
-    pub(crate) fn new(words: usize) -> Self {
-        let empty = || Bits::new(words);
-        Self {
-            one: empty(),
-            two: empty(),
-            pass: empty(),
-            raw: empty(),
-            hom: empty(),
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.one.clear_all();
-        self.two.clear_all();
-        self.pass.clear_all();
-    }
-
-    /// Clamped dosage of one subject.
-    pub(crate) fn dosage_of(&self, local: u16) -> u8 {
-        if self.two.contains(local) {
-            2
-        } else {
-            u8::from(self.one.contains(local))
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.one.is_empty() && self.two.is_empty()
-    }
-
-    pub(crate) fn counts(&self) -> DoseCounts {
-        let (one, two) = (self.one.popcnt(), self.two.popcnt());
-        if one == 0 && two == 0 {
-            return DoseCounts::default();
-        }
-        DoseCounts {
-            ac: one.saturating_add(two.saturating_mul(2)),
-            ac_pass: self
-                .one
-                .and_popcnt(&self.pass)
-                .saturating_add(self.two.and_popcnt(&self.pass).saturating_mul(2)),
-            carriers: one.saturating_add(two),
-            hom_alt: two,
-        }
-    }
-
-    /// Adds the carriers of evidence entry `entry`; `mask` limits which subjects may contribute. `pass`
-    /// are those that pass, `None` if all do.
-    pub(crate) fn add_carriers<'a>(
-        &mut self,
-        state: &LocusState,
-        entry: usize,
-        mask: Option<&Bits>,
-        carriers: impl Into<Locals<'a>>,
-        hom_alt: impl Into<Locals<'a>>,
-        pass: Option<&Bitmap>,
-    ) {
-        let Some(claimed) = state.claimed.get(entry) else {
-            return;
-        };
-        self.raw.load_bitmap(carriers);
-        self.raw.and(claimed);
-        if let Some(mask) = mask {
-            self.raw.and(mask);
-        }
-        self.hom.load_bitmap(hom_alt);
-        self.hom.and(&self.raw);
-        self.raw.andnot(&self.hom);
-        if state.has_hap {
-            let words = self.hom.words_mut().iter_mut().zip(self.raw.words_mut());
-            for ((hom, het), dip) in words.zip(state.dip.as_words()) {
-                *het |= *hom & !dip;
-                *hom &= dip;
-            }
-        }
-        self.one.or(&self.raw);
-        self.two.or(&self.hom);
-        self.raw.or(&self.hom);
-        if let Some(pass) = pass {
-            self.hom.load_bitmap(pass);
-            self.pass.or_and(&self.raw, &self.hom);
-        } else {
-            self.pass.or(&self.raw);
-        }
-    }
-
-    /// Adds one uncompacted call of evidence entry `entry`.
-    pub(crate) fn add_call(
-        &mut self,
-        state: &LocusState,
-        entry: usize,
-        local: u16,
-        dosage: u8,
-        pass: bool,
-    ) {
-        if !state.claimed.get(entry).is_some_and(|c| c.contains(local)) {
-            return;
-        }
-        match dosage.min(state.ploidy_of(local)) {
-            0 => return,
-            1 => {
-                if !self.two.contains(local) {
-                    self.one.set(local);
-                }
-            }
-            _ => {
-                self.one.clear(local);
-                self.two.set(local);
-            }
-        }
-        if pass {
-            self.pass.set(local);
-        }
-    }
-}
+#[path = "query_eval_dose.rs"]
+mod dose;
+pub use dose::AlleleDose;

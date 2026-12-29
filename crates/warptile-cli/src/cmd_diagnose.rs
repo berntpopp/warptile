@@ -9,11 +9,12 @@ mod ann;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use clap::Args;
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{
+use warptile_analytics::{
     DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer,
     PhenopacketQuery, RohParams, RohPreset, UpdParams,
 };

@@ -32,7 +32,7 @@ impl<'a> From<&'a SubjectSet> for Locals<'a> {
 
 /// Dense bitset over `0..64 * words` stripe-local subjects; out-of-range subjects are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Bits {
+pub struct Bits {
     words: Vec<u64>,
     tmp: Vec<u64>,
 }
@@ -59,7 +59,9 @@ impl Bits {
         out
     }
 
-    pub(crate) fn as_words(&self) -> &[u64] {
+    /// Underlying 64-bit word slice.
+    #[must_use]
+    pub fn as_words(&self) -> &[u64] {
         &self.words
     }
 
@@ -88,7 +90,9 @@ impl Bits {
         }
     }
 
-    pub(crate) fn contains(&self, local: u16) -> bool {
+    /// Whether `local` is set in this bitset.
+    #[must_use]
+    pub fn contains(&self, local: u16) -> bool {
         self.words
             .get(usize::from(local >> 6))
             .is_some_and(|w| w & (1_u64 << (local & 63)) != 0)
@@ -98,7 +102,9 @@ impl Bits {
         self.words.iter().all(|&w| w == 0)
     }
 
-    pub(crate) fn popcnt(&self) -> u64 {
+    /// Number of set bits.
+    #[must_use]
+    pub fn popcnt(&self) -> u64 {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 
@@ -190,7 +196,8 @@ impl Bits {
     }
 
     /// Set subjects in ascending order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = LocalSubjectId> + '_ {
+    /// Iterates over every set stripe-local subject ascending.
+    pub fn iter(&self) -> impl Iterator<Item = LocalSubjectId> + '_ {
         self.words.iter().zip(0_u32..).flat_map(|(&word, idx)| {
             let base = idx.saturating_mul(64);
             std::iter::successors((word != 0).then_some(word), |w| {

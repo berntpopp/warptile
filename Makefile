@@ -1,4 +1,4 @@
-.PHONY: dev quality test-fast ci-check docs test-base test-catalog test-cli test-cli-versions test-release parity gcs-check bench
+.PHONY: dev quality test-fast ci-check docs test-base test-catalog test-analytics test-cli test-cli-versions test-release parity gcs-check bench
 
 dev:
 	rustc --version
@@ -26,10 +26,13 @@ docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
 test-base:
-	cargo test --locked --workspace --exclude warptile-catalog --exclude warptile-cli
+	cargo test --locked --workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-cli
 
 test-catalog:
 	cargo test --locked -p warptile-catalog
+
+test-analytics:
+	cargo test --locked -p warptile-analytics
 
 test-cli:
 	cargo test --locked -p warptile-cli --bins $(addprefix --test ,$(CLI_TESTS))

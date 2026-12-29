@@ -3,6 +3,9 @@
 use warptile_capsule::CapsuleMode;
 use warptile_core::{CallsetId, GlobalSubjectId, ModalitySlot, StorageProfile};
 
+use super::super::bulk_runs::CallabilityRun;
+use super::super::record::{EmitMode, SampleSink};
+use super::process::{apply_plain_cell, process_full_sample};
 use super::*;
 
 const HEADER: &str = "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\td\te\tf\tg\th\n";

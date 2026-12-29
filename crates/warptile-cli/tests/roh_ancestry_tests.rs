@@ -19,7 +19,7 @@ use std::fs;
 
 use common::Store;
 use common::trios::{Random, cohort, sexes};
-use warptile_catalog::{AncestryModel, AncestryReference};
+use warptile_analytics::{AncestryModel, AncestryReference};
 
 #[test]
 fn roh_f_roh_store_wide_ld_invariance_and_strict_linked_exon_downweighting() {

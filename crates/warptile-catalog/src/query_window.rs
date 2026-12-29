@@ -21,13 +21,17 @@ use crate::tile_codec::extract_subject_facts;
 
 /// A region scan: which sites of `contig`, and how modalities are combined.
 #[derive(Debug, Clone)]
-pub(crate) struct RegionRequest<'a> {
-    pub(crate) contig: ContigId,
-    pub(crate) range: Range<u32>,
-    pub(crate) order: PrecedenceOrder,
-    pub(crate) only: Option<ModalitySlot>,
+pub struct RegionRequest<'a> {
+    /// Target contig.
+    pub contig: ContigId,
+    /// Half-open zero-based genomic range.
+    pub range: Range<u32>,
+    /// Modality precedence order.
+    pub order: PrecedenceOrder,
+    /// Restricts evaluation to a single modality when set.
+    pub only: Option<ModalitySlot>,
     /// Restricts the scan to these alleles (all alleles when `None`).
-    pub(crate) alleles: Option<&'a BTreeSet<AlleleUid>>,
+    pub alleles: Option<&'a BTreeSet<AlleleUid>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,20 +42,25 @@ struct StripeAllele {
 }
 
 /// Event reported by [`WindowScan::visit`].
-pub(crate) enum Visit<'v, 'a> {
+pub enum Visit<'v, 'a> {
     /// One site in one stripe: `scan.state` holds the genotypes at the position and `scan.dose`
     /// the dosages of the allele.
     Stripe {
+        /// Index into [`WindowScan::sites`].
         site: usize,
         /// Whether this stripe's data mentions the allele.
         known: bool,
+        /// Evaluated stripe scan state.
         scan: &'v StripeScan<'a>,
     },
     /// One site in one stripe where all subjects of [`WindowScan::expect_called`] have a genotype
     /// with two copies and no `*`, or one that counts as missing.
     Called {
+        /// Index into [`WindowScan::sites`].
         site: usize,
+        /// Whether this stripe's data mentions the allele.
         known: bool,
+        /// Stripe identifier.
         stripe: SubjectStripeId,
         /// Carriers, among them possibly subjects that are no longer active.
         plane: Option<&'v SitePlane>,
@@ -70,17 +79,18 @@ struct WindowStripe<'a> {
 }
 
 /// All sites of one window with the loaded stripes that carry evidence there.
-pub(crate) struct WindowScan<'a> {
+pub struct WindowScan<'a> {
     /// Distinct `(position, allele)` pairs, ascending. In a scan restricted to some alleles these
     /// are all requested alleles of the window, whether or not any subject was found to carry them.
-    pub(crate) sites: Vec<(u32, AlleleUid)>,
+    pub sites: Vec<(u32, AlleleUid)>,
     stripes: Vec<WindowStripe<'a>>,
     /// Whether the site lists hold every allele, not just requested ones.
     complete: bool,
 }
 
 /// Windows of `contig` overlapping `range` that hold compacted or uncompacted data.
-pub(crate) fn windows_in_range(
+#[must_use]
+pub fn windows_in_range(
     ctx: QueryContext<'_>,
     contig: ContigId,
     range: &Range<u32>,
@@ -118,7 +128,7 @@ impl<'a> WindowScan<'a> {
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
-    pub(crate) fn load(
+    pub fn load(
         ctx: QueryContext<'a>,
         window: WindowId,
         request: &RegionRequest<'_>,
@@ -130,7 +140,7 @@ impl<'a> WindowScan<'a> {
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
-    pub(crate) fn load_stripes(
+    pub fn load_stripes(
         ctx: QueryContext<'a>,
         window: WindowId,
         request: &RegionRequest<'_>,
@@ -211,10 +221,7 @@ impl<'a> WindowScan<'a> {
 
     /// Reports [`Visit::Called`] where it applies. `everyone` gives the subjects of interest of a
     /// stripe as a bit mask.
-    pub(crate) fn expect_called<'e>(
-        &mut self,
-        everyone: impl Fn(SubjectStripeId) -> Option<&'e [u64]>,
-    ) {
+    pub fn expect_called<'e>(&mut self, everyone: impl Fn(SubjectStripeId) -> Option<&'e [u64]>) {
         for stripe in &mut self.stripes {
             let everyone = everyone(stripe.scan.stripe);
             let everyone = everyone.filter(|mask| stripe.scan.is_plain(mask));
@@ -226,7 +233,7 @@ impl<'a> WindowScan<'a> {
     ///
     /// # Errors
     /// Returns storage or decoding errors.
-    pub(crate) fn load_exact_quality(&mut self) -> Result<(), CoreError> {
+    pub fn load_exact_quality(&mut self) -> Result<(), CoreError> {
         let mut stripes = self.stripes.iter_mut();
         stripes.try_for_each(|stripe| stripe.scan.load_exact_quality())
     }
@@ -235,13 +242,14 @@ impl<'a> WindowScan<'a> {
     ///
     /// # Errors
     /// Returns storage or decoding errors.
-    pub(crate) fn load_witnesses(&mut self) -> Result<(), CoreError> {
+    pub fn load_witnesses(&mut self) -> Result<(), CoreError> {
         let mut stripes = self.stripes.iter_mut();
         stripes.try_for_each(|stripe| stripe.scan.load_witnesses())
     }
 
     /// Stripes that take part in the scan.
-    pub(crate) fn stripe_ids(&self) -> BTreeSet<SubjectStripeId> {
+    #[must_use]
+    pub fn stripe_ids(&self) -> BTreeSet<SubjectStripeId> {
         self.stripes.iter().map(|s| s.scan.stripe).collect()
     }
 
@@ -249,7 +257,7 @@ impl<'a> WindowScan<'a> {
     ///
     /// # Errors
     /// Returns decoding errors, or the first error of `visit`.
-    pub(crate) fn visit(
+    pub fn visit(
         &mut self,
         mut visit: impl FnMut(Visit<'_, 'a>) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {

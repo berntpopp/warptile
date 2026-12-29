@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use warptile_analytics::AnalyticsEngine;
 
-use warptile_catalog::{
-    AnnotationScale, GeneAllele, GenePlan, GeneTestOptions, GwasRegion, WarptileEngine,
-    allele_linear_locus, infer_annotation_scale,
+use warptile_analytics::{
+    AnnotationScale, GeneAllele, GenePlan, GeneTestOptions, GwasRegion, infer_annotation_scale,
 };
+use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, ContigId, CoreError, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 
@@ -551,8 +552,8 @@ impl SummaryExporter {
                     plan.trait_cohort_meta_on_contig(engine, idx, *cid)?
                 {
                     let kind_s = match kind {
-                        warptile_catalog::TraitKind::Quantitative => "quantitative",
-                        warptile_catalog::TraitKind::CaseControl => "case_control",
+                        warptile_analytics::TraitKind::Quantitative => "quantitative",
+                        warptile_analytics::TraitKind::CaseControl => "case_control",
                     };
                     let _ = std::fmt::Write::write_fmt(
                         &mut buf,

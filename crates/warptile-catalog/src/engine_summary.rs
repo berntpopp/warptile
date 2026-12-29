@@ -2,14 +2,20 @@
 
 use std::collections::BTreeSet;
 
+use croaring::Bitmap;
 use rayon::prelude::*;
-use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
+use warptile_core::{
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, VariantClass,
+    WindowId,
+};
 
 use crate::engine::WarptileEngine;
 use crate::engine_repack::{SUMMARIES, SUMMARY_EXTENSION};
 use crate::frame::len_u64;
+use crate::karyotype_table::KaryotypeTable;
 use crate::manifest::{StripeStateRef, WindowSummaryRef};
 use crate::packed::Packer;
+use crate::query::QueryContext;
 use crate::window_handover::CountedTiles;
 use crate::window_summary::allele_list_digest;
 use crate::window_summary_change::ChangedPeople;
@@ -143,7 +149,7 @@ impl WarptileEngine {
     /// Runs `scan`, which reads the tiles of `window`, and evicts those that were not cached
     /// before. For passes over many windows, which would otherwise fill the cache with tiles they
     /// need only once.
-    pub(crate) fn leaving_tile_cache<T>(&self, window: WindowId, scan: impl FnOnce() -> T) -> T {
+    pub fn leaving_tile_cache<T>(&self, window: WindowId, scan: impl FnOnce() -> T) -> T {
         let tiles: Vec<&StripeStateRef> = self
             .partitions
             .tiles_of_window(window)
@@ -154,5 +160,74 @@ impl WarptileEngine {
             self.tile_cache.invalidate_tile(tile);
         }
         result
+    }
+
+    /// Live subjects in ascending order (those with `modality` when given): the subject order of
+    /// phenotype vectors and score matrices.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if a subject cannot map to a stripe, or storage
+    /// errors when the engine was opened with `lazy_directory: true`.
+    pub fn live_subjects(
+        &self,
+        modality: Option<ModalitySlot>,
+    ) -> Result<Vec<GlobalSubjectId>, CoreError> {
+        self.query_context().ensure_hydrated()?;
+        let mut subjects = Vec::new();
+        for (&stripe, vector) in &self.vectors {
+            let mut active = Bitmap::new();
+            for m in ModalitySlot::ALL {
+                if modality.is_none_or(|only| only == m) {
+                    active.or_inplace(&vector.effective_active(m));
+                }
+            }
+            subjects.extend(
+                active
+                    .iter()
+                    .filter_map(|local| u16::try_from(local).ok())
+                    .map(|local| {
+                        GlobalSubjectId::from_stripe_and_local(stripe, LocalSubjectId(local))
+                    })
+                    .filter(|s| !self.staged.shredded_subjects.contains(s)),
+            );
+        }
+        if !subjects.is_sorted() {
+            subjects.sort_unstable();
+        }
+        subjects.dedup();
+        Ok(subjects)
+    }
+
+    /// Contigs that hold compacted or uncompacted data in this store.
+    #[must_use]
+    pub fn contigs_with_data(&self) -> BTreeSet<ContigId> {
+        let ctx = self.query_context();
+        let mut contigs: BTreeSet<ContigId> = ctx
+            .partitions
+            .super_tiles
+            .keys()
+            .map(|id| id.window.contig)
+            .collect();
+        for &stripe in self.vectors.keys() {
+            contigs.extend(
+                ctx.wal
+                    .windows_of_stripe(stripe)
+                    .into_iter()
+                    .map(|w| w.contig),
+            );
+        }
+        contigs
+    }
+
+    /// Runs `f` with a [`QueryContext`] whose karyotype table is empty (unknown sex for every
+    /// subject), used by sex-karyotype inference from X/Y genotypes.
+    pub fn with_default_karyotypes<T>(&self, f: impl FnOnce(QueryContext<'_>) -> T) -> T {
+        let mut partitions = self.partitions.clone();
+        partitions.karyotypes = KaryotypeTable::default();
+        let ctx = QueryContext {
+            partitions: &partitions,
+            ..self.query_context()
+        };
+        f(ctx)
     }
 }

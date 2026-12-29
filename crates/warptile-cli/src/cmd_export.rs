@@ -5,8 +5,9 @@ use std::path::Path;
 
 use serde_json::json;
 use tracing::warn;
+use warptile_analytics::GwasRegion;
 use warptile_capsule::WarpCapsuleReader;
-use warptile_catalog::{CallsetStatus, GenotypeCell, GenotypePlanes, GwasRegion, WarptileEngine};
+use warptile_catalog::{CallsetStatus, GenotypeCell, GenotypePlanes, WarptileEngine};
 use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
     CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,

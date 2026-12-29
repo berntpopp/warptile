@@ -3,10 +3,12 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{PcaOptions, Projection, SitePlan, WarptileEngine};
+use warptile_analytics::{PcaOptions, Projection, SitePlan};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_pca::PcaArgs;
@@ -69,7 +71,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
             describe(&mut result, &args.sites, &found);
             (found.kept, rule(&args.sites))
         };
-        plan.restrict(warptile_catalog::GwasRegion::default(), Some(alleles));
+        plan.restrict(warptile_analytics::GwasRegion::default(), Some(alleles));
         width = args.components;
         let options = PcaOptions {
             components: args.components,
@@ -212,7 +214,7 @@ pub fn place(
 ) -> Result<(Vec<GlobalSubjectId>, Projection), CoreError> {
     let loadings = &fitted.loadings;
     let alleles = by_window(&loadings.alleles);
-    plan.restrict(warptile_catalog::GwasRegion::default(), Some(alleles));
+    plan.restrict(warptile_analytics::GwasRegion::default(), Some(alleles));
     let found = engine.project_pca(&plan, loadings, correct)?;
     if found.alleles == 0
         || found

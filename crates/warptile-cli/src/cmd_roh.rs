@@ -2,12 +2,12 @@
 
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{
-    GwasRegion, RohParams, RohPreset, RohReport, RohRequest, RohSegment, WarptileEngine,
-};
+use warptile_analytics::{GwasRegion, RohParams, RohPreset, RohReport, RohRequest, RohSegment};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{ContigPloidyKind, CoreError, GlobalSubjectId, SexKaryotype};
 
 use crate::args_roh::RohArgs;

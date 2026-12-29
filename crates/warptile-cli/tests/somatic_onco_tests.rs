@@ -18,7 +18,7 @@ use std::fs;
 use std::process::Command;
 
 use serde_json::Value;
-use warptile_catalog::{
+use warptile_analytics::{
     COSMIC_GENOME_BUILD, COSMIC_VERSION, CnaMarkerBin, NormalSiteObservation, SomaticCallEvidence,
 };
 use warptile_core::{ContigId, GlobalSubjectId};

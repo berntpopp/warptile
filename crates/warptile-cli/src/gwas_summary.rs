@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use warptile_catalog::GwasSite;
+use warptile_analytics::GwasSite;
 
 use crate::traits::normal_quantile;
 

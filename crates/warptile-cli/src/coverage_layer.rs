@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use warptile_catalog::{CoverageChange, DepthFilter};
+use warptile_analytics::{CoverageChange, DepthFilter};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, GlobalSubjectId, WINDOW_SIZE_BP, WindowId};
 

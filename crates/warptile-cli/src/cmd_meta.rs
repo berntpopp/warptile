@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{
+use warptile_analytics::{
     GeneSummary, MetaGeneOptions, MetaGeneResult, TraitKind, cauchy_combination,
     meta_analyze_gene_checked,
 };

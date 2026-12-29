@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
-use warptile_catalog::{GwasRegion, Kinship, KinshipOptions, KinshipPair};
+use warptile_analytics::{GwasRegion, Kinship, KinshipOptions, KinshipPair};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_relatedness::RelatednessArgs;

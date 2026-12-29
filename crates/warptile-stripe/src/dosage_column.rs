@@ -6,14 +6,13 @@
 //! container prefixed by [`MAGIC_DOSAGE_COL_V1`].
 
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, FieldId, LocalSubjectId, STRIPE_WIDTH, SubjectStripeId, WindowId};
 
 use crate::wirefmt::{
-    expect_eof, finish_with_crc, len_u32, read_count, read_window, split_verified, to_usize,
-    write_count, write_window,
+    expect_eof, finish_with_crc, len_u32, read_count, read_window, split_verified, write_count,
+    write_window,
 };
 
 /// Magic header for detached imputed dosage (`DS`/`GP`) sub-column files.
@@ -26,10 +25,10 @@ pub const DOSAGE_MISSING: u8 = 255;
 pub const DOSAGE_MAX_Q100: u8 = 200;
 
 /// Maximum uncompressed payload length permitted while decoding a [`DosageColumn`] (`128 MiB`).
-const MAX_DOSAGE_RAW_BYTES: u32 = 128 * 1024 * 1024;
+pub(super) const MAX_DOSAGE_RAW_BYTES: u32 = 128 * 1024 * 1024;
 
 /// Initial capacity cap before bounded streaming Zstd decompression (`1 MiB`).
-const INIT_DECOMPRESS_CAP: usize = 1024 * 1024;
+pub(super) const INIT_DECOMPRESS_CAP: usize = 1024 * 1024;
 
 /// Default Zstd compression level for detached dosage columns.
 const DOSAGE_ZSTD_LEVEL: i32 = 3;
@@ -131,7 +130,7 @@ pub fn decode_gp(gp_q255: [u8; 3]) -> [f64; 3] {
     ]
 }
 
-fn validate_ds_byte(ds_q100: u8) -> Result<(), CoreError> {
+pub(super) fn validate_ds_byte(ds_q100: u8) -> Result<(), CoreError> {
     if ds_q100 == DOSAGE_MISSING || ds_q100 <= DOSAGE_MAX_Q100 {
         Ok(())
     } else {
@@ -141,7 +140,7 @@ fn validate_ds_byte(ds_q100: u8) -> Result<(), CoreError> {
     }
 }
 
-fn validate_gp_sum(gp: [u8; 3]) -> Result<(), CoreError> {
+pub(super) fn validate_gp_sum(gp: [u8; 3]) -> Result<(), CoreError> {
     let sum = u16::from(gp[0]) + u16::from(gp[1]) + u16::from(gp[2]);
     if sum != 255 {
         return Err(CoreError::Codec(format!(
@@ -164,7 +163,7 @@ pub struct DosageEntry {
 
 /// Per-allele storage representation inside a [`DosageColumn`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AlleleDosageData {
+pub(super) enum AlleleDosageData {
     /// Sorted by `local` ascending with unique `LocalSubjectId` keys.
     Sparse(Vec<DosageEntry>),
     /// Dense stripe prefix (`0..ds_q100.len()`), optional aligned `gp_q255` (`[0, 0, 0]` = absent).
@@ -486,160 +485,9 @@ impl DosageColumn {
     }
 }
 
-fn decode_sparse_legacy(
-    cur: &mut WireCursor<'_>,
-    has_gp: bool,
-) -> Result<Vec<DosageEntry>, CoreError> {
-    let min_elem = if has_gp { 4 } else { 3 };
-    let count = read_count(cur, min_elem, "dosage sparse entry count")?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let local = LocalSubjectId(cur.read_u16()?);
-        let ds_q100 = cur.read_u8()?;
-        let gp_q255 = if has_gp {
-            match cur.read_u8()? {
-                0 => None,
-                1 => Some(cur.read_array::<3>()?),
-                other => {
-                    return Err(CoreError::Codec(format!(
-                        "invalid dosage gp_present flag {other}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        entries.push(DosageEntry {
-            local,
-            ds_q100,
-            gp_q255,
-        });
-    }
-    Ok(entries)
-}
-
-fn decode_sparse_shuffled(
-    cur: &mut WireCursor<'_>,
-    has_gp: bool,
-) -> Result<Vec<DosageEntry>, CoreError> {
-    let count = read_count(cur, 3, "dosage sparse entry count")?;
-    let locals_len = count.checked_mul(2).ok_or(CoreError::IntegerOverflow {
-        context: "dosage locals bytes",
-    })?;
-    let locals = warptile_codec::byte_unshuffle(cur.read_slice(locals_len)?, 2)?;
-    let ds_bytes = cur.read_slice(count)?;
-    let (mask, gp_bytes) = if has_gp {
-        let mask_slice = cur.read_slice(count.div_ceil(8))?;
-        let rem = count % 8;
-        if rem != 0 && mask_slice.last().is_some_and(|&b| (b >> rem) != 0) {
-            return Err(CoreError::Codec(
-                "non-zero padding bits in dosage GP presence mask".to_owned(),
-            ));
-        }
-        let present: usize = mask_slice
-            .iter()
-            .map(|&b| usize::try_from(b.count_ones()).unwrap_or(0))
-            .sum();
-        let gp_len = present.checked_mul(3).ok_or(CoreError::IntegerOverflow {
-            context: "dosage sparse GP bytes",
-        })?;
-        let unshuffled = warptile_codec::byte_unshuffle(cur.read_slice(gp_len)?, 3)?;
-        (Some(mask_slice), unshuffled)
-    } else {
-        (None, Vec::new())
-    };
-    let (gp_pairs, _) = gp_bytes.as_chunks::<3>();
-    let mut gp_iter = gp_pairs.iter();
-    let (loc_pairs, _) = locals.as_chunks::<2>();
-    let mut entries = Vec::with_capacity(count);
-    for (idx, (&loc_arr, &ds_q100)) in loc_pairs.iter().zip(ds_bytes.iter()).enumerate() {
-        let local = LocalSubjectId(u16::from_le_bytes(loc_arr));
-        let gp_q255 = if let Some(m) = mask
-            && m.get(idx / 8)
-                .is_some_and(|&byte| ((byte >> (idx % 8)) & 1) == 1)
-        {
-            let triple = gp_iter
-                .next()
-                .copied()
-                .ok_or_else(|| CoreError::Codec("truncated dosage GP stream".to_owned()))?;
-            Some(triple)
-        } else {
-            None
-        };
-        entries.push(DosageEntry {
-            local,
-            ds_q100,
-            gp_q255,
-        });
-    }
-    Ok(entries)
-}
-
-type DenseDosageDecoded = (Vec<u8>, Option<Vec<[u8; 3]>>);
-
-fn decode_dense_legacy(
-    cur: &mut WireCursor<'_>,
-    has_gp: bool,
-) -> Result<DenseDosageDecoded, CoreError> {
-    let min_elem = if has_gp { 4 } else { 1 };
-    let count = read_count(cur, min_elem, "dosage dense subject count")?;
-    let ds_q100 = cur.read_slice(count)?.to_vec();
-    let gp_q255 = if has_gp {
-        let mut gps = Vec::with_capacity(count);
-        for _ in 0..count {
-            gps.push(cur.read_array::<3>()?);
-        }
-        Some(gps)
-    } else {
-        None
-    };
-    Ok((ds_q100, gp_q255))
-}
-
-fn decode_dense_shuffled(
-    cur: &mut WireCursor<'_>,
-    has_gp: bool,
-) -> Result<DenseDosageDecoded, CoreError> {
-    let min_elem = if has_gp { 4 } else { 1 };
-    let count = read_count(cur, min_elem, "dosage dense subject count")?;
-    let ds_q100 = cur.read_slice(count)?.to_vec();
-    let gp_q255 = if has_gp {
-        let gp_len = count.checked_mul(3).ok_or(CoreError::IntegerOverflow {
-            context: "dosage dense GP bytes",
-        })?;
-        let unshuffled = warptile_codec::byte_unshuffle(cur.read_slice(gp_len)?, 3)?;
-        let (triples, _) = unshuffled.as_chunks::<3>();
-        Some(triples.to_vec())
-    } else {
-        None
-    };
-    Ok((ds_q100, gp_q255))
-}
-
-fn decompress_bounded(compressed: &[u8], expected_raw_len: u32) -> Result<Vec<u8>, CoreError> {
-    if expected_raw_len > MAX_DOSAGE_RAW_BYTES {
-        return Err(CoreError::Codec(format!(
-            "dosage column declared raw length {expected_raw_len} exceeds limit {MAX_DOSAGE_RAW_BYTES}"
-        )));
-    }
-    let expected_usize = to_usize(expected_raw_len, "dosage raw length")?;
-    let init_cap = compressed
-        .len()
-        .saturating_mul(4)
-        .min(INIT_DECOMPRESS_CAP)
-        .min(expected_usize);
-    let decoder = zstd::stream::read::Decoder::new(compressed)
-        .map_err(|e| CoreError::Codec(format!("dosage column zstd init failed: {e}")))?;
-    let mut bounded = decoder.take(u64::from(expected_raw_len).saturating_add(1));
-    let mut out = Vec::with_capacity(init_cap);
-    bounded
-        .read_to_end(&mut out)
-        .map_err(|e| CoreError::Codec(format!("dosage column zstd decompress failed: {e}")))?;
-    if out.len() != expected_usize {
-        return Err(CoreError::Codec(format!(
-            "dosage column raw length mismatch: expected {expected_usize}, got {}",
-            out.len()
-        )));
-    }
-    Ok(out)
-}
+#[path = "dosage_column_decode.rs"]
+mod decode;
+use decode::{
+    decode_dense_legacy, decode_dense_shuffled, decode_sparse_legacy, decode_sparse_shuffled,
+    decompress_bounded,
+};

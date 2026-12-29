@@ -49,7 +49,10 @@ fn tile_facts(
 
 /// Live facts of `subjects` in `(window, stripe)` as [`load_live_facts`] gives them, but without the
 /// order of alleles.
-pub(crate) fn load_live_facts_of(
+///
+/// # Errors
+/// Returns `.wtl` storage or decoding errors.
+pub fn load_live_facts_of(
     ctx: QueryContext<'_>,
     window: WindowId,
     stripe: SubjectStripeId,

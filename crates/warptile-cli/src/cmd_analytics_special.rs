@@ -7,10 +7,12 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_catalog::{CoxNullModel, GwasRegion, WarptileEngine};
+use warptile_analytics::{CoxNullModel, GwasRegion};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, ModalitySlot};
 use warptile_io::encode_uid_hex;
 

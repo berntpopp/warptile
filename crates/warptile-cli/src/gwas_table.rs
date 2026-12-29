@@ -3,12 +3,11 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
-use warptile_catalog::{
-    CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite, WarptileEngine,
-    allele_list_digest, map_in_order,
-};
+use warptile_analytics::{CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite};
+use warptile_catalog::{WarptileEngine, allele_list_digest, map_in_order};
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 

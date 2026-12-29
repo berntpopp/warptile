@@ -1,8 +1,7 @@
 //! Counts of alleles over some of the samples, for the summary of `query --samples`.
 
-use warptile_catalog::{
-    AlleleGenotype, GenotypeCondition, GroupPlan, GroupTest, SiteCounts, WarptileEngine,
-};
+use warptile_analytics::{GroupPlan, GroupTest};
+use warptile_catalog::{AlleleGenotype, GenotypeCondition, SiteCounts, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId, hwe_mid_p};
 
 use super::Counted;

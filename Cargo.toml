@@ -6,6 +6,7 @@ members = [
     "crates/warptile-capsule",
     "crates/warptile-stripe",
     "crates/warptile-catalog",
+    "crates/warptile-analytics",
     "crates/warptile-io",
     "crates/warptile-cli",
     "crates/warptile-py",
@@ -37,6 +38,7 @@ warptile-codec = { path = "crates/warptile-codec", version = "0.4.0" }
 warptile-capsule = { path = "crates/warptile-capsule", version = "0.4.0" }
 warptile-stripe = { path = "crates/warptile-stripe", version = "0.4.0" }
 warptile-catalog = { path = "crates/warptile-catalog", version = "0.4.0" }
+warptile-analytics = { path = "crates/warptile-analytics", version = "0.4.0" }
 warptile-io = { path = "crates/warptile-io", version = "0.4.0" }
 
 thiserror = "2.0"

@@ -10,7 +10,7 @@ use super::outcomes::Outcomes;
 use super::prune::{self, Region};
 use super::schema::{Group, Schema, Sources};
 use super::syntax::{GroupNumber, Op};
-use warptile_catalog::AlleleTally;
+use warptile_analytics::AlleleTally;
 use warptile_core::popgen::hwe_mid_p;
 
 /// Counts over all samples of the store.

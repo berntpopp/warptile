@@ -7,8 +7,7 @@ use warptile_core::{
     VariantClass, WindowId,
 };
 
-use crate::analytics_sites::expected_copies;
-use crate::query::QueryContext;
+use crate::query::{QueryContext, expected_copies};
 use crate::query_carriers::{CarriedCopies, carried_copies, has_whole_genotype};
 use crate::query_genotypes::GenotypeCell;
 use crate::query_stripe::{ScanRequest, StripeScan};
@@ -31,17 +30,20 @@ pub struct PersonCall {
 }
 
 /// An allele and the persons whose genotypes are wanted.
-pub(crate) struct Wanted {
-    pub(crate) pos: u32,
-    pub(crate) uid: AlleleUid,
-    pub(crate) persons: Vec<GlobalSubjectId>,
+pub struct Wanted {
+    /// Zero-based genomic position.
+    pub pos: u32,
+    /// Allele identifier.
+    pub uid: AlleleUid,
+    /// Subjects whose genotypes are requested.
+    pub persons: Vec<GlobalSubjectId>,
 }
 
 /// The genotypes of the persons of each of `wanted`, which must ascend by position and lie in `window`.
 ///
 /// # Errors
 /// Returns `.wtl` storage or decoding errors.
-pub(crate) fn calls_of_people(
+pub fn calls_of_people(
     ctx: QueryContext<'_>,
     window: WindowId,
     wanted: &[Wanted],

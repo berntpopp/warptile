@@ -2,10 +2,11 @@
 
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{Trio, TrioPlan, TrioSites, UpdKind, UpdParams, UpdSegment};
+use warptile_analytics::{Trio, TrioPlan, TrioSites, UpdKind, UpdParams, UpdSegment};
 use warptile_core::CoreError;
 
 use crate::args_trios::UpdArgs;

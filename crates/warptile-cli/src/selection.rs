@@ -21,7 +21,8 @@ use std::sync::OnceLock;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{GroupPlan, GroupTest, WarptileEngine};
+use warptile_analytics::{GroupPlan, GroupTest};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, StorageProfile, WINDOW_SIZE_BP, WindowId};
 use warptile_io::ContigRegistry;
 

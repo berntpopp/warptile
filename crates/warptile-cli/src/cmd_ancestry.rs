@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_catalog::{
+use warptile_analytics::{
     AncestryModel, AncestryPlace, AncestryReference, HierarchicalPlace, Projection, SitePlan,
 };
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use tracing::warn;
-use warptile_catalog::{GwasRegion, WarptileEngine, allele_window};
+use warptile_analytics::{GwasRegion, allele_window};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, VariantClass, WindowId};
 
 use super::window::WindowSelection;

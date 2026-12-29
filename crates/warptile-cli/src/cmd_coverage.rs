@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{DepthFilter, WarptileEngine};
+use warptile_analytics::DepthFilter;
+use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId};
 
 use crate::args_analytics::CoverageArgs;

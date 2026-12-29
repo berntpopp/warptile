@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tracing::warn;
-use warptile_catalog::{CallsetStatus, DosageSource, DosageWindow, WarptileEngine};
+use warptile_analytics::{DosageSource, DosageWindow};
+use warptile_catalog::{CallsetStatus, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, PartitionKind};
 
 use crate::args::StoreAccessArgs;

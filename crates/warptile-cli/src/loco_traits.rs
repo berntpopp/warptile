@@ -2,9 +2,11 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
-use warptile_catalog::{DepthFilter, LocoOptions, LocoPrediction, TraitKind, WarptileEngine};
+use warptile_analytics::{DepthFilter, LocoOptions, LocoPrediction, TraitKind};
+use warptile_catalog::WarptileEngine;
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
 use crate::args_analytics::LocoArgs;

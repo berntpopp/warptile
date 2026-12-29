@@ -1,7 +1,8 @@
 //! Reads of the persons of trios at the alleles that only the child has.
 
+use warptile_analytics::{KnownReads, NewAllele, Trio};
 use warptile_capsule::{CallReads, ReadCount};
-use warptile_catalog::{KnownReads, NewAllele, PersonCall, Trio, WarptileEngine};
+use warptile_catalog::{PersonCall, WarptileEngine};
 use warptile_core::bits::has_bit;
 use warptile_core::{ContigId, CoreError, GlobalSubjectId, WindowId};
 

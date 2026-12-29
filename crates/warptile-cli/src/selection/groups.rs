@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use serde_json::json;
-use warptile_catalog::{
-    AlleleGenotype, GenotypeCondition, GroupPlan, GroupTest, GroupVerdict, WarptileEngine,
-};
+use warptile_analytics::{GroupPlan, GroupTest};
+use warptile_catalog::{AlleleGenotype, GenotypeCondition, GroupVerdict, WarptileEngine};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use super::people::Tested;

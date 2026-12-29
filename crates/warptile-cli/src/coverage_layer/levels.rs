@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use warptile_catalog::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
+use warptile_analytics::{DepthLevelChange, DepthLevels};
+use warptile_catalog::MAX_DEPTH_LEVELS;
 use warptile_core::{CoreError, WINDOW_SIZE_BP};
 
 use super::{Coverage, read_window};

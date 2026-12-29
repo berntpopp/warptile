@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
+use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
+use warptile_analytics::{GwasRegion, NewAllele, Trio, TrioPlan};
 use warptile_capsule::{CallReads, ReadCount, ReadShare};
-use warptile_catalog::{CarriedCopies, GwasRegion, NewAllele, Trio, TrioPlan, WarptileEngine};
+use warptile_catalog::{CarriedCopies, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, StorageProfile, WindowId};
 
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};

@@ -125,7 +125,8 @@ flowchart TB
 | `warptile-codec` | 3-byte LUT `AlleleSnvCodec`, `EpochDeltaStream`, L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s` decompress), `2W` PBWT / 16-hop LD `CommonPlaneBlock`, columnar `RareMiniBlock` v2 + `WitnessPlane`, vectorized `ComplementBsiWindow` & `SpanningDeletionPlane` |
 | `warptile-capsule` | `.warp` v1 reader/writer, `HeaderTemplateStore`, `WARPENC1` AEAD + AAD `ChaCha20EnvelopeCryptor` & `0600` `FileEnvelopeKeyring` (`zeroize`), bounded Zstd decoder, `PafGafAssemblyCapsule`, streaming `CapsuleDiffer` |
 | `warptile-stripe` | `.wtl` `SuperTile` & zero-copy `SuperTileView<B>`, slim `coitrees` `BoundaryIndex`, single-framed `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, register-fused `rayon` cascade & `StripeCascadeBenchUnit` |
-| `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, GDPR shred scrub & GC |
+| `warptile-catalog` | Compact CAS `ManifestSnapshot` + partitioned KV (`cs/`, `subj/`, `pack/`, `tile/`, `vec/`, `ann/`), `PutMode::Create` `.blob`/`.wtl` objects, durable `WWAL` `ShardedMemWal` with L0 backpressure, batched 5%-tombstone `StripeCompactor`, lazy LRU `SuperTileView` cache, Beacon v2, GDPR shred scrub & GC |
+| `warptile-analytics` | Native biobank analytics over `.wtl` Super-Tiles (`AnalyticsEngine` extension trait on `WarptileEngine`): GWAS (linear/logistic/Firth/SPA/LOCO/SPACox/GxE), PRS, gene burden/SKAT/ACAT/STAAR/meta-analysis, PCA, kinship/relatives, LD clump/prune, ROH, UPD, trios, sex, TR, methylation, somatic/CNA/COSMIC/PoN/SV-QTL, proband diagnostics |
 | `warptile-io` | `noodles` VCFv4.2–v4.5 / GVCF (`<NON_REF>`/`<*>`, haploid `PL`, `LAA=.`, `0/0` collapsing, symbolic SV `StructuralClaim`) / BCFv2.2 I/O, streaming bidirected per-contig `rGFA` & `-`-strand `GAF`, `8,192`-row streaming Arrow `RecordBatchReader`, C++ `plink2`-conformant `.pgen` (`vrtype` `{0, 4, 6, 7}`) |
 | `warptile-cli` | `warptile` CLI binary with default `FileEnvelopeKeyring`, advisory `.write.lock`, atomic `NamedTempFile` sidecars, BED `--assay-scope` / QC flags, and all subcommands |
 
@@ -545,45 +546,9 @@ warptile gene-test --store "$STORE" --traits status --case-control --min-depth 1
 - `gwas --case-control` reports missing genotypes per group and their p-value; `gene-test` leaves out
   alleles by `--min-call-rate` (per group) and `--max-call-rate-difference`.
 
-### Standard formats and run records
+### Gene tests (`gene-test`) & standard formats
 
-```bash
-warptile gwas --store "$STORE" --traits status --case-control --format gwas-ssf --out status.tsv \
-  --run-record status-ro-crate-metadata.json
-warptile export --store "$STORE" --format vrs --reference GRCh38.fa.gz --output alleles.vrs.tsv
-```
-
-- `--run-record FILE` works with every command. It writes version, all options including defaults, the
-  status, and size and SHA-256 of the input and output files as an `RO-Crate` (Process Run Crate 0.5). It
-  leaves out directories, the location of the store, and who ran it.
-- `gwas --format gwas-ssf` writes the format of the GWAS catalog, for one trait. The effect allele is `ALT`.
-- `export --format vrs` writes GA4GH `VRS` 2.0 identifiers, equal to those of the reference library
-  `ga4gh.vrs`. It needs the genome, because an insertion or deletion in a repeat has one identifier however
-  it is written. Alleles whose `REF` differs from the genome get none and are counted.
-
-### Gene tests (`gene-test`)
-
-```bash
-warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --covariates covariates.tsv \
-  --mask lof=HC --mask 'damaging=HC,missense_variant+CADD_PHRED>=20' \
-  --max-af 0.01,0.001 --rare-in gnomADe_AF=0.001 --out genes.tsv
-```
-
-- Needs an annotation (`annotate --input`) but no annotated or multi-sample VCF. A mask names the
-  effects to test together: terms separated by `,` are alternatives, `+` joins conditions. Quote masks
-  with `>`. The default is `high=HIGH` and `high_moderate=HIGH,MODERATE`. `--mask-where 'NAME=EXPR'` takes a filter.
-- `--regions FILE` tests the regions of a `BED` file. `--set-list`, `--anno-file` and `--mask-def` read the files of REGENIE.
-- An effect counts only for its gene. Without a score an allele fails a limit; without a population frequency it is rare.
-- `--loco` accounts for the other chromosomes as in `gwas`. `--gene-p` adds SBAT and `P_GENE`, the `GENE_P` of REGENIE.
-- `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
-  both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
-  (`--weights`), as does SKAT-O (`--skat-o`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
-  Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
-- Alleles with a genotype in less than 90% of the cases or of the controls are left out
-  (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
-- `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
-  corrected for few cases. Under the null, with 85 cases among 3,202 people, `P < 0.001` was 0.85 times
-  as frequent as it should be.
+See [Gene Tests & Standard Formats](docs/gene-tests-and-standards.md) for `gene-test` (Burden/SKAT/ACAT-V/SKAT-O/SBAT/STAAR-O masks), `gwas --format gwas-ssf`, `export --format vrs` (GA4GH VRS 2.0), and `--run-record` (RO-Crate).
 
 ## Verification Contract
 
@@ -595,55 +560,15 @@ make ci-check   # quality + full workspace tests (incl. proptest & differential 
 make bench      # Quick Criterion smoke run across all benchmark suites
 ```
 
-## Criterion Benchmark Suites
+## Benchmarks & Google Cloud Storage (`gs://`)
 
-```bash
-cargo bench --locked -p warptile-codec --bench sfs_postings -- --quick   # omit `-- --quick` for all samples
-cargo bench --locked -p warptile-capsule --bench capsule_differ -- --quick
-cargo bench --locked -p warptile-stripe --bench billion_subject_cascade -- --quick
-```
-
-- `sfs_postings`: SFS compression ratios (`bytes/carrier`) and throughput across
-  `RareMiniBlock` v2 and `CommonPlaneBlock`, `AlleleSnvCodec`, `EpochDeltaStream`, `FsstSymbolTable`, and
-  vectorized `ComplementBsiWindow`.
-- `capsule_differ`: $O(|E_{v1}| + |E_{v2}|)$ `CapsuleDiffer::diff_replace`,
-  `diff_delete`, and streaming `diff_readers` at `1,000` and `10,000` records
-  (`1%` mutated) plus `.warp` v1 `LosslessClinical` vs. `QuantizedBiobank` I/O.
-- `billion_subject_cascade`: single-stripe (`65,536` subject slots) L1 cascade
-  (`~27 µs` 4-mod), zero-copy `SuperTileView<Bytes>` `32,768`-allele point query
-  (`~66 µs`), and a kernel micro-benchmark that evaluates **one synthetic stripe
-  `15,259` times** (as many slots as $10^9$ humans would need), single-threaded and
-  `rayon`-parallel. It reads no store and no distinct subjects, so it says nothing
-  about query time on a cohort of that size.
-
-## Google Cloud Storage (`gs://`) & Spot VM Validation
-
-`warptile-catalog` and `warptile-cli` natively support Google Cloud Storage (`gs://bucket[/prefix]`) via `object_store`'s `gcp` backend (Application Default Credentials / GCE metadata server) with single-RTT `if-generation-match` CAS manifests:
-
-```bash
-# Run Tier D cold GCS GetRange latency benchmark (.blob + .wtl)
-warptile bench --store gs://my-bucket/scratch/tier-d --gcs-iterations 50 --plaintext
-# Provision co-located us-central1 bucket + auto-expiring 32-vCPU Spot VM
-GCP_PROJECT=<your-project> ./scripts/gcp/provision_spot_vm.sh
-
-# Execute Tiers A-D (GIAB trio, 1kGP/gnomAD + real C++ plink2 --validate, 10^9 cascade, GCS GetRange)
-gcloud compute ssh warptile-spot-bench --zone=us-central1-a -- \
-  'GCS_BUCKET=warptile-bench-<your-project> AUTO_SHUTDOWN=1 bash -s' < scripts/gcp/run_tiers_a_to_d.sh
-
-# Clean up Spot VM and scratch prefix (keeps gs://<bucket>/reports/)
-GCP_PROJECT=<your-project> ./scripts/gcp/teardown.sh
-```
-
-`make gcs-check` runs a store lifecycle and several machines against `scripts/gcs/fake_gcs.py`, a local
-stand-in for Cloud Storage. The results must equal those of a local store, also with failed requests,
-lost replies and `kill -9`. `scripts/gcs/real.sh` does the same on a real bucket: a lifecycle, crashes at
-every point, two machines at once, and commands that outlast a sign-in. **Soft delete is on by default
-for new buckets and keeps deleted objects for 7 days**, so turn it off (and leave versioning off) if a
-shred must take effect immediately.
+See [Criterion Benchmarks & GCS Validation](docs/benchmarks-and-gcs.md) for Criterion benchmark
+suites (`sfs_postings`, `capsule_differ`, `billion_subject_cascade`), `gs://` Spot VM workflows,
+and `make gcs-check` fault-injection parity tests.
 
 ## Binary Format Specifications
 
-- [`.warp` Capsule & `.blob` Pack Format v1](docs/spec/warp-capsule-v1.md) and [`.wtl` Super-Tile & Sidecar Format v1](docs/spec/wtl-supertile-v1.md)
+- [`.warp` Capsule Format v1](docs/spec/warp-capsule-v1.md), [`.blob` Packs & Sharded WAL v1](docs/spec/blob-pack-and-wal-v1.md), [`.wtl` Super-Tile Format v1](docs/spec/wtl-supertile-v1.md), and [Partitioned KV Catalog Manifest & `.wsum` v1](docs/spec/catalog-manifest-v1.md)
 - [Independent Alleles and Clumping](docs/spec/ld-pruning.md), [PCA Loadings](docs/spec/pca-loadings-v1.md), [Cleanup of Outdated Files](docs/spec/cleanup-v1.md) and [Shared State of a Bucket Store](docs/spec/shared-state-v1.md)
 - [Kept Callsets: Manifest, WAL and Pending Record](docs/spec/callset-versions-v1.md), [Compact Catalog Pages](docs/spec/catalog-pages-v2.md) and [Sample Table](docs/spec/sample-table-v2.md)
 - [`WPHS` Phase Block v1](docs/spec/wtl-phase-v1.md) and [Window Count Summaries (`.wsum`) v4](docs/spec/wsum-v4.md), [Tiles Divided into Parts](docs/spec/tile-parts-v1.md), [Packed Objects](docs/spec/packed-objects-v1.md), and the [Packed Allele Directory, `WSD2` Star Plane and `WBS5` Callability](docs/spec/wtl-packed-v1.md)

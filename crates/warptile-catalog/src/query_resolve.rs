@@ -61,7 +61,7 @@ impl<'a> From<&'a SitePosting> for EntryPlanes<'a> {
 }
 
 /// One stripe's evidence at the queried locus.
-pub(crate) struct StripeLocus<'a> {
+pub struct StripeLocus<'a> {
     pub(crate) stripe: SubjectStripeId,
     pub(crate) words: usize,
     pub(crate) par: bool,
@@ -202,7 +202,7 @@ impl StripeLocus<'_> {
 
     /// Reports `(modality, subject, GQ if given, PASS)` of the queried allele for every subject resolved by the
     /// modality that made the call.
-    pub(crate) fn for_each_call(
+    pub fn for_each_call(
         &self,
         state: &LocusState,
         mut visit: impl FnMut(ModalitySlot, LocalSubjectId, Option<u8>, bool),

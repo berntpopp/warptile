@@ -1,25 +1,19 @@
 //! Format-specific ingest handlers (`VCF`/`GVCF`/`BCF`, `rGFA`, `GAF`) for `warptile ingest`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rayon::prelude::*;
 use serde_json::json;
 use warptile_capsule::CapsuleMode;
-use warptile_catalog::{
-    BulkIngestReport, BulkWindowIngestSession, Fact, WarptileEngine, WindowFact,
-    derive_callset_facts,
-};
+use warptile_catalog::{BulkIngestReport, BulkWindowIngestSession, WarptileEngine};
 use warptile_core::{
     CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId, WindowId,
+    PartitionKind, SexKaryotype, StorageProfile,
 };
 use warptile_io::{
-    HeldCapsules, IngestRegion, IngestedCallset, ReferenceGenome, SpooledCallsets,
-    StreamedCallsetMeta, StreamedCapsule, StreamingBulkConfig, VcfIngestOptions,
-    into_callset_submission, is_stdin_path, spool_vcf_or_bcf_path, stream_vcf_bulk,
+    HeldCapsules, IngestRegion, IngestedCallset, ReferenceGenome, StreamedCallsetMeta,
+    StreamedCapsule, VcfIngestOptions, spool_vcf_or_bcf_path, stream_vcf_bulk,
 };
 
 use crate::args::IngestArgs;
@@ -48,7 +42,7 @@ pub(crate) use graph::{
 /// Callsets up to which default ingest streams one after the other through the WAL.
 const FEW_CALLSETS: usize = 16;
 
-fn callset_batch() -> usize {
+pub(super) fn callset_batch() -> usize {
     rayon::current_num_threads().max(FEW_CALLSETS)
 }
 
@@ -68,7 +62,7 @@ pub(crate) struct ResolvedIngestParams {
 /// What is imported.
 pub type Input<'a> = (ImportedFile, FileWithDosages<'a>, Option<&'a ImportValues>);
 
-fn check_and_register(
+pub(super) fn check_and_register(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     map: Option<&SampleMap>,
@@ -269,9 +263,9 @@ async fn ingest_vcf_by_callset(
 }
 
 /// Memory for facts of windows whose tiles wait to be written during a bulk import.
-const MAX_WAITING_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_WAITING_BYTES: usize = 256 * 1024 * 1024;
 /// Cap on spooled records materialized in one `ingest_spooled_bulk` wave.
-const MAX_WAVE_RECORDS: usize = 4_000_000;
+pub(super) const MAX_WAVE_RECORDS: usize = 4_000_000;
 
 async fn ingest_vcf_bulk_streaming(
     engine: &mut WarptileEngine,
@@ -504,7 +498,7 @@ fn format_bulk_streaming_response(
     dosage_import::state(out, dosages)
 }
 
-fn callset_receipt(item: &IngestedCallset, added_events: u64) -> serde_json::Value {
+pub(super) fn callset_receipt(item: &IngestedCallset, added_events: u64) -> serde_json::Value {
     json!({
         "callset_id": item.data.callset_id.0,
         "subject_id": item.data.subject.0,
@@ -517,131 +511,6 @@ fn callset_receipt(item: &IngestedCallset, added_events: u64) -> serde_json::Val
     })
 }
 
-async fn ingest_spooled_bulk(
-    engine: &mut WarptileEngine,
-    callsets: &mut SpooledCallsets,
-    (planned, header_digests): (&[PlannedCallset], &[[u8; 32]]),
-    cap_cryptor: Option<&dyn EnvelopeCryptor>,
-    params: ResolvedIngestParams,
-) -> Result<(u64, Vec<serde_json::Value>), CoreError> {
-    let (m, part) = (params.modality, params.partition);
-    let metas = planned
-        .iter()
-        .zip(header_digests)
-        .map(|(p, d)| (p.callset, p.subject, m, part, Some(*d)));
-    let mut session = engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?;
-    let batch_size = (MAX_WAVE_RECORDS / callsets.avg_records_per_callset().max(1))
-        .clamp(1, callset_batch().min(64));
-    let (skip_caps, min_dp) = (
-        params.storage_profile.is_locus_only(),
-        engine.staged_snapshot().policy.min_dp,
-    );
-    let mut per_callset = Vec::with_capacity(callsets.len());
-    let mut window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
-    let mut waiting_bytes = 0_usize;
-
-    while !callsets.is_empty() {
-        let batch = callsets.next_callset_batch(batch_size, cap_cryptor)?;
-        if batch.is_empty() {
-            break;
-        }
-        let prepared: Vec<(_, _, BTreeSet<WindowFact>, _, _)> = batch
-            .into_par_iter()
-            .map(|item| {
-                let counts = (item.data.records.len(), item.data.ref_blocks.len());
-                let (cid, sid) = (item.data.callset_id, item.data.subject);
-                let stripe = sid.stripe_id()?;
-                let mut receipt = callset_receipt(&item, 0);
-                let sub = into_callset_submission(item);
-                let facts = derive_callset_facts(&sub, min_dp)?;
-                if let Some(obj) = receipt.as_object_mut() {
-                    obj.insert("added_events".to_owned(), facts.len().into());
-                }
-                Ok((
-                    stripe,
-                    (!skip_caps).then_some((cid, sid, sub.capsule_bytes)),
-                    facts,
-                    counts,
-                    receipt,
-                ))
-            })
-            .collect::<Result<_, CoreError>>()?;
-
-        let mut capsules = Vec::with_capacity(if skip_caps { 0 } else { prepared.len() });
-        for (stripe, capsule, facts, counts, receipt) in prepared {
-            session.record_counts(counts.0, counts.1);
-            capsules.extend(capsule);
-            per_callset.push(receipt);
-            waiting_bytes =
-                waiting_bytes.saturating_add(facts.len().saturating_mul(size_of::<Fact>()));
-            for (window, fact) in facts {
-                window_facts.entry((stripe, window)).or_default().push(fact);
-            }
-        }
-        if !capsules.is_empty() {
-            session
-                .seal_and_upload_capsule_chunk(engine, capsules)
-                .await?;
-        }
-        if waiting_bytes >= MAX_WAITING_BYTES {
-            // shortcut: wave flushes re-merge staged windows; route dual-axis bulk to stream_vcf_bulk for >10k-sample multi-window cohorts
-            waiting_bytes = 0;
-            let chunk = std::mem::take(&mut window_facts);
-            session
-                .compact_and_upload_window_chunk(engine, chunk)
-                .await?;
-        }
-    }
-    if !window_facts.is_empty() {
-        session
-            .compact_and_upload_window_chunk(engine, window_facts)
-            .await?;
-    }
-    let report = commit_bulk_session(session, engine, params.storage_profile).await?;
-    Ok((report.committed_seq, per_callset))
-}
-
-async fn stream_ingested_callsets(
-    engine: &mut WarptileEngine,
-    ingested: Vec<IngestedCallset>,
-    params: ResolvedIngestParams,
-) -> Result<Vec<serde_json::Value>, CoreError> {
-    let (mut per_callset, skip_caps) = (
-        Vec::with_capacity(ingested.len()),
-        params.storage_profile.is_locus_only(),
-    );
-    for item in ingested {
-        let mut entry = callset_receipt(&item, 0);
-        let mut sub = into_callset_submission(item);
-        if skip_caps {
-            sub.capsule_bytes.clear();
-        }
-        let added = engine.ingest_callset(sub).await?.added_events;
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("added_events".to_owned(), added.into());
-        }
-        per_callset.push(entry);
-    }
-    Ok(per_callset)
-}
-
-fn build_bulk_stream_cfg(
-    input_path: &Path,
-    storage_profile: StorageProfile,
-    list_id: Option<u64>,
-) -> Result<(usize, StreamingBulkConfig), CoreError> {
-    let sample_count = if is_stdin_path(input_path) {
-        1
-    } else {
-        usize::try_from(warptile_io::sample_count(input_path)?).unwrap_or(usize::MAX)
-    };
-    let cfg = StreamingBulkConfig {
-        chunk_windows: (64_000_usize / sample_count.max(1)).clamp(1, 256),
-        storage_profile,
-        columnar: sample_count > 1 && !is_stdin_path(input_path),
-        site_list: list_id,
-        max_waiting_bytes: MAX_WAITING_BYTES,
-        ..StreamingBulkConfig::default()
-    };
-    Ok((sample_count, cfg))
-}
+#[path = "cmd_ingest_spool.rs"]
+mod spool;
+use spool::{build_bulk_stream_cfg, ingest_spooled_bulk, stream_ingested_callsets};
