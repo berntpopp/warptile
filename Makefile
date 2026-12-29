@@ -1,4 +1,4 @@
-.PHONY: dev quality test-fast ci-check docs test-base test-catalog test-cli test-cli-versions parity gcs-check bench
+.PHONY: dev quality test-fast ci-check docs test-base test-catalog test-cli test-cli-versions test-release parity gcs-check bench
 
 dev:
 	rustc --version
@@ -36,6 +36,13 @@ test-cli:
 
 test-cli-versions:
 	cargo test --locked -p warptile-cli $(addprefix --test ,$(CLI_VERSION_TESTS))
+
+# Release-build verification (#42): builds optimized binary + runs release-mode unit & integration smoke tests.
+test-release:
+	cargo build --locked --release -p warptile-cli
+	cargo test --locked --release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io --lib
+	cargo test --locked --release -p warptile-cli --bins --test million_scale_catalog_tests --test tabix_csi_tests --test cluster_lock_stress_tests
+	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
 
 # Needs bcftools with the fill-tags plugin.
 parity:

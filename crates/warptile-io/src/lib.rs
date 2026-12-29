@@ -32,6 +32,7 @@ pub mod pgen;
 pub mod rgfa;
 pub mod site_list;
 pub mod stored_callset;
+pub mod tabix_remote;
 pub mod vcf_export;
 mod vcf_header;
 pub mod vcf_ingest;
@@ -81,10 +82,14 @@ pub use site_list::{
     AlleleReads, ListedSite, MAGIC_SITE_LIST_V1, SiteList, SiteListBuilder, SiteReads,
 };
 pub use stored_callset::{ContigCalls, ListedPositions, StoredCall, StoredCallset};
+pub use tabix_remote::{
+    HttpRangeSource, ObjectStoreRangeSource, RemoteByteRangeSource, RemoteSliceStats,
+    RemoteSlicedBgzf, is_remote_input_uri, slice_remote_indexed_bgzf,
+};
 pub use vcf_export::{
     AdPlMode, CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
-    CohortVcfWriter, FileIndex, ParallelBgzf, VcfExportOptions, call_width, export_capsule_bcf,
-    export_capsule_vcf, export_capsule_vcf_bgzf, export_capsule_vcf_to_string,
+    CohortVcfWriter, FileIndex, IndexFormat, ParallelBgzf, VcfExportOptions, call_width,
+    export_capsule_bcf, export_capsule_vcf, export_capsule_vcf_bgzf, export_capsule_vcf_to_string,
     export_cohort_summary_bcf, export_cohort_summary_vcf, export_cohort_summary_vcf_to_string,
     site_batches,
 };
@@ -104,7 +109,8 @@ pub use vcf_ingest::{
     to_callset_submission, wave_file_limit,
 };
 pub use vcf_ingest::{
-    IngestRegion, SymbolicSvInput, header_contigs, is_stdin_path, normalize_alt_bytes, open_text,
+    IngestRegion, NormalizedVariant, SymbolicSvInput, header_contigs, is_stdin_path,
+    normalize_alt_bytes, normalize_indel_with_ref, normalize_variant_on_genome, open_text,
     sample_count, sample_names, symbolic_span, unusual_source, validate_regions_against_header,
 };
 pub use vcz::{

@@ -165,9 +165,15 @@ impl WarptileEngine {
     /// describe the erased subject.
     pub(crate) async fn purge_catalog_history(&self) -> Result<u64, CoreError> {
         let kv: &ObjectStoreCatalogKv = self.manifests.kv();
-        let live = page_keys(&self.committed.partitions);
+        let mut live: BTreeSet<String> = page_keys(&self.committed.partitions)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        live.extend(self.collect_v9_live_keys(&self.committed).await?);
         let mut doomed = Vec::new();
-        for namespace in ["cs/", "subj/", "pack/", "tile/", "vec/", "ann/"] {
+        for namespace in [
+            "cs/", "subj/", "pack/", "tile/", "vec/", "ann/", "dir/", "meta/",
+        ] {
             let prefix = self.manifests.prefixed_key(namespace);
             for (key, meta) in kv.list_objects(&prefix).await? {
                 if !live.contains(key.as_str()) {

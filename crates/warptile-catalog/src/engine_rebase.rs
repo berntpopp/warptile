@@ -384,7 +384,13 @@ pub(crate) fn collect_referenced_keys(
 fn keys_of_tile(tile: &SuperTileDescriptor) -> impl Iterator<Item = &String> {
     tile.stripes.values().flat_map(|t| {
         let summary = t.window_summary.as_ref();
-        t.object_keys().chain(summary.map(|s| &s.object_key))
+        let base_sum = summary
+            .filter(|s| !s.object_key.is_empty())
+            .map(|s| &s.object_key);
+        let deltas = summary
+            .into_iter()
+            .flat_map(|s| s.deltas.iter().map(|d| &d.object_key));
+        t.object_keys().chain(base_sum).chain(deltas)
     })
 }
 

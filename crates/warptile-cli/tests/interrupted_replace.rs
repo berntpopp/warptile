@@ -57,6 +57,10 @@ fn state(store: &Store) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn names_alleles_and_genotypes_belong_together_after_any_crash() {
     for (profile, bulk) in [
         ("clinical-dual", false),

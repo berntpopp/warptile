@@ -137,6 +137,7 @@ pub struct WarptileEngine {
     pub(crate) vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     pub(crate) dirty_vectors: BTreeSet<SubjectStripeId>,
     pub(crate) staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
+    pub(crate) staged_meta: Box<crate::meta_catalog::StagedCatalogMeta>,
     pub(crate) tile_cache: Arc<LruSuperTileCache>,
     pub(crate) wal: ShardedMemWal,
     pub(crate) config: EngineConfig,
@@ -225,7 +226,7 @@ impl WarptileEngine {
                 Err(e) => return Err(e),
             }
         }
-        Self::open_latest(store, manifests, writer, config).await
+        Box::pin(Self::open_latest(store, manifests, writer, config)).await
     }
 
     /// Opens an existing catalog, never creating one.
@@ -239,7 +240,13 @@ impl WarptileEngine {
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
         let manifests = ManifestManager::new(kv, "");
-        Self::open_latest(store, manifests, WriterState::new()?, config).await
+        Box::pin(Self::open_latest(
+            store,
+            manifests,
+            WriterState::new()?,
+            config,
+        ))
+        .await
     }
 
     /// Opens an existing catalog from a store URI. Unlike [`Self::open_uri`], a mistyped path is

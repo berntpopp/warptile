@@ -106,6 +106,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200)
         if ARGS.latency_ms:
             time.sleep(ARGS.latency_ms / 1000)
+        if ARGS.bandwidth_kbps and body:
+            time.sleep(len(body) / (ARGS.bandwidth_kbps * 1024.0))
+        if ARGS.chunk_delay_ms and body:
+            chunks = max(1, (len(body) + 65535) // 65536)
+            time.sleep((chunks * ARGS.chunk_delay_ms) / 1000.0)
         with LOCK:
             count(self.command)
             count("received_bytes", len(body))
@@ -274,6 +279,8 @@ def main():
     parser.add_argument("--lose-rate", type=float, default=0.0)
     parser.add_argument("--break-rate", type=float, default=0.0)
     parser.add_argument("--latency-ms", type=float, default=0.0)
+    parser.add_argument("--bandwidth-kbps", type=float, default=0.0)
+    parser.add_argument("--chunk-delay-ms", type=float, default=0.0)
     parser.add_argument("--page-size", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
     ARGS = parser.parse_args()

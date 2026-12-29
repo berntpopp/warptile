@@ -82,6 +82,7 @@ impl WarptileEngine {
                 let summary = WindowSummaryRef {
                     object_key,
                     byte_len,
+                    deltas: Vec::new(),
                 };
                 self.partitions
                     .set_window_summary(window, summary, &mut self.dirty_partitions);

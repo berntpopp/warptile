@@ -14,7 +14,7 @@ use warptile_core::{
 
 use super::CohortVariantSite;
 use super::cohort_encode::{encode_bcf, encode_text, header_text};
-use super::output::{FileIndex, Output};
+use super::output::{FileIndex, IndexFormat, Output};
 use crate::contig::ContigRegistry;
 
 /// Allele code of an uncalled copy (`.`).
@@ -176,6 +176,20 @@ impl<W: Write> CohortVcfWriter<W> {
         let end = sites.iter().map(site_end).max();
         self.sink.start_index(end.unwrap_or(0));
         self
+    }
+
+    /// Also makes an index in an explicit [`IndexFormat`] (`Auto`, `Tbi`, or `Csi`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] when `Tbi` is incompatible with `BCF` or `> 512 Mb` sites.
+    pub fn with_index_format(
+        mut self,
+        sites: &[CohortVariantSite],
+        index_format: IndexFormat,
+    ) -> Result<Self, CoreError> {
+        let end = sites.iter().map(site_end).max().unwrap_or(0);
+        self.sink.start_index_with_format(end, index_format)?;
+        Ok(self)
     }
 
     /// Writes consecutive sites with their genotype rows (`rows[i][column]` for `sites[i]`).

@@ -123,7 +123,7 @@ impl WarptileEngine {
     /// Returns storage errors, [`CoreError::CasConflict`] on non-rebaseable write-write conflicts,
     /// or [`CoreError::Storage`] if another writer took over the store.
     pub async fn flush(&mut self) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        self.flush_with_compactions(&[], None).await
+        Box::pin(self.flush_with_compactions(&[], None)).await
     }
 
     /// Uploads the pending `MemWAL` entries that `compactions` do not fold, as a segment that is
@@ -237,6 +237,14 @@ impl WarptileEngine {
         compactions: &[StagedStripeCompaction],
         bulk: Option<&BulkRegistration>,
     ) -> Result<Arc<ManifestSnapshot>, CoreError> {
+        Box::pin(self.flush_with_compactions_inner(compactions, bulk)).await
+    }
+
+    async fn flush_with_compactions_inner(
+        &mut self,
+        compactions: &[StagedStripeCompaction],
+        bulk: Option<&BulkRegistration>,
+    ) -> Result<Arc<ManifestSnapshot>, CoreError> {
         if self.writer.lost {
             return Err(self.lost_store_err());
         }
@@ -281,10 +289,21 @@ impl WarptileEngine {
             // Read everything the new state needs now: after the commit nothing may fail.
             let foreign_wal = self.load_foreign_wal(&cand).await?;
 
-            cand.snap.partitions = cand
-                .parts
-                .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)
-                .await?;
+            cand.snap.partitions = Box::pin(cand.parts.write_dirty_to_kv(
+                &self.manifests,
+                &cand.snap.partitions,
+                &cand.dirty,
+            ))
+            .await?;
+            if !self.staged_meta.is_empty() {
+                cand.snap.meta_catalog = Box::pin(crate::meta_catalog::persist_staged_meta(
+                    &self.manifests,
+                    cand.snap.meta_catalog.as_deref(),
+                    &self.staged_meta,
+                ))
+                .await?
+                .map(Box::new);
+            }
             cand.snap.counts = cand.parts.counts();
             cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
 
@@ -401,6 +420,7 @@ impl WarptileEngine {
         self.vectors = next.vectors;
         self.dirty_vectors.clear();
         self.dirty_partitions.clear();
+        self.staged_meta.clear();
         self.committed_partitions = next.parts.clone();
         self.partitions = next.parts;
         self.staged = next.snap.clone();

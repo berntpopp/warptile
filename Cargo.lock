@@ -3014,6 +3014,7 @@ dependencies = [
  "memchr",
  "noodles",
  "noodles-bgzf",
+ "object_store",
  "parquet",
  "proptest",
  "rayon",

@@ -28,8 +28,13 @@ pub struct ExportArgs {
     pub callset_id: Option<u64>,
     /// Do not write an index beside a compressed `vcf` or a `bcf` file. By default there is one:
     /// `.tbi` for `vcf` (`.csi` if a position is beyond 512 Mb) and `.csi` for `bcf`.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "write_index")]
     pub no_index: bool,
+    /// Explicit sibling index format for compressed `vcf` or `bcf` exports (`auto`, `tbi`, `csi`,
+    /// or `none`). Default is `auto` (`.tbi` for `vcf.gz <= 512 Mb`, `.csi` for `> 512 Mb` or
+    /// `bcf`).
+    #[arg(long, value_enum)]
+    pub write_index: Option<WriteIndexArg>,
     /// Write only the per-allele summary rows (`AC`, `AN`, ...) without genotype columns, for
     /// cohort `vcf` and `bcf`.
     #[arg(long, default_value_t = false, conflicts_with = "callset_id")]
@@ -62,6 +67,19 @@ pub struct ExportArgs {
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
     #[arg(long)]
     pub bitround: Option<u8>,
+}
+
+/// Sibling index selector for `--write-index` on `warptile export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WriteIndexArg {
+    /// Automatically choose `.tbi` for `vcf.gz` (`<= 512 Mb`) and `.csi` for `bcf` or `> 512 Mb`.
+    Auto,
+    /// Write a Tabix `.tbi` index (`vcf.gz` only, coordinates `<= 512 Mb`).
+    Tbi,
+    /// Write a Coordinate-Sorted Index `.csi` (`vcf.gz` or `bcf`, supports contigs `> 512 Mb`).
+    Csi,
+    /// Disable sibling index emission.
+    None,
 }
 
 /// Export format selector for `warptile export`.

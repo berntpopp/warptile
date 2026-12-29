@@ -78,6 +78,7 @@ impl WarptileEngine {
                 let summary = WindowSummaryRef {
                     object_key,
                     byte_len,
+                    deltas: Vec::new(),
                 };
                 (window, summary)
             }));

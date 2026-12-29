@@ -24,11 +24,13 @@ aws-lc-rs.workspace = true
 flate2.workspace = true
 noodles.workspace = true
 noodles-bgzf = { workspace = true, optional = true }
+object_store.workspace = true
 parquet.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 warptile-capsule.workspace = true
 warptile-catalog.workspace = true
 warptile-codec.workspace = true

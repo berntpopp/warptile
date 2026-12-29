@@ -427,6 +427,10 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
+    if engine.catalog_meta_ref().is_some() {
+        crate::store_meta_catalog::sync_store_meta_into_catalog(&mut engine, &mut meta)?;
+        engine.flush().await?;
+    }
     refresh_summaries(&mut engine, &meta).await;
     let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results

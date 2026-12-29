@@ -10,11 +10,12 @@ use warptile_catalog::{CallsetStatus, GenotypeCell, GenotypePlanes, GwasRegion, 
 use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
     CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
-    CohortVcfWriter, PgenGenotype, PgenIndex, PgenSample, PgenSiteMeta, SiteList, VcfExportOptions,
-    call_width, encode_pgen_planes, write_psam, write_pvar_header, write_pvar_row,
+    CohortVcfWriter, IndexFormat, PgenGenotype, PgenIndex, PgenSample, PgenSiteMeta, SiteList,
+    VcfExportOptions, call_width, encode_pgen_planes, write_psam, write_pvar_header,
+    write_pvar_row,
 };
 
-use crate::args_export::{ExportArgs, ExportFormatArg};
+use crate::args_export::{ExportArgs, ExportFormatArg, WriteIndexArg};
 use crate::cmd_export_arrow::export_arrow;
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
@@ -108,6 +109,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
         ("--callset-id", args.callset_id.is_some(), vcf || arrow),
         ("--sites-only", args.sites_only, vcf),
         ("--no-index", args.no_index, vcf),
+        ("--write-index", args.write_index.is_some(), vcf),
         ("--samples", !args.samples.is_empty(), !arrow && !vrs),
         ("--reference", args.reference.is_some(), vrs),
         ("--consequence", !args.consequence.is_empty(), arrow),
@@ -151,9 +153,21 @@ const fn format_label(format: CohortVcfFormat) -> &'static str {
     }
 }
 
-/// Whether an index goes beside the output, which must be a compressed file for that.
-fn wants_index(args: &ExportArgs, format: CohortVcfFormat, out: &OutputFile) -> bool {
-    !args.no_index && format != CohortVcfFormat::Vcf && out.is_regular()
+/// Resolves the requested sibling index format (`None` when disabled or output is plain text / stdout).
+fn requested_index(
+    args: &ExportArgs,
+    format: CohortVcfFormat,
+    out: &OutputFile,
+) -> Option<IndexFormat> {
+    if args.no_index || format == CohortVcfFormat::Vcf || !out.is_regular() {
+        return None;
+    }
+    match args.write_index.unwrap_or(WriteIndexArg::Auto) {
+        WriteIndexArg::Auto => Some(IndexFormat::Auto),
+        WriteIndexArg::Tbi => Some(IndexFormat::Tbi),
+        WriteIndexArg::Csi => Some(IndexFormat::Csi),
+        WriteIndexArg::None => None,
+    }
 }
 
 fn state_index(status: &mut serde_json::Map<String, serde_json::Value>, index: Option<&Path>) {
@@ -205,9 +219,9 @@ async fn export_callset(
         options: VcfExportOptions::default(),
         sites: sites.as_ref(),
     };
-    let with_index = wants_index(args, format, &out);
-    let index = if with_index {
-        export.write_with_index(&mut out, format)?
+    let index_fmt = requested_index(args, format, &out);
+    let index = if let Some(fmt) = index_fmt {
+        export.write_with_index_format(&mut out, format, fmt)?
     } else {
         export.write(&mut out, format)?;
         None
@@ -226,7 +240,7 @@ async fn export_callset(
         if let Some(sites) = &sites {
             map.insert("sites".to_owned(), json!(sites.lines()));
         }
-        if with_index {
+        if index_fmt.is_some() {
             state_index(map, index.as_deref());
         }
         if lacks_sites {
@@ -309,7 +323,7 @@ fn write_cohort(
         })
         .collect();
     let out = OutputFile::create(&args.output)?;
-    let with_index = wants_index(args, options.format, &out);
+    let index_fmt = requested_index(args, options.format, &out);
     let mut writer = CohortVcfWriter::create(
         out,
         &meta.contigs,
@@ -318,8 +332,8 @@ fn write_cohort(
         options,
         engine.par_intervals().clone(),
     )?;
-    if with_index {
-        writer = writer.with_index(&scope.sites);
+    if let Some(fmt) = index_fmt {
+        writer = writer.with_index_format(&scope.sites, fmt)?;
     }
     scope.write_to(engine, &mut writer)?;
     let (out, records, index) = writer.finish_with_index()?;
@@ -335,7 +349,7 @@ fn write_cohort(
         "output": args.output.display().to_string(),
     });
     if let Some(map) = status.as_object_mut() {
-        if with_index {
+        if index_fmt.is_some() {
             state_index(map, index.as_deref());
         }
         if options.genotypes {

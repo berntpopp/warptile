@@ -18,7 +18,10 @@ use warptile_core::{
 
 use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
+use crate::lsm_summary::SummaryDeltaRef;
+use crate::manifest_directory::ManifestDirectoryRoot;
 use crate::memwal::WalSegmentRef;
+use crate::meta_catalog::CatalogMetaRef;
 use crate::model::CallsetStatus;
 pub use crate::partition_pointers::PartitionPointers;
 use crate::tile_parts::TilePart;
@@ -62,6 +65,9 @@ pub struct WindowSummaryRef {
     pub object_key: String,
     /// Object length in bytes.
     pub byte_len: u64,
+    /// Append-only LSM delta segments folded on top of the base summary (#29).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<SummaryDeltaRef>,
 }
 
 /// Super-Tile descriptor stored under `tile/` in [`crate::kv::CatalogKvStore`].
@@ -354,6 +360,12 @@ pub struct ManifestSnapshot {
     /// Unreferenced `.wal` segments of writer epochs below this are dead.
     #[serde(default)]
     pub wal_floor_epoch: u64,
+    /// Optional 2-level binary manifest directory root (`< 4 KiB` even at `N = 10^9`, #29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<Box<ManifestDirectoryRoot>>,
+    /// Optional unified in-catalog metadata root (contigs, sharded alleles & samples, #29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_catalog: Option<Box<CatalogMetaRef>>,
 }
 
 const fn legacy_wal_open() -> bool {
@@ -381,6 +393,8 @@ pub const MAGIC_MANIFEST_V7: [u8; 8] = *b"WMNF\x07\x00\x00\x00";
 /// Manifest magic of a store with pages of the vectors of many stripes, which older releases would
 /// overlook (see `docs/spec/catalog-pages-v2.md`).
 pub const MAGIC_MANIFEST_V8: [u8; 8] = *b"WMNF\x08\x00\x00\x00";
+/// Manifest magic of a store with a 2-level manifest directory or unified catalog metadata (#29).
+pub const MAGIC_MANIFEST_V9: [u8; 8] = *b"WMNF\x09\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -411,6 +425,8 @@ impl ManifestSnapshot {
             writer_id: String::new(),
             wal_open: false,
             wal_floor_epoch: 0,
+            directory: None,
+            meta_catalog: None,
         }
     }
 
@@ -464,7 +480,9 @@ impl ManifestSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
         let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(if !self.partitions.vectors.is_empty() {
+        w.write_raw(if self.directory.is_some() || self.meta_catalog.is_some() {
+            &MAGIC_MANIFEST_V9
+        } else if !self.partitions.vectors.is_empty() {
             &MAGIC_MANIFEST_V8
         } else if self.partitions.is_packed() {
             &MAGIC_MANIFEST_V7
@@ -496,7 +514,7 @@ impl ManifestSnapshot {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
     /// or [`CoreError::Codec`] when header and body disagree.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_MANIFEST_V8, bytes)?;
+        CoreError::reject_newer(MAGIC_MANIFEST_V9, bytes)?;
         let framed_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),
@@ -515,9 +533,10 @@ impl ManifestSnapshot {
             MAGIC_MANIFEST_V6,
             MAGIC_MANIFEST_V7,
             MAGIC_MANIFEST_V8,
+            MAGIC_MANIFEST_V9,
         ];
         if !known.contains(&magic) {
-            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V8, magic));
+            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V9, magic));
         }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;

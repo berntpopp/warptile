@@ -240,6 +240,7 @@ impl WarptileEngine {
             vectors: state.vectors,
             dirty_vectors: state.dirty_vectors,
             staged_annotations: state.staged_annotations,
+            staged_meta: Box::default(),
             tile_cache: Arc::new(tile_cache),
             wal,
             config,

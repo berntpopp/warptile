@@ -11,6 +11,7 @@ use crate::compact_pages::{
     KIND_ANNOTATIONS, KIND_TILES, damaged, expect_kind, finish, open, read_near, seal, write_near,
 };
 use crate::frame::{len_u64, to_usize};
+use crate::lsm_summary::SummaryDeltaRef;
 use crate::manifest::{AnnotationTableRef, StripeStateRef, WindowSummaryRef};
 use crate::packed::{Place, data_id, piece_key, stated_length};
 use crate::tile_parts::TilePart;
@@ -319,7 +320,10 @@ pub(crate) fn encode_tiles(tiles: &[(WindowId, &StripeStateRef)]) -> Result<Vec<
         write_near(&mut e.body, *folded_lsn, last_lsn);
         last_lsn = *folded_lsn;
         let sidecar = aux_column_key.as_ref();
-        let summarized = u8::from(window_summary.is_some());
+        let has_deltas = window_summary
+            .as_ref()
+            .is_some_and(|s| !s.deltas.is_empty());
+        let summarized = u8::from(window_summary.is_some()) | (u8::from(has_deltas) << 1);
         e.tile(
             object_key,
             sidecar,
@@ -330,6 +334,17 @@ pub(crate) fn encode_tiles(tiles: &[(WindowId, &StripeStateRef)]) -> Result<Vec<
         if let Some(summary) = window_summary {
             e.key(&summary.object_key)?;
             e.body.write_varint_u64(summary.byte_len);
+            if has_deltas {
+                e.body
+                    .write_varint_u64(len_u64(summary.deltas.len(), "summary deltas")?);
+                for d in &summary.deltas {
+                    e.key(&d.object_key)?;
+                    e.body.write_varint_u64(d.byte_len);
+                    e.body.write_varint_u64(d.snapshot_seq);
+                    e.body.write_varint_u64(u64::from(d.stripe_count));
+                    e.body.write_varint_u64(u64::from(d.allele_count));
+                }
+            }
         }
         e.body
             .write_varint_u64(len_u64(parts.len(), "parts of a tile")?);
@@ -341,11 +356,15 @@ pub(crate) fn encode_tiles(tiles: &[(WindowId, &StripeStateRef)]) -> Result<Vec<
                 aux_needed_for_an,
                 people,
                 has_sidecar,
+                superseded_subjects,
             } = part;
             let sidecar = aux_column_key.as_ref();
-            let more = u8::from(*has_sidecar);
+            let more = u8::from(*has_sidecar) | (u8::from(!superseded_subjects.is_empty()) << 1);
             e.tile(object_key, sidecar, *byte_len, *aux_needed_for_an, more)?;
             e.body.write_varint_u64(*people);
+            if !superseded_subjects.is_empty() {
+                e.body.write_bytes_u32(superseded_subjects)?;
+            }
         }
     }
     e.seal(KIND_TILES, tiles.len())
@@ -374,9 +393,25 @@ pub(crate) fn decode_tiles(
         folded_lsn = read_near(&mut d.r, folded_lsn)?;
         let tile = d.tile()?;
         let window_summary = if tile.more & 1 == 1 {
+            let object_key = d.key()?;
+            let byte_len = d.r.read_varint_u64()?;
+            let mut deltas = Vec::new();
+            if tile.more & 2 != 0 {
+                let d_count = d.r.read_varint_u64()?;
+                for _ in 0..d_count {
+                    deltas.push(SummaryDeltaRef {
+                        object_key: d.key()?,
+                        byte_len: d.r.read_varint_u64()?,
+                        snapshot_seq: d.r.read_varint_u64()?,
+                        stripe_count: small(d.r.read_varint_u64()?)?,
+                        allele_count: small(d.r.read_varint_u64()?)?,
+                    });
+                }
+            }
             Some(WindowSummaryRef {
-                object_key: d.key()?,
-                byte_len: d.r.read_varint_u64()?,
+                object_key,
+                byte_len,
+                deltas,
             })
         } else {
             None
@@ -384,13 +419,20 @@ pub(crate) fn decode_tiles(
         let mut parts = Vec::new();
         for _ in 0..d.r.read_varint_u64()? {
             let part = d.tile()?;
+            let people = d.r.read_varint_u64()?;
+            let superseded_subjects = if part.more & 2 != 0 {
+                d.r.read_bytes_u32()?.to_vec()
+            } else {
+                Vec::new()
+            };
             parts.push(TilePart {
                 object_key: part.key,
                 aux_column_key: part.sidecar,
                 byte_len: part.byte_len,
                 aux_needed_for_an: part.needed,
-                people: d.r.read_varint_u64()?,
+                people,
                 has_sidecar: part.more & 1 == 1,
+                superseded_subjects,
             });
         }
         let window = WindowId {

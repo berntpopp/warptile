@@ -179,6 +179,10 @@ fn versions_answer_filters_on_reads() {
 
 /// An interrupted bulk load leaves a site list behind, whose callset numbers are used again.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn a_list_of_an_interrupted_load_says_nothing_about_the_next_file() {
     let mut state = 5;
     let text = vcf(&mut state, &SAMPLES);

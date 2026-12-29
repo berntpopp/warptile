@@ -87,6 +87,10 @@ fn annotations(names: &[String]) -> usize {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn no_object_names_the_alleles_of_an_erased_version() {
     let without = Store::init(&["--plaintext"]);
     let input = without.write("in.vcf", &both(""));

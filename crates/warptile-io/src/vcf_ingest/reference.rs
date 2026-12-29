@@ -400,6 +400,16 @@ pub(super) struct Bases {
     length: usize,
 }
 
+impl Bases {
+    pub(super) const fn start_pos(&self) -> usize {
+        self.start
+    }
+
+    pub(super) fn bases(&self) -> &[u8] {
+        &self.text
+    }
+}
+
 impl GenomeReader<'_> {
     /// Returns a zero-copy view of `[start, end)` from the shared block cache when inside one
     /// [`BLOCK_BYTES`] block, or stitches adjacent cached blocks across a block boundary.
