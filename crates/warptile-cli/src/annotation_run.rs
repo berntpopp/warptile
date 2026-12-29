@@ -40,48 +40,27 @@ pub struct VepCommand {
 impl VepCommand {
     /// For the origin of a layer.
     pub fn describe(&self) -> Value {
-        json!({ "program": self.program.to_string_lossy(), "arguments": self.arguments })
+        json!({
+            "program": self.program.to_string_lossy(),
+            "arguments": self.arguments,
+            "parser_version": cache::VEP_PARSER_VERSION,
+        })
     }
 
     fn error(&self, message: &str) -> CoreError {
         CoreError::Storage(format!("{} {message}", self.program.display()))
     }
 
-    /// Starts the program on all sites of the store (returning `Ok(None)` if the store has no
-    /// sites to annotate).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if the sites cannot be written or the program not be started.
-    #[allow(dead_code)]
-    pub fn start(
-        &self,
-        sites: &mut RegionSites<'_>,
-        contigs: &ContigRegistry,
-    ) -> Result<Option<RunningVep>, CoreError> {
-        self.start_skipping(sites, contigs, &BTreeSet::new())
-            .map(|(running, _)| running)
-    }
-
-    /// Starts the program on only the alleles NOT present in `already_annotated` (#42 incremental
-    /// annotation), returning `(Option<RunningVep>, written_allele_count)`.
+    /// Starts the program on only the alleles NOT present in `already_seen` (#42 incremental
+    /// annotation), recording newly written allele UIDs into `newly_sent` and returning
+    /// `(Option<RunningVep>, written_allele_count)`.
     ///
     /// When `written_allele_count == 0`, skips spawning the external VEP process entirely and
     /// returns `(None, 0)`.
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] if the sites cannot be written or the program not be started.
-    #[allow(dead_code)]
-    pub fn start_skipping(
-        &self,
-        sites: &mut RegionSites<'_>,
-        contigs: &ContigRegistry,
-        already_annotated: &BTreeSet<AlleleUid>,
-    ) -> Result<(Option<RunningVep>, usize), CoreError> {
-        let mut sent = BTreeSet::new();
-        self.start_skipping_collecting(sites, contigs, already_annotated, &mut sent)
-    }
-
-    fn start_skipping_collecting(
+    fn start_skipping(
         &self,
         sites: &mut RegionSites<'_>,
         contigs: &ContigRegistry,
@@ -91,7 +70,7 @@ impl VepCommand {
         let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
         let input = tempfile::Builder::new().suffix(".vcf").tempfile();
         let input = input.map_err(io_err)?;
-        let written = write_sites_filtered_collecting(
+        let written = write_sites_filtered(
             sites,
             contigs,
             input.as_file(),
@@ -121,7 +100,7 @@ impl VepCommand {
                 command: self.clone(),
                 child,
                 _input: input,
-                seen_persist: None,
+                seen_stage: None,
             }),
             written,
         ))
@@ -145,28 +124,31 @@ pub fn start_incremental_vep(
     already_annotated: &mut BTreeSet<AlleleUid>,
     full_refresh: bool,
 ) -> Result<(Option<RunningVep>, Option<usize>), CoreError> {
+    cache::clear_pending_vep_seen(dir, name);
     let Some(vep_cmd) = vep else {
         return Ok((None, None));
     };
     let mut skip_set = BTreeSet::new();
+    let mut prev_empty_seen = BTreeSet::new();
     if !full_refresh
         && let Some(mut existing) = AnnotationLayer::open(dir, name)?
         && is_incremental_vep_compatible(&existing.header, plan, vep_cmd)
     {
         retain_existing_vep_layer(&mut existing, input, already_annotated, &mut skip_set)?;
-        skip_set.extend(cache::load_vep_seen(dir, name, vep_cmd));
+        prev_empty_seen = cache::load_vep_seen(dir, name, vep_cmd);
+        skip_set.extend(prev_empty_seen.iter().copied());
         skip_set.extend(already_annotated.iter().copied());
     }
     let mut newly_sent = BTreeSet::new();
-    let (mut child, sent) = vep_cmd.start_skipping_collecting(
+    let (mut child, sent) = vep_cmd.start_skipping(
         &mut meta.region_sites()?,
         contigs,
         &skip_set,
         &mut newly_sent,
     )?;
     if let Some(running) = &mut child {
-        skip_set.extend(newly_sent);
-        running.seen_persist = Some((dir.to_path_buf(), name.to_owned(), skip_set));
+        prev_empty_seen.extend(newly_sent);
+        running.seen_stage = Some((dir.to_path_buf(), name.to_owned(), prev_empty_seen));
     }
     Ok((child, Some(sent)))
 }
@@ -204,6 +186,9 @@ fn is_incremental_vep_compatible(
     cache::vep_matches(&existing.origin, vep)
 }
 
+/// Streams an existing compatible VEP layer in bounded [`RETAIN_WINDOW_BATCH`]-window chunks so
+/// at most 64 compressed/decoded [`LayerWindow`] blocks (and their `SiteBlock`s and `WindowText`
+/// dictionaries) reside in RAM simultaneously while replaying retained alleles into `input`.
 fn retain_existing_vep_layer(
     existing: &mut AnnotationLayer,
     input: &mut AnnotationInput,
@@ -330,8 +315,9 @@ pub struct RunningVep {
     command: VepCommand,
     child: Child,
     _input: NamedTempFile,
-    /// `(annotations_dir, layer_name, seen_uids)` persisted after VEP exits cleanly.
-    seen_persist: Option<(PathBuf, String, BTreeSet<AlleleUid>)>,
+    /// `(annotations_dir, layer_name, candidate_empty_seen_uids)` staged on clean VEP exit and
+    /// committed only after [`crate::annotation_layer::write_layer`] writes `<name>.wann`.
+    seen_stage: Option<(PathBuf, String, BTreeSet<AlleleUid>)>,
 }
 
 impl RunningVep {
@@ -371,8 +357,8 @@ impl RunningVep {
         let status = self.child.wait();
         let status = status.map_err(|e| self.command.error(&format!("was lost: {e}")))?;
         if status.success() {
-            if let Some((dir, name, seen)) = self.seen_persist.take() {
-                cache::save_vep_seen(&dir, &name, &self.command, &seen)?;
+            if let Some((dir, name, seen)) = self.seen_stage.take() {
+                cache::stage_pending_vep_seen(&dir, &name, &self.command, seen);
             }
             Ok(())
         } else {
@@ -389,19 +375,9 @@ impl Drop for RunningVep {
     }
 }
 
-/// Writes a `VCF` with one line per unannotated allele, so that VEP cannot confuse the alleles of
-/// a position and already-annotated alleles can be skipped during incremental refreshes (#42).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Writes a `VCF` with `##contig` headers and one line per unannotated allele, skipping alleles in
+/// `already_seen` and optionally recording every written allele UID into `newly_sent`.
 pub(crate) fn write_sites_filtered(
-    sites: &mut RegionSites<'_>,
-    contigs: &ContigRegistry,
-    file: &File,
-    already_annotated: &BTreeSet<AlleleUid>,
-) -> Result<usize, CoreError> {
-    write_sites_filtered_collecting(sites, contigs, file, already_annotated, None)
-}
-
-fn write_sites_filtered_collecting(
     sites: &mut RegionSites<'_>,
     contigs: &ContigRegistry,
     file: &File,
@@ -510,10 +486,19 @@ mod tests {
 
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let mut region_sites = RegionSites::Loaded(&all);
-        let written =
-            write_sites_filtered(&mut region_sites, &contigs, tmp.as_file(), &already).unwrap();
+        let mut sent = BTreeSet::new();
+        let written = write_sites_filtered(
+            &mut region_sites,
+            &contigs,
+            tmp.as_file(),
+            &already,
+            Some(&mut sent),
+        )
+        .unwrap();
         assert_eq!(written, 1);
+        assert_eq!(sent, [s2.allele_uid].into_iter().collect());
         let text = std::fs::read_to_string(tmp.path()).unwrap();
+        assert!(text.contains("##contig=<ID=chr1>\n"), "{text}");
         assert!(
             !text.contains("\t101\t"),
             "already-annotated allele must be skipped"

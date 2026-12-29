@@ -165,7 +165,19 @@ fn snpsift_number_dot_r_a_and_separators_parse_accurately() {
          chr1\t300\t.\tC\tT\t.\t.\tAF=.;AD_SUM=.;dbNSFP_REVEL_score=.,.;dbNSFP_SIFT_score=.;PAIR_SCORE=.\n",
     );
     let fields = "AF,AD_SUM,dbNSFP_REVEL_score,dbNSFP_SIFT_score,PAIR_SCORE";
-    let report = store.run("annotate", &["--input", &vcf, "--fields", fields]);
+    let out = store.output("annotate", &["--input", &vcf, "--fields", fields]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Ambiguous multiallelic Number=. with values.len() == alts emits a warning.
+    assert!(
+        stderr.contains("dbNSFP_REVEL_score (Number=.) has 2 comma-separated values"),
+        "expected ambiguity warning in stderr: {stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["origin"]["files"][0]["format"], "INFO");
     assert_eq!(report["alleles_annotated"], 4);
 
@@ -204,6 +216,20 @@ fn snpsift_number_dot_r_a_and_separators_parse_accurately() {
     );
     let err = store.fail("annotate", &["--input", &bad_r, "--fields", "AD_SUM"]);
     assert!(err.contains("Number=R"), "{err}");
+
+    // Number=G (genotype-ordered) and Number=0 (Flag) are rejected for numeric --fields.
+    let bad_g = store.write(
+        "bad_g.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##INFO=<ID=PL_SUM,Number=G,Type=Float,Description=\"Genotype-ordered\">\n\
+         ##INFO=<ID=DB,Number=0,Type=Flag,Description=\"Flag\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t100\t.\tA\tG\t.\t.\tPL_SUM=0.1,0.2,0.3;DB\n",
+    );
+    let err = store.fail("annotate", &["--input", &bad_g, "--fields", "PL_SUM"]);
+    assert!(err.contains("Number=G"), "{err}");
+    let err = store.fail("annotate", &["--input", &bad_g, "--fields", "DB"]);
+    assert!(err.contains("is a flag"), "{err}");
 
     // Semicolon-separated scores in a TSV table (e.g. dbNSFP / VEP --tab) also apply NumberRule.
     let tsv = store.write(
@@ -296,6 +322,15 @@ fn sites_only_numeric_vcf_and_vcf_qual_filter_work() {
         rows.contains(&"200 A G1 E1 MODERATE . missense_variant 42.25 LowQual,QD2".to_owned()),
         "{rows:?}"
     );
+
+    // Passing VCF_FILTER to --fields or VCF_QUAL to --text-fields gives a clear kind error.
+    let err = store.fail("annotate", &["--input", &gnomad, "--fields", "VCF_FILTER"]);
+    assert!(err.contains("--text-fields"), "{err}");
+    let err = store.fail(
+        "annotate",
+        &["--input", &gnomad, "--text-fields", "VCF_QUAL"],
+    );
+    assert!(err.contains("--fields"), "{err}");
 }
 
 #[cfg(unix)]
@@ -396,20 +431,81 @@ fn incremental_vep_fingerprint_contigs_and_empty_rows() {
     assert_eq!(r3["vep_retained_alleles"], 3);
     assert_eq!(r3["alleles_annotated"], 4);
 
-    // Run 4: changing a semantic flag invalidates cache and re-runs VEP on all 6 alleles.
-    let r4 = run_vep(&["--assembly", "GRCh38"]);
+    // Run 4: changing `-t` (`--terms` SO -> NCBI) invalidates cache (must NOT be treated as threads).
+    let r4 = run_vep(&["-t", "NCBI"]);
     assert_eq!(r4["vep_alleles_sent"], 6);
     assert_eq!(r4["vep_retained_alleles"], 0);
 
+    // Sidecar lives under local-only `.vep_cache/`, stores ONLY the 1 unannotated-window allele
+    // (chr2:50 -> 12 header + 32 sha256 + 1 varint + 64 uid = 109 bytes), and leaks no raw paths.
+    let seen_file = store.path("store/warptile_meta/annotations/.vep_cache/default.vep_seen");
+    let raw = fs::read(&seen_file).unwrap();
+    assert_eq!(raw.len(), 12 + 32 + 1 + 64, "only 1 empty-row allele uid");
+    assert!(!raw.windows(10).any(|w| w == b"fake/cache"));
+
     // Overwriting with a non-VEP import removes `.vep_seen`.
-    let seen_file = store.path("store/warptile_meta/annotations/default.vep_seen");
-    assert!(Path::new(&seen_file).exists());
     let tsv = store.write(
         "plain.tsv",
         "CHROM\tPOS\tREF\tALT\tGENE\nchr1\t200\tG\tA\tG2\n",
     );
     store.run("annotate", &["--input", &tsv]);
     assert!(!Path::new(&seen_file).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failure_after_vep_exit_does_not_commit_vep_seen() {
+    let store = cohort_store();
+    // 1) VEP exits 0 with a valid VCF whose alleles don't match the store (fails at
+    //    `totals.annotated == 0` after `RunningVep::finish()` and before `write_layer()`).
+    let wrong_build = write_mock_vep(
+        &store,
+        "vep_wrong_build.sh",
+        "#!/bin/sh\nprintf '##fileformat=VCFv4.2\n\
+         ##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Format: Allele|Consequence|IMPACT|SYMBOL|Gene\">\n\
+         #CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\n\
+         chr1\\t999999\\t.\\tA\\tG\\t.\\t.\\tCSQ=G|missense_variant|MODERATE|G1|E1\n'\n",
+    );
+    let err = store.fail("annotate", &["--vep", &wrong_build, "--", "--cache"]);
+    assert!(err.contains("another genome build"), "{err}");
+    let seen_file = store.path("store/warptile_meta/annotations/.vep_cache/default.vep_seen");
+    assert!(!Path::new(&seen_file).exists());
+
+    // 2) Establish a valid VEP layer, add a new unannotated-window allele (chr2:900), then crash
+    //    inside `write_layer()` AFTER VEP exits 0.
+    let vep = write_mock_vep(&store, "vep_stage.sh", INCREMENTAL_MOCK_VEP);
+    let r1 = store.run(
+        "annotate",
+        &["--fields", "REVEL", "--vep", &vep, "--", "--cache"],
+    );
+    assert_eq!(r1["vep_alleles_sent"], 5);
+    assert_eq!(r1["alleles_annotated"], 3);
+
+    let extra = store.write(
+        "extra_chr2.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=242193529>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3\n\
+         chr2\t900\t.\tA\tC\t.\tPASS\t.\tGT\t0/1\n",
+    );
+    store.run("ingest", &["--input", &extra, "--subject-id", "3"]);
+    let vep_args = ["--fields", "REVEL", "--vep", &vep, "--", "--cache"];
+    assert!(
+        store.crash("annotate", &vep_args, 1),
+        "expected crash at write_layer atomic_write_bytes"
+    );
+
+    // Because `write_layer` aborted, chr2:900 was NOT committed to `.vep_seen` and MUST be re-sent.
+    let r3 = store.run("annotate", &vep_args);
+    assert_eq!(r3["vep_alleles_sent"], 1);
+    let r4 = store.run("annotate", &vep_args);
+    assert_eq!(r4["vep_alleles_sent"], 0);
+    // `.vep_seen` now holds chr2:50 and chr2:900 (2 UIDs).
+    assert_eq!(fs::read(&seen_file).unwrap().len(), 12 + 32 + 1 + 2 * 64);
+
+    // Shredding subject 3 prunes chr2:900 from `.vep_seen` (leaving only chr2:50).
+    store.run("delete", &["--shred-subject", "3"]);
+    assert_eq!(fs::read(&seen_file).unwrap().len(), 12 + 32 + 1 + 64);
 }
 
 #[cfg(unix)]
@@ -461,6 +557,9 @@ awk -F'\t' '!/^#/ {
     );
     assert_eq!(r1["vep_alleles_sent"], 70);
     assert_eq!(r1["alleles_annotated"], 70);
+    // All 70 alleles are recorded in `.wann` windows, so no `.vep_seen` sidecar is needed.
+    let seen_file = store.path("store/warptile_meta/annotations/.vep_cache/default.vep_seen");
+    assert!(!Path::new(&seen_file).exists());
 
     // Add 1 allele in window 71; incremental run must stream all 70 existing windows across
     // multiple 64-window batches and send only the 1 new allele.

@@ -1,43 +1,52 @@
 //! VEP cache fingerprinting and seen-allele persistence for incremental `annotate --vep`.
+//!
+//! Sidecar files live in the local-only subdirectory `annotations/.vep_cache/<name>.vep_seen`
+//! (never uploaded to remote buckets by [`crate::shared_files::shared_files`]) and follow
+//! `docs/spec/wvep-seen-v1.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use aws_lc_rs::digest::{Context, SHA256};
 use serde_json::Value;
 use tracing::warn;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
-use warptile_core::{AlleleUid, CoreError};
+use warptile_core::{AlleleUid, CoreError, WindowId};
 
+use crate::annotation_layer::LayerWindow;
 use crate::annotation_run::VepCommand;
 use crate::layer_file;
 use crate::store_lock::atomic_write_bytes;
 
-/// Binary magic header for the sidecar tracking alleles already queried against VEP.
-const SEEN_MAGIC: [u8; 8] = *b"WVEP\x01\x00\x00\x00";
-const SEEN_EXTENSION: &str = "vep_seen";
+/// Minimum `origin["vep"]["parser_version"]` required to reuse an existing VEP layer
+/// incrementally. Bumped when annotation parsing semantics change (issue #68).
+pub(crate) const VEP_PARSER_VERSION: u64 = 2;
 
-/// Execution-only VEP / `vep-rs` flags that take a following value argument and do not change
-/// annotation semantics.
-const VALUE_EXEC_FLAGS: [&str; 14] = [
+/// Binary magic header for the sidecar tracking empty-row alleles already queried against VEP.
+const SEEN_MAGIC: [u8; 8] = *b"WVEP\x01\x00\x00\x00";
+const CACHE_SUBDIR: &str = ".vep_cache";
+const SEEN_EXTENSION: &str = "vep_seen";
+const FINGERPRINT_LEN: usize = 32;
+
+/// Verified execution-only VEP / `vep-rs` flags that take a following value argument and do not
+/// alter annotation semantics.
+///
+/// NOTE: `-t` is `--terms` (`SO`/`NCBI`) in both Ensembl VEP and `vep-rs`, so it is deliberately
+/// NOT excluded here.
+const VALUE_EXEC_FLAGS: [&str; 7] = [
     "--fork",
     "--buffer_size",
     "--buffer-size",
     "--threads",
-    "-t",
-    "--jobs",
-    "-j",
-    "--batch_size",
-    "--batch-size",
-    "--chunk_size",
-    "--chunk-size",
     "--stats_file",
     "--warning_file",
     "--compress_output",
 ];
 
-/// Execution-only boolean VEP / `vep-rs` flags that take no value argument.
+/// Verified execution-only boolean VEP / `vep-rs` flags that take no value argument.
 const BOOL_EXEC_FLAGS: [&str; 9] = [
     "--quiet",
     "-q",
@@ -50,8 +59,98 @@ const BOOL_EXEC_FLAGS: [&str; 9] = [
     "--force_overwrite",
 ];
 
-/// Strips execution-only flags (such as `--fork`, `--buffer_size`, `--threads`) from a VEP
-/// argument list so changing runtime parallelism or buffering does not invalidate cached
+/// Pending seen-allele state staged after VEP exits cleanly and committed only after
+/// [`crate::annotation_layer::write_layer`] atomically replaces `<name>.wann`.
+pub(crate) struct PendingSeen {
+    fp_sha256: [u8; FINGERPRINT_LEN],
+    candidates: BTreeSet<AlleleUid>,
+}
+
+fn pending_store() -> &'static Mutex<BTreeMap<(PathBuf, String), PendingSeen>> {
+    static PENDING: OnceLock<Mutex<BTreeMap<(PathBuf, String), PendingSeen>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Clears any stale staged seen-allele state for `(dir, name)`.
+pub(crate) fn clear_pending_vep_seen(dir: &Path, name: &str) {
+    if let Ok(mut guard) = pending_store().lock() {
+        guard.remove(&(dir.to_path_buf(), name.to_owned()));
+    }
+}
+
+/// Stages `candidates` for `(dir, name)` to be committed once `write_layer` succeeds.
+pub(crate) fn stage_pending_vep_seen(
+    dir: &Path,
+    name: &str,
+    vep: &VepCommand,
+    candidates: BTreeSet<AlleleUid>,
+) {
+    let entry = PendingSeen {
+        fp_sha256: vep_fingerprint_sha256(vep),
+        candidates,
+    };
+    if let Ok(mut guard) = pending_store().lock() {
+        guard.insert((dir.to_path_buf(), name.to_owned()), entry);
+    }
+}
+
+/// Pops staged seen-allele state for `(dir, name)`, if any.
+pub(crate) fn take_pending_vep_seen(dir: &Path, name: &str) -> Option<PendingSeen> {
+    pending_store()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(&(dir.to_path_buf(), name.to_owned())))
+}
+
+/// Commits staged seen-allele state after `<name>.wann` has been written atomically, storing ONLY
+/// alleles absent from the written `.wann` windows (`candidates \ uids_in_windows`). Removes the
+/// sidecar if empty. Any I/O error logs a warning rather than failing the already-committed import.
+pub(crate) fn commit_pending_vep_seen(
+    dir: &Path,
+    name: &str,
+    mut pending: PendingSeen,
+    windows: &[(WindowId, LayerWindow)],
+) {
+    if !pending.candidates.is_empty() {
+        for (_, lw) in windows {
+            if pending.candidates.is_empty() {
+                break;
+            }
+            match lw.sites.alleles() {
+                Ok(uids) => {
+                    for uid in uids {
+                        pending.candidates.remove(&uid);
+                    }
+                }
+                Err(e) => {
+                    warn!("skip VEP seen-allele sidecar update for {name:?}: {e}");
+                    return;
+                }
+            }
+        }
+    }
+    if pending.candidates.is_empty() {
+        remove_vep_seen(dir, name);
+        return;
+    }
+    let path = match seen_path(dir, name) {
+        Ok(path) => path,
+        Err(e) => {
+            warn!("skip VEP seen-allele sidecar for {name:?}: {e}");
+            return;
+        }
+    };
+    let bytes = encode_vep_seen(&pending.fp_sha256, &pending.candidates);
+    if let Err(e) = atomic_write_bytes(&path, &bytes) {
+        warn!(
+            "failed to write VEP seen-allele cache {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Strips verified execution-only flags (such as `--fork`, `--buffer_size`, `--threads`) from a
+/// VEP argument list so changing runtime parallelism or buffering does not invalidate cached
 /// incremental annotations.
 pub(crate) fn fingerprint_vep_args(args: &[String]) -> Vec<&str> {
     let mut out = Vec::with_capacity(args.len());
@@ -71,13 +170,6 @@ pub(crate) fn fingerprint_vep_args(args: &[String]) -> Vec<&str> {
         {
             continue;
         }
-        if (s.starts_with("-t") || s.starts_with("-j"))
-            && s.len() > 2
-            && s.get(2..)
-                .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
         if BOOL_EXEC_FLAGS.contains(&s) {
             continue;
         }
@@ -86,12 +178,20 @@ pub(crate) fn fingerprint_vep_args(args: &[String]) -> Vec<&str> {
     out
 }
 
-/// Returns `true` if `existing_origin["vep"]` refers to the same VEP program and semantically
-/// equivalent arguments (ignoring execution-only flags) as `vep`.
+/// Returns `true` if `existing_origin["vep"]` refers to the same VEP program, semantically
+/// equivalent arguments (ignoring verified execution-only flags), and a compatible
+/// `parser_version >= VEP_PARSER_VERSION`.
 pub(crate) fn vep_matches(existing_origin: &Value, vep: &VepCommand) -> bool {
     let Some(existing_vep) = existing_origin.get("vep") else {
         return false;
     };
+    let parser_version = existing_vep
+        .get("parser_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if parser_version < VEP_PARSER_VERSION {
+        return false;
+    }
     let existing_prog = existing_vep.get("program").and_then(Value::as_str);
     if existing_prog != Some(&*vep.program.to_string_lossy()) {
         return false;
@@ -110,12 +210,16 @@ pub(crate) fn vep_matches(existing_origin: &Value, vep: &VepCommand) -> bool {
     fingerprint_vep_args(&existing_args) == fingerprint_vep_args(&vep.arguments)
 }
 
-fn seen_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
-    layer_file::named_path(dir, name, "annotation layer", SEEN_EXTENSION)
+fn cache_dir(dir: &Path) -> PathBuf {
+    dir.join(CACHE_SUBDIR)
 }
 
-/// Loads the set of alleles previously sent to VEP for layer `name`, returning an empty set if
-/// absent, corrupt, or recorded for a different VEP fingerprint.
+fn seen_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
+    layer_file::named_path(&cache_dir(dir), name, "annotation layer", SEEN_EXTENSION)
+}
+
+/// Loads the set of empty-row alleles previously sent to VEP for layer `name`, returning an empty
+/// set if absent, corrupt, or recorded for a different VEP fingerprint.
 pub(crate) fn load_vep_seen(dir: &Path, name: &str, vep: &VepCommand) -> BTreeSet<AlleleUid> {
     let Ok(path) = seen_path(dir, name) else {
         return BTreeSet::new();
@@ -131,7 +235,7 @@ pub(crate) fn load_vep_seen(dir: &Path, name: &str, vep: &VepCommand) -> BTreeSe
             return BTreeSet::new();
         }
     };
-    let expected_fp = vep_fingerprint_bytes(vep);
+    let expected_fp = vep_fingerprint_sha256(vep);
     match decode_vep_seen(&bytes) {
         Ok((fp, set)) if fp == expected_fp => set,
         Ok(_) => BTreeSet::new(),
@@ -145,82 +249,81 @@ pub(crate) fn load_vep_seen(dir: &Path, name: &str, vep: &VepCommand) -> BTreeSe
     }
 }
 
-/// Atomically persists the set of alleles already sent to VEP for layer `name`.
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] if writing fails.
-pub(crate) fn save_vep_seen(
-    dir: &Path,
-    name: &str,
-    vep: &VepCommand,
-    seen: &BTreeSet<AlleleUid>,
-) -> Result<(), CoreError> {
-    let path = seen_path(dir, name)?;
-    let fp = vep_fingerprint_bytes(vep);
-    let bytes = encode_vep_seen(&fp, seen)?;
-    atomic_write_bytes(&path, &bytes)
-}
-
-/// Removes the VEP seen-allele sidecar for layer `name` if it exists (for example, when a layer
-/// is overwritten by a non-VEP import).
+/// Removes the VEP seen-allele sidecar for layer `name` if it exists.
 pub(crate) fn remove_vep_seen(dir: &Path, name: &str) {
     if let Ok(path) = seen_path(dir, name) {
         let _ = fs::remove_file(path);
     }
 }
 
-/// Removes erased alleles from the VEP seen-allele sidecar for layer `name`, if one exists.
+/// Prunes erased alleles from EVERY `.vep_seen` sidecar in `dir/.vep_cache/` (including orphaned
+/// sidecars whose `.wann` layer no longer exists). Corrupt or unreadable sidecars are deleted so
+/// erased alleles cannot survive in them; failure to delete returns [`CoreError::Storage`].
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] if updating the sidecar fails.
-pub(crate) fn prune_vep_seen(
-    dir: &Path,
-    name: &str,
-    gone: &BTreeSet<AlleleUid>,
-) -> Result<(), CoreError> {
-    let path = seen_path(dir, name)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            warn!(
-                "ignore unreadable VEP seen-allele cache {}: {e}",
-                path.display()
-            );
-            return Ok(());
+/// Returns [`CoreError::Storage`] if enumerating, rewriting, or deleting a sidecar fails.
+pub(crate) fn prune_all_vep_seen(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
+    let cdir = cache_dir(dir);
+    for name in layer_file::names_in(&cdir, SEEN_EXTENSION)? {
+        let path = layer_file::named_path(&cdir, &name, "annotation layer", SEEN_EXTENSION)?;
+        let delete_sidecar = || -> Result<(), CoreError> {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(CoreError::Storage(format!(
+                    "delete VEP seen-allele cache {}: {e}",
+                    path.display()
+                ))),
+            }
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                delete_sidecar()?;
+                continue;
+            }
+        };
+        let Ok((fp, mut seen)) = decode_vep_seen(&bytes) else {
+            delete_sidecar()?;
+            continue;
+        };
+        let before = seen.len();
+        seen.retain(|uid| !gone.contains(uid));
+        if seen.is_empty() {
+            delete_sidecar()?;
+        } else if seen.len() != before {
+            let encoded = encode_vep_seen(&fp, &seen);
+            atomic_write_bytes(&path, &encoded)?;
         }
-    };
-    let Ok((fp, mut seen)) = decode_vep_seen(&bytes) else {
-        return Ok(());
-    };
-    let before = seen.len();
-    seen.retain(|uid| !gone.contains(uid));
-    if seen.len() != before {
-        let encoded = encode_vep_seen(&fp, &seen)?;
-        atomic_write_bytes(&path, &encoded)?;
     }
     Ok(())
 }
 
-fn vep_fingerprint_bytes(vep: &VepCommand) -> Vec<u8> {
-    let prog = vep.program.to_string_lossy();
-    let args = fingerprint_vep_args(&vep.arguments);
-    let mut out = Vec::with_capacity(prog.len().saturating_add(args.len().saturating_mul(16)));
-    out.extend_from_slice(prog.as_bytes());
-    for arg in args {
-        out.push(0);
-        out.extend_from_slice(arg.as_bytes());
+/// 32-byte SHA-256 digest of `(program, NUL, normalized_args..., NUL, parser_version)` so no raw
+/// program path or command-line arguments are ever written into `.vep_seen`.
+pub(crate) fn vep_fingerprint_sha256(vep: &VepCommand) -> [u8; FINGERPRINT_LEN] {
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(vep.program.to_string_lossy().as_bytes());
+    for arg in fingerprint_vep_args(&vep.arguments) {
+        ctx.update(&[0]);
+        ctx.update(arg.as_bytes());
     }
+    ctx.update(&[0]);
+    ctx.update(&VEP_PARSER_VERSION.to_le_bytes());
+    let digest = ctx.finish();
+    let mut out = [0_u8; FINGERPRINT_LEN];
+    out.copy_from_slice(digest.as_ref());
     out
 }
 
-fn encode_vep_seen(fp: &[u8], seen: &BTreeSet<AlleleUid>) -> Result<Vec<u8>, CoreError> {
+fn encode_vep_seen(fp_sha256: &[u8; FINGERPRINT_LEN], seen: &BTreeSet<AlleleUid>) -> Vec<u8> {
     let mut body = WireWriter::with_capacity(
-        fp.len()
+        FINGERPRINT_LEN
             .saturating_add(seen.len().saturating_mul(AlleleUid::WIRE_LEN))
-            .saturating_add(24),
+            .saturating_add(16),
     );
-    body.write_bytes_u32(fp)?;
+    body.write_raw(fp_sha256);
     body.write_varint_u64(u64::try_from(seen.len()).unwrap_or(u64::MAX));
     for uid in seen {
         body.write_raw(&uid.to_bytes());
@@ -229,10 +332,12 @@ fn encode_vep_seen(fp: &[u8], seen: &BTreeSet<AlleleUid>) -> Result<Vec<u8>, Cor
     out.write_raw(&SEEN_MAGIC);
     out.write_u32(body.crc32());
     out.write_raw(body.as_slice());
-    Ok(out.into_bytes())
+    out.into_bytes()
 }
 
-fn decode_vep_seen(bytes: &[u8]) -> Result<(Vec<u8>, BTreeSet<AlleleUid>), CoreError> {
+fn decode_vep_seen(
+    bytes: &[u8],
+) -> Result<([u8; FINGERPRINT_LEN], BTreeSet<AlleleUid>), CoreError> {
     let mut cur = WireCursor::new(bytes);
     let magic = cur.read_array::<8>()?;
     if magic != SEEN_MAGIC {
@@ -244,7 +349,7 @@ fn decode_vep_seen(bytes: &[u8]) -> Result<(Vec<u8>, BTreeSet<AlleleUid>), CoreE
         .ok_or_else(|| CoreError::Codec("vep_seen: truncated body".to_owned()))?;
     verify_crc32(body, crc)?;
     let mut body_cur = WireCursor::new(body);
-    let fp = body_cur.read_bytes_u32()?.to_vec();
+    let fp = body_cur.read_array::<FINGERPRINT_LEN>()?;
     let count = body_cur.read_varint_u64()?;
     let count = usize::try_from(count)
         .map_err(|_| CoreError::Codec("vep_seen: count overflow".to_owned()))?;
@@ -262,17 +367,38 @@ fn decode_vep_seen(bytes: &[u8]) -> Result<(Vec<u8>, BTreeSet<AlleleUid>), CoreE
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use serde_json::json;
     use warptile_core::{AllelePayload, ContigId, CoordSystemDigest, LocusAnchor};
 
     use super::*;
 
+    fn make_uid(pos: u32) -> AlleleUid {
+        let coord = CoordSystemDigest::from_descriptor("GRCh38");
+        AlleleUid::compute(
+            coord,
+            &LocusAnchor::Linear {
+                contig: ContigId(1),
+                pos_0based: pos,
+                ref_len: 1,
+            },
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+            },
+        )
+    }
+
+    fn cmd(args: &[&str]) -> VepCommand {
+        VepCommand {
+            program: PathBuf::from("/opt/secret-user-path/vep"),
+            arguments: args.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
     #[test]
-    fn fingerprint_excludes_execution_only_flags() {
-        let base: Vec<String> = ["--cache", "--dir", "/cache", "--plugin", "dbNSFP,db.gz"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let varied: Vec<String> = [
+    fn fingerprint_excludes_only_verified_exec_flags_and_keeps_terms() {
+        let base = cmd(&["--cache", "--dir", "/cache", "--plugin", "dbNSFP,db.gz"]);
+        let varied = cmd(&[
             "--fork",
             "8",
             "--cache",
@@ -281,88 +407,119 @@ mod tests {
             "/cache",
             "--threads",
             "16",
-            "-t4",
-            "-j",
-            "2",
             "--quiet",
             "--no_progress",
             "--plugin",
             "dbNSFP,db.gz",
-            "--batch-size",
-            "5000",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        assert_eq!(fingerprint_vep_args(&base), fingerprint_vep_args(&varied));
+        ]);
+        assert_eq!(
+            fingerprint_vep_args(&base.arguments),
+            fingerprint_vep_args(&varied.arguments)
+        );
+        assert_eq!(
+            vep_fingerprint_sha256(&base),
+            vep_fingerprint_sha256(&varied)
+        );
 
-        let different: Vec<String> = ["--cache", "--dir", "/other", "--plugin", "dbNSFP,db.gz"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        // `-t` is `--terms` (SO vs NCBI) in VEP and vep-rs and MUST invalidate cache.
+        let terms_so = cmd(&["--cache", "-t", "SO"]);
+        let terms_ncbi = cmd(&["--cache", "-t", "NCBI"]);
         assert_ne!(
-            fingerprint_vep_args(&base),
-            fingerprint_vep_args(&different)
+            fingerprint_vep_args(&terms_so.arguments),
+            fingerprint_vep_args(&terms_ncbi.arguments)
+        );
+        assert_ne!(
+            vep_fingerprint_sha256(&terms_so),
+            vep_fingerprint_sha256(&terms_ncbi)
+        );
+
+        // Undefined/unknown flags (e.g. `-j`, `--batch_size`) MUST NOT be silently stripped.
+        let unknown = cmd(&[
+            "--cache",
+            "--dir",
+            "/cache",
+            "--plugin",
+            "dbNSFP,db.gz",
+            "-j",
+            "4",
+        ]);
+        assert_ne!(
+            fingerprint_vep_args(&base.arguments),
+            fingerprint_vep_args(&unknown.arguments)
         );
     }
 
     #[test]
-    fn vep_seen_roundtrip_and_corruption_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let coord = CoordSystemDigest::from_descriptor("GRCh38");
-        let make_uid = |pos: u32| {
-            AlleleUid::compute(
-                coord,
-                &LocusAnchor::Linear {
-                    contig: ContigId(1),
-                    pos_0based: pos,
-                    ref_len: 1,
-                },
-                &AllelePayload::LinearAlt {
-                    ref_bases: b"A".to_vec(),
-                    alt_bases: b"G".to_vec(),
-                },
-            )
-        };
+    fn vep_matches_requires_current_parser_version() {
+        let vep = cmd(&["--cache", "--fork", "4"]);
+        let legacy_origin = json!({
+            "vep": { "program": "/opt/secret-user-path/vep", "arguments": ["--cache"] }
+        });
+        assert!(!vep_matches(&legacy_origin, &vep));
+
+        let old_v1 = json!({
+            "vep": {
+                "program": "/opt/secret-user-path/vep",
+                "arguments": ["--cache"],
+                "parser_version": 1
+            }
+        });
+        assert!(!vep_matches(&old_v1, &vep));
+
+        let current = json!({ "vep": vep.describe() });
+        assert!(vep_matches(&current, &cmd(&["--cache", "--fork", "16"])));
+    }
+
+    #[test]
+    fn vep_seen_is_local_only_redacted_and_prunes_orphans_and_corrupt_files() {
+        let meta_root = tempfile::tempdir().unwrap();
+        let ann_dir = meta_root.path().join("annotations");
         let u1 = make_uid(100);
         let u2 = make_uid(200);
-        let vep = VepCommand {
-            program: PathBuf::from("vep"),
-            arguments: vec!["--cache".to_owned(), "--fork".to_owned(), "4".to_owned()],
-        };
-        let vep_same_fp = VepCommand {
-            program: PathBuf::from("vep"),
-            arguments: vec!["--cache".to_owned(), "--fork".to_owned(), "16".to_owned()],
-        };
-        let vep_diff_fp = VepCommand {
-            program: PathBuf::from("vep"),
-            arguments: vec![
-                "--cache".to_owned(),
-                "--plugin".to_owned(),
-                "dbNSFP".to_owned(),
-            ],
-        };
+        let vep = cmd(&["--cache", "--dir", "/home/alice/private_vep", "--fork", "4"]);
+        let vep_same_fp = cmd(&["--cache", "--dir", "/home/alice/private_vep", "--fork", "8"]);
+        let vep_diff_fp = cmd(&["--cache", "--dir", "/home/alice/private_vep", "-t", "NCBI"]);
+
         let set: BTreeSet<AlleleUid> = [u1, u2].into_iter().collect();
-        save_vep_seen(dir.path(), "default", &vep, &set).unwrap();
-        assert_eq!(load_vep_seen(dir.path(), "default", &vep_same_fp), set);
+        stage_pending_vep_seen(&ann_dir, "default", &vep, set.clone());
+        let pending = take_pending_vep_seen(&ann_dir, "default").unwrap();
+        commit_pending_vep_seen(&ann_dir, "default", pending, &[]);
+
+        // Sidecar is hidden inside `annotations/.vep_cache/` and never included in `shared_files`.
+        let shared = crate::shared_files::shared_files(meta_root.path()).unwrap();
+        assert_eq!(shared, BTreeMap::new());
+
+        // Raw program path and arguments never appear in the sidecar bytes.
+        let path = seen_path(&ann_dir, "default").unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.windows(6).any(|w| w == b"secret"));
+        assert!(!raw.windows(5).any(|w| w == b"alice"));
+
+        assert_eq!(load_vep_seen(&ann_dir, "default", &vep_same_fp), set);
         assert_eq!(
-            load_vep_seen(dir.path(), "default", &vep_diff_fp),
+            load_vep_seen(&ann_dir, "default", &vep_diff_fp),
             BTreeSet::new()
         );
 
+        // Orphaned sidecar (no `.wann`) is pruned by `prune_all_vep_seen`.
         let gone: BTreeSet<AlleleUid> = [u1].into_iter().collect();
-        prune_vep_seen(dir.path(), "default", &gone).unwrap();
+        prune_all_vep_seen(&ann_dir, &gone).unwrap();
         assert_eq!(
-            load_vep_seen(dir.path(), "default", &vep_same_fp),
+            load_vep_seen(&ann_dir, "default", &vep_same_fp),
             [u2].into_iter().collect()
         );
 
-        // Corrupt bytes fall back safely to empty set instead of erroring.
-        let path = seen_path(dir.path(), "default").unwrap();
-        fs::write(&path, b"WVEP\x01\x00\x00\x00badcrc").unwrap();
-        assert_eq!(load_vep_seen(dir.path(), "default", &vep), BTreeSet::new());
+        // Corrupt sidecar is deleted during erasure so erased alleles cannot survive.
+        let corrupt = seen_path(&ann_dir, "corrupt_layer").unwrap();
+        fs::write(&corrupt, b"WVEP\x01\x00\x00\x00badcrc").unwrap();
+        assert_eq!(
+            load_vep_seen(&ann_dir, "corrupt_layer", &vep),
+            BTreeSet::new()
+        );
+        prune_all_vep_seen(&ann_dir, &gone).unwrap();
+        assert!(!corrupt.exists());
 
-        remove_vep_seen(dir.path(), "default");
+        remove_vep_seen(&ann_dir, "default");
         assert!(!path.exists());
     }
 }

@@ -1,6 +1,8 @@
 //! How the lines of annotation files are read: `VCF` with VEP's `CSQ` (`vep` in gnomAD) or `SnpEff`'s
 //! `ANN`, tables, and the other outputs of VEP.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tracing::warn;
 use warptile_io::ContigRegistry;
 
@@ -13,27 +15,68 @@ use crate::annotation_vep::{VepJson, VepTable};
 const VCF_QUAL_FIELD: &str = "VCF_QUAL";
 const VCF_FILTER_FIELD: &str = "VCF_FILTER";
 
+/// Numeric field metadata for a `VCF` or VEP record.
+pub struct NumericField {
+    pub name: String,
+    pub number: String,
+    warned_ambiguous: AtomicBool,
+}
+
+impl NumericField {
+    pub const fn new(name: String, number: String) -> Self {
+        Self {
+            name,
+            number,
+            warned_ambiguous: AtomicBool::new(false),
+        }
+    }
+}
+
 /// The part of `text`, the value of numeric `field` in `INFO` with header `Number={number}`,
 /// for alternate allele `nth` of `alts`.
 ///
 /// - `Number=A`: exact per-alt indexing (`values.len() == alts`).
 /// - `Number=R`: exact ref+alt indexing (`values.len() == alts + 1`, skipping ref at index 0).
-/// - `Number=.`, `1`, fixed `N`, or other non-`A`/`R` values: returns the full string so
+/// - `Number=G`: rejected (genotype-ordered values cannot be mapped to alleles).
+/// - `Number=.`, `1`, fixed `N`, or other non-`A`/`R`/`G` values: returns the full string so
 ///   [`NumberRule::read`](crate::annotation_rules::NumberRule::read) aggregates across `&`, `,`,
-///   and `;`-separated multi-transcript scores (such as `SnpSift` `dbNSFP`).
+///   and `;`-separated multi-transcript scores (such as `SnpSift` `dbNSFP`). Emits a one-time
+///   warning when a multiallelic `Number=.` (or missing `Number`) value list has `values.len() ==
+///   alts`, since per-ALT vs per-transcript intent is ambiguous.
 fn value_of_alt<'a>(
-    field: &str,
-    number: &str,
+    field: &NumericField,
     text: &'a str,
     [nth, alts]: [usize; 2],
 ) -> Result<&'a str, String> {
     if text.is_empty() || text == "." {
         return Ok("");
     }
-    let skipped = match number {
+    let skipped = match field.number.as_str() {
         "A" => 0,
         "R" => 1,
-        _ => return Ok(text),
+        "G" => {
+            return Err(format!(
+                "{:?} has Number=G (genotype-ordered) and cannot be imported as an allele-level \
+                 numeric field",
+                field.name
+            ));
+        }
+        num => {
+            if matches!(num, "." | "")
+                && alts > 1
+                && text.contains(',')
+                && text.split(',').count() == alts
+                && !field.warned_ambiguous.swap(true, Ordering::Relaxed)
+            {
+                let label = if num.is_empty() { "." } else { num };
+                warn!(
+                    "{} (Number={label}) has {alts} comma-separated values for {alts} alternate \
+                     alleles; applying numeric rule across all values rather than per-ALT indexing",
+                    field.name
+                );
+            }
+            return Ok(text);
+        }
     };
     let values: Vec<&str> = text.split(',').collect();
     let expected = alts.saturating_add(skipped);
@@ -43,8 +86,10 @@ fn value_of_alt<'a>(
         .filter(|_| values.len() == expected)
         .ok_or_else(|| {
             format!(
-                "{field} has {} values for {alts} alternate alleles (Number={number})",
-                values.len()
+                "{} has {} values for {alts} alternate alleles (Number={})",
+                field.name,
+                values.len(),
+                field.number
             )
         })
 }
@@ -53,7 +98,7 @@ fn value_of_alt<'a>(
 pub struct RecordFields {
     pub columns: Columns,
     /// Name and `Number` of each numeric field.
-    pub fields: Vec<(String, String)>,
+    pub fields: Vec<NumericField>,
     /// Name and `Number` of each text field.
     pub text_fields: Vec<(String, String)>,
 }
@@ -104,16 +149,16 @@ impl RecordFields {
                     collected.add(entry, columns)?;
                 }
             }
-            for ((value, (field, number)), (column, rule)) in collected
+            for ((value, field), (column, rule)) in collected
                 .values
                 .iter_mut()
                 .zip(&self.fields)
                 .zip(&columns.values)
             {
                 if column.is_none()
-                    && let Some(text) = value_of(field)
+                    && let Some(text) = value_of(&field.name)
                 {
-                    *value = rule.read(value_of_alt(field, number, text, [i, alts.len()])?);
+                    *value = rule.read(value_of_alt(field, text, [i, alts.len()])?);
                 }
             }
             for (field, ((name, number), (column, rule))) in
@@ -153,6 +198,10 @@ pub enum Source {
         key: &'static str,
         /// Number of fields of each of its entries.
         entry_fields: usize,
+        /// Whether `VCF_QUAL` reads fixed column 6 rather than an `INFO` entry.
+        qual_from_col: bool,
+        /// Whether `VCF_FILTER` reads fixed column 7 rather than an `INFO` entry.
+        filter_from_col: bool,
         record: RecordFields,
     },
     Table {
@@ -189,6 +238,9 @@ impl Source {
         let in_info = |name: &String| is_vcf && definitions.info.contains_key(name);
         let in_numeric_vcf = |name: &String| in_info(name) || (is_vcf && name == VCF_QUAL_FIELD);
         let in_text_vcf = |name: &String| in_info(name) || (is_vcf && name == VCF_FILTER_FIELD);
+        if is_vcf && definitions.transcripts.is_none() {
+            check_builtin_kind(definitions, options)?;
+        }
         let (key, columns) = match &definitions.transcripts {
             _ if !is_vcf => {
                 let spelling = ["", "", "CONSEQUENCE", "IMPACT", "GENE", "GENE_ID", "LOF"];
@@ -243,6 +295,8 @@ impl Source {
             Some(key) => Self::Vcf {
                 key,
                 entry_fields: definitions.transcripts.as_ref().map_or(0, |(_, n)| n.len()),
+                qual_from_col: !definitions.info.contains_key(VCF_QUAL_FIELD),
+                filter_from_col: !definitions.info.contains_key(VCF_FILTER_FIELD),
                 record: RecordFields {
                     columns,
                     fields,
@@ -292,6 +346,8 @@ impl Source {
             Self::Vcf {
                 key,
                 entry_fields,
+                qual_from_col,
+                filter_from_col,
                 record: fields,
             } => {
                 // Genotypes after INFO are not looked at.
@@ -304,14 +360,13 @@ impl Source {
                     .filter_map(|item| item.split_once('='))
                     .collect();
                 let value_of = |name: &str| {
-                    info.iter()
-                        .find(|(k, _)| *k == name)
-                        .map(|(_, v)| *v)
-                        .or(match name {
-                            VCF_QUAL_FIELD => Some(qual),
-                            VCF_FILTER_FIELD => Some(filter),
-                            _ => None,
-                        })
+                    if *qual_from_col && name == VCF_QUAL_FIELD {
+                        return Some(qual);
+                    }
+                    if *filter_from_col && name == VCF_FILTER_FIELD {
+                        return Some(filter);
+                    }
+                    info.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
                 };
                 let transcripts = if *entry_fields > 0 {
                     entries(value_of(key).unwrap_or(""), *entry_fields)
@@ -331,7 +386,31 @@ impl Source {
     }
 }
 
-type FieldMetadata = (Vec<(String, String)>, Vec<(String, String)>);
+type FieldMetadata = (Vec<NumericField>, Vec<(String, String)>);
+
+fn check_builtin_kind(definitions: &Definitions, options: InputOptions) -> Result<(), String> {
+    if options
+        .fields
+        .iter()
+        .any(|f| f == VCF_FILTER_FIELD && !definitions.info.contains_key(f))
+    {
+        return Err(
+            "\"VCF_FILTER\" is a text field; pass it with --text-fields instead of --fields"
+                .to_owned(),
+        );
+    }
+    if options
+        .text_fields
+        .iter()
+        .any(|f| f == VCF_QUAL_FIELD && !definitions.info.contains_key(f))
+    {
+        return Err(
+            "\"VCF_QUAL\" is a numeric field; pass it with --fields instead of --text-fields"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
 
 fn build_vcf_fields(
     is_vcf: bool,
@@ -342,28 +421,48 @@ fn build_vcf_fields(
     let in_info = |name: &String| is_vcf && definitions.info.contains_key(name);
     for (field, (column, _)) in options.fields.iter().zip(&columns.values) {
         if column.is_none() && !(in_info(field) || (is_vcf && field == VCF_QUAL_FIELD)) {
+            if is_vcf && field == VCF_FILTER_FIELD {
+                return Err(
+                    "\"VCF_FILTER\" is a text field; pass it with --text-fields instead of --fields"
+                        .to_owned(),
+                );
+            }
             return Err(format!("the file has no field {field:?}"));
         }
     }
     for (field, (column, _)) in options.text_fields.iter().zip(&columns.texts) {
         if column.is_none() && !(in_info(field) || (is_vcf && field == VCF_FILTER_FIELD)) {
+            if is_vcf && field == VCF_QUAL_FIELD {
+                return Err(
+                    "\"VCF_QUAL\" is a numeric field; pass it with --fields instead of --text-fields"
+                        .to_owned(),
+                );
+            }
             return Err(format!("the file has no field {field:?}"));
         }
     }
-    let fields = options
-        .fields
-        .iter()
-        .map(|field| {
-            let number = definitions.info.get(field).cloned().unwrap_or_else(|| {
-                if field == VCF_QUAL_FIELD {
-                    "1".to_owned()
-                } else {
-                    String::new()
-                }
-            });
-            (field.clone(), number)
-        })
-        .collect();
+    let mut fields = Vec::with_capacity(options.fields.len());
+    for (field, (column, _)) in options.fields.iter().zip(&columns.values) {
+        let number = definitions.info.get(field).cloned().unwrap_or_else(|| {
+            if field == VCF_QUAL_FIELD {
+                "1".to_owned()
+            } else {
+                String::new()
+            }
+        });
+        if column.is_none() && number == "0" {
+            return Err(format!(
+                "{field:?} is a flag of INFO and has no numeric value"
+            ));
+        }
+        if column.is_none() && number == "G" {
+            return Err(format!(
+                "{field:?} has Number=G (genotype-ordered) and cannot be imported as an \
+                 allele-level numeric field"
+            ));
+        }
+        fields.push(NumericField::new(field.clone(), number));
+    }
     let mut text_fields = Vec::with_capacity(options.text_fields.len());
     for (field, (column, _)) in options.text_fields.iter().zip(&columns.texts) {
         let number = definitions.info.get(field).cloned().unwrap_or_else(|| {

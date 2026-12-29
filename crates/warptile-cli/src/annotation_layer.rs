@@ -521,9 +521,12 @@ pub fn write_layer(
         1 => second,
         _ => third,
     };
+    let pending = crate::annotation_run::cache::take_pending_vep_seen(dir, name);
     let written = layer_file::write(&path, version, &header.encode()?, &blocks)?;
     if header.origin.get("vep").is_none() {
         crate::annotation_run::cache::remove_vep_seen(dir, name);
+    } else if let Some(pending) = pending {
+        crate::annotation_run::cache::commit_pending_vep_seen(dir, name, pending, windows);
     }
     Ok(written)
 }
@@ -547,8 +550,8 @@ pub fn retain<T>(list: &mut Vec<T>, keep: &[bool]) {
 /// # Errors
 /// Returns read, decoding and write errors.
 pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
+    crate::annotation_run::cache::prune_all_vep_seen(dir, gone)?;
     for name in layer_names(dir)? {
-        crate::annotation_run::cache::prune_vep_seen(dir, &name, gone)?;
         let Some(mut layer) = AnnotationLayer::open(dir, &name)? else {
             continue;
         };
