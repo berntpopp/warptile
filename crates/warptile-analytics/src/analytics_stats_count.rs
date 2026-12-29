@@ -1,30 +1,32 @@
-//! Ultra-fast Axis-2/Axis-3 and `.wsum` variant counting & summary engine (`warptile stats`).
+//! Composable filtered variant statistics engine (`warptile stats`).
 //!
-//! Supports per-cohort, per-contig, per-group (sex/ancestry/attribute), per-sample, and
-//! per-consequence breakdowns with composable filters (`class`, `AF`/`AC`/`AN`, `zygosity`,
-//! `singleton`, `doubleton`, `private-to`, and optional call-level rejection masks from
-//! `--pass-only`/`--min-dp`/`--min-gq`).
+//! Uses precomputed `.wsum` window summaries with zero tile or capsule reads whenever the query
+//! is full-cohort and requires no per-sample, per-group, zygosity, or call-level capsule filters;
+//! falls back to parallel single-pass `.wtl` Super-Tile streaming otherwise.
 
 #[path = "analytics_stats_count_types.rs"]
-mod types;
+pub(crate) mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::query_window::RegionRequest;
-use warptile_core::{AlleleUid, CoreError, PrecedenceOrder, VariantClass};
+use warptile_core::{
+    AlleleUid, ContigId, ContigPloidyKind, CoreError, PrecedenceOrder, SexKaryotype, VariantClass,
+};
 
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
-
-use types::f64_u64;
+use types::{
+    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, f64_u64, fill_site_gt_states,
+    infer_zero_star_an, matches_zygosity, passes_freq_filters, subject_ac_an,
+};
 pub use types::{
-    StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport, StatsGroupRow,
-    StatsSampleRow, StatsSiteInput, StatsSummary, StatsWindowInput, StatsZygosity,
+    RejectedRefIntervals, StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport,
+    StatsGroupRow, StatsSampleRow, StatsSiteInput, StatsSummary, StatsWindowInput, StatsZygosity,
     VariantAlleleClass, classify_allele, make_stats_site,
 };
 
-#[derive(Default)]
 struct WindowAcc {
     wsum_used: u64,
     wtl_scanned: u64,
@@ -32,6 +34,7 @@ struct WindowAcc {
     by_contig: BTreeMap<String, StatsSummary>,
     by_consequence: BTreeMap<String, StatsSummary>,
     by_group: Vec<StatsSummary>,
+    sample_called: Vec<u64>,
     sample_missing: Vec<u64>,
     sample_hom_ref: Vec<u64>,
     sample_het: Vec<u64>,
@@ -48,22 +51,27 @@ struct WindowAcc {
 
 impl WindowAcc {
     fn new(n_groups: usize, n_samples: usize, by_sample: bool) -> Self {
-        let s = if by_sample { n_samples } else { 0 };
+        let sc = if by_sample { n_samples } else { 0 };
         Self {
+            wsum_used: 0,
+            wtl_scanned: 0,
+            cohort: StatsSummary::default(),
+            by_contig: BTreeMap::new(),
+            by_consequence: BTreeMap::new(),
             by_group: vec![StatsSummary::default(); n_groups],
-            sample_missing: vec![0; s],
-            sample_hom_ref: vec![0; s],
-            sample_het: vec![0; s],
-            sample_hom_alt: vec![0; s],
-            sample_ts: vec![0; s],
-            sample_tv: vec![0; s],
-            sample_snv: vec![0; s],
-            sample_indel: vec![0; s],
-            sample_mnv: vec![0; s],
-            sample_sv: vec![0; s],
-            sample_singletons: vec![0; s],
-            sample_doubletons: vec![0; s],
-            ..Self::default()
+            sample_called: vec![0; sc],
+            sample_missing: vec![0; sc],
+            sample_hom_ref: vec![0; sc],
+            sample_het: vec![0; sc],
+            sample_hom_alt: vec![0; sc],
+            sample_ts: vec![0; sc],
+            sample_tv: vec![0; sc],
+            sample_snv: vec![0; sc],
+            sample_indel: vec![0; sc],
+            sample_mnv: vec![0; sc],
+            sample_sv: vec![0; sc],
+            sample_singletons: vec![0; sc],
+            sample_doubletons: vec![0; sc],
         }
     }
 
@@ -81,6 +89,7 @@ impl WindowAcc {
             dst.merge(src);
         }
         for (dst, src) in [
+            (&mut self.sample_called, &other.sample_called),
             (&mut self.sample_missing, &other.sample_missing),
             (&mut self.sample_hom_ref, &other.sample_hom_ref),
             (&mut self.sample_het, &other.sample_het),
@@ -108,7 +117,7 @@ impl WindowAcc {
 /// Returns [`CoreError`] on storage, decoding, or subject-index errors.
 #[expect(
     clippy::too_many_lines,
-    reason = "coordinates wsum fast-path and parallel wtl per-sample/group/private-to counting"
+    reason = "coordinates wsum fast-path and parallel ploidy/star-aware wtl counting"
 )]
 pub(crate) fn compute_stats_counts(
     engine: &WarptileEngine,
@@ -124,13 +133,15 @@ pub(crate) fn compute_stats_counts(
         });
     }
 
+    let has_capsule_filters =
+        config.rejected_calls.is_some() || config.rejected_ref_intervals.is_some();
     let can_use_wsum = config.is_full_cohort
         && config.modality.is_none()
         && !config.by_sample
         && config.groups.is_empty()
         && config.private_group.is_none()
         && config.zygosity.is_none()
-        && config.rejected_calls.is_none();
+        && !has_capsule_filters;
 
     let index = SubjectIndex::new(config.subjects.clone())?;
     let private_mask: Option<Vec<bool>> = config.private_group.as_ref().map(|members| {
@@ -144,6 +155,16 @@ pub(crate) fn compute_stats_counts(
     });
     let ctx = engine.query_context();
     ctx.ensure_hydrated()?;
+    let no_y_mask: Vec<bool> = config
+        .subjects
+        .iter()
+        .map(|&s| {
+            matches!(
+                engine.subject_karyotype(s),
+                Ok(SexKaryotype::XX | SexKaryotype::XO)
+            )
+        })
+        .collect();
 
     let partials: Vec<WindowAcc> = windows
         .par_iter()
@@ -182,8 +203,8 @@ pub(crate) fn compute_stats_counts(
                         continue;
                     };
                     let ac = counts.ac;
-                    let an = counts.an();
-                    if !passes_freq_filters(config, ac, an) {
+                    let an = counts.an_non_star;
+                    if an == 0 || !passes_freq_filters(config, ac, an) {
                         continue;
                     }
                     *pos_counts.entry(site.pos_0based).or_insert(0) += 1;
@@ -234,65 +255,48 @@ pub(crate) fn compute_stats_counts(
                         {
                             return Ok(());
                         }
-                        fill_stats_gt(site, &mut gt_buf);
-                        if let Some(rej_map) = &config.rejected_calls
-                            && let Some(rej_list) = rej_map.get(&uid)
+                        fill_site_gt_states(site, &mut gt_buf);
+                        if ctx.manifest.contig_kind(win.window.contig) == ContigPloidyKind::ChrY
+                            && !ctx.manifest.par.is_y_par(site.pos)
                         {
-                            for &sidx in rej_list {
-                                if let Some(slot) =
-                                    gt_buf.get_mut(usize::try_from(sidx).unwrap_or(usize::MAX))
-                                {
-                                    *slot = 3;
+                            for (slot, &no_y) in gt_buf.iter_mut().zip(&no_y_mask) {
+                                if no_y && (*slot & GT_MISSING) != 0 {
+                                    *slot |= GT_ABSENT;
                                 }
                             }
                         }
+                        apply_capsule_rejections(
+                            config,
+                            uid,
+                            win.window.contig,
+                            meta.pos_0based,
+                            &mut gt_buf,
+                        );
 
+                        let zero_star_an = infer_zero_star_an(&gt_buf, site.star_ac);
                         let (mut ac, mut an, mut has_zyg) = (0_u64, 0_u64, false);
                         let (mut priv_in, mut priv_out) = (0_u64, 0_u64);
-                        for (sidx, &g) in gt_buf.iter().enumerate() {
-                            match g {
-                                0 => {
-                                    an += 2;
-                                    if matches!(config.zygosity, Some(StatsZygosity::HomRef)) {
-                                        has_zyg = true;
-                                    }
-                                }
-                                1 => {
-                                    ac += 1;
-                                    an += 2;
-                                    if matches!(
-                                        config.zygosity,
-                                        Some(StatsZygosity::Het | StatsZygosity::Carrier)
-                                    ) {
-                                        has_zyg = true;
-                                    }
-                                    if let Some(pm) = &private_mask {
-                                        if pm.get(sidx).copied().unwrap_or(false) {
-                                            priv_in += 1;
-                                        } else {
-                                            priv_out += 1;
-                                        }
-                                    }
-                                }
-                                2 => {
-                                    ac += 2;
-                                    an += 2;
-                                    if matches!(
-                                        config.zygosity,
-                                        Some(StatsZygosity::HomAlt | StatsZygosity::Carrier)
-                                    ) {
-                                        has_zyg = true;
-                                    }
-                                    if let Some(pm) = &private_mask {
-                                        if pm.get(sidx).copied().unwrap_or(false) {
-                                            priv_in += 2;
-                                        } else {
-                                            priv_out += 2;
-                                        }
-                                    }
-                                }
-                                _ => {}
+                        for (sidx, &state) in gt_buf.iter().enumerate() {
+                            let (alt_c, called_n) = subject_ac_an(state, zero_star_an);
+                            ac = ac.saturating_add(alt_c);
+                            an = an.saturating_add(called_n);
+                            if matches_zygosity(state, alt_c, called_n, config.zygosity) {
+                                has_zyg = true;
                             }
+                            if alt_c > 0
+                                && let Some(pm) = &private_mask
+                            {
+                                if pm.get(sidx).copied().unwrap_or(false) {
+                                    priv_in = priv_in.saturating_add(alt_c);
+                                } else {
+                                    priv_out = priv_out.saturating_add(alt_c);
+                                }
+                            }
+                        }
+                        // On full-cohort scans without capsule rejections, use exact `site.an - site.star_ac`
+                        // to stay bit-exact with `.wsum` even on mixed `0/*` + `*/*` sites.
+                        if config.is_full_cohort && !has_capsule_filters {
+                            an = site.an.saturating_sub(site.star_ac);
                         }
                         if config.zygosity.is_some() && !has_zyg {
                             return Ok(());
@@ -300,7 +304,7 @@ pub(crate) fn compute_stats_counts(
                         if private_mask.is_some() && !(priv_in > 0 && priv_out == 0) {
                             return Ok(());
                         }
-                        if !passes_freq_filters(config, ac, an) || an == 0 {
+                        if an == 0 || !passes_freq_filters(config, ac, an) {
                             return Ok(());
                         }
 
@@ -311,34 +315,12 @@ pub(crate) fn compute_stats_counts(
                             let (mut alt_copies, mut called_copies, mut g_zyg) =
                                 (0_u64, 0_u64, false);
                             for &sidx in members {
-                                match gt_buf.get(sidx).copied().unwrap_or(3) {
-                                    0 => {
-                                        called_copies += 2;
-                                        if matches!(config.zygosity, Some(StatsZygosity::HomRef)) {
-                                            g_zyg = true;
-                                        }
-                                    }
-                                    1 => {
-                                        alt_copies += 1;
-                                        called_copies += 2;
-                                        if matches!(
-                                            config.zygosity,
-                                            Some(StatsZygosity::Het | StatsZygosity::Carrier)
-                                        ) {
-                                            g_zyg = true;
-                                        }
-                                    }
-                                    2 => {
-                                        alt_copies += 2;
-                                        called_copies += 2;
-                                        if matches!(
-                                            config.zygosity,
-                                            Some(StatsZygosity::HomAlt | StatsZygosity::Carrier)
-                                        ) {
-                                            g_zyg = true;
-                                        }
-                                    }
-                                    _ => {}
+                                let state = gt_buf.get(sidx).copied().unwrap_or(GT_MISSING);
+                                let (alt_c, called_n) = subject_ac_an(state, zero_star_an);
+                                alt_copies = alt_copies.saturating_add(alt_c);
+                                called_copies = called_copies.saturating_add(called_n);
+                                if matches_zygosity(state, alt_c, called_n, config.zygosity) {
+                                    g_zyg = true;
                                 }
                             }
                             let group_hit = if config.zygosity.is_some() {
@@ -357,7 +339,14 @@ pub(crate) fn compute_stats_counts(
                         }
 
                         if config.by_sample {
-                            tally_per_sample(&mut acc, config.zygosity, meta, &gt_buf, ac);
+                            tally_per_sample(
+                                &mut acc,
+                                config.zygosity,
+                                meta,
+                                &gt_buf,
+                                zero_star_an,
+                                ac,
+                            );
                         }
                         Ok(())
                     },
@@ -430,19 +419,19 @@ pub(crate) fn compute_stats_counts(
         .collect();
 
     let by_sample: Vec<StatsSampleRow> = if config.by_sample {
-        let total_sites = total.cohort.records;
         index
             .subjects
             .iter()
             .enumerate()
             .map(|(i, &subject)| {
+                let n_called = total.sample_called.get(i).copied().unwrap_or(0);
                 let n_missing = total.sample_missing.get(i).copied().unwrap_or(0);
+                let n_sites = n_called.saturating_add(n_missing);
                 let n_hom_ref = total.sample_hom_ref.get(i).copied().unwrap_or(0);
                 let n_het = total.sample_het.get(i).copied().unwrap_or(0);
                 let n_hom_alt = total.sample_hom_alt.get(i).copied().unwrap_or(0);
-                let n_called = n_hom_ref.saturating_add(n_het).saturating_add(n_hom_alt);
-                let call_rate = if total_sites > 0 {
-                    f64_u64(n_called) / f64_u64(total_sites)
+                let call_rate = if n_sites > 0 {
+                    f64_u64(n_called) / f64_u64(n_sites)
                 } else {
                     0.0
                 };
@@ -450,7 +439,7 @@ pub(crate) fn compute_stats_counts(
                 let transversions = total.sample_tv.get(i).copied().unwrap_or(0);
                 StatsSampleRow {
                     subject,
-                    n_sites: total_sites,
+                    n_sites,
                     n_called,
                     n_missing,
                     call_rate,
@@ -487,28 +476,86 @@ pub(crate) fn compute_stats_counts(
     })
 }
 
+fn apply_capsule_rejections(
+    cfg: &StatsCountConfig,
+    uid: AlleleUid,
+    contig: ContigId,
+    pos_0based: u32,
+    gt_buf: &mut [u8],
+) {
+    if let Some(rej_map) = &cfg.rejected_calls
+        && let Some(rej_list) = rej_map.get(&uid)
+    {
+        for &sidx in rej_list {
+            if let Some(slot) = gt_buf.get_mut(usize::try_from(sidx).unwrap_or(usize::MAX)) {
+                *slot |= GT_MISSING;
+            }
+        }
+    }
+    if let Some(ref_rej) = &cfg.rejected_ref_intervals {
+        for (sidx, slot) in gt_buf.iter_mut().enumerate() {
+            if (*slot & (GT_ABSENT | GT_MISSING)) != 0 || (*slot & GT_DOSAGE_MASK) != 0 {
+                continue;
+            }
+            let Ok(sidx_u32) = u32::try_from(sidx) else {
+                continue;
+            };
+            if let Some(spans) = ref_rej.get(&(sidx_u32, contig))
+                && interval_contains(spans, pos_0based)
+            {
+                *slot |= GT_MISSING;
+            }
+        }
+    }
+}
+
+fn interval_contains(sorted_spans: &[(u32, u32)], pos: u32) -> bool {
+    let idx = sorted_spans.partition_point(|&(s, _)| s <= pos);
+    idx > 0 && sorted_spans.get(idx - 1).is_some_and(|&(_, end)| pos < end)
+}
+
 fn tally_per_sample(
     acc: &mut WindowAcc,
     zygosity: Option<StatsZygosity>,
     meta: &StatsSiteInput,
     gt_buf: &[u8],
+    zero_star_an: u64,
     ac: u64,
 ) {
     let is_sing = ac == 1;
     let is_doub = ac == 2;
-    for (sidx, &g) in gt_buf.iter().enumerate() {
+    for (sidx, &state) in gt_buf.iter().enumerate() {
+        if (state & GT_ABSENT) != 0 {
+            continue;
+        }
+        if (state & GT_MISSING) != 0 {
+            inc_at(&mut acc.sample_missing, sidx);
+            continue;
+        }
+        inc_at(&mut acc.sample_called, sidx);
+        let (alt_c, _called_n) = subject_ac_an(state, zero_star_an);
+        let is_dip_non_star = (state & (GT_HAPLOID | GT_STAR)) == 0;
+        let dosage = state & GT_DOSAGE_MASK;
+        if is_dip_non_star {
+            match dosage {
+                0 => inc_at(&mut acc.sample_hom_ref, sidx),
+                1 => inc_at(&mut acc.sample_het, sidx),
+                _ => inc_at(&mut acc.sample_hom_alt, sidx),
+            }
+        } else if (state & GT_HAPLOID) != 0 && (state & GT_STAR) == 0 {
+            // Haploid calls are never counted as diploid `het`.
+            if dosage == 0 {
+                inc_at(&mut acc.sample_hom_ref, sidx);
+            } else {
+                inc_at(&mut acc.sample_hom_alt, sidx);
+            }
+        }
         let counts_as_alt = match zygosity {
-            None | Some(StatsZygosity::Carrier) => g == 1 || g == 2,
-            Some(StatsZygosity::Het) => g == 1,
-            Some(StatsZygosity::HomAlt) => g == 2,
+            None | Some(StatsZygosity::Carrier) => alt_c >= 1,
+            Some(StatsZygosity::Het) => is_dip_non_star && dosage == 1,
+            Some(StatsZygosity::HomAlt) => is_dip_non_star && dosage == 2,
             Some(StatsZygosity::HomRef) => false,
         };
-        match g {
-            0 => inc_at(&mut acc.sample_hom_ref, sidx),
-            1 => inc_at(&mut acc.sample_het, sidx),
-            2 => inc_at(&mut acc.sample_hom_alt, sidx),
-            _ => inc_at(&mut acc.sample_missing, sidx),
-        }
         if counts_as_alt {
             if let Some(is_ts) = meta.ts_tv {
                 if is_ts {
@@ -556,78 +603,8 @@ fn record_cohort_contig_cons(
     }
 }
 
-fn passes_freq_filters(config: &StatsCountConfig, ac: u64, an: u64) -> bool {
-    if let Some(min_an) = config.min_an
-        && an < min_an
-    {
-        return false;
-    }
-    if let Some(min_ac) = config.min_ac
-        && ac < min_ac
-    {
-        return false;
-    }
-    if let Some(max_ac) = config.max_ac
-        && ac > max_ac
-    {
-        return false;
-    }
-    if config.singleton && ac != 1 {
-        return false;
-    }
-    if config.doubleton && ac != 2 {
-        return false;
-    }
-    let af = if an > 0 {
-        f64_u64(ac) / f64_u64(an)
-    } else {
-        0.0
-    };
-    if let Some(min_af) = config.min_af
-        && (an == 0 || af < min_af)
-    {
-        return false;
-    }
-    if let Some(max_af) = config.max_af
-        && (an == 0 || af > max_af)
-    {
-        return false;
-    }
-    true
-}
-
 fn inc_at(v: &mut [u64], idx: usize) {
     if let Some(slot) = v.get_mut(idx) {
         *slot = slot.saturating_add(1);
-    }
-}
-
-fn fill_stats_gt(site: &SiteGenotypes, gt_buf: &mut [u8]) {
-    gt_buf.fill(0);
-    for &(idx, dosage) in &site.carriers {
-        if let Some(slot) = gt_buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
-            *slot = if dosage >= 2 { 2 } else { 1 };
-        }
-    }
-    for (plane_idx, plane) in site.planes.iter().enumerate() {
-        let code = if plane_idx == 0 { 1_u8 } else { 2_u8 };
-        for (word_idx, &word) in plane.iter().enumerate() {
-            let mut w = word;
-            let base = word_idx.saturating_mul(64);
-            while w != 0 {
-                let bit = usize::try_from(w.trailing_zeros()).unwrap_or(0);
-                if let Some(slot) = gt_buf.get_mut(base.saturating_add(bit)) {
-                    *slot = code;
-                }
-                w &= w - 1;
-            }
-        }
-    }
-    for list in [&site.missing, &site.absent, &site.star] {
-        for &idx in list {
-            if let Some(slot) = gt_buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
-                *slot = 3;
-            }
-        }
     }
 }

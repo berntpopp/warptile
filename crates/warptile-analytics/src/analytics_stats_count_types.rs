@@ -3,9 +3,120 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use warptile_core::{AlleleUid, GlobalSubjectId, ModalitySlot, WindowId};
+use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
 
 use crate::analytics_qc::classify_ts_tv;
+use crate::analytics_sites::SiteGenotypes;
+
+/// Bitmask for raw ALT allele dosage (`0`, `1`, or `2`) inside shared per-subject genotype bytes.
+pub(crate) const GT_DOSAGE_MASK: u8 = 0x03;
+/// Flag bit: subject has a missing genotype (`./.`) or failed call-level filter.
+pub(crate) const GT_MISSING: u8 = 0x04;
+/// Flag bit: subject has zero copies of the locus (e.g. XX female on chrY).
+pub(crate) const GT_ABSENT: u8 = 0x08;
+/// Flag bit: subject has one copy of the locus (haploid/hemizygous: male chrX/chrY, chrM, assembly).
+pub(crate) const GT_HAPLOID: u8 = 0x10;
+/// Flag bit: subject carries at least one spanning deletion (`*`) copy.
+pub(crate) const GT_STAR: u8 = 0x20;
+
+/// Populates `buf` with ploidy- and star-aware genotype state bytes for all indexed subjects.
+///
+/// Shared between filtered `warptile stats` and single-pass `warptile qc`.
+pub(crate) fn fill_site_gt_states(site: &SiteGenotypes, buf: &mut [u8]) {
+    buf.fill(0);
+    for &(idx, dosage) in &site.carriers {
+        if let Some(slot) = buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            *slot = dosage.min(2);
+        }
+    }
+    for (plane_idx, plane) in site.planes.iter().enumerate() {
+        let code = if plane_idx == 0 { 1_u8 } else { 2_u8 };
+        for (word_idx, &word) in plane.iter().enumerate() {
+            let mut w = word;
+            let base = word_idx.saturating_mul(64);
+            while w != 0 {
+                let bit = usize::try_from(w.trailing_zeros()).unwrap_or(0);
+                if let Some(slot) = buf.get_mut(base.saturating_add(bit)) {
+                    *slot = code;
+                }
+                w &= w - 1;
+            }
+        }
+    }
+    for &idx in &site.missing {
+        if let Some(slot) = buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            *slot |= GT_MISSING;
+        }
+    }
+    for &idx in &site.absent {
+        if let Some(slot) = buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            *slot |= GT_ABSENT;
+        }
+    }
+    for &idx in &site.haploid {
+        if let Some(slot) = buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            *slot |= GT_HAPLOID;
+        }
+    }
+    for &idx in &site.star {
+        if let Some(slot) = buf.get_mut(usize::try_from(idx).unwrap_or(usize::MAX)) {
+            *slot |= GT_STAR;
+        }
+    }
+}
+
+/// Computes `(alt_copies, non_star_copies)` for one subject's state byte, given `zero_star_an`
+/// (`0` when `0/*`-vs-`*/*` diploid zero-dosage star subjects are `*/*`, `1` when `0/*`).
+#[must_use]
+pub(crate) const fn subject_ac_an(state: u8, zero_star_an: u64) -> (u64, u64) {
+    if (state & (GT_ABSENT | GT_MISSING)) != 0 {
+        return (0, 0);
+    }
+    let dosage = (state & GT_DOSAGE_MASK) as u64;
+    let is_hap = (state & GT_HAPLOID) != 0;
+    let has_star = (state & GT_STAR) != 0;
+    if is_hap {
+        if has_star && dosage == 0 {
+            (0, 0)
+        } else {
+            let ac = if dosage >= 1 { 1 } else { 0 };
+            (ac, 1)
+        }
+    } else if has_star {
+        if dosage >= 1 {
+            (1, 1)
+        } else {
+            (0, zero_star_an)
+        }
+    } else {
+        (dosage, 2)
+    }
+}
+
+/// Infers the per-subject non-star `AN` (`0` for `*/*`, `1` for `0/*`) for diploid subjects with
+/// `dosage == 0` and `GT_STAR` using the site's exact `star_ac`.
+#[must_use]
+pub(crate) fn infer_zero_star_an(gt_buf: &[u8], site_star_ac: u64) -> u64 {
+    let mut known_star = 0_u64;
+    let mut zero_star_dip = 0_u64;
+    for &s in gt_buf {
+        if (s & (GT_ABSENT | GT_MISSING)) != 0 || (s & GT_STAR) == 0 {
+            continue;
+        }
+        let dosage = s & GT_DOSAGE_MASK;
+        if (s & GT_HAPLOID) != 0 {
+            if dosage == 0 {
+                known_star = known_star.saturating_add(1);
+            }
+        } else if dosage >= 1 {
+            known_star = known_star.saturating_add(1);
+        } else {
+            zero_star_dip = zero_star_dip.saturating_add(1);
+        }
+    }
+    let rem = site_star_ac.saturating_sub(known_star);
+    u64::from(!(zero_star_dip > 0 && rem >= zero_star_dip.saturating_mul(2)))
+}
 
 /// Variant allele class matching `bcftools stats` / `bcftools +counts` + SV split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -25,12 +136,10 @@ pub enum VariantAlleleClass {
 /// Classifies an allele from its `REF` and `ALT` byte sequences.
 #[must_use]
 pub fn classify_allele(ref_bases: &[u8], alt_bases: &[u8]) -> VariantAlleleClass {
-    if alt_bases.is_empty()
-        || alt_bases == b"*"
-        || alt_bases.starts_with(b"<")
-        || alt_bases.contains(&b'[')
-        || alt_bases.contains(&b']')
-    {
+    if alt_bases.is_empty() || alt_bases == b"*" {
+        return VariantAlleleClass::Other;
+    }
+    if alt_bases.starts_with(b"<") || alt_bases.contains(&b'[') || alt_bases.contains(&b']') {
         return VariantAlleleClass::Sv;
     }
     let rlen = ref_bases.len();
@@ -105,6 +214,9 @@ pub struct StatsWindowInput {
     pub sites: Vec<StatsSiteInput>,
 }
 
+/// Sorted half-open `[start, end)` intervals rejected per `(subject_idx, contig)` for hom-ref calls.
+pub type RejectedRefIntervals = BTreeMap<(u32, ContigId), Vec<(u32, u32)>>;
+
 /// Configuration for [`crate::AnalyticsEngine::stats_counts`].
 #[derive(Debug, Clone)]
 #[expect(
@@ -144,9 +256,12 @@ pub struct StatsCountConfig {
     pub by_contig: bool,
     /// Emit per-consequence statistics (`--by-consequence`).
     pub by_consequence: bool,
-    /// Optional per-allele rejected subject indices (from `--pass-only`, `--min-dp`, or non-band
-    /// `--min-gq`). Empty/absent means zero capsule reads were needed.
+    /// Optional per-allele rejected subject indices (from `--pass-only`, `--min-dp`, or `--min-gq`).
+    /// Empty/absent means zero capsule reads were needed.
     pub rejected_calls: Option<BTreeMap<AlleleUid, Vec<u32>>>,
+    /// Optional per-`(subject_idx, contig)` sorted `[start, end)` intervals where reference blocks
+    /// failed `--min-dp` or `--min-gq` (masks hom-ref calls consistently with variant records).
+    pub rejected_ref_intervals: Option<RejectedRefIntervals>,
     /// Optional alleles completely rejected at site-level (e.g. non-PASS site with `--pass-only`).
     pub rejected_sites: Option<BTreeSet<AlleleUid>>,
 }
@@ -373,4 +488,42 @@ pub(crate) fn f64_u64(v: u64) -> f64 {
     let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
     let lo = u32::try_from(v & u64::from(u32::MAX)).unwrap_or(u32::MAX);
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+pub(crate) fn passes_freq_filters(config: &StatsCountConfig, ac: u64, an: u64) -> bool {
+    if config.min_an.is_some_and(|v| an < v)
+        || config.min_ac.is_some_and(|v| ac < v)
+        || config.max_ac.is_some_and(|v| ac > v)
+        || (config.singleton && ac != 1)
+        || (config.doubleton && ac != 2)
+    {
+        return false;
+    }
+    let af = if an > 0 {
+        f64_u64(ac) / f64_u64(an)
+    } else {
+        0.0
+    };
+    !config.min_af.is_some_and(|v| an == 0 || af < v)
+        && !config.max_af.is_some_and(|v| an == 0 || af > v)
+}
+
+pub(crate) const fn matches_zygosity(
+    state: u8,
+    alt_c: u64,
+    called_n: u64,
+    zygosity: Option<StatsZygosity>,
+) -> bool {
+    if (state & (GT_ABSENT | GT_MISSING)) != 0 {
+        return false;
+    }
+    let is_dip_non_star = (state & (GT_HAPLOID | GT_STAR)) == 0;
+    let dosage = state & GT_DOSAGE_MASK;
+    match zygosity {
+        None => false,
+        Some(StatsZygosity::Het) => is_dip_non_star && dosage == 1,
+        Some(StatsZygosity::HomAlt) => is_dip_non_star && dosage == 2,
+        Some(StatsZygosity::Carrier) => alt_c >= 1,
+        Some(StatsZygosity::HomRef) => alt_c == 0 && called_n > 0,
+    }
 }

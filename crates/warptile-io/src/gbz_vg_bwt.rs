@@ -1,8 +1,11 @@
-//! GBWT RLE node-record decoder and LF-mapping helper for native VG `.gbz` files.
+//! GBWT RLE node-record decoder and $O(\log R)$ LF-mapping helper for native VG `.gbz` files.
 
 use warptile_core::CoreError;
 
 use crate::gbz_vg_sds::read_gbwt_bytecode;
+
+/// Maximum permitted total BWT runs across all records in a single VG `.gbz` file.
+pub(crate) const MAX_TOTAL_BWT_RUNS: u64 = 16_000_000;
 
 /// Decoded outgoing edge `(dest_gbwt_node, rank_before_v)` of one GBWT record.
 #[derive(Debug, Clone, Copy)]
@@ -11,11 +14,16 @@ pub(crate) struct GbwtEdge {
     pub(crate) rank: u64,
 }
 
-/// Decoded RLE run `(edge_index, run_length)` inside a GBWT record body.
+/// Decoded RLE run inside a GBWT record body with precomputed prefix offsets for $O(\log R)$ LF.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GbwtRun {
     pub(crate) edge_idx: usize,
-    pub(crate) len: u64,
+    /// Cumulative start offset of this run within the record.
+    pub(crate) cum_start: u64,
+    /// Cumulative exclusive end offset (`cum_start + len`) of this run within the record.
+    pub(crate) cum_end: u64,
+    /// Cumulative rank (`edge.rank + sum of prior run lengths for edge_idx`) at `cum_start`.
+    pub(crate) base_rank: u64,
 }
 
 /// Decoded GBWT node record for one effective alphabet symbol.
@@ -26,8 +34,14 @@ pub(crate) struct GbwtRecord {
 }
 
 impl GbwtRecord {
-    /// Decodes a single GBWT node record from its byte slice.
-    pub(crate) fn decode(slice: &[u8]) -> Result<Self, CoreError> {
+    /// Total number of BWT entries (sum of run lengths) in this record.
+    #[must_use]
+    pub(crate) fn total_len(&self) -> u64 {
+        self.runs.last().map_or(0, |r| r.cum_end)
+    }
+
+    /// Decodes a single GBWT node record from its byte slice, enforcing a global run budget.
+    pub(crate) fn decode(slice: &[u8], total_runs: &mut u64) -> Result<Self, CoreError> {
         if slice.is_empty() {
             return Ok(Self::default());
         }
@@ -53,7 +67,15 @@ impl GbwtRecord {
             edges.push(GbwtEdge { dest, rank });
         }
         let mut runs = Vec::new();
+        let mut seen = 0_u64;
+        let mut rank_for_edge: Vec<u64> = edges.iter().map(|e| e.rank).collect();
         while pos < slice.len() {
+            *total_runs = total_runs.saturating_add(1);
+            if *total_runs > MAX_TOTAL_BWT_RUNS {
+                return Err(CoreError::Codec(format!(
+                    "VG GBWT total run count exceeds safety bound {MAX_TOTAL_BWT_RUNS}"
+                )));
+            }
             let (edge_val, run_len) = if sigma < 255 {
                 let threshold = 256 / sigma;
                 let first = u64::from(*slice.get(pos).ok_or(CoreError::WireEof {
@@ -93,32 +115,38 @@ impl GbwtRecord {
                     edges.len()
                 )));
             }
+            let cum_end = seen
+                .checked_add(run_len)
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "GBWT record cumulative length",
+                })?;
+            let base_rank = rank_for_edge.get(edge_idx).copied().unwrap_or(0);
+            if let Some(slot) = rank_for_edge.get_mut(edge_idx) {
+                *slot = slot
+                    .checked_add(run_len)
+                    .ok_or(CoreError::IntegerOverflow {
+                        context: "GBWT edge cumulative rank",
+                    })?;
+            }
             runs.push(GbwtRun {
                 edge_idx,
-                len: run_len,
+                cum_start: seen,
+                cum_end,
+                base_rank,
             });
+            seen = cum_end;
         }
         Ok(Self { edges, runs })
     }
 
-    /// Evaluates `LF(offset)`: returns `(dest_node, next_offset)` for a path visit at `offset`.
+    /// Evaluates `LF(offset)` in $O(\log R)$ time with zero allocations:
+    /// returns `(dest_node, next_offset)` for a path visit at `offset`.
     pub(crate) fn lf(&self, offset: u64) -> Option<(u64, u64)> {
-        let mut seen = 0_u64;
-        let mut rank_for_edge = vec![0_u64; self.edges.len()];
-        for run in &self.runs {
-            let next_seen = seen.saturating_add(run.len);
-            if offset < next_seen {
-                let edge = self.edges.get(run.edge_idx)?;
-                let within = offset.saturating_sub(seen);
-                let prior = rank_for_edge.get(run.edge_idx).copied().unwrap_or(0);
-                let next_offset = edge.rank.saturating_add(prior).saturating_add(within);
-                return Some((edge.dest, next_offset));
-            }
-            if let Some(slot) = rank_for_edge.get_mut(run.edge_idx) {
-                *slot = slot.saturating_add(run.len);
-            }
-            seen = next_seen;
-        }
-        None
+        let idx = self.runs.partition_point(|r| r.cum_end <= offset);
+        let run = self.runs.get(idx)?;
+        let edge = self.edges.get(run.edge_idx)?;
+        let within = offset.saturating_sub(run.cum_start);
+        let next_offset = run.base_rank.checked_add(within)?;
+        Some((edge.dest, next_offset))
     }
 }

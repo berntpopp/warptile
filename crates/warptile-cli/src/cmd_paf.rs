@@ -8,7 +8,7 @@ use serde_json::json;
 use warptile_capsule::{AlignmentFormat, WarpCapsuleWriter};
 use warptile_catalog::{CallsetSubmission, WarptileEngine};
 use warptile_core::{CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId};
-use warptile_io::{PafAssemblyOptions, ingest_paf_assembly};
+use warptile_io::{DEFAULT_PAF_MIN_MAPQ, PafAssemblyOptions, ingest_paf_assembly};
 
 use crate::args::IngestArgs;
 use crate::bed_qc::apply_modality_scope_and_qc;
@@ -35,10 +35,13 @@ pub struct PafIngestArgs {
     /// Haplotype label recorded in `ASM_HAP` extension tags (defaults to query FASTA stem).
     #[arg(long)]
     pub haplotype: Option<String>,
-    /// Optional `Flagger`/`Merqury` haploid QV BED (`contig\tstart\tend\tstate[\tqv]`) for
-    /// assembly callability bands.
+    /// Optional `Flagger`/`Merqury` haploid QV BED (`contig\tstart\tend\tstate[\tqv]`) in
+    /// reference or assembly contig coordinates for assembly callability bands.
     #[arg(long, value_name = "BED")]
     pub flagger_bed: Option<PathBuf>,
+    /// Minimum PAF mapping quality (`MAPQ`) required for primary alignments.
+    #[arg(long, default_value_t = DEFAULT_PAF_MIN_MAPQ)]
+    pub paf_min_mapq: u8,
 }
 
 /// Ingests a `PAF + FASTA` assembly through [`warptile_capsule::PafGafAssemblyCapsule`].
@@ -94,6 +97,7 @@ pub(crate) async fn ingest_paf_file(
         mode: params.mode,
         partition: params.partition,
         format: AlignmentFormat::Paf,
+        min_mapq: args.paf.paf_min_mapq,
     };
 
     let result = ingest_paf_assembly(
@@ -196,6 +200,8 @@ pub(crate) async fn ingest_paf_file(
         "query_contigs": result.query_contigs,
         "ref_contigs": result.ref_contigs,
         "alignments": result.alignments,
+        "skipped_secondary": result.skipped_secondary,
+        "skipped_low_mapq": result.skipped_low_mapq,
         "qv_intervals": result.qv_intervals,
         "records": record_count,
         "ref_blocks": ref_block_count,

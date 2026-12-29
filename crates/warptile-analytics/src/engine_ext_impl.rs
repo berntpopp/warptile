@@ -15,9 +15,9 @@ use crate::{
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
     KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
     LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
-    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcAlleleBases, QcOptions,
-    QcReport, RohParams, RohReport, RohRequest, RohSegment, SexEvidence, SitePlan,
-    StatsCountConfig, StatsCountReport, StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport, RohParams,
+    RohReport, RohRequest, RohSegment, SexEvidence, SitePlan, StatsCountConfig, StatsCountReport,
+    StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 impl AnalyticsEngine for WarptileEngine {
@@ -291,9 +291,14 @@ impl AnalyticsEngine for WarptileEngine {
     fn single_pass_qc(
         &self,
         options: &QcOptions,
-        allele_bases: &BTreeMap<AlleleUid, QcAlleleBases>,
+        bases_for_window: &mut dyn FnMut(
+            WindowId,
+        ) -> Result<
+            std::collections::HashMap<AlleleUid, Option<bool>>,
+            CoreError,
+        >,
     ) -> Result<QcReport, CoreError> {
-        crate::analytics_qc::run_single_pass_qc(self, options, allele_bases)
+        crate::analytics_qc::run_single_pass_qc(self, options, bases_for_window)
     }
 
     fn stats_counts(

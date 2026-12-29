@@ -156,8 +156,8 @@ pub use analytics_pon::{
 };
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
 pub use analytics_qc::{
-    QcAlleleBases, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics, QcTrio, QcTrioMetrics,
-    classify_ts_tv, exact_hwe_mid_p,
+    MAX_INLINE_KINSHIP_SAMPLES, QcAlleleBases, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics,
+    QcTrio, QcTrioMetrics, classify_ts_tv, exact_hwe_mid_p,
 };
 pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
@@ -176,8 +176,8 @@ pub use analytics_staar::{
     normalize_annotation_track_scaled, phred_to_weight, prob_to_weight,
 };
 pub use analytics_stats_count::{
-    StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport, StatsGroupRow,
-    StatsSampleRow, StatsSiteInput, StatsSummary, StatsWindowInput, StatsZygosity,
+    RejectedRefIntervals, StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport,
+    StatsGroupRow, StatsSampleRow, StatsSiteInput, StatsSummary, StatsWindowInput, StatsZygosity,
     VariantAlleleClass, classify_allele, make_stats_site,
 };
 pub use analytics_svqtl::{

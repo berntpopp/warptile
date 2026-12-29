@@ -229,9 +229,20 @@ async fn async_main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
-        Command::Ld(args) => output::is_stdout(&args.out),
+        Command::Ld(args) => {
+            output::is_stdout(&args.out)
+                || args
+                    .matrix
+                    .export_matrix
+                    .as_deref()
+                    .is_some_and(output::is_stdout)
+        }
         Command::Stats(args) => args.out.as_deref().is_some_and(output::is_stdout),
-        Command::Qc(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Qc(args) => {
+            args.out.as_deref().is_some_and(output::is_stdout)
+                || args.site_out.as_deref().is_some_and(output::is_stdout)
+                || args.trio_out.as_deref().is_some_and(output::is_stdout)
+        }
         Command::Pca(args) => output::is_stdout(&args.out),
         Command::Ancestry(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),

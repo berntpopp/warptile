@@ -8,16 +8,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use tracing::warn;
 use warptile_analytics::{
-    AnalyticsEngine as _, AncestryModel, AncestryReference, QcAlleleBases, QcOptions, QcReport,
-    QcTrio, SitePlan,
+    AnalyticsEngine as _, MAX_INLINE_KINSHIP_SAMPLES, QcOptions, QcReport, QcTrio, classify_ts_tv,
 };
-use warptile_catalog::WarptileEngine;
-use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, SexKaryotype};
+use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, SexKaryotype, WindowId};
 
 use crate::args_qc::{QcArgs, QcFormatArg};
 use crate::cmd_analytics::{finish, set};
-use crate::cmd_pca::place_with_oadp;
+use crate::cmd_ancestry::{QcAncestryCall, project_qc_ancestry_oadp};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::cmd_stats_io::{
@@ -25,7 +24,6 @@ use crate::cmd_stats_io::{
 };
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::pca_loadings::{read_loadings, read_reference};
 use crate::pedigree::Pedigree;
 use crate::sample_lookup::SampleLookup;
 use crate::selection::{SelectedAlleles, chosen_samples};
@@ -38,7 +36,7 @@ use crate::store_meta::StoreMeta;
 /// errors.
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass QC driver with optional ancestry, site, and trio outputs"
+    reason = "single-pass QC driver with per-window base loading, ancestry, site, and trio outputs"
 )]
 pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
@@ -50,7 +48,13 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
     let modality = args.modality.map(ModalitySlot::from);
     let live = engine.live_subjects(modality)?;
     let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
-    let subjects = chosen.unwrap_or(live);
+    let subjects = match chosen {
+        Some(mut list) => {
+            list.retain(|s| live.binary_search(s).is_ok());
+            list
+        }
+        None => live,
+    };
     if subjects.is_empty() {
         return Err(CoreError::Codec("no live samples found for qc".to_owned()));
     }
@@ -73,15 +77,21 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
     let primary_autosomes = (!args.all_contigs && !region_filter.active)
         .then(|| primary_autosome_contigs(&meta.contigs));
 
-    // Load allele REF/ALT bases from the store site index for exact Ti/Tv & site-QC labeling.
-    let (allele_bases, site_labels) = load_allele_bases(&mut meta)?;
-
-    // Parse optional pedigree for inline trio Mendelian error checking.
-    let trios = match &args.pedigree {
+    // Parse optional pedigree for inline trio Mendelian error checking (real FID + skipped count).
+    let (trios, skipped_trios) = match &args.pedigree {
         Some(path) => load_qc_trios(path, &subjects, &meta)?,
-        None => Vec::new(),
+        None => (Vec::new(), 0_u64),
     };
 
+    if args.kinship && subjects.len() > MAX_INLINE_KINSHIP_SAMPLES {
+        warn!(
+            samples = subjects.len(),
+            limit = MAX_INLINE_KINSHIP_SAMPLES,
+            "skipping inline pairwise KING kinship in `warptile qc` above {MAX_INLINE_KINSHIP_SAMPLES} samples (reporting NA); use `warptile relatedness` for cohort-scale kinship"
+        );
+    }
+
+    let need_site_labels = args.site_out.is_some() || args.format == QcFormatArg::Json;
     let options = QcOptions {
         subjects: subjects.clone(),
         modality,
@@ -91,17 +101,43 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         roh_max_gap_bp: args.roh_max_gap_kb.saturating_mul(1_000),
         compute_kinship: args.kinship,
         kinship_threshold: args.kinship_threshold,
-        collect_sites: args.site_out.is_some() || args.format == QcFormatArg::Json,
+        collect_sites: need_site_labels,
         allowed_alleles,
         primary_autosomes,
     };
 
-    let report = engine.single_pass_qc(&options, &allele_bases)?;
+    // Stream REF/ALT bases per window on demand (never materializing the whole site index in RAM).
+    let mut site_labels: SiteLabelMap = HashMap::new();
+    let report = {
+        let mut region_sites = meta.region_sites()?;
+        let mut load_window_bases =
+            |window: WindowId| -> Result<HashMap<AlleleUid, Option<bool>>, CoreError> {
+                let blocks = region_sites.read_where(|w| w == window)?;
+                let mut ts_tv_map = HashMap::new();
+                if let Ok(block) = blocks.window(window) {
+                    for site in block.sites()? {
+                        let cls = classify_ts_tv(&site.ref_bases, &site.alt_bases);
+                        ts_tv_map.insert(site.allele_uid, cls);
+                        if need_site_labels {
+                            site_labels.insert(
+                                site.allele_uid,
+                                (
+                                    String::from_utf8_lossy(&site.ref_bases).into_owned(),
+                                    String::from_utf8_lossy(&site.alt_bases).into_owned(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Ok(ts_tv_map)
+            };
+        engine.single_pass_qc(&options, &mut load_window_bases)?
+    };
 
-    // Optional OADP ancestry reference projection summary.
-    let ancestry_map: BTreeMap<GlobalSubjectId, (String, f64)> =
+    // Optional OADP ancestry reference projection summary (sharing `warptile ancestry` safeguards).
+    let ancestry_map: BTreeMap<GlobalSubjectId, QcAncestryCall> =
         if let Some(ref_path) = &args.ancestry_reference {
-            project_qc_ancestry(ref_path, &subjects, modality, &engine, &mut meta)?
+            project_qc_ancestry_oadp(ref_path, &subjects, modality, &engine, &mut meta)?
         } else {
             BTreeMap::new()
         };
@@ -148,6 +184,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
                     "x_sites": report.x_sites,
                     "y_sites": report.y_sites,
                     "trios": report.trios.len(),
+                    "skipped_trios": skipped_trios,
                     "kinship_pairs_above_threshold": report.kinship_pairs_above_threshold,
                 });
                 if let Some(sp) = &args.site_out {
@@ -163,8 +200,14 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
             }
         }
         QcFormatArg::Json => {
-            let mut payload =
-                build_qc_json(&report, &stated_sex, &ancestry_map, &site_labels, &meta);
+            let mut payload = build_qc_json(
+                &report,
+                skipped_trios,
+                &stated_sex,
+                &ancestry_map,
+                &site_labels,
+                &meta,
+            );
             state_basis(&engine, &mut payload);
             let payload = finish(payload, started, engine.range_fetch_stats());
             if let Some(path) = &args.out {
@@ -179,44 +222,25 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
 
 type SiteLabelMap = HashMap<AlleleUid, (String, String)>;
 
-fn load_allele_bases(
-    meta: &mut StoreMeta,
-) -> Result<(BTreeMap<AlleleUid, QcAlleleBases>, SiteLabelMap), CoreError> {
-    let contigs = meta.contigs.clone();
-    let mut region_sites = meta.region_sites()?;
-    let mut windows = Vec::new();
-    for (cid, _) in contigs.iter() {
-        windows.extend(region_sites.windows(cid, &(0..u32::MAX)));
-    }
-    let blocks = region_sites.read_where(|_| true)?;
-    let mut bases = BTreeMap::new();
-    let mut labels = HashMap::new();
-    for w in windows {
-        let block = blocks.window(w)?;
-        for site in block.sites()? {
-            let ref_str = String::from_utf8_lossy(&site.ref_bases).into_owned();
-            let alt_str = String::from_utf8_lossy(&site.alt_bases).into_owned();
-            bases.insert(
-                site.allele_uid,
-                QcAlleleBases {
-                    allele_uid: site.allele_uid,
-                    ref_bases: site.ref_bases,
-                    alt_bases: site.alt_bases,
-                },
-            );
-            labels.insert(site.allele_uid, (ref_str, alt_str));
-        }
-    }
-    Ok((bases, labels))
-}
-
 fn load_qc_trios(
     path: &Path,
     subjects: &[GlobalSubjectId],
     meta: &StoreMeta,
-) -> Result<Vec<QcTrio>, CoreError> {
+) -> Result<(Vec<QcTrio>, u64), CoreError> {
     let text = read(path)?;
     let ped = Pedigree::read(&text)?;
+    // Parse real FID column (column 0) per IID (column 1).
+    let mut fid_by_iid: HashMap<&str, &str> = HashMap::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_ascii_whitespace();
+        if let (Some(fid), Some(iid)) = (fields.next(), fields.next()) {
+            fid_by_iid.insert(iid, fid);
+        }
+    }
     let lookup = SampleLookup::new(meta, subjects);
     let subject_to_idx: HashMap<GlobalSubjectId, u32> = subjects
         .iter()
@@ -224,15 +248,18 @@ fn load_qc_trios(
         .filter_map(|(i, &s)| Some((s, u32::try_from(i).ok()?)))
         .collect();
     let mut trios = Vec::new();
+    let mut skipped = 0_u64;
     for (child_name, parents) in ped.children() {
         let [Some(father_name), Some(mother_name)] = parents else {
+            skipped = skipped.saturating_add(1);
             continue;
         };
-        let (Some(c_sub), Some(f_sub), Some(m_sub)) = (
-            lookup.resolve(child_name).ok().flatten(),
-            lookup.resolve(father_name).ok().flatten(),
-            lookup.resolve(mother_name).ok().flatten(),
-        ) else {
+        // Propagate SampleLookup errors (e.g. ambiguous IDs) rather than swallowing them.
+        let c_sub = lookup.resolve(child_name).map_err(CoreError::Codec)?;
+        let f_sub = lookup.resolve(father_name).map_err(CoreError::Codec)?;
+        let m_sub = lookup.resolve(mother_name).map_err(CoreError::Codec)?;
+        let (Some(c_sub), Some(f_sub), Some(m_sub)) = (c_sub, f_sub, m_sub) else {
+            skipped = skipped.saturating_add(1);
             continue;
         };
         if let (Some(&c_idx), Some(&f_idx), Some(&m_idx)) = (
@@ -240,93 +267,47 @@ fn load_qc_trios(
             subject_to_idx.get(&f_sub),
             subject_to_idx.get(&m_sub),
         ) {
+            let fid = fid_by_iid.get(child_name).copied().unwrap_or(child_name);
             trios.push(QcTrio {
-                family_id: format!("{child_name}_trio"),
+                family_id: fid.to_owned(),
                 child_idx: c_idx,
                 father_idx: f_idx,
                 mother_idx: m_idx,
             });
+        } else {
+            skipped = skipped.saturating_add(1);
         }
     }
-    Ok(trios)
-}
-
-fn project_qc_ancestry(
-    ref_path: &Path,
-    subjects: &[GlobalSubjectId],
-    modality: Option<ModalitySlot>,
-    engine: &WarptileEngine,
-    meta: &mut StoreMeta,
-) -> Result<BTreeMap<GlobalSubjectId, (String, f64)>, CoreError> {
-    let reference = read_reference(ref_path)?;
-    let width = reference.people.first().map_or(0, |p| p.scores.len());
-    let mut known = Vec::with_capacity(reference.people.len());
-    for person in &reference.people {
-        let Some((group, pop)) = person.groups.first().zip(person.groups.last()) else {
-            continue;
-        };
-        known.push(AncestryReference {
-            group,
-            population: pop,
-            scores: &person.scores,
-        });
-    }
-    let model = AncestryModel::new(&known, width.max(1))?;
-    let fitted = read_loadings(ref_path, engine, meta)?;
-    let plan = SitePlan::new(subjects.to_vec(), modality)?;
-    let mut dummy = json!({});
-    let (placed_subjects, proj) =
-        place_with_oadp(plan, &fitted, true, true, engine, meta, &mut dummy)?;
-    let cols = proj.factors.len().max(1);
-    let mut out = BTreeMap::new();
-    for (idx, &subject) in placed_subjects.iter().enumerate() {
-        let scores = proj
-            .scores
-            .get(idx * cols..(idx + 1) * cols)
-            .unwrap_or_default();
-        let vars = proj
-            .variances
-            .get(idx * cols..(idx + 1) * cols)
-            .unwrap_or_default();
-        if let Some(place) = model.place_hierarchical(scores, vars) {
-            let (best_idx, best_prob) = place
-                .flat
-                .groups
-                .iter()
-                .copied()
-                .enumerate()
-                .fold((0, f64::NEG_INFINITY), |b, n| if n.1 > b.1 { n } else { b });
-            let group = model
-                .groups
-                .get(best_idx)
-                .cloned()
-                .unwrap_or_else(|| "unassigned".to_owned());
-            out.insert(subject, (group, best_prob));
-        }
-    }
-    Ok(out)
+    Ok((trios, skipped))
 }
 
 fn format_sample_qc_tsv(
     report: &QcReport,
     stated_sex: &[String],
-    ancestry: &BTreeMap<GlobalSubjectId, (String, f64)>,
+    ancestry: &BTreeMap<GlobalSubjectId, QcAncestryCall>,
     meta: &StoreMeta,
 ) -> String {
     let mut out = String::from(
-        "SAMPLE\tN_SITES\tN_CALLED\tN_MISSING\tCALL_RATE\tF_MISS\tN_HOM_REF\tN_HET\tN_HOM_ALT\tN_TS\tN_TV\tTI_TV\tHET_HOM\tN_SINGLETONS\tINBREEDING_F\tX_F\tSEX_STATED\tSEX_INFERRED\tSEX_CONCORDANT\tROH_SEGMENTS\tROH_KB\tF_ROH\tMAX_KINSHIP\tN_RELATIVES\tANCESTRY\tANCESTRY_PROB\n",
+        "SAMPLE\tN_SITES\tN_CALLED\tN_MISSING\tCALL_RATE\tF_MISS\tN_HOM_REF\tN_HET\tN_HOM_ALT\tN_TS\tN_TV\tTI_TV\tHET_HOM\tN_SINGLETONS\tINBREEDING_F\tX_F\tSEX_STATED\tSEX_INFERRED\tSEX_CONCORDANT\tROH_SEGMENTS\tROH_KB\tF_ROH\tMAX_KINSHIP\tN_RELATIVES\tANCESTRY\tANCESTRY_PROB\tANCESTRY_BASIS\n",
     );
     for (s, stated) in report.samples.iter().zip(stated_sex) {
         let sample = name_of(meta, s.subject);
         let concordant = sex_concordant(stated, &s.inferred_sex);
-        let (anc_lbl, anc_prob) = ancestry
-            .get(&s.subject)
-            .map_or(("NA".to_owned(), "NA".to_owned()), |(g, p)| {
-                (g.clone(), format!("{p:.4}"))
-            });
+        let (anc_lbl, anc_prob, anc_basis) =
+            ancestry
+                .get(&s.subject)
+                .map_or(("NA".to_owned(), "NA".to_owned(), "NA"), |call| {
+                    let prob_s = call
+                        .probability
+                        .map_or_else(|| "NA".to_owned(), |p| format!("{p:.4}"));
+                    (call.group.clone(), prob_s, call.basis)
+                });
+        let n_rel_s = s
+            .n_relatives
+            .map_or_else(|| "NA".to_owned(), |r| r.to_string());
         let _ = writeln!(
             out,
-            "{sample}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{stated}\t{}\t{concordant}\t{}\t{:.2}\t{:.6}\t{}\t{}\t{anc_lbl}\t{anc_prob}",
+            "{sample}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{stated}\t{}\t{concordant}\t{}\t{:.2}\t{:.6}\t{}\t{n_rel_s}\t{anc_lbl}\t{anc_prob}\t{anc_basis}",
             s.n_sites,
             s.n_called,
             s.n_missing,
@@ -347,7 +328,6 @@ fn format_sample_qc_tsv(
             f64_u64(s.roh_total_bp) / 1_000.0,
             s.f_roh,
             fmt_opt(s.max_kinship),
-            s.n_relatives,
         );
     }
     out
@@ -362,9 +342,12 @@ fn format_site_qc_tsv(report: &QcReport, site_labels: &SiteLabelMap, meta: &Stor
         let (ref_s, alt_s) = site_labels
             .get(&site.allele_uid)
             .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+        let hwe_s = site
+            .hwe_mid_p
+            .map_or_else(|| "NA".to_owned(), |p| format!("{p:.6e}"));
         let _ = writeln!(
             out,
-            "{chrom}\t{}\t{ref_s}\t{alt_s}\t{}\t{}\t{:.6}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{:.6e}\t{}",
+            "{chrom}\t{}\t{ref_s}\t{alt_s}\t{}\t{}\t{:.6}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{hwe_s}\t{}",
             u64::from(site.pos_0based) + 1,
             site.ac,
             site.an,
@@ -376,7 +359,6 @@ fn format_site_qc_tsv(report: &QcReport, site_labels: &SiteLabelMap, meta: &Stor
             site.n_hom_ref,
             site.n_het,
             site.n_hom_alt,
-            site.hwe_mid_p,
             fmt_opt(site.inbreeding_f),
         );
     }
@@ -405,8 +387,9 @@ fn format_trio_qc_tsv(report: &QcReport, meta: &StoreMeta) -> String {
 
 fn build_qc_json(
     report: &QcReport,
+    skipped_trios: u64,
     stated_sex: &[String],
-    ancestry: &BTreeMap<GlobalSubjectId, (String, f64)>,
+    ancestry: &BTreeMap<GlobalSubjectId, QcAncestryCall>,
     site_labels: &SiteLabelMap,
     meta: &StoreMeta,
 ) -> Value {
@@ -445,8 +428,9 @@ fn build_qc_json(
                 "f_roh": s.f_roh,
                 "max_kinship": s.max_kinship,
                 "n_relatives": s.n_relatives,
-                "ancestry": anc.map(|(g, _)| g.as_str()),
-                "ancestry_prob": anc.map(|(_, p)| *p),
+                "ancestry": anc.map(|c| c.group.as_str()),
+                "ancestry_prob": anc.and_then(|c| c.probability),
+                "ancestry_basis": anc.map(|c| c.basis),
             })
         })
         .collect();
@@ -501,6 +485,7 @@ fn build_qc_json(
             "x_sites": report.x_sites,
             "y_sites": report.y_sites,
             "trios": report.trios.len(),
+            "skipped_trios": skipped_trios,
             "kinship_pairs_above_threshold": report.kinship_pairs_above_threshold,
         },
         "samples": samples,

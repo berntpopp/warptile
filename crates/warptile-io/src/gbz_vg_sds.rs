@@ -27,6 +27,11 @@ impl<'a> SdsCursor<'a> {
         Self { data, pos: 0 }
     }
 
+    /// Current byte offset from stream start.
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+
     /// Remaining unread bytes.
     pub(crate) const fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
@@ -235,25 +240,54 @@ impl BitVector {
 
     /// Returns the sorted positions of all set bits (`select(0), select(1), ...`).
     pub(crate) fn ones_positions(&self) -> Result<Vec<u64>, CoreError> {
-        let cap = usize::try_from(self.ones).map_err(|_| CoreError::IntegerOverflow {
-            context: "SDS BitVector ones",
-        })?;
-        if self.ones > MAX_SDS_STRINGS.saturating_mul(2) {
+        let max_ones = MAX_SDS_STRINGS.saturating_mul(2);
+        if self.ones > max_ones {
             return Err(CoreError::Codec(format!(
-                "SDS BitVector ones count {} exceeds safety bound",
+                "SDS BitVector ones count {} exceeds safety bound {max_ones}",
                 self.ones
             )));
         }
-        let mut out = Vec::with_capacity(cap.min(65_536));
+        // Verify actual popcount matches declared `ones` before allocating the output vector.
+        let mut actual_ones = 0_u64;
+        let full_words = usize::try_from(self.raw.len / 64).unwrap_or(self.raw.words.len());
+        let rem_bits = u32::try_from(self.raw.len % 64).unwrap_or(0);
         for (word_idx, &word_val) in self.raw.words.iter().enumerate() {
-            let mut w = word_val;
+            let masked = if word_idx < full_words {
+                word_val
+            } else if word_idx == full_words && rem_bits > 0 {
+                word_val & ((1_u64 << rem_bits) - 1)
+            } else {
+                0
+            };
+            actual_ones = actual_ones.saturating_add(u64::from(masked.count_ones()));
+            if actual_ones > max_ones {
+                return Err(CoreError::Codec(format!(
+                    "SDS BitVector actual popcount exceeds safety bound {max_ones}"
+                )));
+            }
+        }
+        if actual_ones != self.ones {
+            return Err(CoreError::Codec(format!(
+                "SDS BitVector actual popcount ({actual_ones}) != declared ones ({})",
+                self.ones
+            )));
+        }
+        let cap = usize::try_from(actual_ones).map_err(|_| CoreError::IntegerOverflow {
+            context: "SDS BitVector ones",
+        })?;
+        let mut out = Vec::with_capacity(cap);
+        for (word_idx, &word_val) in self.raw.words.iter().enumerate() {
+            let mut w = if word_idx < full_words {
+                word_val
+            } else if word_idx == full_words && rem_bits > 0 {
+                word_val & ((1_u64 << rem_bits) - 1)
+            } else {
+                0
+            };
             let base = u64::try_from(word_idx).unwrap_or(0).saturating_mul(64);
             while w != 0 {
                 let tz = u64::from(w.trailing_zeros());
-                let bit = base.saturating_add(tz);
-                if bit < self.raw.len {
-                    out.push(bit);
-                }
+                out.push(base.saturating_add(tz));
                 w &= w - 1;
             }
         }

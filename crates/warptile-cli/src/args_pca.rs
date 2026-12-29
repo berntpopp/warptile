@@ -215,7 +215,12 @@ pub struct PcaArgs {
     pub uncorrected: bool,
     /// Use Online Augmentation, Decomposition, and Procrustes (OADP) projection to eliminate
     /// high-dimensional PCA shrinkage bias when projecting target samples onto `--project`.
-    #[arg(long, default_value_t = false, conflicts_with = "uncorrected")]
+    #[arg(
+        long,
+        default_value_t = false,
+        requires = "project",
+        conflicts_with = "uncorrected"
+    )]
     pub oadp: bool,
     /// Restrict PCA to alleles matching this filter expression (e.g. `pass` or `in_bed(targets)`),
     /// mirroring `warptile ld --where`. Also accepts `--group`, `--define`, and `--definitions`.
@@ -223,13 +228,18 @@ pub struct PcaArgs {
     pub filter: FilterArgs,
     /// Restrict PCA to variants overlapping these comma-separated 1-based regions (`chr`, `chr:pos`,
     /// or `chr:start-end`).
-    #[arg(long = "regions", visible_alias = "region", value_delimiter = ',')]
+    #[arg(
+        long = "regions",
+        visible_alias = "region",
+        value_delimiter = ',',
+        conflicts_with = "project"
+    )]
     pub regions: Vec<String>,
     /// Restrict PCA to variants overlapping this `BED` file (plain or `.gz`) or stored region set.
-    #[arg(long, value_name = "BED|NAME")]
+    #[arg(long, value_name = "BED|NAME", conflicts_with = "project")]
     pub bed: Option<String>,
     /// Include unplaced/decoy contigs (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`) instead of
     /// restricting default PCA to primary autosomes (`1..=22`).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "project")]
     pub all_contigs: bool,
 }

@@ -86,6 +86,9 @@ impl VgGbwtHeader {
     }
 }
 
+/// Hard global path-step budget across all walks in a single VG `.gbz` file.
+const MAX_TOTAL_PATH_STEPS: u64 = 64_000_000;
+
 /// Decodes a native upstream VG / `GBWTGraph` binary `.gbz` buffer (`0x205A4247`) into [`GbzGraph`].
 ///
 /// Supports GBZ versions `1..=4`, GBWT versions `5..=6` (uncompressed and Zstd-compressed BWT),
@@ -132,9 +135,36 @@ pub fn decode_vg_gbz(raw: &[u8]) -> Result<GbzGraph, CoreError> {
     let records = decode_gbwt_bwt(&mut cur, gbwt_header)?;
     // Optional document array samples
     cur.skip_optional()?;
+    // Optional GBWT metadata (Simple-SDS optional structure: `u64` word count prefix).
+    let meta_words = cur.read_u64()?;
     let metadata = if gbwt_header.has_metadata() {
-        decode_vg_metadata(&mut cur)?
+        if meta_words == 0 {
+            return Err(CoreError::Codec(
+                "VG GBWT metadata flag 0x0002 is set but optional metadata word length is 0"
+                    .to_owned(),
+            ));
+        }
+        let meta_bytes = usize::try_from(meta_words)
+            .ok()
+            .and_then(|w| w.checked_mul(8))
+            .ok_or(CoreError::IntegerOverflow {
+                context: "VG GBWT metadata byte length",
+            })?;
+        let meta_start = cur.pos();
+        let meta = decode_vg_metadata(&mut cur)?;
+        let consumed = cur.pos().saturating_sub(meta_start);
+        if consumed != meta_bytes {
+            return Err(CoreError::Codec(format!(
+                "VG GBWT metadata consumed {consumed} bytes, expected {meta_bytes} ({meta_words} words)"
+            )));
+        }
+        meta
     } else {
+        if meta_words != 0 {
+            return Err(CoreError::Codec(format!(
+                "VG GBWT metadata flag 0x0002 is unset but optional metadata word length is {meta_words}"
+            )));
+        }
         VgMetadata::default()
     };
 
@@ -168,7 +198,11 @@ pub fn decode_vg_gbz(raw: &[u8]) -> Result<GbzGraph, CoreError> {
         3 => decode_string_array(&mut cur)?,
         4 => decode_compressed_string_array(&mut cur)?,
         5 => decode_dedup_string_array(&mut cur)?,
-        _ => unreachable!(),
+        _ => {
+            return Err(CoreError::Codec(format!(
+                "unsupported GBWTGraph version {graph_version} (supported: 3..=5)"
+            )));
+        }
     };
     let (seg_names, seg_mapping) = if (graph_flags & GRAPH_FLAG_TRANSLATION) != 0 {
         let names = decode_string_array(&mut cur)?;
@@ -291,6 +325,8 @@ fn decode_gbwt_bwt(
         cur.read_byte_vec(MAX_GBZ_DECOMPRESSED_BYTES)?
     };
     let mut records = Vec::with_capacity(index.values.len());
+    let mut total_runs = 0_u64;
+    let mut total_entries = 0_u64;
     for (i, &start_u64) in index.values.iter().enumerate() {
         let end_u64 = index
             .values
@@ -309,7 +345,20 @@ fn decode_gbwt_bwt(
                 data.len()
             ))
         })?;
-        records.push(GbwtRecord::decode(slice)?);
+        let rec = GbwtRecord::decode(slice, &mut total_runs)?;
+        total_entries =
+            total_entries
+                .checked_add(rec.total_len())
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "GBWT total BWT entries",
+                })?;
+        records.push(rec);
+    }
+    if total_entries != header.size {
+        return Err(CoreError::Codec(format!(
+            "VG GBWT decoded BWT entry count ({total_entries}) != declared header size ({})",
+            header.size
+        )));
     }
     Ok(records)
 }
@@ -434,6 +483,10 @@ fn extract_links(
     links
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential LF-mapping walk reconstruction with metadata resolution and cycle/step guards"
+)]
 fn extract_walks(
     records: &[GbwtRecord],
     header: VgGbwtHeader,
@@ -443,7 +496,8 @@ fn extract_walks(
     let bidir = header.is_bidirectional();
     let step_inc: u64 = if bidir { 2 } else { 1 };
     let orig_count = header.sequences / step_inc;
-    let max_steps_total = header.size.max(1);
+    let max_steps_per_path = header.size.clamp(1, MAX_TOTAL_PATH_STEPS);
+    let mut global_steps = 0_u64;
     let mut walks = Vec::with_capacity(usize::try_from(orig_count).unwrap_or(0).min(65_536));
     let Some(endmarker) = records.first() else {
         return Ok(walks);
@@ -460,9 +514,15 @@ fn extract_walks(
         let mut guard = 0_u64;
         while cur_node != 0 {
             guard = guard.saturating_add(1);
-            if guard > max_steps_total {
+            global_steps = global_steps.saturating_add(1);
+            if guard > max_steps_per_path {
                 return Err(CoreError::Codec(format!(
-                    "VG GBWT path {path_idx} exceeded cycle guard ({max_steps_total} steps)"
+                    "VG GBWT path {path_idx} exceeded cycle guard ({max_steps_per_path} steps)"
+                )));
+            }
+            if global_steps > MAX_TOTAL_PATH_STEPS {
+                return Err(CoreError::Codec(format!(
+                    "VG GBWT total decoded path steps exceeded global safety limit ({MAX_TOTAL_PATH_STEPS})"
                 )));
             }
             let step = gbwt_to_step(cur_node, bidir);

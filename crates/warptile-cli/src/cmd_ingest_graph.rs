@@ -96,7 +96,10 @@ pub(crate) async fn ingest_rgfa_file(
         || lower.ends_with(".gbz.gz")
         || lower.ends_with(".wgbz.gz");
     let graph = if is_gbz {
-        GbzGraph::from_path(input_path)?.to_rgfa()
+        let mut gbz = GbzGraph::from_path(input_path)?;
+        gbz.coord_system =
+            warptile_core::CoordSystemDigest::from_descriptor(coord_system_of(engine));
+        gbz.to_rgfa()
     } else {
         RgfaGraph::from_path(input_path, coord_system_of(engine))?
     };

@@ -13,9 +13,9 @@ use crate::{
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
     KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
     LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
-    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcAlleleBases, QcOptions,
-    QcReport, RohParams, RohReport, RohRequest, RohSegment, SexEvidence, SitePlan,
-    StatsCountConfig, StatsCountReport, StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport, RohParams,
+    RohReport, RohRequest, RohSegment, SexEvidence, SitePlan, StatsCountConfig, StatsCountReport,
+    StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 /// Native biobank analytics methods implemented for [`warptile_catalog::WarptileEngine`].
@@ -407,7 +407,12 @@ pub trait AnalyticsEngine {
     fn single_pass_qc(
         &self,
         options: &QcOptions,
-        allele_bases: &BTreeMap<AlleleUid, QcAlleleBases>,
+        bases_for_window: &mut dyn FnMut(
+            WindowId,
+        ) -> Result<
+            std::collections::HashMap<AlleleUid, Option<bool>>,
+            CoreError,
+        >,
     ) -> Result<QcReport, CoreError>;
 
     /// Evaluates filtered Axis-2/Axis-3 and `.wsum` variant counts per cohort, contig, group,

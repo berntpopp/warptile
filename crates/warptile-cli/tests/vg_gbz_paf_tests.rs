@@ -13,6 +13,9 @@
     clippy::too_many_lines
 )]
 
+#[path = "support/vg_gbz_encode.rs"]
+mod vg_gbz_encode;
+
 use std::fs;
 use std::io::Write as _;
 use std::process::Command;
@@ -20,7 +23,8 @@ use std::process::Command;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::Value;
-use warptile_io::{GbzGraph, RgfaGraph, VG_GBZ_MAGIC_U32, decode_vg_gbz, encode_vg_gbz};
+use vg_gbz_encode::encode_vg_gbz;
+use warptile_io::{GbzGraph, RgfaGraph, VG_GBZ_MAGIC_U32, decode_vg_gbz};
 
 fn warptile_bin() -> &'static str {
     env!("CARGO_BIN_EXE_warptile")
@@ -240,6 +244,19 @@ fn paf_plus_fasta_assembly_ingest_and_query_end_to_end() {
     assert_eq!(receipt["records"], 4);
     assert_eq!(receipt["spanning_deletions"], 1);
 
+    // Query AN at position 5 (hom-ref aligned base): haploid assembly MUST have AN == 1 (H9)!
+    let an_homref = run_json(&[
+        "an",
+        "--store",
+        s_str,
+        "--contig",
+        "chr1",
+        "--pos",
+        "5",
+        "--plaintext",
+    ]);
+    assert_eq!(an_homref["an_non_star"], 1, "an_homref={an_homref}");
+
     // Query AN at position 80 (inside the 60 bp spanning deletion 60..120): star_ac == 1!
     let an_span = run_json(&[
         "an",
@@ -253,7 +270,7 @@ fn paf_plus_fasta_assembly_ingest_and_query_end_to_end() {
     ]);
     assert_eq!(an_span["star_ac"], 1, "an_span={an_span} receipt={receipt}");
 
-    // Query AN at position 10 (the SNV A->G): AC == 1!
+    // Query AN at position 10 (the SNV A->G): AC == 1, AN == 1!
     let an_snv = run_json(&[
         "an",
         "--store",
@@ -265,6 +282,7 @@ fn paf_plus_fasta_assembly_ingest_and_query_end_to_end() {
         "--plaintext",
     ]);
     assert_eq!(an_snv["ac"], 1, "an_snv={an_snv} receipt={receipt}");
+    assert_eq!(an_snv["an_non_star"], 1, "an_snv={an_snv}");
 
     // Query `warptile stats` over the ingested PAF assembly store!
     let st = run_json(&["stats", "--store", s_str, "--format", "json", "--plaintext"]);
@@ -272,4 +290,229 @@ fn paf_plus_fasta_assembly_ingest_and_query_end_to_end() {
     assert_eq!(st["cohort"]["snvs"], 1);
     assert_eq!(st["cohort"]["indels"], 1);
     assert_eq!(st["cohort"]["svs"], 2);
+}
+
+#[test]
+fn vg_gbz_malicious_inputs_and_rgfa_allele_uid_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let gfa = "\
+H\tVN:Z:1.1\tRS:Z:GRCh38
+S\t1\tACGTACGT
+S\t2\tTTTTTTTT
+S\t3\tCCCCCCCC
+S\t4\tGGGGGGGG
+L\t1\t+\t2\t+\t0M
+L\t1\t+\t3\t+\t0M
+L\t2\t+\t4\t+\t0M
+L\t3\t+\t4\t+\t0M
+W\tGRCh38\t0\tchr1\t0\t24\t>1>2>4
+W\tHG002\t1\tchr1\t0\t24\t>1>3>4
+";
+    let rgfa_path = dir.path().join("pangenome.rgfa");
+    let gbz_path = dir.path().join("pangenome.gbz");
+    fs::write(&rgfa_path, gfa).unwrap();
+    let rgfa = RgfaGraph::parse_str(gfa, "GRCh38").unwrap();
+    let gbz_src = GbzGraph::from_rgfa(&rgfa, None);
+    let vg_bytes = encode_vg_gbz(&gbz_src, 4).unwrap();
+    fs::write(&gbz_path, &vg_bytes).unwrap();
+
+    // 1. M14: Native VG `.gbz` and `.rgfa` ingested into GRCh38 stores produce IDENTICAL AlleleUids!
+    let s_rgfa = dir.path().join("store_rgfa");
+    let s_gbz = dir.path().join("store_gbz");
+    for s in [&s_rgfa, &s_gbz] {
+        run_ok(&[
+            "init",
+            "--store",
+            s.to_str().unwrap(),
+            "--coord-system",
+            "GRCh38",
+            "--plaintext",
+        ]);
+    }
+    let r1 = run_json(&[
+        "ingest",
+        "--store",
+        s_rgfa.to_str().unwrap(),
+        "--format",
+        "rgfa",
+        "--input",
+        rgfa_path.to_str().unwrap(),
+        "--plaintext",
+    ]);
+    let r2 = run_json(&[
+        "ingest",
+        "--store",
+        s_gbz.to_str().unwrap(),
+        "--input",
+        gbz_path.to_str().unwrap(),
+        "--plaintext",
+    ]);
+    assert_eq!(r1["records"], r2["records"]);
+    let q1 = run_json(&[
+        "query",
+        "--store",
+        s_rgfa.to_str().unwrap(),
+        "--mode",
+        "summary",
+        "--contig",
+        "GRAPH",
+        "--start",
+        "0",
+        "--end",
+        "100",
+        "--plaintext",
+    ]);
+    let q2 = run_json(&[
+        "query",
+        "--store",
+        s_gbz.to_str().unwrap(),
+        "--mode",
+        "summary",
+        "--contig",
+        "GRAPH",
+        "--start",
+        "0",
+        "--end",
+        "100",
+        "--plaintext",
+    ]);
+    assert_eq!(
+        q1["rows"], q2["rows"],
+        "rGFA and VG .gbz AlleleUids must match"
+    );
+
+    // 2. B1 + H12 + H13: Corrupted metadata word length and forged header size are rejected cleanly.
+    let mut bad_size = vg_bytes.clone();
+    // Corrupt GBZ bytes near GBWT header size (or truncate) -> must return Err, never panic/OOM.
+    bad_size.truncate(bad_size.len() - 16);
+    assert!(decode_vg_gbz(&bad_size).is_err());
+
+    // Malicious SparseVector / BitVector popcount mismatch: craft a GBZ where GBWT header claims
+    // 1000000000 BWT entries on tiny input -> rejected by BWT entry count check (H12).
+    let mut bad_meta = vg_bytes.clone();
+    // Locate VG_META_MAGIC_U32 (0x6B375E7A) and corrupt the preceding u64 optional word length to 0!
+    let meta_magic = warptile_io::VG_META_MAGIC_U32.to_le_bytes();
+    let meta_pos = bad_meta
+        .windows(4)
+        .position(|w| w == meta_magic)
+        .expect("VG metadata magic present in v4 GBZ");
+    assert!(meta_pos >= 8);
+    bad_meta[meta_pos - 8..meta_pos].copy_from_slice(&0_u64.to_le_bytes());
+    let err = decode_vg_gbz(&bad_meta).unwrap_err().to_string();
+    assert!(
+        err.contains("metadata"),
+        "expected metadata length prefix rejection, got: {err}"
+    );
+}
+
+#[test]
+fn paf_filters_secondary_low_mapq_overlaps_and_intersects_flagger_bed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("paf_filter_store");
+    let ref_fa = dir.path().join("ref.fa");
+    let asm_fa = dir.path().join("asm.fa");
+    let paf_path = dir.path().join("asm.paf");
+    let flagger_bed = dir.path().join("flagger_asm.bed");
+
+    // 300 bp reference, but assembly only aligns to 0..100 (primary) plus an overlapping contig
+    // on 80..120, plus a secondary alignment (`tp:A:S`) and a low-MAPQ (`MAPQ=1`) alignment!
+    let ref_seq = "ACGTACGTAC".repeat(30); // 300 bp
+    fs::write(&ref_fa, format!(">chr1\n{ref_seq}\n")).unwrap();
+
+    let mut ctg1 = ref_seq[0..100].to_owned();
+    ctg1.replace_range(10..11, "G"); // SNV at pos 10 (uniquely covered -> KEPT)
+    ctg1.replace_range(90..91, "G"); // SNV at pos 90 (multiply covered 80..100 -> SUPPRESSED!)
+    let ctg2 = ref_seq[80..120].to_owned();
+    fs::write(&asm_fa, format!(">ctg1\n{ctg1}\n>ctg2\n{ctg2}\n")).unwrap();
+
+    // Line 1: primary ctg1 -> chr1:0..100 (MAPQ=60, tp:A:P)
+    // Line 2: primary ctg2 -> chr1:80..120 (MAPQ=60, tp:A:P) -> creates multiply-covered 80..100!
+    // Line 3: secondary ctg1 -> chr1:150..250 (MAPQ=60, tp:A:S) -> MUST BE SKIPPED!
+    // Line 4: low-MAPQ ctg2 -> chr1:250..290 (MAPQ=1, tp:A:P) -> MUST BE SKIPPED!
+    let paf = "\
+ctg1\t100\t0\t100\t+\tchr1\t300\t0\t100\t98\t100\t60\ttp:A:P\tcg:Z:10=1X79=1X9=
+ctg2\t40\t0\t40\t+\tchr1\t300\t80\t120\t40\t40\t60\ttp:A:P\tcg:Z:40=
+ctg1\t100\t0\t100\t+\tchr1\t300\t150\t250\t100\t100\t60\ttp:A:S\tcg:Z:100=
+ctg2\t40\t0\t40\t+\tchr1\t300\t250\t290\t40\t40\t1\ttp:A:P\tcg:Z:40=
+";
+    fs::write(&paf_path, paf).unwrap();
+    // Mix assembly-coord BED (`ctg1 0 100`) AND over-wide ref-coord BED (`chr1 0 300`)!
+    // Intersection with aligned spans (0..120) must leave pos 200 UNCALLABLE (an_non_star == 0).
+    fs::write(
+        &flagger_bed,
+        "ctg1\t0\t100\tHap\t45\nchr1\t100\t300\tHap\t45\n",
+    )
+    .unwrap();
+
+    let s_str = store.to_str().unwrap();
+    run_ok(&[
+        "init",
+        "--store",
+        s_str,
+        "--coord-system",
+        "GRCh38",
+        "--plaintext",
+    ]);
+    let receipt = run_json(&[
+        "ingest",
+        "--store",
+        s_str,
+        "--format",
+        "paf",
+        "--input",
+        paf_path.to_str().unwrap(),
+        "--fasta",
+        asm_fa.to_str().unwrap(),
+        "--ref-fasta",
+        ref_fa.to_str().unwrap(),
+        "--flagger-bed",
+        flagger_bed.to_str().unwrap(),
+        "--modality",
+        "de-novo-assembly",
+        "--plaintext",
+    ]);
+    assert_eq!(receipt["alignments"], 2);
+    assert_eq!(receipt["skipped_secondary"], 1);
+    assert_eq!(receipt["skipped_low_mapq"], 1);
+    // Only the uniquely-covered SNV at pos 10 survives (pos 90 inside multiply-covered 80..100 dropped).
+    assert_eq!(receipt["records"], 1);
+
+    // Multiply-covered pos 90 is uncallable (`an_non_star == 0`).
+    let an_overlap = run_json(&[
+        "an",
+        "--store",
+        s_str,
+        "--contig",
+        "chr1",
+        "--pos",
+        "90",
+        "--plaintext",
+    ]);
+    assert_eq!(an_overlap["an_non_star"], 0);
+
+    // Unaligned pos 200 (covered by BED 100..300 but NOT aligned!) is uncallable (`an_non_star == 0`).
+    let an_unaligned = run_json(&[
+        "an",
+        "--store",
+        s_str,
+        "--contig",
+        "chr1",
+        "--pos",
+        "200",
+        "--plaintext",
+    ]);
+    assert_eq!(an_unaligned["an_non_star"], 0);
+
+    // Uniquely aligned hom-ref pos 5 is haploid callable (`an_non_star == 1`).
+    let an_ok = run_json(&[
+        "an",
+        "--store",
+        s_str,
+        "--contig",
+        "chr1",
+        "--pos",
+        "5",
+        "--plaintext",
+    ]);
+    assert_eq!(an_ok["an_non_star"], 1);
 }

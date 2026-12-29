@@ -20,8 +20,8 @@ use crate::cmd_analytics::{finish, set};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_stats_io::{
-    RegionFilter, collect_capsule_call_rejections, consequence_label, format_stats_tsv,
-    load_set_list_alleles, normalize_consequence_term,
+    RegionFilter, collect_capsule_call_rejections, consequence_label, consequence_matches_filter,
+    consequence_severity, format_stats_tsv, load_set_list_alleles, normalize_consequence_term,
 };
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -42,26 +42,41 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
     validate_stats_args(args)?;
 
-    let band_gq = args.min_gq.filter(|&g| matches!(g, 0 | 20 | 30));
-    let exact_gq = args.min_gq.filter(|&g| !matches!(g, 0 | 20 | 30));
-    let needs_capsules = args.pass_only || args.min_dp.is_some() || exact_gq.is_some();
+    let active_min_gq = args.min_gq.filter(|&g| g > 0);
+    let wants_capsule_open = args.pass_only || args.min_dp.is_some() || active_min_gq.is_some();
 
-    let (mut engine, mut meta, keyring) = if needs_capsules {
+    let (mut engine, mut meta, keyring) = if wants_capsule_open {
         open_store_for_read(&args.access).await?
     } else {
         open_store_for_query(&args.access).await?
     };
-    if let Some(gq) = band_gq {
-        apply_min_gq(&mut engine, Some(&gq.to_string()))?;
-        warn_about_basis(&engine, true);
-    }
+    let locus_only = engine.storage_profile().is_locus_only();
+    let needs_capsules = if locus_only {
+        // On locus-only stores without capsules, allow band-edge --min-gq (20/30) via Axis-3 bands;
+        // --pass-only, --min-dp, or non-band --min-gq will return a clear profile error below.
+        if !args.pass_only
+            && args.min_dp.is_none()
+            && let Some(gq) = active_min_gq.filter(|&g| matches!(g, 20 | 30))
+        {
+            apply_min_gq(&mut engine, Some(&gq.to_string()))?;
+            warn_about_basis(&engine, true);
+            false
+        } else {
+            wants_capsule_open
+        }
+    } else {
+        // On capsule-backed stores, evaluate --min-gq / --min-dp / --pass-only uniformly across
+        // BOTH variant records and reference blocks (consistent across 20 vs 21).
+        wants_capsule_open
+    };
     meta.ensure_samples_loaded()?;
 
     let modality = args.modality.map(ModalitySlot::from);
     let all_live = engine.live_subjects(modality)?;
     let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
     let (subjects, is_full_cohort) = match chosen {
-        Some(list) => {
+        Some(mut list) => {
+            list.retain(|s| all_live.binary_search(s).is_ok());
             let full = list.len() == all_live.len() && list == all_live;
             (list, full)
         }
@@ -120,23 +135,24 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         args.by_consequence || !wanted_cons.is_empty(),
     )?;
 
-    // Optional capsule pass ONLY when `--pass-only`, `--min-dp`, or non-band `--min-gq` is set.
-    let (rejected_calls, rejected_sites) = if needs_capsules {
+    // Optional capsule pass ONLY when `--pass-only`, `--min-dp`, or `--min-gq > 0` requires it.
+    let (rejected_calls, rejected_ref_intervals, rejected_sites) = if needs_capsules {
         let cryptor: Option<&dyn EnvelopeCryptor> =
             keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
-        let (rc, rs) = collect_capsule_call_rejections(
+        let rej = collect_capsule_call_rejections(
             &engine,
             cryptor,
             &subjects,
             modality,
             args.pass_only,
             args.min_dp,
-            exact_gq,
+            active_min_gq,
         )
         .await?;
-        (Some(rc), Some(rs))
+        let ref_iv = (!rej.ref_intervals.is_empty()).then_some(rej.ref_intervals);
+        (Some(rej.calls), ref_iv, Some(rej.sites))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let config = StatsCountConfig {
@@ -157,6 +173,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         by_contig: args.by_contig,
         by_consequence: args.by_consequence,
         rejected_calls,
+        rejected_ref_intervals,
         rejected_sites,
     };
 
@@ -381,48 +398,85 @@ fn build_window_inputs(
             if !wanted_classes.is_empty() && !wanted_classes.contains(&site_class) {
                 continue;
             }
-            // Resolve genes and consequence from annotation layer and/or AlleleAnnotationTable.
-            let mut gene_match = wanted_genes.is_empty();
-            let mut cons_label: Option<String> = None;
+            // Resolve genes and consequence on the SAME annotation entry (H7), selecting the most
+            // severe matching SO term for `--by-consequence` (H7 + M8).
+            let mut matched_entry = wanted_genes.is_empty() && wanted_cons.is_empty();
+            let mut best_term: Option<(u8, String)> = None;
+            let mut had_ann_entries = false;
             if let (Some(header), Some(aw), Some(Some(ann_idx))) =
                 (ann_header, ann_win, ann_locs.get(idx).copied())
                 && let Some(Some(entries)) = aw.rows.get(ann_idx)
             {
                 for &entry in entries {
+                    had_ann_entries = true;
                     let (gene_opt, eff_opt) = header.resolve(entry);
-                    if !gene_match
-                        && let Some(g) = gene_opt
-                        && (wanted_genes.contains(&g.symbol.to_ascii_uppercase())
-                            || wanted_genes.contains(&g.id.to_ascii_uppercase()))
-                    {
-                        gene_match = true;
+                    let entry_gene_ok = wanted_genes.is_empty()
+                        || gene_opt.is_some_and(|g| {
+                            wanted_genes.contains(&g.symbol.to_ascii_uppercase())
+                                || wanted_genes.contains(&g.id.to_ascii_uppercase())
+                        });
+                    if !entry_gene_ok {
+                        continue;
                     }
-                    if cons_label.is_none()
-                        && let Some(eff) = eff_opt
-                        && let Some(first_term) = eff.terms.split('&').find(|t| !t.is_empty())
-                    {
-                        cons_label = Some(normalize_consequence_term(first_term));
+                    let terms: Vec<String> = eff_opt
+                        .map(|eff| {
+                            eff.terms
+                                .split('&')
+                                .filter(|t| !t.is_empty())
+                                .map(normalize_consequence_term)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let matching_terms: Vec<String> = if wanted_cons.is_empty() {
+                        terms
+                    } else {
+                        terms
+                            .into_iter()
+                            .filter(|t| {
+                                wanted_cons.iter().any(|f| consequence_matches_filter(t, f))
+                            })
+                            .collect()
+                    };
+                    if !wanted_cons.is_empty() && matching_terms.is_empty() {
+                        continue;
+                    }
+                    matched_entry = true;
+                    for term in matching_terms {
+                        let sev = consequence_severity(&term);
+                        if best_term.as_ref().is_none_or(|(b, _)| sev < *b) {
+                            best_term = Some((sev, term));
+                        }
                     }
                 }
             }
-            if !gene_match {
-                continue;
-            }
-            let cons = if let Some(lbl) = cons_label {
+            // Fallback to store-level `AlleleAnnotationTable` when no annotation-layer entry matched
+            // and `--genes` is not restricting entries.
+            let cons = if let Some((_, lbl)) = best_term {
                 lbl
-            } else if let Some(table) = ann_table.as_deref() {
-                table
+            } else if !had_ann_entries
+                && wanted_genes.is_empty()
+                && let Some(table) = ann_table.as_deref()
+            {
+                let table_lbl = table
                     .row_id(&site.allele_uid)
                     .and_then(|row| table.consequences(row))
                     .and_then(primary_consequence)
                     .map_or_else(
                         || "unannotated".to_owned(),
                         |cc| consequence_label(cc).to_owned(),
-                    )
+                    );
+                if wanted_cons.is_empty()
+                    || wanted_cons
+                        .iter()
+                        .any(|f| consequence_matches_filter(&table_lbl, f))
+                {
+                    matched_entry = true;
+                }
+                table_lbl
             } else {
                 "unannotated".to_owned()
             };
-            if !wanted_cons.is_empty() && !wanted_cons.contains(&cons) {
+            if !matched_entry {
                 continue;
             }
             sites.push(make_stats_site(

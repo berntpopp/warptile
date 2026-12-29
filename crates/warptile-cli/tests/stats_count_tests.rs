@@ -339,3 +339,228 @@ chr2\t500\t.\tA\t<DEL>\t50\tPASS\tEND=600\tGT:DP:GQ\t0/0:30:40\t0/0:30:40\t0/0:3
     assert_eq!(after_shred["cohort"]["svs"], 0);
     assert_eq!(after_shred["cohort"]["records"], 6);
 }
+
+#[test]
+fn stats_ploidy_star_wsum_wtl_parity_gq_dp_homref_and_modality_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("stats_hardening_store");
+    let genome_vcf = dir.path().join("wgs.vcf");
+    let exome_vcf = dir.path().join("wes.vcf");
+    let samples_tsv = dir.path().join("samples.tsv");
+
+    // 2 samples: F1 (XX female, subject 1) and M1 (XY male, subject 2).
+    // - chr1:100 deletion ATG -> A in F1 (0/1), chr1:101 C->T in F1 (`1/*` ALT/* carrier!) and M1 (0/0)
+    // - chr1:200 A->G: F1 is 0/1 (DP=30, GQ=20), M1 is 0/0 (DP=5, GQ=15) -> tests --min-gq 20 vs 21 AND --min-dp 10 on hom-ref!
+    // - chrX:5000000 (non-PAR) C->T: F1 is 0/1 (diploid), M1 is 1 (haploid hemizygous ALT -> AN=3, AC=2, M1 n_het==0!)
+    // - chrY:5000000 (non-PAR) G->A: F1 is absent (XX), M1 is 1 (haploid -> AN=1, AC=1, F1 call_rate == 1.0!)
+    let wgs = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000000>
+##contig=<ID=chrX,length=156040895>
+##contig=<ID=chrY,length=57227415>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tF1\tM1
+chr1\t100\t.\tATG\tA\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40\t0/0:30:40
+chr1\t101\t.\tT\tC,*\t50\tPASS\t.\tGT:DP:GQ\t1/2:30:40\t0/0:30:40
+chr1\t200\t.\tA\tG\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:20\t0/0:5:15
+chrX\t5000000\t.\tC\tT\t50\tPASS\t.\tGT:DP:GQ\t0/1:30:40\t1:30:40
+chrY\t5000000\t.\tG\tA\t50\tPASS\t.\tGT:DP:GQ\t.:0:0\t1:30:40
+";
+    // Lower-precedence WES callset marks chr1:200 LowQual for F1 (higher-precedence WGS PASS must win!).
+    let wes = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000000>
+##FILTER=<ID=LowQual,Description=\"Low quality\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tF1
+chr1\t200\t.\tA\tG\t10\tLowQual\t.\tGT:DP:GQ\t0/1:4:10
+";
+    fs::write(&genome_vcf, wgs).unwrap();
+    fs::write(&exome_vcf, wes).unwrap();
+    fs::write(
+        &samples_tsv,
+        "sample\tsubject_id\tsex\nF1\t1\tF\nM1\t2\tM\n",
+    )
+    .unwrap();
+
+    let s_str = store.to_str().unwrap();
+    run_ok(&[
+        "init",
+        "--store",
+        s_str,
+        "--coord-system",
+        "GRCh38",
+        "--plaintext",
+    ]);
+    run_ok(&[
+        "ingest",
+        "--store",
+        s_str,
+        "--input",
+        genome_vcf.to_str().unwrap(),
+        "--samples",
+        samples_tsv.to_str().unwrap(),
+        "--modality",
+        "srs-wgs",
+        "--plaintext",
+    ]);
+    run_ok(&["compact", "--store", s_str, "--force", "--plaintext"]);
+
+    // 1. Exact .wsum vs .wtl (--by-sample forces .wtl) parity on chrX, chrY, and 1/* (H1, H2, H4)!
+    let via_wsum = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--by-contig",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    let via_wtl = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--by-contig",
+        "--by-sample",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    assert!(via_wsum["wsum_windows_used"].as_u64().unwrap() >= 1);
+    assert!(via_wtl["wtl_windows_scanned"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        via_wsum["cohort"]["total_ac"],
+        via_wtl["cohort"]["total_ac"]
+    );
+    assert_eq!(
+        via_wsum["cohort"]["total_an"],
+        via_wtl["cohort"]["total_an"]
+    );
+    // Per-contig check: chr1:101 (`1/*`) preserves AC=1 & AN=3 (not erased!), chrX AN=3 AC=2, chrY AN=1 AC=1!
+    for contig in ["chr1", "chrX", "chrY"] {
+        let a = via_wsum["by_contig"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["contig"] == contig)
+            .unwrap();
+        let b = via_wtl["by_contig"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["contig"] == contig)
+            .unwrap();
+        assert_eq!(
+            a["summary"]["total_ac"], b["summary"]["total_ac"],
+            "AC mismatch on {contig}"
+        );
+        assert_eq!(
+            a["summary"]["total_an"], b["summary"]["total_an"],
+            "AN mismatch on {contig}"
+        );
+    }
+    // H1 + H4: Female F1 has call_rate == 1.0 (chrY absent excluded!); Male M1 has n_het == 0 (haploid ALT != het!).
+    let f1 = via_wtl["by_sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sample"] == "F1")
+        .unwrap();
+    let m1 = via_wtl["by_sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sample"] == "M1")
+        .unwrap();
+    assert!(
+        (f1["call_rate"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+        "F1={f1}"
+    );
+    assert_eq!(f1["n_missing"], 0);
+    assert_eq!(
+        m1["n_het"], 0,
+        "haploid male ALT must not increment n_het: {m1}"
+    );
+
+    // 2. H5: --min-gq 20 vs 21 consistent on BOTH ALT records and hom-ref calls, and --min-dp masks low-DP hom-ref!
+    let gq20 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:200",
+        "--min-gq",
+        "20",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    let gq21 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:200",
+        "--min-gq",
+        "21",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    // At chr1:200, F1 is 0/1 GQ=20 and M1 is 0/0 GQ=15:
+    // - --min-gq 20: F1 passes (AC=1, AN=2), M1 hom-ref GQ=15 masked!
+    // - --min-gq 21: BOTH F1 (GQ=20<21) and M1 (GQ=15<21) masked -> 0 records!
+    assert_eq!(gq20["cohort"]["records"], 1);
+    assert_eq!(gq20["cohort"]["total_ac"], 1);
+    assert_eq!(gq20["cohort"]["total_an"], 2);
+    assert_eq!(gq21["cohort"]["records"], 0);
+
+    let dp10 = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:200",
+        "--min-dp",
+        "10",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    // At chr1:200, M1 is hom-ref DP=5 (<10) -> masked out of AN (AN drops from 4 to 2)!
+    assert_eq!(dp10["cohort"]["total_ac"], 1);
+    assert_eq!(dp10["cohort"]["total_an"], 2);
+
+    // 3. H6: Add lower-precedence failing WES callset for F1 -> passing WGS call at chr1:200 MUST survive --pass-only!
+    let wes_samples = dir.path().join("wes_samples.tsv");
+    fs::write(&wes_samples, "sample\tsubject_id\tsex\nF1\t1\tF\n").unwrap();
+    run_ok(&[
+        "ingest",
+        "--store",
+        s_str,
+        "--input",
+        exome_vcf.to_str().unwrap(),
+        "--samples",
+        wes_samples.to_str().unwrap(),
+        "--modality",
+        "srs-wes",
+        "--plaintext",
+    ]);
+    let pass_only = run_json(&[
+        "stats",
+        "--store",
+        s_str,
+        "--regions",
+        "chr1:200",
+        "--pass-only",
+        "--format",
+        "json",
+        "--plaintext",
+    ]);
+    assert_eq!(pass_only["cohort"]["records"], 1);
+    assert_eq!(pass_only["cohort"]["total_ac"], 1);
+}

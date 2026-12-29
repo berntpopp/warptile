@@ -270,30 +270,102 @@ pub(crate) const fn consequence_label(c: ConsequenceClass) -> &'static str {
     }
 }
 
-/// Parses a user consequence filter term (case-insensitive) into a normalized token.
+/// Normalizes a raw consequence / SO term to lowercase underscore form without collapsing
+/// specific SO terms (`stop_gained`) into broader classes (`lof`).
 pub(crate) fn normalize_consequence_term(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "lof" | "loss_of_function" | "ptv" | "high" | "stop_gained" | "frameshift_variant" => {
-            "lof".to_owned()
-        }
-        "missense" | "missense_variant" => "missense".to_owned(),
-        "synonymous" | "synonymous_variant" => "synonymous".to_owned(),
-        "splice" | "splice_donor_variant" | "splice_acceptor_variant" | "splice_region_variant" => {
-            "splice".to_owned()
-        }
-        "regulatory" | "regulatory_region_variant" => "regulatory".to_owned(),
-        "intronic" | "intron_variant" => "intronic".to_owned(),
-        "intergenic" | "intergenic_variant" => "intergenic".to_owned(),
-        "structural" | "sv" => "structural".to_owned(),
-        "repeat" | "repeat_expansion" => "repeat_expansion".to_owned(),
-        other => other.to_owned(),
+    raw.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+/// Returns `true` when `term` (normalized SO term or class name) matches user filter `filter`.
+///
+/// Exact SO terms (`stop_gained`, `frameshift_variant`, ...) match strictly; class aliases
+/// (`lof`, `missense`, `splice`, `synonymous`, `regulatory`, `intronic`, `intergenic`,
+/// `structural`, `repeat`) expand to all SO terms belonging to that class.
+pub(crate) fn consequence_matches_filter(term: &str, filter: &str) -> bool {
+    if term == filter {
+        return true;
+    }
+    match filter {
+        "lof" | "loss_of_function" | "ptv" | "high" => matches!(
+            term,
+            "lof"
+                | "loss_of_function"
+                | "transcript_ablation"
+                | "splice_acceptor_variant"
+                | "splice_donor_variant"
+                | "stop_gained"
+                | "frameshift_variant"
+                | "stop_lost"
+                | "start_lost"
+        ),
+        "missense" => matches!(term, "missense" | "missense_variant"),
+        "synonymous" => matches!(term, "synonymous" | "synonymous_variant"),
+        "splice" => matches!(
+            term,
+            "splice"
+                | "splice_donor_variant"
+                | "splice_acceptor_variant"
+                | "splice_region_variant"
+                | "splice_polypyrimidine_tract_variant"
+                | "splice_donor_5th_base_variant"
+        ),
+        "regulatory" => matches!(
+            term,
+            "regulatory" | "regulatory_region_variant" | "tf_binding_site_variant"
+        ),
+        "intronic" => matches!(term, "intronic" | "intron_variant"),
+        "intergenic" => matches!(term, "intergenic" | "intergenic_variant"),
+        "structural" | "sv" => matches!(
+            term,
+            "structural" | "structural_variant" | "feature_truncation" | "feature_elongation"
+        ),
+        "repeat" | "repeat_expansion" => matches!(term, "repeat" | "repeat_expansion"),
+        _ => false,
     }
 }
 
-/// Lazily reads capsules for `subjects` ONLY when `--pass-only`, `--min-dp`, or non-band `--min-gq`
-/// requires call-level `FILTER`/`DP`/`GQ` inspection.
+/// VEP/Sequence-Ontology severity ranking (smaller number = more severe).
+pub(crate) fn consequence_severity(term: &str) -> u8 {
+    match term {
+        "transcript_ablation" => 0,
+        "splice_acceptor_variant" => 1,
+        "splice_donor_variant" => 2,
+        "stop_gained" => 3,
+        "frameshift_variant" => 4,
+        "lof" | "loss_of_function" => 5,
+        "stop_lost" => 6,
+        "start_lost" => 7,
+        "inframe_insertion" | "inframe_deletion" => 8,
+        "missense_variant" | "missense" => 9,
+        "structural" | "structural_variant" => 10,
+        "repeat_expansion" | "repeat" => 11,
+        "splice_region_variant" | "splice" => 12,
+        "synonymous_variant" | "synonymous" => 13,
+        "5_prime_utr_variant" | "3_prime_utr_variant" => 14,
+        "regulatory_region_variant" | "regulatory" => 15,
+        "intron_variant" | "intronic" => 16,
+        "intergenic_variant" | "intergenic" => 17,
+        "unannotated" => 255,
+        _ => 100,
+    }
+}
+
+/// Result of capsule-level call and reference-block filtering (`--pass-only`, `--min-dp`, `--min-gq`).
+pub(crate) struct CapsuleRejections {
+    pub(crate) calls: BTreeMap<AlleleUid, Vec<u32>>,
+    pub(crate) ref_intervals: warptile_analytics::RejectedRefIntervals,
+    pub(crate) sites: BTreeSet<AlleleUid>,
+}
+
+/// Lazily reads capsules for `subjects` ONLY when `--pass-only`, `--min-dp`, or `--min-gq`
+/// requires call-level `FILTER`/`DP`/`GQ` inspection on both variant records and reference blocks.
 ///
-/// Returns `(rejected_calls_by_allele, rejected_sites_all_fail)`.
+/// Evaluates only the precedence-winning germline callset per `(subject, locus)` so a failing
+/// lower-precedence modality (e.g. WES) or somatic callset never rejects a passing WGS call.
+#[expect(
+    clippy::too_many_lines,
+    reason = "precedence-ordered germline capsule record + ref-block DP/GQ/FILTER inspection"
+)]
 pub(crate) async fn collect_capsule_call_rejections(
     engine: &WarptileEngine,
     cryptor: Option<&dyn EnvelopeCryptor>,
@@ -302,31 +374,61 @@ pub(crate) async fn collect_capsule_call_rejections(
     pass_only: bool,
     min_dp: Option<u32>,
     min_gq: Option<u8>,
-) -> Result<(BTreeMap<AlleleUid, Vec<u32>>, BTreeSet<AlleleUid>), CoreError> {
+) -> Result<CapsuleRejections, CoreError> {
     if engine.storage_profile().is_locus_only() {
         return Err(CoreError::Codec(format!(
             "--pass-only / --min-dp / exact --min-gq require Axis-1 capsules (store profile is {})",
             engine.storage_profile().as_str()
         )));
     }
+    let precedence =
+        warptile_core::PrecedenceOrder::default_for_class(warptile_core::VariantClass::Snv);
+    let mod_rank = |m: ModalitySlot| -> usize {
+        precedence
+            .0
+            .iter()
+            .position(|&slot| slot == m)
+            .unwrap_or(precedence.0.len())
+    };
     let mut rejected_calls: BTreeMap<AlleleUid, Vec<u32>> = BTreeMap::new();
+    let mut rejected_ref_intervals: BTreeMap<(u32, ContigId), Vec<(u32, u32)>> = BTreeMap::new();
     let mut site_has_pass: BTreeMap<AlleleUid, bool> = BTreeMap::new();
 
     for (sidx, &subject) in subjects.iter().enumerate() {
         let sidx_u32 = u32::try_from(sidx).unwrap_or(u32::MAX);
-        for cid in engine.callsets_for_subject(subject) {
-            let Some(meta_cs) = engine.callset(cid) else {
-                continue;
-            };
-            if meta_cs.status != warptile_catalog::CallsetStatus::Active {
-                continue;
-            }
-            if modality.is_some_and(|m| meta_cs.modality != m) {
-                continue;
-            }
+        // Collect active germline callsets ordered by modality precedence (highest first).
+        let mut callsets: Vec<(usize, warptile_core::CallsetId)> = engine
+            .callsets_for_subject(subject)
+            .into_iter()
+            .filter_map(|cid| {
+                let meta_cs = engine.callset(cid)?;
+                if meta_cs.status != warptile_catalog::CallsetStatus::Active {
+                    return None;
+                }
+                if meta_cs.partition != warptile_core::PartitionKind::GermlineDiploid {
+                    return None;
+                }
+                if modality.is_some_and(|m| meta_cs.modality != m) {
+                    return None;
+                }
+                Some((mod_rank(meta_cs.modality), cid))
+            })
+            .collect();
+        callsets.sort_by_key(|&(rank, cid)| (rank, std::cmp::Reverse(cid.0)));
+
+        let mut decided_alleles: std::collections::HashSet<AlleleUid> =
+            std::collections::HashSet::new();
+        let mut covered_ref_by_contig: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
+
+        for (_, cid) in callsets {
             let bytes = engine.read_callset_capsule(cid).await?;
             let capsule = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
+
             for rec in &capsule.records {
+                if !decided_alleles.insert(rec.allele_uid) {
+                    // Already resolved by a higher-precedence callset for this subject.
+                    continue;
+                }
                 let filter_pass =
                     rec.filter.is_empty() || rec.filter.iter().any(|f| f == "PASS" || f == ".");
                 if pass_only {
@@ -347,6 +449,41 @@ pub(crate) async fn collect_capsule_call_rejections(
                         .entry(rec.allele_uid)
                         .or_default()
                         .push(sidx_u32);
+                    if rec.gt.is_called_ref_only()
+                        && let warptile_core::LocusAnchor::Linear {
+                            contig, pos_0based, ..
+                        } = rec.anchor
+                    {
+                        rejected_ref_intervals
+                            .entry((sidx_u32, contig))
+                            .or_default()
+                            .push((pos_0based, pos_0based.saturating_add(1)));
+                    }
+                }
+            }
+
+            if min_dp.is_some() || min_gq.is_some() {
+                for block in &capsule.ref_blocks {
+                    if block.band == warptile_core::CallabilityBand::Band0Uncallable
+                        || block.start_0based >= block.end_0based_excl
+                    {
+                        continue;
+                    }
+                    let dp_ok = min_dp.is_none_or(|d| block.min_dp >= d);
+                    let gq_ok = min_gq.is_none_or(|g| block.min_gq >= g);
+                    let covered = covered_ref_by_contig.entry(block.contig).or_default();
+                    let uncovered =
+                        subtract_covered(block.start_0based, block.end_0based_excl, covered);
+                    if (!dp_ok || !gq_ok) && !uncovered.is_empty() {
+                        rejected_ref_intervals
+                            .entry((sidx_u32, block.contig))
+                            .or_default()
+                            .extend_from_slice(&uncovered);
+                    }
+                    for (s, e) in uncovered {
+                        covered.push((s, e));
+                    }
+                    merge_sorted_intervals(covered);
                 }
             }
         }
@@ -354,6 +491,9 @@ pub(crate) async fn collect_capsule_call_rejections(
     for list in rejected_calls.values_mut() {
         list.sort_unstable();
         list.dedup();
+    }
+    for spans in rejected_ref_intervals.values_mut() {
+        merge_sorted_intervals(spans);
     }
     let rejected_sites: BTreeSet<AlleleUid> = if pass_only {
         site_has_pass
@@ -363,7 +503,59 @@ pub(crate) async fn collect_capsule_call_rejections(
     } else {
         BTreeSet::new()
     };
-    Ok((rejected_calls, rejected_sites))
+    Ok(CapsuleRejections {
+        calls: rejected_calls,
+        ref_intervals: rejected_ref_intervals,
+        sites: rejected_sites,
+    })
+}
+
+fn subtract_covered(start: u32, end: u32, covered: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    for &(cs, ce) in covered {
+        if ce <= cur {
+            continue;
+        }
+        if cs >= end {
+            break;
+        }
+        if cs > cur {
+            out.push((cur, cs));
+        }
+        cur = cur.max(ce);
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+fn merge_sorted_intervals(spans: &mut Vec<(u32, u32)>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0_usize;
+    for read in 1..spans.len() {
+        let Some(&(s, e)) = spans.get(read) else {
+            continue;
+        };
+        if let Some(last) = spans.get_mut(write) {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+            } else {
+                write += 1;
+                if let Some(slot) = spans.get_mut(write) {
+                    *slot = (s, e);
+                }
+            }
+        }
+    }
+    spans.truncate(write + 1);
 }
 
 /// Formats a [`StatsCountReport`] as tab-separated tables (`COHORT`, optional `CONTIG`, `GROUP`,

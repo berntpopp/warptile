@@ -1,12 +1,12 @@
 //! Spec-exact upstream VG / `GBWTGraph` `.gbz` binary encoder (versions `1..=4`) for round-trip
-//! testing and interoperability verification of [`crate::gbz_vg::decode_vg_gbz`].
+//! testing and interoperability verification of `warptile_io::decode_vg_gbz`.
 
 use std::collections::BTreeMap;
 
 use warptile_core::CoreError;
-
-use crate::gbz::{GbzGraph, VG_GBZ_MAGIC_U32};
-use crate::gbz_vg::{VG_GBWT_MAGIC_U32, VG_GRAPH_MAGIC_U32, VG_META_MAGIC_U32};
+use warptile_io::{
+    GbzGraph, VG_GBWT_MAGIC_U32, VG_GBZ_MAGIC_U32, VG_GRAPH_MAGIC_U32, VG_META_MAGIC_U32,
+};
 
 /// Simple-SDS little-endian 64-bit element writer.
 struct SdsWriter {
@@ -518,22 +518,26 @@ pub fn encode_vg_gbz(graph: &GbzGraph, gbz_version: u32) -> Result<Vec<u8>, Core
     }
     // Optional document array samples (absent)
     w.write_u64(0);
-    // Metadata
-    w.write_u32(VG_META_MAGIC_U32);
-    w.write_u32(2);
-    w.write_u64(u64::try_from(sample_names.len()).unwrap_or(0));
-    w.write_u64(u64::try_from(graph.walks.len()).unwrap_or(0));
-    w.write_u64(u64::try_from(contig_names.len()).unwrap_or(0));
-    w.write_u64(0x0001 | 0x0002 | 0x0004);
-    w.write_u64(u64::try_from(path_names.len()).unwrap_or(0));
+    // Optional GBWT Metadata (Simple-SDS optional structure: `u64` word count + payload).
+    let mut mw = SdsWriter::new();
+    mw.write_u32(VG_META_MAGIC_U32);
+    mw.write_u32(2);
+    mw.write_u64(u64::try_from(sample_names.len()).unwrap_or(0));
+    mw.write_u64(u64::try_from(graph.walks.len()).unwrap_or(0));
+    mw.write_u64(u64::try_from(contig_names.len()).unwrap_or(0));
+    mw.write_u64(0x0001 | 0x0002 | 0x0004);
+    mw.write_u64(u64::try_from(path_names.len()).unwrap_or(0));
     for (s, c, p, f) in path_names {
-        w.write_u32(s);
-        w.write_u32(c);
-        w.write_u32(p);
-        w.write_u32(f);
+        mw.write_u32(s);
+        mw.write_u32(c);
+        mw.write_u32(p);
+        mw.write_u32(f);
     }
-    w.write_dictionary(&sample_names);
-    w.write_dictionary(&contig_names);
+    mw.write_dictionary(&sample_names);
+    mw.write_dictionary(&contig_names);
+    assert!(mw.buf.len().is_multiple_of(8));
+    w.write_u64(u64::try_from(mw.buf.len() / 8).unwrap_or(0));
+    w.buf.extend_from_slice(&mw.buf);
 
     // 4. GBWTGraph
     w.write_u32(VG_GRAPH_MAGIC_U32);
@@ -556,7 +560,11 @@ pub fn encode_vg_gbz(graph: &GbzGraph, gbz_version: u32) -> Result<Vec<u8>, Core
         3 => w.write_string_array(&seq_slices),
         4 => w.write_compressed_string_array(&seq_slices)?,
         5 => w.write_dedup_string_array(&seq_slices)?,
-        _ => unreachable!(),
+        _ => {
+            return Err(CoreError::Codec(format!(
+                "unsupported GBWTGraph version {graph_ver}"
+            )));
+        }
     }
     // Empty translation structure
     w.write_string_array(&[]);

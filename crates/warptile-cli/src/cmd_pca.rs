@@ -66,6 +66,12 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     let mut lines: Lines;
     let width;
     if let Some(path) = &args.project {
+        if args.filter.expression.is_some() {
+            return Err(CoreError::Codec(
+                "--where cannot be combined with --project (projection uses the loadings file sites)"
+                    .to_owned(),
+            ));
+        }
         let loadings = read_loadings(path, &engine, &mut meta)?;
         width = loadings.loadings.eigenvalues.len();
         lines = project(args, kept_people, &loadings, &engine, &meta, &mut result)?;
@@ -83,13 +89,23 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
         )?;
         let primary_auto = (!args.all_contigs && !region_filter.active)
             .then(|| primary_autosome_contigs(&meta.contigs));
-        let prefilter = build_filtered_alleles_by_window(
-            selected.as_ref().map(SelectedAlleles::by_window),
-            &region_filter,
-            primary_auto.as_ref(),
-            &mut meta,
-        )?;
+        // Only materialize per-window allele lists when `--where` or `--regions`/`--bed` is active,
+        // or when `--alleles` is supplied; when only excluding decoy autosomes on an unfiltered
+        // store, prune per primary autosome contig at the window/contig level (zero full site-index RAM).
+        let has_decoy_autosomes = primary_auto.as_ref().is_some_and(|prim| {
+            meta.contigs.iter().any(|(cid, name)| {
+                warptile_io::classify_contig_ploidy(name)
+                    == warptile_core::ContigPloidyKind::Autosome
+                    && !prim.contains(&cid)
+            })
+        });
         let (alleles, choice) = if let Some(path) = &args.alleles {
+            let prefilter = build_filtered_alleles_by_window(
+                selected.as_ref().map(SelectedAlleles::by_window),
+                &region_filter,
+                primary_auto.as_ref(),
+                &mut meta,
+            )?;
             let mut from_file = read_alleles(path, &mut meta)?;
             if let Some(allowed) = &prefilter {
                 from_file.retain(|w, uids| {
@@ -101,10 +117,47 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
                 });
             }
             (from_file, choice_of(path)?)
-        } else {
+        } else if selected.is_some() || region_filter.active {
+            let prefilter = build_filtered_alleles_by_window(
+                selected.as_ref().map(SelectedAlleles::by_window),
+                &region_filter,
+                primary_auto.as_ref(),
+                &mut meta,
+            )?;
             if let Some(allowed) = prefilter {
                 plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
             }
+            let found = engine.prune(&plan, &pruning(&args.sites)?)?;
+            describe(&mut result, &args.sites, &found);
+            (found.kept, rule(&args.sites))
+        } else if has_decoy_autosomes && let Some(prim) = &primary_auto {
+            // Prune each primary autosome contig directly without reading the whole site index.
+            let prune_cfg = pruning(&args.sites)?;
+            let mut merged = warptile_analytics::Pruned {
+                kept: warptile_analytics::AllelesByWindow::new(),
+                count: 0,
+                usable: 0,
+            };
+            for &cid in prim {
+                plan.restrict(
+                    warptile_analytics::GwasRegion {
+                        contig: Some(cid),
+                        start_0based: None,
+                        end_0based_excl: None,
+                    },
+                    None,
+                );
+                let part = engine.prune(&plan, &prune_cfg)?;
+                merged.count = merged.count.saturating_add(part.count);
+                merged.usable = merged.usable.saturating_add(part.usable);
+                for (w, uids) in part.kept {
+                    merged.kept.entry(w).or_default().extend(uids);
+                }
+            }
+            plan.restrict(warptile_analytics::GwasRegion::default(), None);
+            describe(&mut result, &args.sites, &merged);
+            (merged.kept, rule(&args.sites))
+        } else {
             let found = engine.prune(&plan, &pruning(&args.sites)?)?;
             describe(&mut result, &args.sites, &found);
             (found.kept, rule(&args.sites))

@@ -208,6 +208,14 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     if args.matrix.export_matrix.is_none() && args.out.as_os_str().is_empty() {
         return Err(bad("--out is required unless --export-matrix is supplied"));
     }
+    if args
+        .matrix
+        .export_matrix
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err(bad("--export-matrix path cannot be empty"));
+    }
     let pruning = pruning(&args.sites)?;
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
@@ -231,16 +239,19 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
         }
         if !args.out.as_os_str().is_empty() {
             let found = engine.prune(&plan, &pruning)?;
-            if found.count > 0 {
-                let rule = rule(&args.sites);
-                let mut text = format!("{CHOICE}{rule}\nCHROM\tPOS\tREF\tALT\n");
-                for_each_name(&found.kept, &mut meta, |_, name| {
-                    let _ = writeln!(text, "{name}");
-                })?;
-                write_file(&args.out, &text)?;
-                describe(&mut result, &args.sites, &found);
-                set(&mut result, "out", json!(args.out.display().to_string()));
+            if found.count == 0 {
+                return Err(bad(
+                    "no position on an autosome passes --min-maf and --min-call-rate",
+                ));
             }
+            let rule = rule(&args.sites);
+            let mut text = format!("{CHOICE}{rule}\nCHROM\tPOS\tREF\tALT\n");
+            for_each_name(&found.kept, &mut meta, |_, name| {
+                let _ = writeln!(text, "{name}");
+            })?;
+            write_file(&args.out, &text)?;
+            describe(&mut result, &args.sites, &found);
+            set(&mut result, "out", json!(args.out.display().to_string()));
         }
         state_basis(&engine, &mut result);
         return Ok(finish(result, started, engine.range_fetch_stats()));
@@ -359,8 +370,10 @@ fn export_ld_matrix(
         }
         LdMatrixFormat::Npz => {
             let bytes = encode_ld_matrix_npz(&matrix, args.matrix.include_diagonal)?;
-            std::fs::write(path, &bytes)
+            let mut out = crate::output::OutputFile::create(path)?;
+            std::io::Write::write_all(&mut out, &bytes)
                 .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display())))?;
+            out.commit()?;
             "npz"
         }
     };

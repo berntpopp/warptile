@@ -96,17 +96,25 @@ fn single_pass_qc_sample_site_sex_roh_kinship_and_trio_mendel() {
         } else if i % 4 == 0 {
             ("0/1:40", "0/0:40", "0/1:40", "0/1:40", "0/0:40")
         } else if i % 4 == 1 {
-            ("0/0:40", "0/1:40", "0/1:40", "0/0:40", "1/1:40")
+            ("0/0:40", "0/1:40", "0/1:40", "./.:0", "1/1:40")
         } else if i % 4 == 2 {
             ("1/1:40", "0/1:40", "0/1:40", "1/1:40", "0/0:40")
         } else {
-            ("0/1:40", "1/1:40", "1/1:40", "0/1:40", "1/1:40")
+            // 50% missingness in DUP at odd sites (tests H8 exact jointly-called KING kinship!).
+            ("0/1:40", "1/1:40", "1/1:40", "./.:0", "1/1:40")
         };
         let _ = writeln!(
             vcf,
             "chr1\t{pos}\t.\t{r}\t{a}\t50\tPASS\t.\tGT:GQ\t{dad}\t{mom}\t{kid}\t{dup}\t{roh}"
         );
     }
+    // Multiallelic position on chr1 where MOM is 1/2 (tests M4: counted as ONE het, not two!).
+    vcf.push_str(
+        "chr1\t2000000\t.\tC\tA\t50\tPASS\t.\tGT:GQ\t0/0:40\t0/1:40\t0/0:40\t0/0:40\t0/0:40\n",
+    );
+    vcf.push_str(
+        "chr1\t2000000\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t0/0:40\t0/1:40\t0/0:40\t0/0:40\t0/0:40\n",
+    );
     for i in 0..15_u32 {
         let pos = 10_000_000 + i * 10_000;
         let _ = writeln!(
@@ -151,8 +159,9 @@ fn single_pass_qc_sample_site_sex_roh_kinship_and_trio_mendel() {
         "--plaintext",
     ]);
     assert_eq!(qc_json["summary"]["samples"], 5);
-    assert_eq!(qc_json["summary"]["autosomal_sites"], 40);
+    assert_eq!(qc_json["summary"]["autosomal_sites"], 41);
     assert_eq!(qc_json["summary"]["trios"], 1);
+    assert_eq!(qc_json["summary"]["skipped_trios"], 0);
     assert!(
         qc_json["summary"]["kinship_pairs_above_threshold"]
             .as_u64()
@@ -166,13 +175,28 @@ fn single_pass_qc_sample_site_sex_roh_kinship_and_trio_mendel() {
     assert_eq!(find("DAD")["sex_concordant"], "yes");
     assert_eq!(find("MOM")["sex_inferred"], "XX");
     assert_eq!(find("MOM")["sex_concordant"], "yes");
+    // H4: XX female has call_rate == 1.0 & f_miss == 0.0 despite chrY sites!
+    assert!((find("MOM")["call_rate"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!(find("MOM")["f_miss"].as_f64().unwrap().abs() < 1e-9);
+    // M4: MOM has 20 autosomal biallelic hets + 1 multiallelic 1/2 het + 15 chrX hets = 36 (NOT 37)!
+    assert_eq!(find("MOM")["n_het"], 36);
+    // H8: DUP has 50% missingness vs DAD, yet jointly-called KING phi remains ~0.5 (> 0.45)!
     assert!(find("DAD")["max_kinship"].as_f64().unwrap() > 0.45);
     assert!(find("DUP")["max_kinship"].as_f64().unwrap() > 0.45);
     assert!(find("ROH_S")["f_roh"].as_f64().unwrap() > 0.9);
     assert!(find("ROH_S")["roh_segments"].as_u64().unwrap() >= 1);
     assert!(find("DAD")["ti_tv"].as_f64().unwrap() > 1.0);
+    // H3: chrY sites must report hwe_mid_p == null (NA)!
+    let y_site = qc_json["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["chrom"] == "chrY")
+        .unwrap();
+    assert!(y_site["hwe_mid_p"].is_null());
 
     let trio = &qc_json["trios"][0];
+    assert_eq!(trio["family"], "FAM1");
     assert_eq!(trio["child"], "KID");
     assert_eq!(trio["tested_sites"], 40);
     assert_eq!(trio["mendel_errors"], 1);
@@ -525,68 +549,38 @@ fn pca_and_qc_support_where_bed_and_exclude_gl_decoy_contigs_by_default() {
     init_and_ingest(&store, &vcf_path, None);
     let s_str = store.to_str().unwrap();
 
-    let r_def = run_json(&[
-        "pca",
-        "--store",
-        s_str,
-        "--components",
-        "2",
-        "--indep-pairwise",
-        "1kb",
-        "1",
-        "0.99",
-        "--min-maf",
-        "0.05",
-        "--out",
-        pca_default.to_str().unwrap(),
-        "--plaintext",
-    ]);
-    assert_eq!(r_def["usable_sites"], 20);
-
-    let r_all = run_json(&[
-        "pca",
-        "--store",
-        s_str,
-        "--all-contigs",
-        "--components",
-        "2",
-        "--indep-pairwise",
-        "1kb",
-        "1",
-        "0.99",
-        "--min-maf",
-        "0.05",
-        "--out",
-        pca_all.to_str().unwrap(),
-        "--plaintext",
-    ]);
-    assert_eq!(r_all["usable_sites"], 30);
-
-    let r_where = run_json(&[
-        "pca",
-        "--store",
-        s_str,
-        "--where",
-        "af >= 0.05",
-        "--bed",
-        bed_path.to_str().unwrap(),
-        "--components",
-        "2",
-        "--indep-pairwise",
-        "1kb",
-        "1",
-        "0.99",
-        "--min-maf",
-        "0.05",
-        "--out",
-        pca_where.to_str().unwrap(),
-        "--plaintext",
-    ]);
-    assert_eq!(r_where["usable_sites"], 10);
+    let run_pca = |out: &std::path::Path, extra: &[&str]| {
+        let mut args = vec![
+            "pca",
+            "--store",
+            s_str,
+            "--components",
+            "2",
+            "--indep-pairwise",
+            "1kb",
+            "1",
+            "0.99",
+            "--min-maf",
+            "0.05",
+            "--out",
+            out.to_str().unwrap(),
+            "--plaintext",
+        ];
+        args.extend_from_slice(extra);
+        run_json(&args)
+    };
+    assert_eq!(run_pca(&pca_default, &[])["usable_sites"], 20);
+    assert_eq!(run_pca(&pca_all, &["--all-contigs"])["usable_sites"], 30);
+    assert_eq!(
+        run_pca(
+            &pca_where,
+            &["--where", "af >= 0.05", "--bed", bed_path.to_str().unwrap()]
+        )["usable_sites"],
+        10
+    );
 
     let qc_def = run_json(&["qc", "--store", s_str, "--format", "json", "--plaintext"]);
     assert_eq!(qc_def["summary"]["autosomal_sites"], 20);
-
     let qc_bed = run_json(&[
         "qc",
         "--store",
@@ -600,4 +594,35 @@ fn pca_and_qc_support_where_bed_and_exclude_gl_decoy_contigs_by_default() {
         "--plaintext",
     ]);
     assert_eq!(qc_bed["summary"]["autosomal_sites"], 10);
+
+    // M5: --oadp without --project and --project with --regions must be rejected cleanly.
+    for bad_args in [
+        vec![
+            "pca",
+            "--store",
+            s_str,
+            "--oadp",
+            "--out",
+            pca_default.to_str().unwrap(),
+            "--plaintext",
+        ],
+        vec![
+            "pca",
+            "--store",
+            s_str,
+            "--project",
+            pca_default.to_str().unwrap(),
+            "--regions",
+            "chr1",
+            "--out",
+            pca_all.to_str().unwrap(),
+            "--plaintext",
+        ],
+    ] {
+        let res = Command::new(warptile_bin())
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert!(!res.status.success());
+    }
 }

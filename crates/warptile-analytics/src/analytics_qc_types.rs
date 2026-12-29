@@ -1,15 +1,19 @@
-//! Public types, Wigginton exact HWE mid-p, `Ti/Tv` classifier, inline ROH tracker, and inline
-//! KING-robust kinship accumulator for single-pass `warptile qc`.
+//! Public types, Wigginton exact HWE mid-p delegation, `Ti/Tv` classifier, inline ROH tracker,
+//! and exact jointly-called KING-robust kinship accumulator for single-pass `warptile qc`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
 
+use crate::analytics_stats_count::types::{
+    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR,
+};
+
 /// Trio definition indexed into [`QcOptions::subjects`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QcTrio {
-    /// Family identifier.
+    /// Family identifier (real `FID` from PED/FAM).
     pub family_id: String,
     /// Subject index of the child.
     pub child_idx: u32,
@@ -62,21 +66,21 @@ pub struct QcOptions {
 pub struct QcSampleMetrics {
     /// Global subject identifier.
     pub subject: GlobalSubjectId,
-    /// Total autosomal + evaluated sites.
+    /// Total eligible (non-absent) sites evaluated for this sample.
     pub n_sites: u64,
     /// Called genotypes.
     pub n_called: u64,
-    /// Missing genotypes.
+    /// Missing genotypes (excluding zero-copy absent loci such as female chrY).
     pub n_missing: u64,
     /// Sample call rate (`n_called / n_sites`).
     pub call_rate: f64,
     /// Sample missingness (`n_missing / n_sites`, `plink2 --missing` `F_MISS`).
     pub f_miss: f64,
-    /// Homozygous reference genotypes.
+    /// Homozygous reference genotypes (includes hemizygous ref on haploid loci).
     pub n_hom_ref: u64,
-    /// Heterozygous genotypes.
+    /// Diploid heterozygous genotypes (haploid calls are never counted as het).
     pub n_het: u64,
-    /// Homozygous alternate genotypes.
+    /// Homozygous alternate genotypes (includes hemizygous alt on haploid loci).
     pub n_hom_alt: u64,
     /// Transition alternate allele calls.
     pub n_ts: u64,
@@ -84,15 +88,15 @@ pub struct QcSampleMetrics {
     pub n_tv: u64,
     /// Transition/transversion ratio (`n_ts / n_tv`).
     pub ti_tv: Option<f64>,
-    /// Heterozygous to homozygous-alt ratio (`n_het / n_hom_alt`).
+    /// Diploid heterozygous to homozygous-alt ratio (`n_het / n_hom_alt`).
     pub het_hom_ratio: Option<f64>,
     /// Number of cohort singleton (`AC == 1`) alleles carried.
     pub n_singletons: u64,
-    /// Autosomal method-of-moments inbreeding coefficient `F_het` (`plink2 --het`).
+    /// Autosomal biallelic diploid method-of-moments inbreeding coefficient `F_het` (`plink2 --het`).
     pub inbreeding_f: Option<f64>,
     /// Called non-PAR `chrX` sites.
     pub x_called: u32,
-    /// Heterozygous non-PAR `chrX` sites.
+    /// Diploid heterozygous non-PAR `chrX` sites.
     pub x_het: u32,
     /// Non-PAR `chrX` inbreeding coefficient `F_X`.
     pub x_f: Option<f64>,
@@ -106,10 +110,10 @@ pub struct QcSampleMetrics {
     pub roh_total_bp: u64,
     /// Fraction of autosomal covered span in ROH (`F_ROH`).
     pub f_roh: f64,
-    /// Maximum pairwise KING-robust kinship coefficient with any other sample.
+    /// Maximum pairwise KING-robust kinship coefficient with any other sample (`None` if skipped).
     pub max_kinship: Option<f64>,
-    /// Count of other samples with KING kinship `>= kinship_threshold`.
-    pub n_relatives: u32,
+    /// Count of other samples with KING kinship `>= kinship_threshold` (`None` if kinship skipped).
+    pub n_relatives: Option<u32>,
 }
 
 /// Per-site QC metrics computed in the same scan.
@@ -121,36 +125,36 @@ pub struct QcSiteMetrics {
     pub pos_0based: u32,
     /// Canonical allele identifier.
     pub allele_uid: AlleleUid,
-    /// Alternate allele count in the evaluated cohort.
+    /// Alternate allele count in the evaluated cohort (ploidy- and `*`-aware).
     pub ac: u64,
-    /// Total allele number in the evaluated cohort.
+    /// Total non-star allele number in the evaluated cohort (ploidy- and `*`-aware).
     pub an: u64,
     /// Alternate allele frequency (`ac / an`).
     pub af: f64,
-    /// Called diploid/haploid subjects.
+    /// Called subjects (excluding absent zero-copy loci).
     pub n_called: u64,
-    /// Missing subjects.
+    /// Missing subjects (excluding absent zero-copy loci).
     pub n_missing: u64,
-    /// Site call rate.
+    /// Site call rate (`n_called / (n_called + n_missing)`).
     pub call_rate: f64,
-    /// Site missingness (`GENO`).
+    /// Site missingness (`GENO = n_missing / (n_called + n_missing)`).
     pub geno_miss: f64,
-    /// Homozygous reference subject count.
+    /// Diploid non-star homozygous reference subject count.
     pub n_hom_ref: u64,
-    /// Heterozygous subject count.
+    /// Diploid non-star heterozygous subject count.
     pub n_het: u64,
-    /// Homozygous alternate subject count.
+    /// Diploid non-star homozygous alternate subject count.
     pub n_hom_alt: u64,
-    /// Exact Wigginton HWE mid-p value (1.0 when non-polymorphic / < 2 diploid calls).
-    pub hwe_mid_p: f64,
-    /// Site-level inbreeding coefficient `1 - O_het / E_het`.
+    /// Exact Wigginton HWE mid-p value over diploid non-star calls (`None` on haploid/chrY/chrM/multiallelic).
+    pub hwe_mid_p: Option<f64>,
+    /// Site-level inbreeding coefficient `1 - O_het / E_het` over diploid non-star calls.
     pub inbreeding_f: Option<f64>,
 }
 
 /// Per-trio Mendelian QC summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QcTrioMetrics {
-    /// Family identifier.
+    /// Family identifier (`FID` from PED/FAM).
     pub family_id: String,
     /// Child subject ID.
     pub child: GlobalSubjectId,
@@ -158,7 +162,7 @@ pub struct QcTrioMetrics {
     pub father: GlobalSubjectId,
     /// Mother subject ID.
     pub mother: GlobalSubjectId,
-    /// Autosomal sites where all three trio members were called.
+    /// Autosomal biallelic diploid sites where all three trio members were called.
     pub tested_sites: u64,
     /// Number of Mendelian genotype incompatibilities.
     pub mendel_errors: u64,
@@ -175,9 +179,9 @@ pub struct QcReport {
     pub sites: Vec<QcSiteMetrics>,
     /// Per-trio Mendelian QC rows.
     pub trios: Vec<QcTrioMetrics>,
-    /// Total variant sites scanned across all contigs.
+    /// Total variant alleles scanned across all contigs.
     pub total_sites: u64,
-    /// Autosomal variant sites scanned.
+    /// Autosomal variant positions scanned.
     pub autosomal_sites: u64,
     /// Gap-excluded autosomal covered genomic span (bp) used for `F_ROH`.
     pub autosomal_covered_bp: u64,
@@ -185,8 +189,8 @@ pub struct QcReport {
     pub x_sites: u32,
     /// Non-PAR `chrY` sites.
     pub y_sites: u32,
-    /// Pairwise relationships exceeding `kinship_threshold`.
-    pub kinship_pairs_above_threshold: u64,
+    /// Pairwise relationships exceeding `kinship_threshold` (`None` when kinship was skipped).
+    pub kinship_pairs_above_threshold: Option<u64>,
 }
 
 /// Classifies a single-base substitution into transition (`Some(true)`), transversion
@@ -209,93 +213,11 @@ pub fn classify_ts_tv(ref_bases: &[u8], alt_bases: &[u8]) -> Option<bool> {
 }
 
 /// Exact Wigginton et al. (2005) Hardy-Weinberg equilibrium mid-p value from `(n_hom_ref, n_het, n_hom_alt)`.
+///
+/// Delegates to [`warptile_core::popgen::hwe_mid_p`].
 #[must_use]
 pub fn exact_hwe_mid_p(n_hom_ref: u64, n_het: u64, n_hom_alt: u64) -> f64 {
-    let n = n_hom_ref.saturating_add(n_het).saturating_add(n_hom_alt);
-    if n == 0 {
-        return 1.0;
-    }
-    let obs_hom1 = n_hom_ref.min(n_hom_alt);
-    let rare_copies = 2_u64.saturating_mul(obs_hom1).saturating_add(n_het);
-    if rare_copies == 0 || rare_copies == 2_u64.saturating_mul(n) {
-        return 1.0;
-    }
-    let Ok(rare_usize) = usize::try_from(rare_copies) else {
-        return 1.0;
-    };
-    let mut probs = vec![0.0_f64; rare_usize.saturating_add(1)];
-    let mut mid = u64::try_from(
-        u128::from(rare_copies).saturating_mul(u128::from(
-            2_u64.saturating_mul(n).saturating_sub(rare_copies),
-        )) / u128::from(2_u64.saturating_mul(n)),
-    )
-    .unwrap_or(0);
-    if (mid & 1) != (rare_copies & 1) {
-        mid = mid.saturating_add(1);
-    }
-    mid = mid.min(rare_copies);
-    if let Some(slot) = probs.get_mut(usize::try_from(mid).unwrap_or(0)) {
-        *slot = 1.0;
-    }
-    let mut sum = 1.0_f64;
-
-    let mut curr_hets = mid;
-    let mut hom_rare = (rare_copies.saturating_sub(mid)) / 2;
-    let mut hom_common = n.saturating_sub(curr_hets).saturating_sub(hom_rare);
-    while curr_hets >= 2 {
-        let p_curr = probs
-            .get(usize::try_from(curr_hets).unwrap_or(0))
-            .copied()
-            .unwrap_or(0.0);
-        let num = f64_u64(curr_hets) * f64_u64(curr_hets - 1);
-        let den = 4.0 * f64_u64(hom_rare + 1) * f64_u64(hom_common + 1);
-        let p_next = p_curr * num / den;
-        if let Some(slot) = probs.get_mut(usize::try_from(curr_hets - 2).unwrap_or(0)) {
-            *slot = p_next;
-        }
-        sum += p_next;
-        curr_hets -= 2;
-        hom_rare += 1;
-        hom_common += 1;
-    }
-
-    curr_hets = mid;
-    hom_rare = (rare_copies.saturating_sub(mid)) / 2;
-    hom_common = n.saturating_sub(curr_hets).saturating_sub(hom_rare);
-    while curr_hets + 2 <= rare_copies {
-        let p_curr = probs
-            .get(usize::try_from(curr_hets).unwrap_or(0))
-            .copied()
-            .unwrap_or(0.0);
-        let num = 4.0 * f64_u64(hom_rare) * f64_u64(hom_common);
-        let den = f64_u64(curr_hets + 2) * f64_u64(curr_hets + 1);
-        let p_next = p_curr * num / den;
-        if let Some(slot) = probs.get_mut(usize::try_from(curr_hets + 2).unwrap_or(0)) {
-            *slot = p_next;
-        }
-        sum += p_next;
-        curr_hets += 2;
-        hom_rare = hom_rare.saturating_sub(1);
-        hom_common = hom_common.saturating_sub(1);
-    }
-
-    let target = probs
-        .get(usize::try_from(n_het).unwrap_or(0))
-        .copied()
-        .unwrap_or(0.0);
-    let mut p_less = 0.0_f64;
-    let mut p_eq = 0.0_f64;
-    for &p in &probs {
-        if p == 0.0 {
-            continue;
-        }
-        if (p - target).abs() <= target * 1e-12 {
-            p_eq += p;
-        } else if p < target {
-            p_less += p;
-        }
-    }
-    ((p_less + 0.5 * p_eq) / sum).clamp(0.0, 1.0)
+    warptile_core::popgen::hwe_mid_p(n_hom_ref, n_het, n_hom_alt)
 }
 
 pub(crate) fn f64_u64(v: u64) -> f64 {
@@ -348,12 +270,17 @@ impl RohTracker {
     }
 }
 
-/// Dense upper-triangle KING-robust kinship accumulator for cohorts `<= 4,096` samples.
+/// Dense upper-triangle KING-robust kinship accumulator with exact jointly-called per-pair
+/// heterozygote denominators (`N_het_i_joint = total_het[i] - het_i_missing_j[i, j]`).
 pub(crate) struct KinshipAcc {
     n: usize,
-    het_count: Vec<u64>,
-    het_both: Vec<u64>,
-    ibs0: Vec<u64>,
+    het_total: Vec<u32>,
+    het_both: Vec<u32>,
+    ibs0: Vec<u32>,
+    /// Sites where sample `i` (`i < j`) is diploid het AND sample `j` is uncalled.
+    het_i_miss_j: Vec<u32>,
+    /// Sites where sample `j` (`i < j`) is diploid het AND sample `i` is uncalled.
+    het_j_miss_i: Vec<u32>,
 }
 
 impl KinshipAcc {
@@ -361,9 +288,11 @@ impl KinshipAcc {
         let tri = n.saturating_mul(n.saturating_sub(1)) / 2;
         Self {
             n,
-            het_count: vec![0; n],
+            het_total: vec![0; n],
             het_both: vec![0; tri],
             ibs0: vec![0; tri],
+            het_i_miss_j: vec![0; tri],
+            het_j_miss_i: vec![0; tri],
         }
     }
 
@@ -373,21 +302,26 @@ impl KinshipAcc {
             + b.saturating_sub(a).saturating_sub(1)
     }
 
-    pub(crate) fn add_site(&mut self, gt: &[u8]) {
+    /// Accumulates one autosomal biallelic diploid site using shared state bytes.
+    pub(crate) fn add_site(&mut self, states: &[u8]) {
         let mut hets = Vec::new();
         let mut hom_refs = Vec::new();
         let mut hom_alts = Vec::new();
-        for (i, &g) in gt.iter().enumerate() {
-            match g {
+        let mut uncalled = Vec::new();
+        for (i, &state) in states.iter().enumerate() {
+            if (state & (GT_ABSENT | GT_MISSING | GT_HAPLOID | GT_STAR)) != 0 {
+                uncalled.push(i);
+                continue;
+            }
+            match state & GT_DOSAGE_MASK {
                 0 => hom_refs.push(i),
                 1 => {
-                    if let Some(slot) = self.het_count.get_mut(i) {
+                    if let Some(slot) = self.het_total.get_mut(i) {
                         *slot = slot.saturating_add(1);
                     }
                     hets.push(i);
                 }
-                2 => hom_alts.push(i),
-                _ => {}
+                _ => hom_alts.push(i),
             }
         }
         for (idx_a, &a) in hets.iter().enumerate() {
@@ -406,23 +340,42 @@ impl KinshipAcc {
                 }
             }
         }
+        for &h in &hets {
+            for &m in &uncalled {
+                if h < m {
+                    let p = self.pair_idx(h, m);
+                    if let Some(slot) = self.het_i_miss_j.get_mut(p) {
+                        *slot = slot.saturating_add(1);
+                    }
+                } else if m < h {
+                    let p = self.pair_idx(m, h);
+                    if let Some(slot) = self.het_j_miss_i.get_mut(p) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
     }
 
-    pub(crate) fn summarize(&self, threshold: f64) -> (Vec<Option<f64>>, Vec<u32>, u64) {
+    pub(crate) fn summarize(&self, threshold: f64) -> (Vec<Option<f64>>, Vec<Option<u32>>, u64) {
         let mut max_phi: Vec<Option<f64>> = vec![None; self.n];
         let mut rel_count: Vec<u32> = vec![0; self.n];
         let mut total_pairs = 0_u64;
         for i in 0..self.n {
-            let hi = self.het_count.get(i).copied().unwrap_or(0);
+            let het_a = u64::from(self.het_total.get(i).copied().unwrap_or(0));
             for j in (i + 1)..self.n {
-                let hj = self.het_count.get(j).copied().unwrap_or(0);
+                let het_b = u64::from(self.het_total.get(j).copied().unwrap_or(0));
+                let p = self.pair_idx(i, j);
+                let hi =
+                    het_a.saturating_sub(u64::from(self.het_i_miss_j.get(p).copied().unwrap_or(0)));
+                let hj =
+                    het_b.saturating_sub(u64::from(self.het_j_miss_i.get(p).copied().unwrap_or(0)));
                 let min_h = hi.min(hj);
                 if min_h == 0 {
                     continue;
                 }
-                let p = self.pair_idx(i, j);
-                let n11 = self.het_both.get(p).copied().unwrap_or(0);
-                let n02 = self.ibs0.get(p).copied().unwrap_or(0);
+                let n11 = u64::from(self.het_both.get(p).copied().unwrap_or(0));
+                let n02 = u64::from(self.ibs0.get(p).copied().unwrap_or(0));
                 let phi = 0.5
                     - (f64_u64(hi.saturating_add(hj)) - 2.0 * f64_u64(n11) + 4.0 * f64_u64(n02))
                         / (4.0 * f64_u64(min_h));
@@ -441,6 +394,10 @@ impl KinshipAcc {
                 }
             }
         }
-        (max_phi, rel_count, total_pairs)
+        (
+            max_phi,
+            rel_count.into_iter().map(Some).collect(),
+            total_pairs,
+        )
     }
 }
