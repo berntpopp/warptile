@@ -1,13 +1,18 @@
 //! Genotypes that the tiles leave open, until the capsules of their callsets decide them.
 //!
 //! The tiles go through one position after the other, and a capsule has one callset. So the genotypes are
-//! kept by callset, as differences of a byte or two, until the capsule of each is read once for all of
-//! them. Both lists ascend by position there and are merged.
+//! kept by callset across all contigs of a query, as differences of a byte or two, until the memory limit
+//! is reached or all scopes finish. Each needed `.warp` capsule is then fetched and opened via
+//! [`WarpCapsuleReader::open_with`] at most once per flush (`.blob` slot verification and whole-capsule
+//! CRC32 require the complete capsule bytes), while [`WarpCapsuleReader::read_call_reads`] decrypts and
+//! decompresses only the specific contig groups where that callset has open genotypes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use tokio::runtime::Handle;
+use tracing::debug;
 use warptile_capsule::{
     CallReads, CapsuleMode, CapsuleOpenOptions, StoredReads, WarpCapsuleReader,
 };
@@ -28,6 +33,21 @@ const MAX_BYTES: usize = 128 << 20;
 /// Bits of an entry for a test and case below the largest value, which stands for others.
 const CODE_BITS: u32 = 4;
 const OTHER_CODE: u32 = (1 << CODE_BITS) - 1;
+
+/// Returns the byte budget before [`OpenCalls::is_full`] triggers a capsule flush.
+///
+/// In debug builds, `WARPTILE_TEST_OPEN_CALLS_MAX_BYTES` can lower this budget so integration
+/// tests exercise multi-flush boundaries deterministically.
+fn max_open_bytes() -> usize {
+    #[cfg(debug_assertions)]
+    if let Ok(text) = std::env::var("WARPTILE_TEST_OPEN_CALLS_MAX_BYTES")
+        && let Ok(limit) = text.parse::<usize>()
+        && limit > 0
+    {
+        return limit;
+    }
+    MAX_BYTES
+}
 
 /// What is open about a genotype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +80,16 @@ pub struct Callset {
     /// Differences between the ascending rows, with [`Question`]s.
     open: WireWriter,
     last_row: u32,
-    /// Whether a genotype does not have the allele of its row.
-    has_others: bool,
+}
+
+/// Cumulative capsule I/O counters observed by [`OpenCalls`].
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CapsuleReadStats {
+    pub flushes: u64,
+    pub capsule_reads: u64,
+    pub contig_reads: u64,
+    pub groups_decoded: u64,
 }
 
 /// Genotypes whose reads matter, by callset.
@@ -73,10 +101,18 @@ pub struct OpenCalls<'a> {
     /// Index of the current callset by stripe-local subject, [`u32::MAX`] without one.
     places: HashMap<(SubjectStripeId, ModalitySlot), Vec<u32>>,
     bytes: usize,
+    max_bytes: usize,
+    flushes: u64,
+    capsule_reads: u64,
+    contig_reads: u64,
+    groups_decoded: u64,
 }
 
-/// The allele of a row.
+/// The allele of a row on a known contig.
 pub type OfRow<'u> = (u32, &'u AlleleUid);
+
+/// The contig, 0-based position, and allele of a row.
+pub type OfContigRow<'u> = (ContigId, u32, &'u AlleleUid);
 
 impl<'a> OpenCalls<'a> {
     pub fn new(engine: &'a WarptileEngine) -> Result<Self, CoreError> {
@@ -104,7 +140,6 @@ impl<'a> OpenCalls<'a> {
                 modality,
                 open: WireWriter::new(),
                 last_row: 0,
-                has_others: false,
             });
         }
         Ok(Self {
@@ -114,12 +149,37 @@ impl<'a> OpenCalls<'a> {
             callsets,
             places,
             bytes: 0,
+            max_bytes: max_open_bytes(),
+            flushes: 0,
+            capsule_reads: 0,
+            contig_reads: 0,
+            groups_decoded: 0,
         })
     }
 
-    /// Whether [`Self::decide`] is due, which bounds the memory.
+    /// Whether no open genotypes are queued.
+    pub const fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Whether a flush via [`Self::decide_all`] is due, which bounds the memory.
     pub const fn is_full(&self) -> bool {
-        self.bytes >= MAX_BYTES
+        self.bytes >= self.max_bytes
+    }
+
+    #[cfg(test)]
+    pub const fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    #[cfg(test)]
+    pub const fn stats(&self) -> CapsuleReadStats {
+        CapsuleReadStats {
+            flushes: self.flushes,
+            capsule_reads: self.capsule_reads,
+            contig_reads: self.contig_reads,
+            groups_decoded: self.groups_decoded,
+        }
     }
 
     /// Index of the current callset of a subject.
@@ -152,7 +212,6 @@ impl<'a> OpenCalls<'a> {
             callset.open.write_varint_u64(code.into());
         }
         callset.last_row = row;
-        callset.has_others |= question.case >= MAX_CASES;
         self.bytes = self
             .bytes
             .saturating_add(callset.open.len().saturating_sub(before));
@@ -170,47 +229,63 @@ impl<'a> OpenCalls<'a> {
         allele_of: impl Fn(u32) -> Option<OfRow<'u>> + Sync,
         each: impl Fn(&mut R, u32, Question, Option<&CallReads>) + Sync,
     ) -> Result<Vec<R>, CoreError> {
-        let decide = |callset: &Callset| {
+        self.decide_all(
+            |row| allele_of(row).map(|(pos, uid)| (contig, pos, uid)),
+            each,
+        )
+    }
+
+    /// Passes the reads of all accumulated genotypes across all contigs to `each`, and forgets them.
+    /// `allele_of` gives `(contig, pos_0based, allele_uid)` of a row. Returns what `each` made of
+    /// every callset, in the order of [`Self::callsets`].
+    ///
+    /// Each callset with pending genotypes has its capsule read and opened at most once per call,
+    /// and only the contig groups containing pending genotypes for that callset are decoded.
+    ///
+    /// The reads are `None` for a genotype without the allele if its capsule has no line about it.
+    pub fn decide_all<'u, R: Default + Send>(
+        &mut self,
+        allele_of: impl Fn(u32) -> Option<OfContigRow<'u>> + Sync,
+        each: impl Fn(&mut R, u32, Question, Option<&CallReads>) + Sync,
+    ) -> Result<Vec<R>, CoreError> {
+        if self.bytes == 0 {
+            return Ok((0..self.callsets.len()).map(|_| R::default()).collect());
+        }
+        let flush_capsules = AtomicU64::new(0);
+        let flush_contigs = AtomicU64::new(0);
+        let flush_groups = AtomicU64::new(0);
+        let decide = |callset: &Callset| -> Result<R, CoreError> {
             let mut out = R::default();
             if callset.open.is_empty() {
                 return Ok(out);
             }
             let rows = callset.rows()?;
-            let known = |(row, question)| Some((row, question, allele_of(row)?));
-            let rows: Vec<_> = rows.into_iter().filter_map(known).collect();
-            let mut wanted: Vec<u32> = Vec::with_capacity(rows.len());
-            for same in rows.chunk_by(|a, b| a.0 == b.0) {
-                let first = same.first().map(|(_, _, (pos, uid))| (*pos, *uid));
-                // Graph alleles are always listed.
-                let first = first.filter(|(_, uid)| allele_linear_locus(uid).is_some());
-                wanted.extend(first.map(|(pos, _)| pos));
-            }
-            if !wanted.is_sorted() {
-                wanted.sort_unstable();
-            }
-            let reads = self.reads(callset, contig, &wanted)?;
-            let mut place = 0_usize;
-            let mut last = 0_u32;
-            for (row, question, (pos, uid)) in rows {
-                let pos = allele_linear_locus(uid).map_or(0, |_| pos);
-                if pos < last {
-                    place = reads.partition_point(|r| r.pos_0based < pos);
+            let mut by_contig: BTreeMap<ContigId, Vec<(u32, Question, u32, &'u AlleleUid)>> =
+                BTreeMap::new();
+            for (row, question) in rows {
+                if let Some((contig, pos, uid)) = allele_of(row) {
+                    by_contig
+                        .entry(contig)
+                        .or_default()
+                        .push((row, question, pos, uid));
                 }
-                last = pos;
-                while reads.get(place).is_some_and(|r| r.pos_0based < pos) {
-                    place += 1;
-                }
-                let here = reads.get(place..).unwrap_or_default().iter();
-                let mut here = here.take_while(|r| r.pos_0based == pos);
-                let found = here.find(|r| r.allele_uid.is_none_or(|found| found == *uid));
-                if found.is_none() && question.case < MAX_CASES {
-                    return Err(CoreError::Codec(format!(
-                        "the capsule of callset {} lacks an allele that the tables have",
-                        callset.id.0
-                    )));
-                }
-                each(&mut out, row, question, found.map(|r| &r.reads));
             }
+            if by_contig.is_empty() {
+                return Ok(out);
+            }
+            let bytes = self.runtime.block_on(self.capsules.read(callset.id))?;
+            flush_capsules.fetch_add(1, Ordering::Relaxed);
+            let options = CapsuleOpenOptions {
+                skip_ext_tags: true,
+                ..CapsuleOpenOptions::default()
+            };
+            let cryptor = self.engine.cryptor().map(|c| &**c);
+            let reader = WarpCapsuleReader::open_with(&bytes, cryptor, options)?;
+            for (contig, contig_rows) in by_contig {
+                flush_contigs.fetch_add(1, Ordering::Relaxed);
+                decide_contig_rows(&reader, callset.id, contig, &contig_rows, &mut out, &each)?;
+            }
+            flush_groups.fetch_add(reader.groups_decoded(), Ordering::Relaxed);
             Ok(out)
         };
         // A single callset would otherwise be read in this thread, which belongs to the runtime.
@@ -218,46 +293,97 @@ impl<'a> OpenCalls<'a> {
         for callset in &mut self.callsets {
             callset.open = WireWriter::new();
             callset.last_row = 0;
-            callset.has_others = false;
         }
         self.bytes = 0;
+        let capsules = flush_capsules.load(Ordering::Relaxed);
+        let contigs = flush_contigs.load(Ordering::Relaxed);
+        let groups = flush_groups.load(Ordering::Relaxed);
+        self.flushes = self.flushes.saturating_add(1);
+        self.capsule_reads = self.capsule_reads.saturating_add(capsules);
+        self.contig_reads = self.contig_reads.saturating_add(contigs);
+        self.groups_decoded = self.groups_decoded.saturating_add(groups);
+        debug!(
+            capsule_reads = capsules,
+            contig_reads = contigs,
+            groups_decoded = groups,
+            flush = self.flushes,
+            "settled open genotype reads from capsules"
+        );
         decided
     }
+}
 
-    /// The reads of a callset at the ascending positions `wanted`, ascending. Runs outside the threads
-    /// of the runtime.
-    fn reads(
-        &self,
-        callset: &Callset,
-        contig: ContigId,
-        wanted: &[u32],
-    ) -> Result<Vec<StoredReads>, CoreError> {
-        let read = self.capsules.read(callset.id);
-        let bytes = self.runtime.block_on(read)?;
-        let options = CapsuleOpenOptions {
-            skip_ext_tags: true,
-            ..CapsuleOpenOptions::default()
-        };
-        let cryptor = self.engine.cryptor().map(|c| &**c);
-        let reader = WarpCapsuleReader::open_with(&bytes, cryptor, options)?;
-        let mut found = reader.read_call_reads(contig, wanted, callset.has_others)?;
-        if !found.is_sorted_by_key(|r| r.pos_0based) {
-            found.sort_by_key(|r| r.pos_0based);
-        }
-        let is_repeated = |same: &[StoredReads]| {
-            let mut later = same.iter().enumerate();
-            same.len() > 1
-                && later.any(|(nth, a)| {
-                    let mut before = same.iter().take(nth);
-                    before.any(|b| a.allele_uid == b.allele_uid)
-                })
-        };
-        let mut positions = found.chunk_by(|a, b| a.pos_0based == b.pos_0based);
-        if positions.any(is_repeated) {
-            replace_repeated(&reader, contig, &mut found)?;
-        }
-        Ok(found)
+/// Evaluates all open rows of one callset on `contig` using an already-opened capsule reader.
+fn decide_contig_rows<R>(
+    reader: &WarpCapsuleReader<'_>,
+    callset_id: CallsetId,
+    contig: ContigId,
+    contig_rows: &[(u32, Question, u32, &AlleleUid)],
+    out: &mut R,
+    each: &impl Fn(&mut R, u32, Question, Option<&CallReads>),
+) -> Result<(), CoreError> {
+    let mut wanted: Vec<u32> = Vec::with_capacity(contig_rows.len());
+    let mut has_others = false;
+    for same in contig_rows.chunk_by(|a, b| a.0 == b.0) {
+        let first = same.first().map(|(_, _, pos, uid)| (*pos, *uid));
+        // Graph alleles are always listed.
+        let first = first.filter(|(_, uid)| allele_linear_locus(uid).is_some());
+        wanted.extend(first.map(|(pos, _)| pos));
+        has_others |= same.iter().any(|(_, q, _, _)| q.case >= MAX_CASES);
     }
+    if !wanted.is_sorted() {
+        wanted.sort_unstable();
+    }
+    let reads = contig_reads(reader, contig, &wanted, has_others)?;
+    let mut place = 0_usize;
+    let mut last = 0_u32;
+    for &(row, question, pos, uid) in contig_rows {
+        let pos = allele_linear_locus(uid).map_or(0, |_| pos);
+        if pos < last {
+            place = reads.partition_point(|r| r.pos_0based < pos);
+        }
+        last = pos;
+        while reads.get(place).is_some_and(|r| r.pos_0based < pos) {
+            place += 1;
+        }
+        let here = reads.get(place..).unwrap_or_default().iter();
+        let mut here = here.take_while(|r| r.pos_0based == pos);
+        let found = here.find(|r| r.allele_uid.is_none_or(|found| found == *uid));
+        if found.is_none() && question.case < MAX_CASES {
+            return Err(CoreError::Codec(format!(
+                "the capsule of callset {} lacks an allele that the tables have",
+                callset_id.0
+            )));
+        }
+        each(out, row, question, found.map(|r| &r.reads));
+    }
+    Ok(())
+}
+
+/// The reads of an opened capsule on `contig` at the ascending positions `wanted`, ascending.
+fn contig_reads(
+    reader: &WarpCapsuleReader<'_>,
+    contig: ContigId,
+    wanted: &[u32],
+    has_others: bool,
+) -> Result<Vec<StoredReads>, CoreError> {
+    let mut found = reader.read_call_reads(contig, wanted, has_others)?;
+    if !found.is_sorted_by_key(|r| r.pos_0based) {
+        found.sort_by_key(|r| r.pos_0based);
+    }
+    let is_repeated = |same: &[StoredReads]| {
+        let mut later = same.iter().enumerate();
+        same.len() > 1
+            && later.any(|(nth, a)| {
+                let mut before = same.iter().take(nth);
+                before.any(|b| a.allele_uid == b.allele_uid)
+            })
+    };
+    let mut positions = found.chunk_by(|a, b| a.pos_0based == b.pos_0based);
+    if positions.any(is_repeated) {
+        replace_repeated(reader, contig, &mut found)?;
+    }
+    Ok(found)
 }
 
 impl Callset {
@@ -318,3 +444,7 @@ fn replace_repeated(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "open_calls_tests.rs"]
+mod tests;

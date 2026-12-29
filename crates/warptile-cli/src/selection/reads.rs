@@ -1,8 +1,9 @@
 //! Counts that depend on the reads of calls.
 //!
 //! The tiles decide everything they can first, also with the witnesses of calls without the allele. What
-//! they leave open is then looked up in the capsules of the callsets that have these genotypes, so that
-//! each capsule is read once per chromosome.
+//! they leave open is accumulated across all contigs of the query and looked up in the capsules of the
+//! callsets that have these genotypes, so that each capsule is read at most once across all chromosomes
+//! unless the in-memory open-call buffer reaches its limit.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -53,8 +54,8 @@ struct Work<'a> {
     settled: SettledCounts,
     /// First row that is not final.
     first_row: usize,
-    /// Position and allele of the rows from there on.
-    alleles: Vec<(u32, AlleleUid)>,
+    /// Contig, 0-based position, and allele of the rows from there on.
+    alleles: Vec<(ContigId, u32, AlleleUid)>,
     unknown: u64,
 }
 
@@ -98,40 +99,36 @@ impl Selection {
         let others = others.transpose()?;
         let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
         for scope in scopes {
-            let same_contig = |a: &WindowId, b: &WindowId| a.contig == b.contig;
-            for windows in scope.windows.chunk_by(same_contig) {
-                let Some(contig) = windows.first().map(|window| window.contig) else {
-                    continue;
+            for windows in scope.windows.chunks(batch.max(1)) {
+                let wanted: HashSet<WindowId> = windows.iter().copied().collect();
+                let sites = sites.read_where(|window| wanted.contains(&window))?;
+                let annotation = match &mut layer {
+                    Some(layer) => layer.load_where(|window| wanted.contains(&window))?,
+                    None => Vec::new(),
                 };
-                for windows in windows.chunks(batch.max(1)) {
-                    let wanted: HashSet<WindowId> = windows.iter().copied().collect();
-                    let sites = sites.read_where(|window| wanted.contains(&window))?;
-                    let annotation = match &mut layer {
-                        Some(layer) => layer.load_where(|window| wanted.contains(&window))?,
-                        None => Vec::new(),
+                let annotation: HashMap<WindowId, LayerWindow> = annotation.into_iter().collect();
+                let counted = windows.par_iter().map(|&window| {
+                    let input = WindowInput {
+                        window,
+                        class: scope.class,
+                        range: &scope.range,
+                        sites: &sites.window(window)?,
+                        annotation: annotation.get(&window),
                     };
-                    let annotation: HashMap<WindowId, LayerWindow> =
-                        annotation.into_iter().collect();
-                    let counted = windows.par_iter().map(|&window| {
-                        let input = WindowInput {
-                            window,
-                            class: scope.class,
-                            range: &scope.range,
-                            sites: &sites.window(window)?,
-                            annotation: annotation.get(&window),
-                        };
-                        self.count(engine, contigs, &input, others.as_ref())
-                    });
-                    for counted in counted.collect::<Result<Vec<_>, CoreError>>()? {
-                        work.add(counted)?;
-                        if work.calls.is_full() {
-                            work.settle(contig)?;
-                        }
+                    Ok((
+                        window.contig,
+                        self.count(engine, contigs, &input, others.as_ref())?,
+                    ))
+                });
+                for (contig, counted) in counted.collect::<Result<Vec<_>, CoreError>>()? {
+                    work.add(contig, counted)?;
+                    if work.calls.is_full() {
+                        work.settle()?;
                     }
                 }
-                work.settle(contig)?;
             }
         }
+        work.settle()?;
         if work.unknown > 0 {
             warn!(
                 "the filter asks for dp, ad or ab of {} genotypes for which these are missing, not \
@@ -160,7 +157,7 @@ impl<'a> Work<'a> {
         })
     }
 
-    fn add(&mut self, counted: Vec<CountedAllele>) -> Result<(), CoreError> {
+    fn add(&mut self, contig: ContigId, counted: Vec<CountedAllele>) -> Result<(), CoreError> {
         for allele in counted {
             let row = self.first_row.saturating_add(self.alleles.len());
             let row = u32::try_from(row).map_err(|_| overflow("alleles of a filter"))?;
@@ -170,8 +167,9 @@ impl<'a> Work<'a> {
                 continue;
             }
             self.settled.rows.insert(allele.uid, row);
-            let pos = allele_linear_locus(&allele.uid).map_or(0, |(_, pos, _)| pos);
-            self.alleles.push((pos, allele.uid));
+            let (contig, pos) =
+                allele_linear_locus(&allele.uid).map_or((contig, 0), |(c, pos, _)| (c, pos));
+            self.alleles.push((contig, pos, allele.uid));
             self.settled.counts.extend(allele.counts);
             self.unknown = self.unknown.saturating_add(allele.unknown);
             let question = |test: usize, case| {
@@ -195,10 +193,18 @@ impl<'a> Work<'a> {
         Ok(())
     }
 
-    /// Makes all counts final. The open genotypes are on `contig`.
-    fn settle(&mut self, contig: ContigId) -> Result<(), CoreError> {
-        let tests = self.settled.tests;
+    /// Makes all accumulated counts final across all contigs in the current batch.
+    fn settle(&mut self) -> Result<(), CoreError> {
         let rows = self.alleles.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.calls.is_empty() {
+            self.first_row = self.first_row.saturating_add(rows);
+            self.alleles.clear();
+            return Ok(());
+        }
+        let tests = self.settled.tests;
         let more: Vec<AtomicU32> = std::iter::repeat_with(AtomicU32::default)
             .take(rows.saturating_mul(tests))
             .collect();
@@ -210,7 +216,11 @@ impl<'a> Work<'a> {
         let (alleles, first_row) = (&self.alleles, self.first_row);
         // Index of a row in `alleles`.
         let place = |row: u32| usize::try_from(row).ok()?.checked_sub(first_row);
-        let allele_of = |row| alleles.get(place(row)?).map(|(pos, uid)| (*pos, uid));
+        let allele_of = |row| {
+            alleles
+                .get(place(row)?)
+                .map(|(contig, pos, uid)| (*contig, *pos, uid))
+        };
         let each =
             |unknown: &mut UnknownReads, row, question: Question, reads: Option<&CallReads>| {
                 let test = usize::from(question.test);
@@ -235,7 +245,7 @@ impl<'a> Work<'a> {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
             };
-        let unknown = self.calls.decide(contig, allele_of, each)?;
+        let unknown = self.calls.decide_all(allele_of, each)?;
         let unknown: u64 = unknown.iter().map(|(count, _)| count).sum();
         // The counts of other alleles may stay open, as the result does not depend on that.
         let start = self.first_row.saturating_mul(tests);

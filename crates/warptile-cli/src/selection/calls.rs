@@ -153,82 +153,86 @@ fn by_reads(
     let mut unknown = 0_u64;
     let cases = wanted.of_call.open_cases();
     let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
-    for windows in windows.chunk_by(|a, b| a.contig == b.contig) {
-        let Some(contig) = windows.first().map(|window| window.contig) else {
-            continue;
+    let mut alleles: Vec<(WindowId, u32, AlleleUid)> = Vec::new();
+    let flush = |open: &mut OpenCalls<'_>,
+                 alleles: &mut Vec<(WindowId, u32, AlleleUid)>,
+                 out: &mut BTreeMap<WindowId, RejectedCalls>,
+                 unknown: &mut u64|
+     -> Result<(), CoreError> {
+        if alleles.is_empty() {
+            return Ok(());
+        }
+        let of_row = |row: u32| alleles.get(usize::try_from(row).ok()?);
+        let each = |failing: &mut FailingRows, row, question: Question, reads: Option<&_>| {
+            let Some(reads) = reads else {
+                return;
+            };
+            let (own, of_call) = (question.case / (cases + 2), question.case % (cases + 2));
+            let own = outcome(&wanted.own, own, reads);
+            failing.1 += u64::from(own == Outcomes::UNKNOWN);
+            if !own.is_true() {
+                let of_call = outcome(&wanted.of_call, of_call, reads);
+                failing.0.push(row << 1 | u32::from(!of_call.is_true()));
+            }
         };
-        let mut alleles: Vec<(WindowId, u32, AlleleUid)> = Vec::new();
-        let mut parts = windows.chunks(batch.max(1)).peekable();
-        while let Some(windows) = parts.next() {
-            let scan = |window: &WindowId| {
-                let (mut found, mut problem) = (OpenWindow::default(), None);
-                let failing = engine.failing_calls(*window, tables, |call| {
-                    let case = case_of(call.own, call.of_call, cases);
-                    let case = case.ok_or_else(|| overflow("cases of --genotypes"));
-                    let place = open.place(call.subject, call.modality);
-                    match (place, case) {
-                        (Ok(place), Ok(case)) => found.add(call, place, case),
-                        (Err(why), _) | (_, Err(why)) => problem = Some(why),
-                    }
-                })?;
-                problem.map_or(Ok((*window, failing, found)), Err)
-            };
-            let found: Result<Vec<_>, CoreError> = windows.par_iter().map(scan).collect();
-            for (window, failing, found) in found? {
-                if !failing.is_empty() {
-                    out.insert(window, failing);
-                }
-                let mut calls = found.calls.iter();
-                for (pos, uid, n) in found.alleles {
-                    let row = u32::try_from(alleles.len())
-                        .ok()
-                        .filter(|row| *row < 1 << 31);
-                    let row = row.ok_or_else(|| overflow("alleles of --genotypes"))?;
-                    alleles.push((window, pos, uid));
-                    for &(place, case) in calls.by_ref().take(n) {
-                        open.add(row, place, Question { test: 0, case })?;
-                    }
-                }
-            }
-            if parts.peek().is_some() && !open.is_full() {
-                continue;
-            }
-            let of_row = |row: u32| alleles.get(usize::try_from(row).ok()?);
-            let each = |failing: &mut FailingRows, row, question: Question, reads: Option<&_>| {
-                let Some(reads) = reads else {
-                    return;
+        let failing = open.decide_all(
+            |row| of_row(row).map(|(window, pos, uid)| (window.contig, *pos, uid)),
+            each,
+        )?;
+        for (callset, (rows, unknown_here)) in open.callsets.iter().zip(failing) {
+            *unknown = unknown.saturating_add(unknown_here);
+            for row in rows {
+                let Some((window, pos, uid)) = of_row(row >> 1) else {
+                    continue;
                 };
-                let (own, of_call) = (question.case / (cases + 2), question.case % (cases + 2));
-                let own = outcome(&wanted.own, own, reads);
-                failing.1 += u64::from(own == Outcomes::UNKNOWN);
-                if !own.is_true() {
-                    let of_call = outcome(&wanted.of_call, of_call, reads);
-                    failing.0.push(row << 1 | u32::from(!of_call.is_true()));
+                let call = RejectedCall {
+                    pos_0based: *pos,
+                    allele_uid: (row & 1 == 0).then_some(*uid),
+                    subject: callset.subject,
+                    modality: callset.modality,
+                };
+                out.entry(*window).or_default().add(*window, &call)?;
+            }
+        }
+        alleles.clear();
+        Ok(())
+    };
+    for windows in windows.chunks(batch.max(1)) {
+        let scan = |window: &WindowId| {
+            let (mut found, mut problem) = (OpenWindow::default(), None);
+            let failing = engine.failing_calls(*window, tables, |call| {
+                let case = case_of(call.own, call.of_call, cases);
+                let case = case.ok_or_else(|| overflow("cases of --genotypes"));
+                let place = open.place(call.subject, call.modality);
+                match (place, case) {
+                    (Ok(place), Ok(case)) => found.add(call, place, case),
+                    (Err(why), _) | (_, Err(why)) => problem = Some(why),
                 }
-            };
-            let failing = open.decide(
-                contig,
-                |row| of_row(row).map(|(_, pos, uid)| (*pos, uid)),
-                each,
-            )?;
-            for (callset, (rows, unknown_here)) in open.callsets.iter().zip(failing) {
-                unknown = unknown.saturating_add(unknown_here);
-                for row in rows {
-                    let Some((window, pos, uid)) = of_row(row >> 1) else {
-                        continue;
-                    };
-                    let call = RejectedCall {
-                        pos_0based: *pos,
-                        allele_uid: (row & 1 == 0).then_some(*uid),
-                        subject: callset.subject,
-                        modality: callset.modality,
-                    };
-                    out.entry(*window).or_default().add(*window, &call)?;
+            })?;
+            problem.map_or(Ok((*window, failing, found)), Err)
+        };
+        let found: Result<Vec<_>, CoreError> = windows.par_iter().map(scan).collect();
+        for (window, failing, found) in found? {
+            if !failing.is_empty() {
+                out.insert(window, failing);
+            }
+            let mut calls = found.calls.iter();
+            for (pos, uid, n) in found.alleles {
+                let row = u32::try_from(alleles.len())
+                    .ok()
+                    .filter(|row| *row < 1 << 31);
+                let row = row.ok_or_else(|| overflow("alleles of --genotypes"))?;
+                alleles.push((window, pos, uid));
+                for &(place, case) in calls.by_ref().take(n) {
+                    open.add(row, place, Question { test: 0, case })?;
                 }
             }
-            alleles.clear();
+            if open.is_full() {
+                flush(&mut open, &mut alleles, &mut out, &mut unknown)?;
+            }
         }
     }
+    flush(&mut open, &mut alleles, &mut out, &mut unknown)?;
     if warn_unknown && unknown > 0 {
         warn!(
             "{OPTION}: {unknown} calls count as missing because their dp, ad or ab is missing or not \
