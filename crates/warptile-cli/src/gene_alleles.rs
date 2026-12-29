@@ -259,7 +259,9 @@ fn selected_genes(
         let same = genes.filter(|(_, g)| g.symbol == *name || g.id == *name);
         let mut same = same.map(|(i, _)| i).peekable();
         if same.peek().is_none() {
-            missing.push(name.as_str());
+            if !missing.contains(&name.as_str()) {
+                missing.push(name.as_str());
+            }
             continue;
         }
         // It may be known already, by the same or its other name.

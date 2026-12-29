@@ -16,7 +16,7 @@ use warptile_stripe::{
 };
 
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{CallFact, SlotKind, allele_linear_locus};
+use crate::facts::{CallFact, SlotKind};
 use crate::manifest::StripeStateRef;
 use crate::model::{LocusQueryResult, SomaticHit};
 use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject, collect_cold_somatic};
@@ -406,12 +406,7 @@ impl QueryContext<'_> {
     }
 
     fn assume_hom_ref_for_locus(&self, locus: Locus) -> bool {
-        let len = locus
-            .allele
-            .filter(|uid| uid.anchor_sort_key.first() != Some(&3))
-            .and_then(|uid| allele_linear_locus(&uid))
-            .map_or(1, |(_, _, bases)| bases);
-        self.assume_hom_ref_span(locus.contig, locus.pos, len)
+        self.assume_hom_ref_for_uid(locus.contig, locus.pos, locus.allele)
     }
 
     /// Reads what a tile without parts has at `locus`.
@@ -475,6 +470,7 @@ impl QueryContext<'_> {
         };
         let mut evidence = Vec::with_capacity(present.len());
         let mut planes = Vec::with_capacity(present.len());
+        let mut own_calls = Vec::with_capacity(present.len());
         for (modality, active, slice) in &present {
             let mut ev = ModEvidence::new(*modality, Bits::from_bitmap(words, active), words);
             if let Some(slice) = slice {
@@ -484,16 +480,19 @@ impl QueryContext<'_> {
                 apply_aux_band0(aux, *modality, locus.pos, band0, assume_hom_ref, &mut ev);
             }
             let site = slice.and_then(|s| target.and_then(|idx| s.site(idx)));
-            if let Some(own) =
-                slice.and_then(|s| s.own_calls.iter().find(|o| Some(o.allele_idx) == *target))
-            {
-                ev.apply_own_calls(Some(own), None, &[]);
-            }
+            let own =
+                slice.and_then(|s| s.own_calls.iter().find(|o| Some(o.allele_idx) == *target));
             evidence.push(ev);
             planes.push(site.map(EntryPlanes::from));
+            own_calls.push(own);
         }
         if assume_hom_ref {
             apply_assume_hom_ref_all(&mut evidence);
+        }
+        for (ev, own) in evidence.iter_mut().zip(own_calls) {
+            if let Some(own) = own {
+                ev.apply_own_calls(Some(own), None, &[]);
+            }
         }
         let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words)?;
         StripeLocus {
@@ -586,10 +585,10 @@ fn slice_evidence(slice: &LocusSectionSlice, ev: &mut ModEvidence) {
     }
     ev.star_het.or_bitmap(&slice.star_het);
     ev.star_hom.or_bitmap(&slice.star_hom);
-    ev.has_star = !slice.star_het.is_empty() || !slice.star_hom.is_empty();
+    ev.has_star |= !slice.star_het.is_empty() || !slice.star_hom.is_empty();
     ev.inferred_het.or_bitmap(&slice.inferred_het);
     ev.inferred_hom.or_bitmap(&slice.inferred_hom);
-    ev.has_inferred = !slice.inferred_het.is_empty() || !slice.inferred_hom.is_empty();
+    ev.has_inferred |= !slice.inferred_het.is_empty() || !slice.inferred_hom.is_empty();
     for p in &slice.ploidy {
         ev.set_ploidy(ploidy_kind(p.exception.copy_count()), p.local.0);
     }

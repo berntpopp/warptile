@@ -310,3 +310,291 @@ async fn issue70_b1_h1_h2_m5_precedence_explicit_missing_multipart_and_boundary_
         "H2: multi-part query_locus_an must equal region summary without double-counting"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn issue70_round2_h1_star_multipart_h2_own_missing_and_m1_per_allele_two_stripe() {
+    let hdr = "##fileformat=VCFv4.3\n\
+               ##contig=<ID=chr1,length=240000000>\n\
+               ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+               ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n";
+
+    // H-1 + H-2: 2-part tile (`WARPTILE_TEST_PART_BYTES=1`) with:
+    // - Batch 1 (8 samples, older part):
+    //   * P00: explicit `*` (`0/1` on `ALT=*` at pos 5000)
+    //   * P01: inferred `*` (upstream deletion at pos 4995 `ACGTACGTAA->A` spanning pos 5000)
+    //   * P02: `0/1` on `A->G` at pos 5000
+    //   * P03: multi-record own-missing at pos 7000 (`0/1` on `A->G`, explicit `./.` on `A->T`)
+    //   * P04: `0/1` on `A->T` at pos 7000
+    // - Batch 2 (2 samples, newer part): NO `*` at pos 5000, NO `A->T` at pos 7000!
+    let mp = Store::new();
+    let mut b1 = String::new();
+    for s in 0..8_usize {
+        let name = format!("P{s:02}");
+        let mut vcf =
+            format!("{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{name}\n");
+        if s == 0 {
+            let _ = writeln!(vcf, "chr1\t5000\t.\tA\t*\t50\tPASS\t.\tGT:GQ\t0/1:50");
+        }
+        if s == 1 {
+            let _ = writeln!(
+                vcf,
+                "chr1\t4995\t.\tACGTACGTAA\tA\t50\tPASS\t.\tGT:GQ\t0/1:50"
+            );
+        }
+        if s == 2 {
+            let _ = writeln!(vcf, "chr1\t5000\t.\tA\tG\t50\tPASS\t.\tGT:GQ\t0/1:50");
+        }
+        if s == 3 {
+            let _ = writeln!(vcf, "chr1\t7000\t.\tA\tG\t50\tPASS\t.\tGT:GQ\t0/1:50");
+            let _ = writeln!(vcf, "chr1\t7000\t.\tA\tT\t50\tPASS\t.\tGT:GQ\t./.:0");
+        }
+        if s == 4 {
+            let _ = writeln!(vcf, "chr1\t7000\t.\tA\tT\t50\tPASS\t.\tGT:GQ\t0/1:50");
+        }
+        let _ = writeln!(vcf, "chr1\t9000\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t0/1:50");
+        let p = mp.write(&format!("{name}.vcf"), &vcf);
+        let _ = writeln!(b1, "{p}");
+    }
+    let b1_list = mp.write("b1.list", &b1);
+    mp.run_with_env(
+        "WARPTILE_TEST_PART_BYTES",
+        "1",
+        "ingest",
+        &["--input-list", &b1_list, "--subject-id", "1", "--plaintext"],
+    );
+
+    // Check single-part compacted first (H-2 on single-part tile):
+    {
+        let mut eng = WarptileEngine::open_existing(&mp.path("store"), EngineConfig::default())
+            .await
+            .unwrap();
+        eng.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
+        let sum = eng
+            .query_region_summary(ContigId(1), 6_990, 7_010, VariantClass::Snv)
+            .unwrap();
+        assert_eq!(sum.len(), 2);
+        for site in &sum {
+            let loc = eng
+                .query_locus_an(&LocusQuery {
+                    contig: ContigId(1),
+                    pos_0based: site.pos_0based,
+                    allele: Some(site.allele_uid),
+                    class: VariantClass::Snv,
+                    precedence: None,
+                })
+                .unwrap();
+            assert_eq!(
+                (loc.ac, loc.an.an_non_star, loc.an.callable_subjects),
+                (site.ac, site.an_non_star, site.callable_subjects),
+                "H-2 single-part parity failed: site={site:?} loc={loc:?}"
+            );
+        }
+        assert!(
+            sum.iter().any(|r| r.callable_subjects == 7),
+            "H-2: P03 own-missing must stay missing (callable=7): {sum:?}"
+        );
+    }
+
+    // Add Batch 2 (2 samples, NO `*` and NO own-missing) -> creates 2-part tile!
+    let mut b2 = String::new();
+    for s in 8..10_usize {
+        let name = format!("P{s:02}");
+        let vcf = format!(
+            "{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{name}\n\
+             chr1\t9000\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t0/1:50\n"
+        );
+        let p = mp.write(&format!("{name}.vcf"), &vcf);
+        let _ = writeln!(b2, "{p}");
+    }
+    let b2_list = mp.write("b2.list", &b2);
+    mp.run_with_env(
+        "WARPTILE_TEST_PART_BYTES",
+        "1",
+        "ingest",
+        &["--input-list", &b2_list, "--subject-id", "9", "--plaintext"],
+    );
+
+    let mut mp_eng = WarptileEngine::open_existing(&mp.path("store"), EngineConfig::default())
+        .await
+        .unwrap();
+    let win = WindowId::from_linear_pos(ContigId(1), 4_999).0;
+    let sref = mp_eng
+        .partitions()
+        .tile_stripe_ref(win, SubjectStripeId(0))
+        .expect("2-part tile must exist");
+    assert!(!sref.parts.is_empty(), "expected >= 2 tile parts");
+    mp_eng.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
+
+    // H-1: explicit `*` (P00) + inferred `*` (P01) in older part MUST survive merge with newer part!
+    let sum_star = mp_eng
+        .query_region_summary(ContigId(1), 4_998, 5_002, VariantClass::Snv)
+        .unwrap();
+    let site_5000 = sum_star.iter().find(|r| r.pos_0based == 4_999).unwrap();
+    assert_eq!(
+        site_5000.star_ac, 2,
+        "H-1: expected 2 star copies (explicit P00 + inferred P01): {site_5000:?}"
+    );
+    let loc_5000 = mp_eng
+        .query_locus_an(&LocusQuery {
+            contig: ContigId(1),
+            pos_0based: 4_999,
+            allele: Some(site_5000.allele_uid),
+            class: VariantClass::Snv,
+            precedence: None,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            loc_5000.ac,
+            loc_5000.an.star_ac,
+            loc_5000.an.an_non_star,
+            loc_5000.an.callable_subjects,
+        ),
+        (
+            site_5000.ac,
+            site_5000.star_ac,
+            site_5000.an_non_star,
+            site_5000.callable_subjects,
+        ),
+        "H-1: 2-part query_locus_an lost star evidence from older part"
+    );
+
+    // H-2 on 2-part tile: P03 own-missing on A->T must stay missing (callable=9 of 10)!
+    let sum_7000 = mp_eng
+        .query_region_summary(ContigId(1), 6_990, 7_010, VariantClass::Snv)
+        .unwrap();
+    assert!(
+        sum_7000.iter().any(|r| r.callable_subjects == 9),
+        "H-2: 2-part P03 own-missing must stay missing (callable=9): {sum_7000:?}"
+    );
+    for site in &sum_7000 {
+        let loc = mp_eng
+            .query_locus_an(&LocusQuery {
+                contig: ContigId(1),
+                pos_0based: site.pos_0based,
+                allele: Some(site.allele_uid),
+                class: VariantClass::Snv,
+                precedence: None,
+            })
+            .unwrap();
+        assert_eq!(
+            (loc.ac, loc.an.an_non_star, loc.an.callable_subjects),
+            (site.ac, site.an_non_star, site.callable_subjects),
+            "H-2: 2-part own-missing parity failed: site={site:?} loc={loc:?}"
+        );
+    }
+
+    // M-1: Shared position (1-based 999 -> 0-based 998) with BOTH an outside-target SNV (`A->G`)
+    // AND a boundary-overlapping 4-bp deletion (`ACGT->A`, span [998, 1002) overlapping BED
+    // [1000, 1200)), across TWO stripes (stripe 0: subject 1; stripe 1: subject 65_537 who has
+    // NEITHER allele at pos 999). Also check H-2 WAL own-missing before compaction!
+    let s2 = Store::new();
+    let v_stripe0 = s2.write(
+        "stripe0.vcf",
+        &format!(
+            "{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\n\
+             chr1\t999\t.\tA\tG\t50\tPASS\t.\tGT:GQ\t0/1:50\n\
+             chr1\t999\t.\tACGT\tA\t50\tPASS\t.\tGT:GQ\t0/1:50\n\
+             chr1\t7000\t.\tA\tG\t50\tPASS\t.\tGT:GQ\t0/1:50\n\
+             chr1\t7000\t.\tA\tT\t50\tPASS\t.\tGT:GQ\t./.:0\n"
+        ),
+    );
+    let v_stripe1 = s2.write(
+        "stripe1.vcf",
+        &format!(
+            "{hdr}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             chr1\t2000\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t0/1:50\n\
+             chr1\t7000\t.\tA\tT\t50\tPASS\t.\tGT:GQ\t0/1:50\n"
+        ),
+    );
+    s2.run(
+        "ingest",
+        &["--input", &v_stripe0, "--subject-id", "1", "--plaintext"],
+    );
+    s2.run(
+        "ingest",
+        &[
+            "--input",
+            &v_stripe1,
+            "--subject-id",
+            "65537",
+            "--plaintext",
+        ],
+    );
+
+    for compacted in [false, true] {
+        if compacted {
+            s2.run("compact", &["--plaintext"]);
+        }
+        let mut eng = WarptileEngine::open_existing(&s2.path("store"), EngineConfig::default())
+            .await
+            .unwrap();
+        let mut targets = BTreeMap::new();
+        targets.insert(ContigId(1), vec![(1_000_u32, 1_200_u32), (6_990, 7_010)]);
+        eng.set_assume_hom_ref(Some(AssumeHomRef::with_targets(targets)));
+
+        let sum = eng
+            .query_region_summary(ContigId(1), 995, 1_005, VariantClass::Snv)
+            .unwrap();
+        assert_eq!(sum.len(), 2, "compacted={compacted}: {sum:?}");
+        let snv = sum
+            .iter()
+            .find(|r| r.allele_uid.anchor_sort_key[8..12] == 1_u32.to_be_bytes())
+            .expect("SNV at 998");
+        let del = sum
+            .iter()
+            .find(|r| r.allele_uid.anchor_sort_key[8..12] == 4_u32.to_be_bytes())
+            .expect("4-bp deletion at 998");
+        assert_eq!(
+            (snv.ac, snv.an_non_star, snv.callable_subjects),
+            (1, 2, 1),
+            "M-1 compacted={compacted}: outside-target SNV must NOT be promoted: {snv:?}"
+        );
+        assert_eq!(
+            (del.ac, del.an_non_star, del.callable_subjects),
+            (1, 4, 2),
+            "M-1 compacted={compacted}: boundary deletion must promote stripe 1 too: {del:?}"
+        );
+        for site in [snv, del] {
+            let loc = eng
+                .query_locus_an(&LocusQuery {
+                    contig: ContigId(1),
+                    pos_0based: 998,
+                    allele: Some(site.allele_uid),
+                    class: VariantClass::Snv,
+                    precedence: None,
+                })
+                .unwrap();
+            assert_eq!(
+                (loc.ac, loc.an.an_non_star, loc.an.callable_subjects),
+                (site.ac, site.an_non_star, site.callable_subjects),
+                "M-1 compacted={compacted}: scan vs query_locus_an mismatch: {site:?} vs {loc:?}"
+            );
+        }
+
+        let sum_own = eng
+            .query_region_summary(ContigId(1), 6_995, 7_005, VariantClass::Snv)
+            .unwrap();
+        assert!(
+            sum_own.iter().any(|r| r.callable_subjects == 1),
+            "H-2 compacted={compacted}: S0 own-missing must stay missing (callable=1): {sum_own:?}"
+        );
+        for site in &sum_own {
+            let loc = eng
+                .query_locus_an(&LocusQuery {
+                    contig: ContigId(1),
+                    pos_0based: site.pos_0based,
+                    allele: Some(site.allele_uid),
+                    class: VariantClass::Snv,
+                    precedence: None,
+                })
+                .unwrap();
+            assert_eq!(
+                (loc.ac, loc.an.an_non_star, loc.an.callable_subjects),
+                (site.ac, site.an_non_star, site.callable_subjects),
+                "H-2 compacted={compacted}: own-missing scan vs locus mismatch"
+            );
+        }
+    }
+}

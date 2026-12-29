@@ -174,12 +174,14 @@ pub fn name_of(meta: &StoreMeta, subject: GlobalSubjectId) -> String {
 
 /// Canonical autosome contigs (`1..=22` / `chr1..=chr22` on human assemblies), excluding
 /// unplaced/decoy contigs (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`, `HLA*`, `hs37d5`,
-/// `#72.1`). Non-human assemblies containing numbered autosomes `>= 23` (or lacking `1..=22`) keep
-/// all non-decoy contigs; excluded contigs are logged with a hint to pass `--all-contigs` (`M7`).
+/// `#72.1`) and PLINK numeric human sex/MT contigs (`23..=26` = X/Y/XY/MT when no numbered
+/// autosomes `> 26` exist, `M2`). Non-human assemblies containing numbered autosomes `> 26`
+/// (e.g. dog `1..=38`, cattle `1..=29`) or lacking `1..=22` keep all non-decoy contigs; excluded
+/// contigs are logged with a hint to pass `--all-contigs`.
 fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
-    let has_over_22 = contigs
+    let has_over_26 = contigs
         .iter()
-        .any(|(_, name)| plain_chrom(name).parse::<u16>().is_ok_and(|n| n > 22));
+        .any(|(_, name)| plain_chrom(name).parse::<u16>().is_ok_and(|n| n > 26));
     let numbered: BTreeSet<ContigId> = contigs
         .iter()
         .filter(|(_, name)| {
@@ -189,7 +191,8 @@ fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
         })
         .map(|(id, _)| id)
         .collect();
-    let kept: BTreeSet<ContigId> = if !numbered.is_empty() && !has_over_22 {
+    let human_mode = !numbered.is_empty() && !has_over_26;
+    let kept: BTreeSet<ContigId> = if human_mode {
         numbered
     } else {
         contigs
@@ -201,7 +204,10 @@ fn canonical_autosome_contigs(contigs: &ContigRegistry) -> BTreeSet<ContigId> {
     let excluded: Vec<&str> = contigs
         .iter()
         .filter(|(id, name)| {
-            !kept.contains(id) && !matches!(plain_chrom(name), "X" | "Y" | "MT" | "M")
+            let p = plain_chrom(name);
+            let is_sex_or_mt = matches!(p, "X" | "Y" | "MT" | "M")
+                || (human_mode && matches!(p, "23" | "24" | "25" | "26"));
+            !kept.contains(id) && !is_sex_or_mt
         })
         .map(|(_, name)| name)
         .collect();
@@ -405,5 +411,44 @@ impl Report<'_> {
             set(&mut out, "examples", json!(named.collect::<Vec<_>>()));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn canonical_autosomes_exclude_plink_23_to_26_and_keep_dog_1_to_38() {
+        // Human PLINK numeric contigs 1..=26 + decoy: must keep ONLY 1..=22.
+        let mut human = ContigRegistry::new();
+        for n in 1..=26_u32 {
+            human.register(&n.to_string()).unwrap();
+        }
+        human.register("GL000220.1").unwrap();
+        let kept_human = canonical_autosome_contigs(&human);
+        let names_human: Vec<&str> = kept_human
+            .iter()
+            .filter_map(|&id| human.name_of(id))
+            .collect();
+        assert_eq!(names_human.len(), 22);
+        assert!(!names_human.contains(&"23"));
+        assert!(!names_human.contains(&"26"));
+        assert!(!names_human.contains(&"GL000220.1"));
+
+        // Non-human (dog) 1..=38 + Un_JH373247: must preserve autosomes 1..=38 while dropping Un_*.
+        let mut dog = ContigRegistry::new();
+        for n in 1..=38_u32 {
+            dog.register(&format!("chr{n}")).unwrap();
+        }
+        dog.register("chrUn_JH373247").unwrap();
+        let kept_dog = canonical_autosome_contigs(&dog);
+        let names_dog: Vec<&str> = kept_dog.iter().filter_map(|&id| dog.name_of(id)).collect();
+        assert_eq!(names_dog.len(), 38);
+        assert!(names_dog.contains(&"chr23"));
+        assert!(names_dog.contains(&"chr38"));
+        assert!(!names_dog.contains(&"chrUn_JH373247"));
     }
 }

@@ -14,7 +14,7 @@ use warptile_stripe::{ModalitySection, SectionPhase, TileView};
 
 use crate::call_filter::RejectedHere;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{Fact, allele_linear_locus, allele_scan_locus, fold_facts, is_fact_live};
+use crate::facts::{Fact, allele_scan_locus, fold_facts, is_fact_live};
 use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
@@ -306,36 +306,9 @@ impl<'a> StripeScan<'a> {
         self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);
         let min_band = self.ctx.policy.min_ref_band;
-        let max_ref_len = if self
-            .ctx
-            .assume_hom_ref
-            .is_some_and(crate::query_eval::AssumeHomRef::has_targets)
-        {
-            let mut len = 1_u32;
-            if let Some(view) = &self.view {
-                for &idx in tile_alleles {
-                    if let Ok(Some(entry)) = view.allele(idx)
-                        && entry.uid.anchor_sort_key.first() != Some(&3)
-                        && let Some((_, _, bases)) = allele_linear_locus(&entry.uid)
-                    {
-                        len = len.max(bases);
-                    }
-                }
-            }
-            if let Some(hot) = &self.hot {
-                for (_, call) in hot.calls_at(pos) {
-                    if call.allele_uid.anchor_sort_key.first() != Some(&3)
-                        && let Some((_, _, bases)) = allele_linear_locus(&call.allele_uid)
-                    {
-                        len = len.max(bases);
-                    }
-                }
-            }
-            len
-        } else {
-            1
-        };
-        let assume_hom_ref = self.ctx.assume_hom_ref_span(self.contig, pos, max_ref_len);
+        let assume_hom_ref = self.ctx.assume_hom_ref_at(self.contig, pos);
+        let fill_called_for_homref =
+            self.ctx.assume_hom_ref.is_some() && min_band > CallabilityBand::Band1Low;
         for (ev, cold) in self.evidence.iter_mut().zip(&mut self.cold) {
             ev.reset();
             ev.in_scope = self.ctx.locus_in_scope(ev.modality, self.contig, pos);
@@ -344,7 +317,7 @@ impl<'a> StripeScan<'a> {
             }
             if let Some(cold) = cold {
                 cold.add_to(pos, win_start, min_band, tile_alleles, ev)?;
-                if assume_hom_ref && min_band > CallabilityBand::Band1Low && !ev.has_inferred {
+                if fill_called_for_homref && !ev.has_inferred {
                     cold.cursor
                         .fill_words(CallabilityBand::Band1Low, ev.called.words_mut());
                 }

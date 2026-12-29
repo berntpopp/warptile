@@ -468,10 +468,10 @@ pub fn apply_assume_hom_ref(
     } else if enabled {
         engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
     }
-    if (enabled || bed_path.is_some()) && engine.storage_profile().is_locus_only() {
+    if (enabled || bed_path.is_some()) && !engine.storage_profile().has_aux_column() {
         warn!(
-            "--assume-hom-ref on a locus-only store cannot distinguish explicit `./.` no-calls \
-             from absent sites because Band0 no-call intervals are not stored in this profile"
+            "--assume-hom-ref on this storage profile cannot distinguish explicit `./.` no-calls \
+             from absent sites because Band0 no-call intervals are not stored without an aux column"
         );
     }
     Ok(())

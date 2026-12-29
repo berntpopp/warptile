@@ -108,9 +108,11 @@ pub(super) fn collect_tiles_merged(
     };
     let mut evidence = Vec::with_capacity(modalities.len());
     let mut merged_sites: Vec<Option<SitePosting>> = Vec::with_capacity(modalities.len());
+    let mut own_by_mod = Vec::with_capacity(modalities.len());
     for (modality, active) in &modalities {
         let mut ev = ModEvidence::new(*modality, Bits::from_bitmap(words, active), words);
         let mut combined: Option<SitePosting> = None;
+        let mut mod_owns = Vec::new();
         for tile in tiles {
             if let Some((_, slice)) = tile.slices.iter().find(|(m, _)| m == modality) {
                 slice_evidence(slice, &mut ev);
@@ -119,7 +121,7 @@ pub(super) fn collect_tiles_merged(
                     .iter()
                     .find(|o| Some(o.allele_idx) == tile.target)
                 {
-                    ev.apply_own_calls(Some(own), None, &[]);
+                    mod_owns.push(own);
                 }
                 if let Some(site) = tile.target.and_then(|idx| slice.site(idx)) {
                     merge_site_posting(&mut combined, site);
@@ -131,8 +133,14 @@ pub(super) fn collect_tiles_merged(
         }
         evidence.push(ev);
         merged_sites.push(combined);
+        own_by_mod.push(mod_owns);
     }
     apply_assume_hom_ref_all(&mut evidence);
+    for (ev, owns) in evidence.iter_mut().zip(own_by_mod) {
+        for own in owns {
+            ev.apply_own_calls(Some(own), None, &[]);
+        }
+    }
     let merged_aux = merge_tile_aux(tiles);
     let planes = merged_sites
         .iter()

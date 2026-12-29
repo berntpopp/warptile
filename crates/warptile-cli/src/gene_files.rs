@@ -208,11 +208,12 @@ impl GeneFiles {
         let (masks, of_category) = self.masks()?;
         let mut sets = self.sets()?;
         if !wanted.is_empty() {
-            let missing: Vec<&str> = wanted
-                .iter()
-                .filter(|name| sets.iter().all(|set| set.name != **name))
-                .map(String::as_str)
-                .collect();
+            let mut missing: Vec<&str> = Vec::new();
+            for name in wanted {
+                if sets.iter().all(|set| set.name != *name) && !missing.contains(&name.as_str()) {
+                    missing.push(name.as_str());
+                }
+            }
             sets.retain(|set| wanted.iter().any(|name| name == set.name));
             if sets.is_empty() {
                 return Err(CoreError::NotFound(format!(
