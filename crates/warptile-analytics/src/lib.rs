@@ -43,6 +43,7 @@ mod analytics_heteroplasmy;
 mod analytics_kernel;
 mod analytics_kinship;
 mod analytics_kinship_tile;
+pub mod analytics_ld_matrix;
 mod analytics_least;
 mod analytics_linalg;
 mod analytics_loco;
@@ -56,12 +57,14 @@ mod analytics_null;
 mod analytics_orders;
 mod analytics_pca;
 mod analytics_pca_basis;
+pub mod analytics_pca_oadp;
 mod analytics_pca_project;
 mod analytics_pcg;
 mod analytics_planes;
 pub mod analytics_pon;
 mod analytics_projection;
 mod analytics_prune;
+pub mod analytics_qc;
 mod analytics_quadratic;
 mod analytics_relatives;
 mod analytics_ridge;
@@ -81,6 +84,7 @@ mod analytics_spa_gxe;
 mod analytics_sparse;
 mod analytics_staar;
 mod analytics_stats;
+pub mod analytics_stats_count;
 mod analytics_subset_sums;
 pub mod analytics_svqtl;
 mod analytics_table;
@@ -128,6 +132,10 @@ pub use analytics_groups::{AlleleGroupCounts, GroupCount, GroupPlan, GroupTest, 
 pub use analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasSiteScore, GwasTraitResult};
 pub use analytics_heteroplasmy::PairFractions;
 pub use analytics_kinship::{Kinship, KinshipOptions, KinshipPair, KinshipPlan};
+pub use analytics_ld_matrix::{
+    LdMatrix, LdMatrixEntry, LdMatrixFormat, LdMatrixOptions, LdMatrixSite, encode_ld_matrix_npz,
+    format_ld_matrix_coo, format_ld_matrix_mtx, format_ld_matrix_tsv,
+};
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_meta::{
@@ -141,11 +149,16 @@ pub use analytics_meth::{
 };
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
+pub use analytics_pca_oadp::{oadp_project_one, symmetric_jacobi_eigen};
 pub use analytics_pca_project::Projection;
 pub use analytics_pon::{
     MAGIC_PON_V1, NormalSiteObservation, PanelOfNormals, PonBuildConfig, canonical_pon_allele_uid,
 };
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
+pub use analytics_qc::{
+    MAX_INLINE_KINSHIP_SAMPLES, QcAlleleBases, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics,
+    QcTrio, QcTrioMetrics, classify_ts_tv, exact_hwe_mid_p,
+};
 pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes, sex_evidence_filtered};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
@@ -161,6 +174,11 @@ pub use analytics_spa_gxe::{
 pub use analytics_staar::{
     AnnotationScale, StaarResult, infer_annotation_scale, normalize_annotation_track,
     normalize_annotation_track_scaled, phred_to_weight, prob_to_weight,
+};
+pub use analytics_stats_count::{
+    RejectedRefIntervals, StatsConsequenceRow, StatsContigRow, StatsCountConfig, StatsCountReport,
+    StatsGroupRow, StatsSampleRow, StatsSiteInput, StatsSummary, StatsWindowInput, StatsZygosity,
+    VariantAlleleClass, classify_allele, make_stats_site,
 };
 pub use analytics_svqtl::{
     BubbleOmnibusSummary, PhasedHaplotypeGraph, SvQtlAlleleInput, SvQtlHit, SvQtlReport,

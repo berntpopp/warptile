@@ -48,11 +48,14 @@ impl GbzGraph {
             raw
         };
 
-        // Check upstream VG GBZ magic FIRST so users get an honest diagnostic.
+        // Dispatch native upstream VG/GBWTGraph .gbz binary containers (`0x205A4247`).
+        // Malformed or legacy SDSL VG .gbz files still include the `vg view -g` hint.
         if bytes.len() >= 4 && bytes.get(..4) == Some(&VG_GBZ_MAGIC_U32.to_le_bytes()) {
-            return Err(CoreError::Codec(
-                "native VG/GBWTGraph .gbz binary decoding is not directly supported; convert via `vg view -g` to GFA v1.1 W-line or encode to Warptile WGBZ\\x01".to_owned(),
-            ));
+            return crate::gbz_vg::decode_vg_gbz(bytes).map_err(|err| {
+                CoreError::Codec(format!(
+                    "failed to decode native VG/GBWTGraph .gbz ({err}); convert via `vg view -g` to GFA v1.1 W-line or encode to Warptile WGBZ\\x01"
+                ))
+            });
         }
         if bytes.len() < 8 {
             return Err(CoreError::WireEof {

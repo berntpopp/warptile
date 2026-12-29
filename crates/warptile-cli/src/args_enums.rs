@@ -21,6 +21,8 @@ pub enum IngestFormatArg {
     Rgfa,
     /// `GAF` graph alignment walk.
     Gaf,
+    /// `PAF` *de novo* assembly alignment with `--fasta` and `--ref-fasta`.
+    Paf,
 }
 
 /// Sequencing/assay modality CLI enum.

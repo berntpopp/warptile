@@ -13,10 +13,11 @@ use crate::{
     CoxNullModel, DepthFilter, DiagnoseParams, DiagnoseReport, DiagnoseRequest, DosageSource,
     GeneAllele, GenePlan, GroupPlan, GroupTest, GwasCovariates, GwasInteractionSite, GwasPlan,
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
-    KinshipOptions, KinshipPlan, KnownReadsByAllele, LocoOptions, LocoPrediction, NewAlleles,
-    PairFractions, Pca, PcaLoadings, PcaOptions, Projection, PrsCohortReport, PrsOptions,
-    PrsWeightEntry, Pruned, Pruning, RohParams, RohReport, RohRequest, RohSegment, SexEvidence,
-    SitePlan, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
+    LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport, RohParams,
+    RohReport, RohRequest, RohSegment, SexEvidence, SitePlan, StatsCountConfig, StatsCountReport,
+    StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 impl AnalyticsEngine for WarptileEngine {
@@ -273,6 +274,39 @@ impl AnalyticsEngine for WarptileEngine {
         correct: bool,
     ) -> Result<Projection, CoreError> {
         crate::analytics_pca_project::project_pca(self, plan, loadings, correct)
+    }
+
+    fn project_pca_oadp(
+        &self,
+        plan: &SitePlan,
+        loadings: &PcaLoadings,
+    ) -> Result<Projection, CoreError> {
+        crate::analytics_pca_oadp::project_pca_oadp(self, plan, loadings)
+    }
+
+    fn ld_matrix(&self, plan: &SitePlan, options: &LdMatrixOptions) -> Result<LdMatrix, CoreError> {
+        crate::analytics_ld_matrix::compute_ld_matrix(self, plan, options)
+    }
+
+    fn single_pass_qc(
+        &self,
+        options: &QcOptions,
+        bases_for_window: &mut dyn FnMut(
+            WindowId,
+        ) -> Result<
+            std::collections::HashMap<AlleleUid, Option<bool>>,
+            CoreError,
+        >,
+    ) -> Result<QcReport, CoreError> {
+        crate::analytics_qc::run_single_pass_qc(self, options, bases_for_window)
+    }
+
+    fn stats_counts(
+        &self,
+        config: &StatsCountConfig,
+        windows: &[StatsWindowInput],
+    ) -> Result<StatsCountReport, CoreError> {
+        crate::analytics_stats_count::compute_stats_counts(self, config, windows)
     }
 
     fn prune(&self, plan: &SitePlan, pruning: &Pruning) -> Result<Pruned, CoreError> {

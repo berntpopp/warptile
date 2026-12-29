@@ -1,18 +1,21 @@
 //! `warptile ld`: nearly independent alleles.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Instant;
 use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_analytics::{
-    AllelesByWindow, GwasRegion, PruneWindow, Pruned, Pruning, SiteLimits, SitePlan,
+    AllelesByWindow, GwasRegion, LdMatrixFormat, LdMatrixOptions, PruneWindow, Pruned, Pruning,
+    SiteLimits, SitePlan, encode_ld_matrix_npz, format_ld_matrix_coo, format_ld_matrix_mtx,
+    format_ld_matrix_tsv,
 };
 use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
-use crate::args_pca::{CommonSiteArgs, LdArgs};
+use crate::args_pca::{CommonSiteArgs, LdArgs, LdMatrixFormatArg};
 use crate::cmd_analytics::{finish, region, set};
 use crate::cmd_clump::run_clump;
 use crate::cmd_read::apply_min_gq;
@@ -202,6 +205,17 @@ pub fn for_each_name(
 /// and write errors.
 pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
+    if args.matrix.export_matrix.is_none() && args.out.as_os_str().is_empty() {
+        return Err(bad("--out is required unless --export-matrix is supplied"));
+    }
+    if args
+        .matrix
+        .export_matrix
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err(bad("--export-matrix path cannot be empty"));
+    }
     let pruning = pruning(&args.sites)?;
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
@@ -218,6 +232,30 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     }
     let selected = SelectedAlleles::find(&args.filter, None, region, None, &engine, &mut meta)?;
     plan.restrict(region, selected.as_ref().map(|s| s.by_window().clone()));
+    if let Some(matrix_path) = &args.matrix.export_matrix {
+        let mut result = export_ld_matrix(matrix_path, args, &plan, &engine, &mut meta)?;
+        if let Some(selected) = &selected {
+            selected.describe(&mut result, selected.alleles());
+        }
+        if !args.out.as_os_str().is_empty() {
+            let found = engine.prune(&plan, &pruning)?;
+            if found.count == 0 {
+                return Err(bad(
+                    "no position on an autosome passes --min-maf and --min-call-rate",
+                ));
+            }
+            let rule = rule(&args.sites);
+            let mut text = format!("{CHOICE}{rule}\nCHROM\tPOS\tREF\tALT\n");
+            for_each_name(&found.kept, &mut meta, |_, name| {
+                let _ = writeln!(text, "{name}");
+            })?;
+            write_file(&args.out, &text)?;
+            describe(&mut result, &args.sites, &found);
+            set(&mut result, "out", json!(args.out.display().to_string()));
+        }
+        state_basis(&engine, &mut result);
+        return Ok(finish(result, started, engine.range_fetch_stats()));
+    }
     let found = engine.prune(&plan, &pruning)?;
     if found.count == 0 {
         return Err(bad(
@@ -239,4 +277,114 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     set(&mut result, "out", json!(args.out.display().to_string()));
     state_basis(&engine, &mut result);
     Ok(finish(result, started, engine.range_fetch_stats()))
+}
+
+fn infer_matrix_format(path: &Path, explicit: Option<LdMatrixFormatArg>) -> LdMatrixFormat {
+    if let Some(fmt) = explicit {
+        return match fmt {
+            LdMatrixFormatArg::Tsv => LdMatrixFormat::Tsv,
+            LdMatrixFormatArg::Coo => LdMatrixFormat::Coo,
+            LdMatrixFormatArg::Mtx => LdMatrixFormat::Mtx,
+            LdMatrixFormatArg::Npz => LdMatrixFormat::Npz,
+        };
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mtx") => LdMatrixFormat::Mtx,
+        Some("coo") => LdMatrixFormat::Coo,
+        Some("npz") => LdMatrixFormat::Npz,
+        _ => LdMatrixFormat::Tsv,
+    }
+}
+
+fn export_ld_matrix(
+    path: &Path,
+    args: &LdArgs,
+    plan: &SitePlan,
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<serde_json::Value, CoreError> {
+    if !(0.0..=1.0).contains(&args.matrix.matrix_min_r2) {
+        return Err(bad("--matrix-min-r2 must be within 0.0..=1.0"));
+    }
+    let bases_f = (args.matrix.matrix_window_kb * 1_000.0).round();
+    if !(1.0..=1e9).contains(&bases_f) {
+        return Err(bad("--matrix-window-kb must be between 0.001 and 1e6"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bounded to 1..=1e9 above"
+    )]
+    let window_bp = bases_f as u32;
+    let options = LdMatrixOptions {
+        limits: SiteLimits {
+            min_maf: args.sites.min_maf,
+            min_call_rate: args.sites.min_call_rate,
+        },
+        window_bp,
+        min_r2: args.matrix.matrix_min_r2,
+        include_diagonal: args.matrix.include_diagonal,
+    };
+    let matrix = engine.ld_matrix(plan, &options)?;
+    let fmt = infer_matrix_format(path, args.matrix.matrix_format);
+    let fmt_name = match fmt {
+        LdMatrixFormat::Tsv => {
+            let mut by_win = AllelesByWindow::new();
+            for s in &matrix.sites {
+                if let Some(w) = warptile_analytics::allele_window(&s.uid) {
+                    by_win.entry(w).or_default().insert(s.uid);
+                }
+            }
+            let mut uid_to_label = std::collections::HashMap::with_capacity(matrix.sites.len());
+            for_each_name(&by_win, meta, |uid, name| {
+                uid_to_label.insert(*uid, name.to_owned());
+            })?;
+            let labels: Vec<String> = matrix
+                .sites
+                .iter()
+                .map(|s| {
+                    uid_to_label
+                        .get(&s.uid)
+                        .cloned()
+                        .unwrap_or_else(|| format!(".\t{}\t.\t.", u64::from(s.pos_0based) + 1))
+                })
+                .collect();
+            write_file(path, &format_ld_matrix_tsv(&matrix, &labels))?;
+            "tsv"
+        }
+        LdMatrixFormat::Coo => {
+            write_file(path, &format_ld_matrix_coo(&matrix))?;
+            "coo"
+        }
+        LdMatrixFormat::Mtx => {
+            write_file(
+                path,
+                &format_ld_matrix_mtx(&matrix, args.matrix.include_diagonal),
+            )?;
+            "mtx"
+        }
+        LdMatrixFormat::Npz => {
+            let bytes = encode_ld_matrix_npz(&matrix, args.matrix.include_diagonal)?;
+            let mut out = crate::output::OutputFile::create(path)?;
+            std::io::Write::write_all(&mut out, &bytes)
+                .map_err(|e| CoreError::Storage(format!("write {}: {e}", path.display())))?;
+            out.commit()?;
+            "npz"
+        }
+    };
+    Ok(json!({
+        "samples": matrix.n_samples,
+        "matrix_sites": matrix.sites.len(),
+        "matrix_entries": matrix.entries.len(),
+        "matrix_format": fmt_name,
+        "matrix_window_bp": window_bp,
+        "matrix_min_r2": args.matrix.matrix_min_r2,
+        "include_diagonal": args.matrix.include_diagonal,
+        "export_matrix": path.display().to_string(),
+    }))
 }

@@ -8,7 +8,7 @@ use serde_json::json;
 use warptile_capsule::{WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{CallsetSubmission, WarptileEngine};
 use warptile_core::{CapsuleVariantRecord, CoreError, EnvelopeCryptor, GlobalSubjectId};
-use warptile_io::{RgfaGraph, ingest_gaf_reader};
+use warptile_io::{GbzGraph, RgfaGraph, ingest_gaf_reader};
 
 use super::{ResolvedIngestParams, check_and_register, commit_scope_first};
 use crate::args::{IngestArgs, IngestFormatArg};
@@ -88,14 +88,28 @@ pub(crate) async fn ingest_rgfa_file(
     args: &IngestArgs,
     params: ResolvedIngestParams,
 ) -> Result<serde_json::Value, CoreError> {
-    let graph = RgfaGraph::from_path(args.input_path()?, coord_system_of(engine))?;
+    let input_path = args.input_path()?;
+    let lower = input_path.to_string_lossy().to_ascii_lowercase();
+    let is_gbz = input_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gbz") || e.eq_ignore_ascii_case("wgbz"))
+        || lower.ends_with(".gbz.gz")
+        || lower.ends_with(".wgbz.gz");
+    let graph = if is_gbz {
+        let mut gbz = GbzGraph::from_path(input_path)?;
+        gbz.coord_system =
+            warptile_core::CoordSystemDigest::from_descriptor(coord_system_of(engine));
+        gbz.to_rgfa()
+    } else {
+        RgfaGraph::from_path(input_path, coord_system_of(engine))?
+    };
     let (snarls, walk_records) =
         graph.walks_to_records_checked(args.reference_sample.as_deref())?;
     let (records, added_events, committed_seq) =
         ingest_graph_records(engine, meta, cryptor, args, params, "rgfa", walk_records).await?;
     Ok(json!({
         "status": "ingested",
-        "format": "rgfa",
+        "format": if is_gbz { "gbz" } else { "rgfa" },
         "storage_profile": params.storage_profile.as_str(),
         "encrypted": !params.storage_profile.is_locus_only() && cryptor.is_some(),
         "callset_id": params.callset_id.0,
@@ -146,10 +160,30 @@ pub(crate) fn resolve_ingest_format(
         return explicit;
     }
     match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("rgfa") || ext.eq_ignore_ascii_case("gfa") => {
+        Some(ext)
+            if ext.eq_ignore_ascii_case("rgfa")
+                || ext.eq_ignore_ascii_case("gfa")
+                || ext.eq_ignore_ascii_case("gbz")
+                || ext.eq_ignore_ascii_case("wgbz") =>
+        {
             IngestFormatArg::Rgfa
         }
         Some(ext) if ext.eq_ignore_ascii_case("gaf") => IngestFormatArg::Gaf,
+        Some(ext) if ext.eq_ignore_ascii_case("paf") => IngestFormatArg::Paf,
+        Some(ext) if ext.eq_ignore_ascii_case("gz") => {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.ends_with(".paf.gz") {
+                IngestFormatArg::Paf
+            } else if name.ends_with(".gbz.gz") || name.ends_with(".wgbz.gz") {
+                IngestFormatArg::Rgfa
+            } else {
+                IngestFormatArg::Auto
+            }
+        }
         Some(ext) if ext.eq_ignore_ascii_case("bcf") => IngestFormatArg::Bcf,
         Some(ext) if ext.eq_ignore_ascii_case("bgen") => IngestFormatArg::Bgen,
         Some(ext) if ext.eq_ignore_ascii_case("pgen") => IngestFormatArg::Pgen,

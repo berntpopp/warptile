@@ -26,12 +26,14 @@ mod args_compound;
 mod args_export;
 mod args_filter;
 mod args_pca;
+mod args_qc;
 mod args_relatedness;
 mod args_roh;
 mod args_samples;
 mod args_serve;
 mod args_sex;
 mod args_somatic;
+mod args_stats;
 mod args_store;
 mod args_trios;
 mod bed_qc;
@@ -66,8 +68,10 @@ mod cmd_ingest_multi;
 mod cmd_ld;
 mod cmd_meta;
 mod cmd_meth;
+mod cmd_paf;
 mod cmd_pca;
 mod cmd_pon;
+mod cmd_qc;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
@@ -77,6 +81,8 @@ mod cmd_samples;
 mod cmd_serve;
 mod cmd_sex;
 mod cmd_somatic;
+mod cmd_stats;
+mod cmd_stats_io;
 mod cmd_tr;
 mod cmd_upd;
 mod cmd_versions;
@@ -223,7 +229,20 @@ async fn async_main() -> ExitCode {
     let status_to_stderr = match &cli.command {
         Command::Export(args) => output::is_stdout(&args.output),
         Command::Relatedness(args) => output::is_stdout(&args.out),
-        Command::Ld(args) => output::is_stdout(&args.out),
+        Command::Ld(args) => {
+            output::is_stdout(&args.out)
+                || args
+                    .matrix
+                    .export_matrix
+                    .as_deref()
+                    .is_some_and(output::is_stdout)
+        }
+        Command::Stats(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Qc(args) => {
+            args.out.as_deref().is_some_and(output::is_stdout)
+                || args.site_out.as_deref().is_some_and(output::is_stdout)
+                || args.trio_out.as_deref().is_some_and(output::is_stdout)
+        }
         Command::Pca(args) => output::is_stdout(&args.out),
         Command::Ancestry(args) => output::is_stdout(&args.out),
         Command::SexCheck(args) => output::is_stdout(&args.out),
@@ -327,6 +346,8 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Gbz(args) => cmd_gbz::run_gbz(&args),
         Command::Pon(args) => cmd_pon::run_pon(&args),
         Command::Somatic(args) => cmd_somatic::run_somatic(&args),
+        Command::Stats(args) => cmd_stats::run_stats(&args).await,
+        Command::Qc(args) => cmd_qc::run_qc(&args).await,
     }
 }
 

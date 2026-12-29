@@ -31,6 +31,9 @@ mod bgen_stream_window;
 mod bgen_write;
 pub mod contig;
 pub mod gbz;
+pub mod gbz_vg;
+mod gbz_vg_sds;
+pub mod paf_assembly;
 pub mod pgen;
 pub mod rgfa;
 pub mod site_list;
@@ -69,6 +72,11 @@ pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploi
 pub use gbz::{
     GBZ_SECTION_GBWT, GBZ_SECTION_GRAPH, GBZ_VERSION, GbzGraph, GbzSegmentMeta, GbzTag,
     MAGIC_WARP_GBZ_V1, MAX_GBZ_DECOMPRESSED_BYTES, VG_GBZ_MAGIC_U32,
+};
+pub use gbz_vg::{VG_GBWT_MAGIC_U32, VG_GRAPH_MAGIC_U32, VG_META_MAGIC_U32, decode_vg_gbz};
+pub use paf_assembly::{
+    DEFAULT_PAF_MIN_MAPQ, PafAssemblyIngestResult, PafAssemblyOptions, ingest_paf_assembly,
+    parse_flagger_qv_bed, read_fasta_contigs,
 };
 pub use pgen::{
     PGEN_DIFFLIST_GROUP_SIZE, PGEN_DOSAGE_MAX_U16, PGEN_DOSAGE_MISSING_U16, PGEN_DOSAGE_SCALE,

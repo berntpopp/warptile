@@ -14,7 +14,7 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 use crate::args_ancestry::{AncestryArgs, AncestryAssayArg};
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_ld::those;
-use crate::cmd_pca::place;
+use crate::cmd_pca::place_with_oadp;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_samples::{check_column, save_column};
@@ -142,7 +142,8 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
     }
     let mut result = json!({});
     let plan = SitePlan::new(subjects, modality)?;
-    let (subjects, found) = place(plan, &fitted, true, &engine, &meta, &mut result)?;
+    let (subjects, found) =
+        place_with_oadp(plan, &fitted, true, args.oadp, &engine, &meta, &mut result)?;
 
     let rows = compare(
         &model,
@@ -338,4 +339,112 @@ fn table(rows: &[Row], model: &AncestryModel, args: &AncestryArgs, meta: &StoreM
         text.push('\n');
     }
     text
+}
+
+/// Per-sample ancestry summary produced by [`project_qc_ancestry_oadp`] sharing all
+/// `warptile ancestry` safeguards (`separating`, `min_probability`, `min_typical`, `UNASSIGNED`,
+/// projection status/basis, and OADP projection).
+pub(crate) struct QcAncestryCall {
+    pub(crate) group: String,
+    pub(crate) probability: Option<f64>,
+    pub(crate) basis: &'static str,
+}
+
+/// Projects `subjects` onto `ref_path` using OADP and classifies them with the same safeguards as
+/// `warptile ancestry` (`min_probability = 0.8`, `min_typical = 0.01`, `FEWEST_GENOTYPES`,
+/// `MOST_MEAN`, `separating()`, and `UNASSIGNED`).
+///
+/// # Errors
+/// Propagates reference reading, model fitting, or projection errors.
+pub(crate) fn project_qc_ancestry_oadp(
+    ref_path: &std::path::Path,
+    subjects: &[GlobalSubjectId],
+    modality: Option<ModalitySlot>,
+    engine: &warptile_catalog::WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<BTreeMap<GlobalSubjectId, QcAncestryCall>, CoreError> {
+    const QC_MIN_PROB: f64 = 0.8;
+    const QC_MIN_TYPICAL: f64 = 0.01;
+
+    let reference = read_reference(ref_path)?;
+    let components = separating(&reference).max(1);
+    let mut known = Vec::with_capacity(reference.people.len());
+    for person in &reference.people {
+        let (group, population) = labels(person)?;
+        known.push(AncestryReference {
+            group,
+            population,
+            scores: &person.scores,
+        });
+    }
+    let model = AncestryModel::new(&known, components)?;
+    let fitted = read_loadings(ref_path, engine, meta)?;
+    let plan = SitePlan::new(subjects.to_vec(), modality)?;
+    let mut dummy = json!({});
+    let (placed_subjects, found) =
+        place_with_oadp(plan, &fitted, true, true, engine, meta, &mut dummy)?;
+
+    let by_name: HashMap<&str, &ReferencePerson> = reference
+        .people
+        .iter()
+        .map(|person| (person.name.as_str(), person))
+        .collect();
+    let width = found.factors.len();
+    let mut out = BTreeMap::new();
+    let scores = found.scores.chunks_exact(width);
+    let vars = found.variances.chunks_exact(width);
+    for ((subject, (sc, va)), (called, mean)) in placed_subjects
+        .iter()
+        .zip(scores.zip(vars))
+        .zip(found.called.iter().zip(&found.means))
+    {
+        let mut basis = if *called < FEWEST_GENOTYPES {
+            "too_few_genotypes"
+        } else if mean.abs() > MOST_MEAN {
+            "reference_genotypes_missing"
+        } else {
+            "projected"
+        };
+        let hierarchical = if basis == "projected" {
+            model.place_hierarchical(sc, va)
+        } else {
+            None
+        };
+        let place = hierarchical.as_ref().map(|h| &h.flat);
+        let (mut group, probability) = match place {
+            Some(p) => {
+                let (best, prob) = largest(&p.groups);
+                let typical = p.typical.get(best).copied().unwrap_or(0.0);
+                let inside = prob >= QC_MIN_PROB && typical >= QC_MIN_TYPICAL;
+                let grp = model
+                    .groups
+                    .get(best)
+                    .filter(|_| inside)
+                    .map_or(UNASSIGNED, String::as_str)
+                    .to_owned();
+                (grp, Some(prob))
+            }
+            None => (UNASSIGNED.to_owned(), None),
+        };
+        if let Some(person) = by_name.get(name_of(meta, *subject).as_str()) {
+            let (own, _) = labels(person)?;
+            let nearest = place.map(|p| largest(&p.groups).0);
+            if nearest
+                .and_then(|i| model.groups.get(i))
+                .is_some_and(|g| g == own)
+            {
+                own.clone_into(&mut group);
+                basis = "reference";
+            }
+        }
+        out.insert(
+            *subject,
+            QcAncestryCall {
+                group,
+                probability,
+                basis,
+            },
+        );
+    }
+    Ok(out)
 }

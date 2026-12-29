@@ -109,6 +109,10 @@ pub enum Command {
     Pon(crate::args_somatic::PonArgs),
     /// Run matched tumor-normal & ctDNA somatic filtering, TMB, BAF/logR CNA/LOH, and COSMIC SBS96.
     Somatic(crate::args_somatic::SomaticArgs),
+    /// Ultra-fast filtered variant counts & summaries per cohort, contig, group, consequence, and sample.
+    Stats(crate::args_stats::StatsArgs),
+    /// Single-pass cohort, sample, site, sex-check, `F_ROH`, kinship, ancestry, and trio Mendelian QC.
+    Qc(crate::args_qc::QcArgs),
 }
 
 /// Arguments for `warptile init`.
@@ -246,6 +250,9 @@ pub struct IngestArgs {
     /// Tags and values of the persons.
     #[command(flatten)]
     pub values: ValueArgs,
+    /// `PAF + FASTA` *de novo* assembly ingestion flags (`--fasta`, `--ref-fasta`, `--flagger-bed`).
+    #[command(flatten)]
+    pub paf: crate::cmd_paf::PafIngestArgs,
 }
 
 impl IngestArgs {
