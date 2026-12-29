@@ -244,35 +244,13 @@ impl Table<'_> {
         gene: u32,
         gathered: &Gathered,
     ) -> Vec<BufferedGeneRow> {
-        let mut out = Vec::new();
-        self.emit_gene_rows(plan, contig, gene, gathered, |row| out.push(row));
-        out
-    }
-
-    fn lines(&self, plan: &GenePlan, contig: &str, gene: u32, gathered: &Gathered) -> String {
-        let mut text = String::new();
-        self.emit_gene_rows(plan, contig, gene, gathered, |row| {
-            text.push_str(&row.line);
-            text.push('\n');
-        });
-        text
-    }
-
-    fn emit_gene_rows(
-        &self,
-        plan: &GenePlan,
-        contig: &str,
-        gene: u32,
-        gathered: &Gathered,
-        mut emit: impl FnMut(BufferedGeneRow),
-    ) {
         let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
         alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
         let (Some((first, _)), Some((last, _))) = (alleles.first(), alleles.last()) else {
-            return;
+            return Vec::new();
         };
         let Some((name, id)) = self.sets.name(gene) else {
-            return;
+            return Vec::new();
         };
         let gene_id_index = match &self.sets {
             Sets::Genes(header, _) if header.gene(gene).is_some() => Some(gene),
@@ -296,63 +274,81 @@ impl Table<'_> {
         let genotypes: Vec<&GeneAllele> = alleles.iter().map(|(a, _)| a.as_ref()).collect();
         let members: Vec<Vec<usize>> = sets.iter().map(|s| s.2.clone()).collect();
         let tracks = self.tracks_for(gene, &genotypes);
-        for (i, trait_name) in self.traits.iter().enumerate() {
-            let (results, sbat) = plan.test_sets_with_annotations(
-                i,
-                &genotypes,
-                &members,
-                &tracks,
-                &self.extra.track_scales,
-                &self.options,
-            );
-            for ((mask, max_af, _), result) in sets.iter().zip(&results) {
-                if result.alleles == 0 && result.low_call_rate == 0 {
-                    continue;
+        let per_trait: Vec<Vec<BufferedGeneRow>> = (0..self.traits.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut rows = Vec::new();
+                let Some(trait_name) = self.traits.get(i) else {
+                    return rows;
+                };
+                let (results, sbat) = plan.test_sets_with_annotations(
+                    i,
+                    &genotypes,
+                    &members,
+                    &tracks,
+                    &self.extra.track_scales,
+                    &self.options,
+                );
+                for ((mask, max_af, _), result) in sets.iter().zip(&results) {
+                    if result.alleles == 0 && result.low_call_rate == 0 {
+                        continue;
+                    }
+                    let mut line = format!("{place}\t{mask}\t{max_af}\t{trait_name}");
+                    self.push_result(&mut line, result);
+                    rows.push(BufferedGeneRow {
+                        line,
+                        group: (trait_name.clone(), (**mask).to_owned(), format!("{max_af}")),
+                        gene_id_index,
+                        gene_symbol: name.to_owned(),
+                        gene_id: id.to_owned(),
+                        p_value: result.p,
+                    });
                 }
-                let mut line = format!("{place}\t{mask}\t{max_af}\t{trait_name}");
-                self.push_result(&mut line, result);
-                emit(BufferedGeneRow {
-                    line,
-                    group: (trait_name.clone(), (**mask).to_owned(), format!("{max_af}")),
-                    gene_id_index,
-                    gene_symbol: name.to_owned(),
-                    gene_id: id.to_owned(),
-                    p_value: result.p,
-                });
-            }
-            let together = |p: fn(&GeneTest) -> Option<f64>| {
-                cauchy_combination(results.iter().filter_map(p).map(|p| (p, 1.0)))
-            };
-            let p = together(|r| r.p);
-            if sets.len() > 1 && p.is_some() {
-                let mut line = format!("{place}\tALL\tNA\t{trait_name}");
-                let blank = if self.case_control { 12 } else { 10 };
-                line.push_str(&"\tNA".repeat(blank));
-                push_number(&mut line, p, true);
-                let skat_o = together(|r| r.p_skato);
-                if self.options.skat_o {
-                    push_number(&mut line, skat_o, true);
+                let together = |p: fn(&GeneTest) -> Option<f64>| {
+                    cauchy_combination(results.iter().filter_map(p).map(|p| (p, 1.0)))
+                };
+                let p = together(|r| r.p);
+                if sets.len() > 1 && p.is_some() {
+                    let mut line = format!("{place}\tALL\tNA\t{trait_name}");
+                    let blank = if self.case_control { 12 } else { 10 };
+                    line.push_str(&"\tNA".repeat(blank));
+                    push_number(&mut line, p, true);
+                    let skat_o = together(|r| r.p_skato);
+                    if self.options.skat_o {
+                        push_number(&mut line, skat_o, true);
+                    }
+                    if self.options.sbat {
+                        let burden = together(|r| r.p_burden);
+                        let tests = [burden, together(|r| r.p_acatv), skat_o, sbat];
+                        let tests = tests.into_iter().flatten().map(|p| (p, 1.0));
+                        push_number(&mut line, sbat, true);
+                        push_number(&mut line, cauchy_combination(tests), true);
+                    }
+                    if self.options.staar_o {
+                        push_number(&mut line, together(|r| r.p_staar_o), true);
+                    }
+                    rows.push(BufferedGeneRow {
+                        line,
+                        group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
+                        gene_id_index,
+                        gene_symbol: name.to_owned(),
+                        gene_id: id.to_owned(),
+                        p_value: p,
+                    });
                 }
-                if self.options.sbat {
-                    let burden = together(|r| r.p_burden);
-                    let tests = [burden, together(|r| r.p_acatv), skat_o, sbat];
-                    let tests = tests.into_iter().flatten().map(|p| (p, 1.0));
-                    push_number(&mut line, sbat, true);
-                    push_number(&mut line, cauchy_combination(tests), true);
-                }
-                if self.options.staar_o {
-                    push_number(&mut line, together(|r| r.p_staar_o), true);
-                }
-                emit(BufferedGeneRow {
-                    line,
-                    group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
-                    gene_id_index,
-                    gene_symbol: name.to_owned(),
-                    gene_id: id.to_owned(),
-                    p_value: p,
-                });
-            }
+                rows
+            })
+            .collect();
+        per_trait.into_iter().flatten().collect()
+    }
+
+    fn lines(&self, plan: &GenePlan, contig: &str, gene: u32, gathered: &Gathered) -> String {
+        let mut text = String::new();
+        for row in self.rows_buffered(plan, contig, gene, gathered) {
+            text.push_str(&row.line);
+            text.push('\n');
         }
+        text
     }
 
     fn push_result(&self, text: &mut String, result: &GeneTest) {

@@ -1,7 +1,6 @@
 //! Opening a store for reading, querying or writing.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -403,6 +402,18 @@ pub fn settle_coord_system(
     Ok(())
 }
 
+/// Reads a plain, `gzip`, or `bgzip` UTF-8 text file via [`warptile_io::open_text`].
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O failure or [`CoreError::Codec`] on truncated `BGZF`.
+pub fn read_open_text(path: &Path) -> Result<String, CoreError> {
+    let mut reader = warptile_io::open_text(path)?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut text)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    Ok(text)
+}
+
 /// Parses a 3+-column 0-based half-open target BED file into [`AssumeHomRef`] (`#70`).
 ///
 /// # Errors
@@ -412,8 +423,7 @@ pub fn load_assume_hom_ref_bed(
     path: &Path,
     contigs: &ContigRegistry,
 ) -> Result<AssumeHomRef, CoreError> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let text = read_open_text(path)?;
     let bed =
         Bed::parse(&text, 0).map_err(|e| CoreError::Codec(format!("{}: {e}", path.display())))?;
     let known: BTreeMap<&str, ContigId> = contigs

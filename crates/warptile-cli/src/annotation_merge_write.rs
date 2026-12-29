@@ -17,6 +17,7 @@ use crate::annotation_layer::{AnnotationLayer, Gene, GeneEffect, LayerHeader};
 use crate::annotation_numbers::{NumberColumn, NumberDraft};
 use crate::annotation_rules::NumberRule;
 use crate::annotation_text::{TextDraft, TextField, WindowText, find_text};
+use crate::gene_priors::spool_tempfile_in;
 use crate::layer_file::Magic;
 use crate::store_lock::sync_dir;
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
@@ -302,8 +303,7 @@ pub(super) fn rewrite_with_shared_dicts(
     let source_var_texts = stage.header.variant_text_fields().to_vec();
     let target_var_texts = final_header.variant_text_fields();
 
-    let mut blocks_file = tempfile::tempfile()
-        .map_err(|e| CoreError::Storage(format!("create shared-dict blocks file: {e}")))?;
+    let mut blocks_file = spool_tempfile_in(stage_dir, "create shared-dict blocks file")?;
     let mut directory = WireWriter::new();
     for batch in windows.chunks(REWRITE_BATCH) {
         let (Some(&first), Some(&last)) = (batch.first(), batch.last()) else {

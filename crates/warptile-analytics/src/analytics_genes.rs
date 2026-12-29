@@ -129,7 +129,11 @@ impl GenePlan {
     /// `PS`/`PSL`/`PID` headers; subjects with explicit `PS` headers remain unphased here so
     /// cross-`PS` `0|1` pairs are never falsely excluded as cis, `#71` B2 + M1).
     pub fn enable_contig_wide_phase(&mut self, subjects: BTreeSet<GlobalSubjectId>) {
-        self.phase_mode = GenePhaseMode::ContigWideSubjects(subjects);
+        self.phase_mode = if subjects.is_empty() {
+            GenePhaseMode::Off
+        } else {
+            GenePhaseMode::ContigWideSubjects(subjects)
+        };
     }
 }
 

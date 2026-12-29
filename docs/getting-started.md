@@ -11,6 +11,14 @@ make dev                                   # Check toolchain and fetch locked de
 cargo install --path crates/warptile-cli   # Install `warptile` onto PATH (or `cargo build --release`)
 ```
 
+For a faster, smaller HPC build without the embedded DataFusion SQL engine (`warptile sql`), omit
+the default `sql` feature while keeping `mimalloc`:
+
+```bash
+cargo install --path crates/warptile-cli --no-default-features --features mimalloc
+# or: cargo build --release -p warptile-cli --no-default-features --features mimalloc
+```
+
 Run `warptile <subcommand> --help` for full option lists. Add `--run-record FILE` to any command to
 save its options, software version, and SHA-256 digests of inputs and outputs as an RO-Crate
 (Process Run Crate 0.5).

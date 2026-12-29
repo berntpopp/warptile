@@ -5,11 +5,49 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, BufWriter, Seek as _, SeekFrom, Write as _};
+use std::path::Path;
 
 use tracing::warn;
 use warptile_core::CoreError;
 
 use super::{BufferedGeneRow, GenePriors, compute_group_fdr};
+
+/// Creates an unlinked temporary spool file in `dir` (normalizing `""` to `"."` and falling back
+/// to the system temp dir for `/dev` or `/proc` targets) so large spools stay off `/tmp` (`#78`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if temporary file creation fails.
+pub fn spool_tempfile_in(dir: &Path, label: &str) -> Result<File, CoreError> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    if target.starts_with("/dev") || target.starts_with("/proc") {
+        return tempfile::tempfile().map_err(|e| CoreError::Storage(format!("{label}: {e}")));
+    }
+    tempfile::tempfile_in(target)
+        .map_err(|e| CoreError::Storage(format!("{label} in {}: {e}", target.display())))
+}
+
+/// Creates an unlinked temporary spool file beside `output_path`, falling back to the system temp
+/// dir for stdout (`-`), `/dev/...`, or `/proc/...` targets (`#78`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] if temporary file creation fails.
+pub fn spool_tempfile_for_output(output_path: &Path, label: &str) -> Result<File, CoreError> {
+    if crate::output::is_stdout(output_path)
+        || output_path.starts_with("/dev")
+        || output_path.starts_with("/proc")
+    {
+        return tempfile::tempfile().map_err(|e| CoreError::Storage(format!("{label}: {e}")));
+    }
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    spool_tempfile_in(parent, label)
+}
 
 /// Compact per-row metadata kept in memory while rendered TSV prefixes reside in a temp file.
 #[derive(Clone, Copy)]
@@ -30,13 +68,13 @@ pub struct GeneRowSpool {
 }
 
 impl GeneRowSpool {
-    /// Creates a new temp-file-backed row spool.
+    /// Creates a new temp-file-backed row spool beside `output_path` (falling back to the system
+    /// temp dir for stdout or `/dev` targets).
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] if the temp file cannot be created.
-    pub fn new() -> Result<Self, CoreError> {
-        let file = tempfile::tempfile()
-            .map_err(|e| CoreError::Storage(format!("create gene-priors spool: {e}")))?;
+    pub fn new(output_path: &Path) -> Result<Self, CoreError> {
+        let file = spool_tempfile_for_output(output_path, "create gene-priors spool")?;
         Ok(Self {
             writer: BufWriter::new(file),
             groups: Vec::new(),
@@ -179,5 +217,25 @@ impl GeneRowSpool {
             write(&out_buf)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::Path;
+
+    use super::{spool_tempfile_for_output, spool_tempfile_in};
+
+    #[test]
+    fn spool_tempfile_handles_empty_parent_stdout_dev_and_output_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(spool_tempfile_in(dir.path(), "dir").is_ok());
+        assert!(spool_tempfile_in(Path::new(""), "empty").is_ok());
+        assert!(spool_tempfile_in(Path::new("/dev/null"), "dev").is_ok());
+        assert!(spool_tempfile_for_output(Path::new("relative_only.tsv"), "rel").is_ok());
+        assert!(spool_tempfile_for_output(Path::new("-"), "stdout").is_ok());
+        assert!(spool_tempfile_for_output(Path::new("/dev/null"), "devnull").is_ok());
+        assert!(spool_tempfile_for_output(&dir.path().join("out.tsv"), "out").is_ok());
     }
 }

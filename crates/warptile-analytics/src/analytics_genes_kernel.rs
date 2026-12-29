@@ -1,7 +1,7 @@
 //! SKAT, SKAT-O, SPA marker calibration, phase-aware recessive compound-het collapse, calibrated
 //! STAAR-O multi-annotation tests, and federated rare-variant summary export for [`GenePlan`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use warptile_core::{AlleleUid, GlobalSubjectId};
 
@@ -187,13 +187,40 @@ impl GenePlan {
                 )
             })
             .collect();
-        let test =
-            |set: &Vec<usize>| fitted.test_set(set, &usable, &single, tracks, scales, options);
-        let (tests, burdens): (Vec<_>, Vec<_>) = sets.iter().map(test).unzip();
+        // Reuse identical member-set lists across masks / `--max-af` (`#79.2`).
+        let mut seen_sets: HashMap<&[usize], usize> = HashMap::with_capacity(sets.len());
+        let mut unique: Vec<(GeneTest, Option<Marker>)> = Vec::with_capacity(sets.len());
+        let mut slot_of: Vec<usize> = Vec::with_capacity(sets.len());
+        for set in sets {
+            if let Some(&slot) = seen_sets.get(set.as_slice()) {
+                slot_of.push(slot);
+            } else {
+                let slot = unique.len();
+                unique.push(fitted.test_set(set, &usable, &single, tracks, scales, options));
+                seen_sets.insert(set.as_slice(), slot);
+                slot_of.push(slot);
+            }
+        }
+        let tests: Vec<GeneTest> = slot_of
+            .iter()
+            .filter_map(|&slot| unique.get(slot).map(|(t, _)| *t))
+            .collect();
         let is_wanted = options.sbat && fitted.of.kind == TraitKind::Quantitative;
-        let burdens: Vec<&Marker> = burdens.iter().flatten().filter(|_| is_wanted).collect();
-        let kernel = fitted.kernel(&burdens, &vec![1.0; burdens.len()], false);
-        let together = kernel.and_then(|kernel| sbat(&kernel.scores, &kernel.covariance));
+        let burdens: Vec<&Marker> = if is_wanted {
+            slot_of
+                .iter()
+                .filter_map(|&slot| unique.get(slot).and_then(|(_, b)| b.as_ref()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let together = if burdens.is_empty() {
+            None
+        } else {
+            fitted
+                .kernel(&burdens, &vec![1.0; burdens.len()], false)
+                .and_then(|kernel| sbat(&kernel.scores, &kernel.covariance))
+        };
         (tests, together)
     }
 }
@@ -521,12 +548,14 @@ impl Fitted<'_> {
         let Some(mut kernel) = self.kernel(markers, weights, options.calibrate) else {
             return (None, None);
         };
-        let skat = kernel.skat();
+        let skat_pair = kernel.skat_with_mixture();
+        let skat = skat_pair.as_ref().map(|&(_, p)| p);
         if !options.skat_o {
             return (skat, None);
         }
         // The sum of the scores is that of a marker with the weighted sum of the dosages, whose
         // variance SPA / Firth corrects like those of the others.
+        let mut rescaled = false;
         if options.calibrate && self.of.kind == TraitKind::CaseControl {
             let mut sums: Vec<(usize, f64)> = Vec::new();
             for (marker, weight) in markers.iter().zip(weights) {
@@ -537,9 +566,35 @@ impl Fitted<'_> {
             let sums = sums.filter_map(|own| Some((own.first()?.0, own.iter().map(|e| e.1).sum())));
             let use_spa = self.uses_spa(options);
             if let Some(sum) = self.marker_with_firth(sums.collect(), 0.0, true, use_spa, false) {
-                kernel.raise_to(sum.variance * sum.correction);
+                rescaled = kernel.raise_to(sum.variance * sum.correction);
             }
         }
-        (skat, kernel.skat_o())
+        let cached_zero = if rescaled { None } else { skat_pair };
+        (skat, kernel.skat_o_with_zero(cached_zero))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod phase_and_dedup_tests {
+    use super::*;
+    use crate::analytics_genes::GenePhaseMode;
+    use warptile_core::GlobalSubjectId;
+
+    #[test]
+    fn empty_contig_wide_phase_stays_off() {
+        let index = SubjectIndex::new(Vec::new()).unwrap();
+        let mut plan = GenePlan::for_test(index, Vec::new());
+        plan.enable_contig_wide_phase_all();
+        assert!(matches!(plan.phase_mode, GenePhaseMode::ContigWideAll));
+        plan.enable_contig_wide_phase(BTreeSet::new());
+        assert!(matches!(plan.phase_mode, GenePhaseMode::Off));
+        let mut one = BTreeSet::new();
+        one.insert(GlobalSubjectId(7));
+        plan.enable_contig_wide_phase(one);
+        assert!(matches!(
+            plan.phase_mode,
+            GenePhaseMode::ContigWideSubjects(_)
+        ));
     }
 }

@@ -53,6 +53,15 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     args.genes = expand_genes_arg(&args.genes)?;
     let prepared = prepare_gene_test_args(args)?;
     let mut options = options(args)?;
+    // Fail fast on unknown `--exclude-from-gene-p` before opening the store when all mask names
+    // are known from CLI args (keep the late check for `--set-list` / `--mask-def`, `#78`).
+    if !args.ergonomics.exclude_from_gene_p.is_empty()
+        && args.set_list.is_none()
+        && args.mask_def.is_none()
+    {
+        let planned = planned_mask_names(args)?;
+        let _ = prepared.resolve_excluded(&planned)?;
+    }
     let (mut engine, mut meta, _keyring) = if options.recessive_compound_het {
         // Load callset headers so `--recessive-compound-het` can distinguish contig-wide phased
         // callsets (no `PS`/`PSL`/`PID`) from read-backed phased callsets (`#71` B2).
@@ -95,7 +104,8 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     }
     let contig_wide_phase = options
         .recessive_compound_het
-        .then(|| contig_wide_phased_subjects(&engine, &meta, modality));
+        .then(|| contig_wide_phased_subjects(&engine, &meta, modality))
+        .filter(|subjects| !subjects.is_empty());
     let has_chry = region_includes_chry(&engine, region)
         && alleles.picks.iter().any(|(w, _)| {
             engine.current_snapshot().contig_kind(w.contig) == ContigPloidyKind::ChrY
@@ -243,7 +253,8 @@ fn run_gene_table(
             })
         })
         .transpose()?;
-    let mut spool: Option<GeneRowSpool> = priors.map(|_| GeneRowSpool::new()).transpose()?;
+    let mut spool: Option<GeneRowSpool> =
+        priors.map(|_| GeneRowSpool::new(&args.out)).transpose()?;
     let mut tested_sets = 0_usize;
     for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
@@ -361,7 +372,9 @@ fn build_gene_plan(
         &own,
         modality,
     )?;
-    if let Some(subjects) = contig_wide_phase {
+    if let Some(subjects) = contig_wide_phase
+        && !subjects.is_empty()
+    {
         plan.enable_contig_wide_phase(subjects.clone());
     }
     let reports = traits
@@ -414,6 +427,72 @@ fn contig_wide_phased_subjects(
         contig_wide.remove(&subj);
     }
     contig_wide
+}
+
+/// Resolves the mask names implied by CLI flags when `--set-list` / `--mask-def` are absent,
+/// matching `TestedAlleles::find` so `--exclude-from-gene-p` fails before opening the store.
+fn planned_mask_names(args: &GeneTestArgs) -> Result<Vec<String>, CoreError> {
+    let has_bed_masks = !args.mask_bed.is_empty();
+    let is_by_annotation = args.regions.is_none();
+    let mut names = Vec::new();
+    if is_by_annotation
+        && (!has_bed_masks || !args.masks.is_empty() || !args.masks_where.is_empty())
+    {
+        if !args.masks.is_empty() {
+            for spec in &args.masks {
+                let (name, _) = crate::gene_masks::split_mask_spec(spec)?;
+                names.push(name.to_owned());
+            }
+        } else if args.masks_where.is_empty() {
+            if args.filter.expression.is_some() {
+                names.push("where".to_owned());
+            } else {
+                names.push("high".to_owned());
+                names.push("high_moderate".to_owned());
+            }
+        }
+    }
+    let by_effect_empty = names.is_empty();
+    if !(has_bed_masks && args.masks_where.is_empty()) {
+        if by_effect_empty && args.masks_where.is_empty() {
+            let name = if args.filter.expression.is_some() {
+                "where"
+            } else {
+                "all"
+            };
+            names.push(name.to_owned());
+        } else {
+            for spec in &args.masks_where {
+                let Some((name, cond)) = spec.split_once('=') else {
+                    return Err(CoreError::Codec(format!(
+                        "--mask-where {spec:?}: a mask is written as NAME=EXPR"
+                    )));
+                };
+                let name = name.trim();
+                if cond.trim().is_empty() || cond.starts_with('=') {
+                    return Err(CoreError::Codec(format!(
+                        "--mask-where {spec:?}: a mask is written as NAME=EXPR"
+                    )));
+                }
+                names.push(name.to_owned());
+            }
+        }
+    }
+    for spec in &args.mask_bed {
+        let Some((name, path)) = spec.split_once('=') else {
+            return Err(CoreError::Codec(format!(
+                "--mask-bed {spec:?}: expected NAME=FILE (4-column BED with gene name in column 4)"
+            )));
+        };
+        let name = name.trim();
+        if name.is_empty() || path.trim().is_empty() {
+            return Err(CoreError::Codec(format!(
+                "--mask-bed {spec:?}: expected NAME=FILE (4-column BED with gene name in column 4)"
+            )));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
 }
 
 fn setup_call_filter(

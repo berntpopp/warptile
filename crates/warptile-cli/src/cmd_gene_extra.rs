@@ -61,8 +61,7 @@ impl BedMaskSpec {
         let name = name.trim();
         check_mask_name(name)?;
         let path = Path::new(path_str.trim());
-        let text = fs::read_to_string(path)
-            .map_err(|e| CoreError::Storage(format!("{}: {e}", path.display())))?;
+        let text = crate::store_open::read_open_text(path)?;
         let known: BTreeMap<&str, ContigId> = contigs
             .iter()
             .map(|(id, cname)| (plain_chrom(cname), id))

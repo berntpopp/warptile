@@ -237,18 +237,6 @@ fn format_place(
     ))
 }
 
-fn collect_gene_rows(
-    config: &ExcludedTableConfig<'_>,
-    plan: &GenePlan,
-    chrom: &str,
-    gene: u32,
-    gathered: &GatheredAlleles,
-) -> Vec<BufferedGeneRow> {
-    let mut out = Vec::new();
-    emit_gene_rows(config, plan, chrom, gene, gathered, |row| out.push(row));
-    out
-}
-
 fn format_gene_lines(
     config: &ExcludedTableConfig<'_>,
     plan: &GenePlan,
@@ -257,26 +245,25 @@ fn format_gene_lines(
     gathered: &GatheredAlleles,
 ) -> String {
     let mut text = String::new();
-    emit_gene_rows(config, plan, chrom, gene, gathered, |row| {
+    for row in collect_gene_rows(config, plan, chrom, gene, gathered) {
         text.push_str(&row.line);
         text.push('\n');
-    });
+    }
     text
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_gene_rows(
+fn collect_gene_rows(
     config: &ExcludedTableConfig<'_>,
     plan: &GenePlan,
     chrom: &str,
     gene: u32,
     gathered: &GatheredAlleles,
-    mut emit: impl FnMut(BufferedGeneRow),
-) {
+) -> Vec<BufferedGeneRow> {
     let mut alleles: Vec<&(Arc<GeneAllele>, u64)> = gathered.alleles.iter().collect();
     alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
     let Some((name, id)) = config.sets.name(gene).filter(|_| !alleles.is_empty()) else {
-        return;
+        return Vec::new();
     };
     let gene_id_index = match &config.sets {
         Sets::Genes(header, _) if header.gene(gene).is_some() => Some(gene),
@@ -331,96 +318,105 @@ fn emit_gene_rows(
         ..config.options
     };
 
-    for (t_idx, trait_name) in config.traits.iter().enumerate() {
-        let (func_res, func_sbat) = if func_members.is_empty() || func_gt.is_empty() {
-            (vec![GeneTest::default(); func_members.len()], None)
-        } else {
-            plan.test_sets_with_annotations(
-                t_idx,
-                &func_gt,
-                &func_members,
-                &func_tracks,
-                &config.extra.track_scales,
-                &config.options,
-            )
-        };
-        let (ctrl_res, _) = if ctrl_members.is_empty() || ctrl_gt.is_empty() {
-            (vec![GeneTest::default(); ctrl_members.len()], None)
-        } else {
-            plan.test_sets_with_annotations(
-                t_idx,
-                &ctrl_gt,
-                &ctrl_members,
-                &ctrl_tracks,
-                &config.extra.track_scales,
-                &ctrl_opts,
-            )
-        };
-        for &(mask, max_af, is_excl, slot) in &order {
-            let (res_opt, place_opt) = if is_excl {
-                (ctrl_res.get(slot), ctrl_place.as_deref())
+    let per_trait: Vec<Vec<BufferedGeneRow>> = (0..config.traits.len())
+        .into_par_iter()
+        .map(|t_idx| {
+            let mut rows = Vec::new();
+            let Some(trait_name) = config.traits.get(t_idx) else {
+                return rows;
+            };
+            let (func_res, func_sbat) = if func_members.is_empty() || func_gt.is_empty() {
+                (vec![GeneTest::default(); func_members.len()], None)
             } else {
-                (func_res.get(slot), func_place.as_deref())
+                plan.test_sets_with_annotations(
+                    t_idx,
+                    &func_gt,
+                    &func_members,
+                    &func_tracks,
+                    &config.extra.track_scales,
+                    &config.options,
+                )
             };
-            let (Some(res), Some(place)) = (res_opt, place_opt) else {
-                continue;
+            let (ctrl_res, _) = if ctrl_members.is_empty() || ctrl_gt.is_empty() {
+                (vec![GeneTest::default(); ctrl_members.len()], None)
+            } else {
+                plan.test_sets_with_annotations(
+                    t_idx,
+                    &ctrl_gt,
+                    &ctrl_members,
+                    &ctrl_tracks,
+                    &config.extra.track_scales,
+                    &ctrl_opts,
+                )
             };
-            if res.alleles == 0 && res.low_call_rate == 0 {
-                continue;
+            for &(mask, max_af, is_excl, slot) in &order {
+                let (res_opt, place_opt) = if is_excl {
+                    (ctrl_res.get(slot), ctrl_place.as_deref())
+                } else {
+                    (func_res.get(slot), func_place.as_deref())
+                };
+                let (Some(res), Some(place)) = (res_opt, place_opt) else {
+                    continue;
+                };
+                if res.alleles == 0 && res.low_call_rate == 0 {
+                    continue;
+                }
+                let mut line = format!("{place}\t{mask}\t{max_af}\t{trait_name}");
+                push_result(&mut line, config.case_control, config.options, res);
+                rows.push(BufferedGeneRow {
+                    line,
+                    group: (trait_name.clone(), mask.to_owned(), format!("{max_af}")),
+                    gene_id_index,
+                    gene_symbol: name.to_owned(),
+                    gene_id: id.to_owned(),
+                    p_value: res.p,
+                });
             }
-            let mut line = format!("{place}\t{mask}\t{max_af}\t{trait_name}");
-            push_result(&mut line, config.case_control, config.options, res);
-            emit(BufferedGeneRow {
-                line,
-                group: (trait_name.clone(), mask.to_owned(), format!("{max_af}")),
-                gene_id_index,
-                gene_symbol: name.to_owned(),
-                gene_id: id.to_owned(),
-                p_value: res.p,
-            });
-        }
-        let together = |p: fn(&GeneTest) -> Option<f64>| {
-            cauchy_combination(func_res.iter().filter_map(p).map(|p| (p, 1.0)))
-        };
-        let p = together(|r| r.p);
-        if func_members.len() > 1
-            && p.is_some()
-            && let Some(place) = func_place.as_deref()
-        {
-            let mut line = format!("{place}\tALL\tNA\t{trait_name}");
-            line.push_str(&"\tNA".repeat(if config.case_control { 12 } else { 10 }));
-            push_number(&mut line, p, true);
-            let skat_o = together(|r| r.p_skato);
-            if config.options.skat_o {
-                push_number(&mut line, skat_o, true);
+            let together = |p: fn(&GeneTest) -> Option<f64>| {
+                cauchy_combination(func_res.iter().filter_map(p).map(|p| (p, 1.0)))
+            };
+            let p = together(|r| r.p);
+            if func_members.len() > 1
+                && p.is_some()
+                && let Some(place) = func_place.as_deref()
+            {
+                let mut line = format!("{place}\tALL\tNA\t{trait_name}");
+                line.push_str(&"\tNA".repeat(if config.case_control { 12 } else { 10 }));
+                push_number(&mut line, p, true);
+                let skat_o = together(|r| r.p_skato);
+                if config.options.skat_o {
+                    push_number(&mut line, skat_o, true);
+                }
+                if config.options.sbat {
+                    let tests = [
+                        together(|r| r.p_burden),
+                        together(|r| r.p_acatv),
+                        skat_o,
+                        func_sbat,
+                    ];
+                    push_number(&mut line, func_sbat, true);
+                    push_number(
+                        &mut line,
+                        cauchy_combination(tests.into_iter().flatten().map(|v| (v, 1.0))),
+                        true,
+                    );
+                }
+                if config.options.staar_o {
+                    push_number(&mut line, together(|r| r.p_staar_o), true);
+                }
+                rows.push(BufferedGeneRow {
+                    line,
+                    group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
+                    gene_id_index,
+                    gene_symbol: name.to_owned(),
+                    gene_id: id.to_owned(),
+                    p_value: p,
+                });
             }
-            if config.options.sbat {
-                let tests = [
-                    together(|r| r.p_burden),
-                    together(|r| r.p_acatv),
-                    skat_o,
-                    func_sbat,
-                ];
-                push_number(&mut line, func_sbat, true);
-                push_number(
-                    &mut line,
-                    cauchy_combination(tests.into_iter().flatten().map(|v| (v, 1.0))),
-                    true,
-                );
-            }
-            if config.options.staar_o {
-                push_number(&mut line, together(|r| r.p_staar_o), true);
-            }
-            emit(BufferedGeneRow {
-                line,
-                group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
-                gene_id_index,
-                gene_symbol: name.to_owned(),
-                gene_id: id.to_owned(),
-                p_value: p,
-            });
-        }
-    }
+            rows
+        })
+        .collect();
+    per_trait.into_iter().flatten().collect()
 }
 
 fn push_result(text: &mut String, case_control: bool, options: GeneTestOptions, result: &GeneTest) {

@@ -52,7 +52,7 @@ pub(crate) struct Excess {
 }
 
 /// Distribution of a sum of squares of normal variables.
-struct Mixture {
+pub(crate) struct Mixture {
     eigenvalues: Vec<f64>,
     freedom: f64,
 }
@@ -87,13 +87,20 @@ impl Mixture {
 impl Kernel {
     /// The p-value of SKAT.
     pub(crate) fn skat(&self) -> Option<f64> {
+        self.skat_with_mixture().map(|(_, p)| p)
+    }
+
+    /// The `share == 0.0` mixture and p-value of SKAT, reusable by [`Self::skat_o_with_zero`]
+    /// whenever [`Self::raise_to`] does not rescale `self.covariance`.
+    pub(crate) fn skat_with_mixture(&self) -> Option<(Mixture, f64)> {
         let mixture = Mixture::new(self.covariance.clone(), self.excess.aa)?;
-        mixture.tail(dot(&self.scores, &self.scores))
+        let p = mixture.tail(dot(&self.scores, &self.scores))?;
+        Some((mixture, p))
     }
 
     /// Raises the variance of the sum of the scores to `variance` if it is smaller, and that of the
-    /// scores in proportion.
-    pub(crate) fn raise_to(&mut self, variance: f64) {
+    /// scores in proportion. Returns `true` if `self.covariance` and `self.excess` were rescaled.
+    pub(crate) fn raise_to(&mut self, variance: f64) -> bool {
         let ratio = variance / self.row_sums().iter().sum::<f64>();
         if ratio > 1.0 && ratio.is_finite() {
             for x in self.covariance.iter_mut().flatten() {
@@ -103,7 +110,9 @@ impl Kernel {
             for x in [aa, ab, bb] {
                 *x *= ratio * ratio;
             }
+            return true;
         }
+        false
     }
 
     /// Covariance of each score with the sum of all.
@@ -126,11 +135,20 @@ impl Kernel {
 
     /// The p-value of SKAT-O.
     pub(crate) fn skat_o(&self) -> Option<f64> {
+        self.skat_o_with_zero(None)
+    }
+
+    /// The p-value of SKAT-O, optionally reusing the precomputed `share == 0.0` `(Mixture, p)`
+    /// from [`Self::skat_with_mixture`] when `self.covariance` and `self.excess` were not mutated.
+    pub(crate) fn skat_o_with_zero(&self, mut cached_zero: Option<(Mixture, f64)>) -> Option<f64> {
         let with_sum = self.row_sums();
         let of_sum: f64 = with_sum.iter().sum();
         let of_all: f64 = self.covariance.iter().filter_map(|row| row.last()).sum();
         if of_sum <= NEGLIGIBLE * of_all {
-            return self.skat();
+            return match cached_zero {
+                Some((_, p)) => Some(p),
+                None => self.skat(),
+            };
         }
         let squares = dot(&self.scores, &self.scores);
         let square = self.scores.iter().sum::<f64>().powi(2);
@@ -139,9 +157,17 @@ impl Kernel {
         let mut mixtures = Vec::with_capacity(SHARES.len());
         let mut least = burden;
         for share in SHARES {
-            let mixture = self.mixture(share, &with_sum, of_sum)?;
             let q = (1.0 - share).mul_add(squares, share * square);
-            let p = mixture.tail(q)?;
+            let (mixture, p) = if share == 0.0
+                && square.is_finite()
+                && let Some(cached) = cached_zero.take()
+            {
+                cached
+            } else {
+                let mixture = self.mixture(share, &with_sum, of_sum)?;
+                let p = mixture.tail(q)?;
+                (mixture, p)
+            };
             least = least.min(p);
             mixtures.push((share, mixture, (q, p)));
         }
@@ -183,6 +209,9 @@ impl Kernel {
     /// Distribution of a mixture. The burden is not corrected for its kurtosis, as if it were tested
     /// alone.
     fn mixture(&self, share: f64, with_sum: &[f64], of_sum: f64) -> Option<Mixture> {
+        if share == 0.0 && of_sum.is_finite() {
+            return Mixture::new(self.covariance.clone(), self.excess.aa);
+        }
         // With K = (1 - r) I + r 11', the eigenvalues are those of sqrt(K) * covariance * sqrt(K).
         // The root is a I + b 11'.
         let n = with_sum.iter().map(|_| 1.0).sum::<f64>();
@@ -323,3 +352,58 @@ fn integrate(
 )]
 #[path = "analytics_kernel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::float_cmp)]
+mod skato_dedup_tests {
+    use super::*;
+
+    fn sample_kernel() -> Kernel {
+        Kernel {
+            scores: vec![1.8, -0.7, 1.2, 0.4],
+            covariance: vec![
+                vec![2.0],
+                vec![0.4, 1.5],
+                vec![-0.2, 0.3, 1.8],
+                vec![0.1, -0.1, 0.2, 1.1],
+            ],
+            excess: Excess {
+                aa: 0.25,
+                ab: 0.1,
+                bb: 0.05,
+            },
+        }
+    }
+
+    #[test]
+    fn skat_o_reuses_share_zero_only_when_raise_to_does_not_rescale() {
+        let mut k = sample_kernel();
+        let cached = k.skat_with_mixture().unwrap();
+        assert_eq!(k.skat().unwrap(), cached.1);
+        // No-op `raise_to` (variance <= sum of covariance entries) returns false; cached share=0 is bit-identical.
+        assert!(!k.raise_to(1.0));
+        let fresh = k.skat_o().unwrap();
+        let reused = k.skat_o_with_zero(Some(cached)).unwrap();
+        assert_eq!(reused, fresh);
+
+        // Rescaling `raise_to` returns true and changes SKAT-O; reusing stale share=0 would diverge.
+        let mut k2 = sample_kernel();
+        let stale = k2.skat_with_mixture().unwrap();
+        assert!(k2.raise_to(50.0));
+        let after_rescale = k2.skat_o().unwrap();
+        assert_ne!(after_rescale, fresh);
+        assert_eq!(k2.skat_o_with_zero(None).unwrap(), after_rescale);
+        assert_ne!(k2.skat_o_with_zero(Some(stale)).unwrap(), after_rescale);
+    }
+
+    #[test]
+    fn skat_o_zero_sum_variance_uses_cached_zero() {
+        let k = Kernel {
+            scores: vec![2.0, -2.0],
+            covariance: vec![vec![1.0], vec![-1.0, 1.0]],
+            excess: Excess::default(),
+        };
+        let cached = k.skat_with_mixture().unwrap();
+        assert_eq!(k.skat_o_with_zero(Some(cached)), k.skat_o());
+    }
+}

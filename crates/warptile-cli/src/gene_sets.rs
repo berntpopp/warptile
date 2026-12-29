@@ -84,8 +84,7 @@ impl NamedRegions {
     /// Returns [`CoreError::Storage`] on an unreadable file, and [`CoreError::Codec`] on malformed
     /// lines and if the store has none of the chromosomes.
     pub fn read(path: &Path, contigs: &ContigRegistry) -> Result<Self, CoreError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| CoreError::Storage(format!("{}: {e}", path.display())))?;
+        let text = crate::store_open::read_open_text(path)?;
         Self::parse(&text, contigs)
             .map_err(|e| CoreError::Codec(format!("{}: {e}", path.display())))
     }

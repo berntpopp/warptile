@@ -13,7 +13,7 @@ use tracing::warn;
 use warptile_core::CoreError;
 use warptile_io::open_text;
 
-pub use self::spool::GeneRowSpool;
+pub use self::spool::{GeneRowSpool, spool_tempfile_in};
 use crate::annotation_gene_table::strip_ensembl_version;
 use crate::annotation_layer::AnnotationLayer;
 use crate::args_gene_priors::GenePriorsArgs;
@@ -433,37 +433,41 @@ pub fn compute_group_fdr(
             q_wbh: Vec::new(),
         });
     }
-    let mut raw_w = Vec::with_capacity(m);
-    let mut raw_sum = 0.0_f64;
-    for &(_, score) in items {
-        let w = match score {
-            Some(s) if s.is_finite() => floor + s.max(0.0).powf(power),
-            _ => floor,
-        };
-        if !w.is_finite() || w < 0.0 {
-            return Err(CoreError::Codec(format!(
-                "gene prior weight overflowed for group {group_label} (floor={floor}, power={power})"
-            )));
-        }
-        raw_sum += w;
-        if !raw_sum.is_finite() {
-            return Err(CoreError::Codec(format!(
-                "gene prior weight sum overflowed for group {group_label} (floor={floor}, power={power})"
-            )));
-        }
-        raw_w.push(w);
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    let m_f64 = m as f64;
-    let weights: Vec<f64> = if raw_sum == 0.0 {
-        warn!(
-            "gene-priors: sum of raw weights is 0 for group {group_label}; falling back to uniform weights w=1.0"
-        );
+    let weights: Vec<f64> = if power == 0.0 {
+        // `--prior-power 0` is the uniform-weight ablation control (`PRIOR_W == 1.0`, `Q_WBH == Q_BH`, `#78`).
         vec![1.0_f64; m]
     } else {
-        let scale = m_f64 / raw_sum;
-        raw_w.into_iter().map(|w| w * scale).collect()
+        let mut raw_w = Vec::with_capacity(m);
+        let mut raw_sum = 0.0_f64;
+        for &(_, score) in items {
+            let w = match score {
+                Some(s) if s.is_finite() => floor + s.max(0.0).powf(power),
+                _ => floor,
+            };
+            if !w.is_finite() || w < 0.0 {
+                return Err(CoreError::Codec(format!(
+                    "gene prior weight overflowed for group {group_label} (floor={floor}, power={power})"
+                )));
+            }
+            raw_sum += w;
+            if !raw_sum.is_finite() {
+                return Err(CoreError::Codec(format!(
+                    "gene prior weight sum overflowed for group {group_label} (floor={floor}, power={power})"
+                )));
+            }
+            raw_w.push(w);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let m_f64 = m as f64;
+        if raw_sum == 0.0 {
+            warn!(
+                "gene-priors: sum of raw weights is 0 for group {group_label}; falling back to uniform weights w=1.0"
+            );
+            vec![1.0_f64; m]
+        } else {
+            let scale = m_f64 / raw_sum;
+            raw_w.into_iter().map(|w| w * scale).collect()
+        }
     };
 
     let p_vals: Vec<f64> = items.iter().map(|&(p, _)| p).collect();
@@ -528,6 +532,17 @@ mod tests {
         let zero_case = [(0.0, Some(0.0)), (0.01, Some(1.0))];
         let zfdr = compute_group_fdr(&zero_case, 3.0, 0.0, "zero").unwrap();
         assert_eq!((zfdr.weights[0], zfdr.q_wbh[0]), (0.0, 1.0));
+        // `--prior-power 0` assigns uniform weights `1.0` to all genes regardless of score presence (`#78`).
+        let mixed = [
+            (1e-4, Some(0.0)),
+            (0.003, Some(10.0)),
+            (0.02, None),
+            (0.4, Some(0.5)),
+            (0.9, None),
+        ];
+        let p0 = compute_group_fdr(&mixed, 0.0, 0.05, "p0").unwrap();
+        assert_eq!(p0.weights, vec![1.0; mixed.len()]);
+        assert_eq!(p0.q_wbh, p0.q_bh);
         // Overflowing weight sum returns error instead of silently falling back (L5).
         assert!(
             compute_group_fdr(&[(0.01, Some(1e200)), (0.02, Some(1e200))], 3.0, 0.0, "ov").is_err()

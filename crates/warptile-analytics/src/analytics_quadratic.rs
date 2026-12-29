@@ -248,6 +248,7 @@ pub(crate) fn eigenvalues_along(
 fn tridiagonal(mut rows: Vec<Vec<f64>>, along: &mut [f64]) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut diagonal = Vec::with_capacity(rows.len());
     let mut below = Vec::with_capacity(rows.len());
+    let mut p = Vec::with_capacity(rows.len().saturating_sub(1));
     // Each step takes the last row off and reflects the others.
     while let Some(mut last) = rows.pop() {
         diagonal.push(last.pop()?);
@@ -274,7 +275,8 @@ fn tridiagonal(mut rows: Vec<Vec<f64>>, along: &mut [f64]) -> Option<(Vec<f64>, 
             *x -= turn * v;
         }
         // p = A v / half, w = p - (p'v / (2 half)) v, A -= v w' + w v'
-        let mut p = vec![0.0; v.len()];
+        p.clear();
+        p.resize(v.len(), 0.0);
         for (i, row) in rows.iter().enumerate() {
             let (vi, mut sum) = (*v.get(i)?, 0.0);
             let (own, before) = row.split_last()?;

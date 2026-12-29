@@ -38,6 +38,7 @@ use crate::annotation_source::file_entry;
 use crate::annotation_text::TextField;
 use crate::args_annotate::AnnotateArgs;
 use crate::cmd_annotate::sha256_of;
+use crate::gene_priors::spool_tempfile_in;
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
 use crate::store_open::open_store_for_read;
 
@@ -104,7 +105,12 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
     };
     let contigs = meta.contigs.clone();
 
-    let mut spool = MergeSpool::new(valid_windows, bloom, merge_plan.new_num_names.len());
+    let mut spool = MergeSpool::new(
+        valid_windows,
+        bloom,
+        merge_plan.new_num_names.len(),
+        dir.clone(),
+    );
     let mut input = AnnotationInput::default();
     let mut merged_files = Vec::new();
     for path in &args.input {
@@ -128,8 +134,7 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let gene_lookup = build_existing_gene_index(&existing_genes);
     let magic = magic_for_version(merged_header.version());
 
-    let mut blocks_file = tempfile::tempfile()
-        .map_err(|e| CoreError::Storage(format!("create temp blocks file: {e}")))?;
+    let mut blocks_file = spool_tempfile_in(&dir, "create temp blocks file")?;
     let mut directory = WireWriter::new();
     let mut matched_alleles = 0_u64;
     let mut unresolved_genes = 0_u64;

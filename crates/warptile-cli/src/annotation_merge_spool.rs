@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::PathBuf;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{ContigId, CoreError, WindowId};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput};
 use crate::annotation_layer::Gene;
+use crate::gene_priors::spool_tempfile_in;
 
 /// Maximum buffered incoming alleles held in memory before spilling a sorted chunk to disk.
 const SPOOL_ALLELE_LIMIT: usize = 100_000;
@@ -248,6 +250,7 @@ pub(super) struct MergeSpool {
     valid_windows: BTreeSet<WindowId>,
     bloom: SiteBloom,
     n_fields: usize,
+    spool_dir: PathBuf,
     pending: BTreeMap<WindowId, Vec<MergeRecord>>,
     pending_count: usize,
     spills: Vec<File>,
@@ -258,11 +261,13 @@ impl MergeSpool {
         valid_windows: BTreeSet<WindowId>,
         bloom: SiteBloom,
         n_fields: usize,
+        spool_dir: PathBuf,
     ) -> Self {
         Self {
             valid_windows,
             bloom,
             n_fields,
+            spool_dir,
             pending: BTreeMap::new(),
             pending_count: 0,
             spills: Vec::new(),
@@ -305,8 +310,7 @@ impl MergeSpool {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let file = tempfile::tempfile()
-            .map_err(|e| CoreError::Storage(format!("create merge spill file: {e}")))?;
+        let file = spool_tempfile_in(&self.spool_dir, "create merge spill file")?;
         let mut writer = BufWriter::new(file);
         for (win_id, recs) in std::mem::take(&mut self.pending) {
             write_spill_window(&mut writer, win_id, &recs)?;
@@ -327,8 +331,7 @@ impl MergeSpool {
         for f in old {
             cursors.push(ChunkCursor::new(f)?);
         }
-        let out = tempfile::tempfile()
-            .map_err(|e| CoreError::Storage(format!("create compacted spill: {e}")))?;
+        let out = spool_tempfile_in(&self.spool_dir, "create compacted spill")?;
         let mut writer = BufWriter::new(out);
         while let Some(min_win) = cursors
             .iter()
