@@ -28,8 +28,12 @@ use warptile_core::{
 
 use crate::filter::MAX_CASES;
 
-/// Bytes of open genotypes kept before the capsules are read, which bounds the memory.
+/// Bytes of encoded open genotypes kept before [`OpenCalls::is_full`] triggers a flush.
+/// Callers also bound their per-row allele buffers using [`max_open_rows`] (`MAX_ROWS`).
 const MAX_BYTES: usize = 128 << 20;
+/// Maximum queued allele rows per flush (~150 MiB at ~72-76 bytes/row), bounding caller row
+/// buffers even when many rows have few or zero encoded open-call bytes.
+pub const MAX_ROWS: usize = 1 << 21;
 /// Bits of an entry for a test and case below the largest value, which stands for others.
 const CODE_BITS: u32 = 4;
 const OTHER_CODE: u32 = (1 << CODE_BITS) - 1;
@@ -47,6 +51,21 @@ fn max_open_bytes() -> usize {
         return limit;
     }
     MAX_BYTES
+}
+
+/// Returns the row-count budget before callers should flush pending allele metadata buffers.
+///
+/// In debug builds, `WARPTILE_TEST_OPEN_CALLS_MAX_ROWS` can lower this budget so integration
+/// tests exercise row-bounded flush boundaries deterministically.
+pub fn max_open_rows() -> usize {
+    #[cfg(debug_assertions)]
+    if let Ok(text) = std::env::var("WARPTILE_TEST_OPEN_CALLS_MAX_ROWS")
+        && let Ok(limit) = text.parse::<usize>()
+        && limit > 0
+    {
+        return limit;
+    }
+    MAX_ROWS
 }
 
 /// What is open about a genotype.
@@ -103,8 +122,11 @@ pub struct OpenCalls<'a> {
     bytes: usize,
     max_bytes: usize,
     flushes: u64,
+    #[cfg(test)]
     capsule_reads: u64,
+    #[cfg(test)]
     contig_reads: u64,
+    #[cfg(test)]
     groups_decoded: u64,
 }
 
@@ -151,8 +173,11 @@ impl<'a> OpenCalls<'a> {
             bytes: 0,
             max_bytes: max_open_bytes(),
             flushes: 0,
+            #[cfg(test)]
             capsule_reads: 0,
+            #[cfg(test)]
             contig_reads: 0,
+            #[cfg(test)]
             groups_decoded: 0,
         })
     }
@@ -162,14 +187,15 @@ impl<'a> OpenCalls<'a> {
         self.bytes == 0
     }
 
-    /// Whether a flush via [`Self::decide_all`] is due, which bounds the memory.
+    /// Whether the encoded open-call buffer has reached its byte budget (`MAX_BYTES`). Callers
+    /// with separate per-row allele buffers should also check [`max_open_rows`].
     pub const fn is_full(&self) -> bool {
         self.bytes >= self.max_bytes
     }
 
     #[cfg(test)]
     pub const fn set_max_bytes(&mut self, max_bytes: usize) {
-        self.max_bytes = max_bytes;
+        self.max_bytes = if max_bytes == 0 { 1 } else { max_bytes };
     }
 
     #[cfg(test)]
@@ -299,9 +325,12 @@ impl<'a> OpenCalls<'a> {
         let contigs = flush_contigs.load(Ordering::Relaxed);
         let groups = flush_groups.load(Ordering::Relaxed);
         self.flushes = self.flushes.saturating_add(1);
-        self.capsule_reads = self.capsule_reads.saturating_add(capsules);
-        self.contig_reads = self.contig_reads.saturating_add(contigs);
-        self.groups_decoded = self.groups_decoded.saturating_add(groups);
+        #[cfg(test)]
+        {
+            self.capsule_reads = self.capsule_reads.saturating_add(capsules);
+            self.contig_reads = self.contig_reads.saturating_add(contigs);
+            self.groups_decoded = self.groups_decoded.saturating_add(groups);
+        }
         debug!(
             capsule_reads = capsules,
             contig_reads = contigs,

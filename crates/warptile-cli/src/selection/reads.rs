@@ -18,7 +18,7 @@ use warptile_core::{
 };
 use warptile_io::ContigRegistry;
 
-use super::open_calls::{OpenCalls, Question, overflow};
+use super::open_calls::{OpenCalls, Question, max_open_rows, overflow};
 use super::other_reads::{OtherReads, members};
 use super::window::CountedAllele;
 use super::{Selection, WindowInput};
@@ -56,6 +56,7 @@ struct Work<'a> {
     first_row: usize,
     /// Contig, 0-based position, and allele of the rows from there on.
     alleles: Vec<(ContigId, u32, AlleleUid)>,
+    max_rows: usize,
     unknown: u64,
 }
 
@@ -122,7 +123,7 @@ impl Selection {
                 });
                 for (contig, counted) in counted.collect::<Result<Vec<_>, CoreError>>()? {
                     work.add(contig, counted)?;
-                    if work.calls.is_full() {
+                    if work.should_settle() {
                         work.settle()?;
                     }
                 }
@@ -153,8 +154,13 @@ impl<'a> Work<'a> {
             },
             first_row: 0,
             alleles: Vec::new(),
+            max_rows: max_open_rows(),
             unknown: 0,
         })
+    }
+
+    fn should_settle(&self) -> bool {
+        self.calls.is_full() || self.alleles.len() >= self.max_rows
     }
 
     fn add(&mut self, contig: ContigId, counted: Vec<CountedAllele>) -> Result<(), CoreError> {

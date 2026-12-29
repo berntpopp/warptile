@@ -15,7 +15,7 @@ use warptile_catalog::{
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use super::groups::condition;
-use super::open_calls::{OpenCalls, Question, overflow};
+use super::open_calls::{OpenCalls, Question, max_open_rows, overflow};
 use super::{check_gq, with_names};
 use crate::args_filter::FilterArgs;
 use crate::cmd_analytics::set;
@@ -153,6 +153,7 @@ fn by_reads(
     let mut unknown = 0_u64;
     let cases = wanted.of_call.open_cases();
     let batch = rayon::current_num_threads().saturating_mul(WINDOWS_PER_THREAD);
+    let max_rows = max_open_rows();
     let mut alleles: Vec<(WindowId, u32, AlleleUid)> = Vec::new();
     let flush = |open: &mut OpenCalls<'_>,
                  alleles: &mut Vec<(WindowId, u32, AlleleUid)>,
@@ -227,7 +228,7 @@ fn by_reads(
                     open.add(row, place, Question { test: 0, case })?;
                 }
             }
-            if open.is_full() {
+            if open.is_full() || alleles.len() >= max_rows {
                 flush(&mut open, &mut alleles, &mut out, &mut unknown)?;
             }
         }

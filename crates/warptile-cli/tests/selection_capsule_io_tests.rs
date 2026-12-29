@@ -138,17 +138,17 @@ fn parse_field(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn run_query_with_env(
+fn run_query_with_envs(
     store: &Store,
     expr: &str,
     out_name: &str,
-    max_bytes_override: Option<&str>,
+    extra_envs: &[(&str, &str)],
 ) -> (String, serde_json::Value, String, SettleTelemetry) {
     let out = store.path(out_name);
     let mut cmd = store.command("query", &["--where", expr, "--out", &out]);
     cmd.env("RUST_LOG", "warptile=debug");
-    if let Some(limit) = max_bytes_override {
-        cmd.env("WARPTILE_TEST_OPEN_CALLS_MAX_BYTES", limit);
+    for &(key, val) in extra_envs {
+        cmd.env(key, val);
     }
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -177,7 +177,7 @@ fn multi_chrom_encrypted_clinical_dual_reads_each_carrier_capsule_once() {
     // Encrypted clinical-dual store (default init flags = encrypted).
     let store = build_store(&[], "clinical-dual");
 
-    let (tsv, status, stderr, telemetry) = run_query_with_env(&store, ACMG_EXPR, "acmg.tsv", None);
+    let (tsv, status, stderr, telemetry) = run_query_with_envs(&store, ACMG_EXPR, "acmg.tsv", &[]);
     let expected = vec![
         "chr1:1000:A:G",
         "chr2:1000:C:T",
@@ -207,7 +207,8 @@ fn multi_chrom_encrypted_clinical_dual_reads_each_carrier_capsule_once() {
 }
 
 #[test]
-fn multi_flush_max_bytes_boundary_matches_single_flush_bit_exact() {
+#[cfg_attr(not(debug_assertions), ignore = "requires debug test-limit hook")]
+fn multi_flush_max_bytes_and_max_rows_boundaries_match_single_flush_bit_exact() {
     let expressions = [
         ACMG_EXPR,
         "any(everyone, carrier and gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75))",
@@ -225,22 +226,7 @@ fn multi_flush_max_bytes_boundary_matches_single_flush_bit_exact() {
         let store = build_store(flags, profile);
         for (idx, expr) in expressions.iter().enumerate() {
             let (single_tsv, single_status, single_err, single_io) =
-                run_query_with_env(&store, expr, &format!("single_{idx}.tsv"), None);
-            let (multi_tsv, multi_status, multi_err, multi_io) =
-                run_query_with_env(&store, expr, &format!("multi_{idx}.tsv"), Some("1"));
-
-            assert_eq!(
-                single_tsv, multi_tsv,
-                "bit-exact TSV mismatch for {profile} expr #{idx}: {expr}"
-            );
-            assert_eq!(
-                single_status["selected"], multi_status["selected"],
-                "selected mismatch for {profile} expr #{idx}: {expr}"
-            );
-            assert_eq!(
-                single_status["unknown"], multi_status["unknown"],
-                "unknown mismatch for {profile} expr #{idx}: {expr}"
-            );
+                run_query_with_envs(&store, expr, &format!("single_{idx}.tsv"), &[]);
             assert_eq!(
                 single_io.flushes, 1,
                 "expected single flush for {profile} expr #{idx}: {single_io:?}"
@@ -249,11 +235,6 @@ fn multi_flush_max_bytes_boundary_matches_single_flush_bit_exact() {
                 single_io.capsule_reads <= 6,
                 "each callset must be read at most once in a single flush: {single_io:?}"
             );
-            assert!(
-                multi_io.flushes > 1,
-                "expected forced multi-flush with MAX_BYTES=1 for {profile} expr #{idx}: {multi_io:?}"
-            );
-            // Unknown-genotype warnings must also match between single-flush and multi-flush.
             let warn_line = |s: &str| {
                 s.lines().find(|l| l.contains("dp, ad or ab of")).map(|l| {
                     l.split("dp, ad or ab of")
@@ -262,11 +243,39 @@ fn multi_flush_max_bytes_boundary_matches_single_flush_bit_exact() {
                         .to_owned()
                 })
             };
-            assert_eq!(
-                warn_line(&single_err),
-                warn_line(&multi_err),
-                "warning mismatch for {profile} expr #{idx}: {expr}"
-            );
+
+            for (label, env_key, env_val) in [
+                ("bytes", "WARPTILE_TEST_OPEN_CALLS_MAX_BYTES", "1"),
+                ("rows", "WARPTILE_TEST_OPEN_CALLS_MAX_ROWS", "2"),
+            ] {
+                let (multi_tsv, multi_status, multi_err, multi_io) = run_query_with_envs(
+                    &store,
+                    expr,
+                    &format!("multi_{label}_{idx}.tsv"),
+                    &[(env_key, env_val)],
+                );
+                assert_eq!(
+                    single_tsv, multi_tsv,
+                    "bit-exact TSV mismatch ({label}) for {profile} expr #{idx}: {expr}"
+                );
+                assert_eq!(
+                    single_status["selected"], multi_status["selected"],
+                    "selected mismatch ({label}) for {profile} expr #{idx}: {expr}"
+                );
+                assert_eq!(
+                    single_status["unknown"], multi_status["unknown"],
+                    "unknown mismatch ({label}) for {profile} expr #{idx}: {expr}"
+                );
+                assert!(
+                    multi_io.flushes > 1,
+                    "expected forced multi-flush ({label}) for {profile} expr #{idx}: {multi_io:?}"
+                );
+                assert_eq!(
+                    warn_line(&single_err),
+                    warn_line(&multi_err),
+                    "warning mismatch ({label}) for {profile} expr #{idx}: {expr}"
+                );
+            }
         }
     }
 }
@@ -280,7 +289,7 @@ fn multi_chrom_genotypes_call_filter_reads_each_carrier_capsule_once() {
     );
     store.run("samples", &["--input", &pheno]);
 
-    let run_gwas = |out_name: &str, max_bytes: Option<&str>| {
+    let run_gwas = |out_name: &str, extra_envs: &[(&str, &str)]| {
         let out = store.path(out_name);
         let mut cmd = store.command(
             "gwas",
@@ -294,8 +303,8 @@ fn multi_chrom_genotypes_call_filter_reads_each_carrier_capsule_once() {
             ],
         );
         cmd.env("RUST_LOG", "warptile=debug");
-        if let Some(limit) = max_bytes {
-            cmd.env("WARPTILE_TEST_OPEN_CALLS_MAX_BYTES", limit);
+        for &(key, val) in extra_envs {
+            cmd.env(key, val);
         }
         let output = cmd.output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -306,19 +315,28 @@ fn multi_chrom_genotypes_call_filter_reads_each_carrier_capsule_once() {
         (tsv, status, telemetry)
     };
 
-    let (single_tsv, single_status, single_io) = run_gwas("gwas_single.tsv", None);
-    let (multi_tsv, multi_status, multi_io) = run_gwas("gwas_multi.tsv", Some("1"));
-
-    assert_eq!(
-        single_tsv, multi_tsv,
-        "gwas --genotypes output must match across flushes"
-    );
-    assert_eq!(
-        single_status["calls_set_missing"],
-        multi_status["calls_set_missing"]
-    );
+    let (single_tsv, single_status, single_io) = run_gwas("gwas_single.tsv", &[]);
+    assert_ne!(single_tsv, "");
+    assert!(single_status["calls_set_missing"].as_u64().unwrap() > 0);
     // Across all 8 chromosomes, S1..S4 and S6 carry variants (S5 is hom-ref everywhere -> 5 carriers).
     assert_eq!(single_io.flushes, 1, "{single_io:?}");
     assert_eq!(single_io.capsule_reads, 5, "{single_io:?}");
-    assert!(multi_io.flushes > 1, "{multi_io:?}");
+
+    #[cfg(debug_assertions)]
+    for (label, env_key, env_val) in [
+        ("bytes", "WARPTILE_TEST_OPEN_CALLS_MAX_BYTES", "1"),
+        ("rows", "WARPTILE_TEST_OPEN_CALLS_MAX_ROWS", "2"),
+    ] {
+        let (multi_tsv, multi_status, multi_io) =
+            run_gwas(&format!("gwas_multi_{label}.tsv"), &[(env_key, env_val)]);
+        assert_eq!(
+            single_tsv, multi_tsv,
+            "gwas --genotypes output must match across flushes ({label})"
+        );
+        assert_eq!(
+            single_status["calls_set_missing"],
+            multi_status["calls_set_missing"]
+        );
+        assert!(multi_io.flushes > 1, "{label}: {multi_io:?}");
+    }
 }

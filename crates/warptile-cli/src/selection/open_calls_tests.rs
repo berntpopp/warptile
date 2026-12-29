@@ -199,3 +199,86 @@ async fn cross_contig_decide_all_reads_each_carrier_capsule_once_and_matches_mul
     assert!(multi_stats.flushes > 1, "{multi_stats:?}");
     assert_eq!(single_results, multi_results);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_adjacent_contigs_out_of_order_positions_and_duplicate_allele_rows() {
+    let mut engine = WarptileEngine::init_in_memory(EngineConfig {
+        storage_profile: StorageProfile::ClinicalDual,
+        durable_wal: false,
+        ..EngineConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let callset_id = CallsetId(1);
+    let subject = GlobalSubjectId(1);
+    let modality = ModalitySlot::SrsWgs;
+    let c0 = ContigId(0);
+    let c1 = ContigId(1);
+    let r_c0_1000 = make_record(c0, 1_000, 11, 3);
+    let r_c0_2000 = make_record(c0, 2_000, 22, 7);
+    let r_c1_1500 = make_record(c1, 1_500, 33, 9);
+    let records = vec![r_c0_1000.clone(), r_c0_2000.clone(), r_c1_1500.clone()];
+
+    let mut data =
+        WarpCapsuleData::new(callset_id, subject, modality, CapsuleMode::LosslessClinical);
+    data.records.clone_from(&records);
+    let capsule_bytes = WarpCapsuleWriter::write(&data, None).unwrap();
+
+    let mut sub = CallsetSubmission::new(
+        callset_id,
+        subject,
+        modality,
+        PartitionKind::GermlineDiploid,
+    );
+    sub.records = records;
+    sub.capsule_bytes = capsule_bytes;
+    engine.ingest_callset(sub).await.unwrap();
+    engine.flush().await.unwrap();
+
+    // Queue non-adjacent contig + descending position within c0 + duplicate allele on a later row:
+    // row 0: c0:2000, row 1: c1:1500, row 2: c0:1000 (rewind), row 3: c0:2000 (duplicate allele).
+    let rows = [
+        (c0, 2_000_u32, r_c0_2000.allele_uid),
+        (c1, 1_500_u32, r_c1_1500.allele_uid),
+        (c0, 1_000_u32, r_c0_1000.allele_uid),
+        (c0, 2_000_u32, r_c0_2000.allele_uid),
+    ];
+
+    let mut open = OpenCalls::new(&engine).unwrap();
+    let place = open.place(subject, modality).unwrap();
+    for row in 0_u32..4 {
+        open.add(row, place, Question { test: 0, case: 0 }).unwrap();
+    }
+
+    let decided = open
+        .decide_all(
+            |row| {
+                rows.get(usize::try_from(row).ok()?)
+                    .map(|(c, pos, uid)| (*c, *pos, uid))
+            },
+            |out: &mut BTreeMap<u32, CallReads>, row, _, reads| {
+                out.insert(row, *reads.unwrap());
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        open.stats(),
+        CapsuleReadStats {
+            flushes: 1,
+            capsule_reads: 1,
+            contig_reads: 2,
+            groups_decoded: 2,
+        }
+    );
+    let got = &decided[0];
+    assert_eq!(got[&0].depth, Some(ReadCount::Exact(22)));
+    assert_eq!(got[&0].allele, Some(ReadCount::Exact(7)));
+    assert_eq!(got[&1].depth, Some(ReadCount::Exact(33)));
+    assert_eq!(got[&1].allele, Some(ReadCount::Exact(9)));
+    assert_eq!(got[&2].depth, Some(ReadCount::Exact(11)));
+    assert_eq!(got[&2].allele, Some(ReadCount::Exact(3)));
+    assert_eq!(got[&3].depth, Some(ReadCount::Exact(22)));
+    assert_eq!(got[&3].allele, Some(ReadCount::Exact(7)));
+}
