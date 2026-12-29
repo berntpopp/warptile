@@ -4,8 +4,8 @@
 //! only a sparse factor is kept, from which a test calculates what it needs.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use warptile_core::CoreError;
 
@@ -18,8 +18,12 @@ use crate::analytics_sparse::{Factor, SparseMatrix};
 pub(crate) struct Clan {
     /// Ascending.
     pub(crate) members: Vec<usize>,
-    /// Twice the kinship by position in `members` (AMD sparse Cholesky structure).
-    shared: Arc<SparseMatrix>,
+    /// Number of lower-triangular off-diagonal edges, for cheap lower-bound sizing before AMD.
+    edge_count: usize,
+    /// Lower-triangular edges kept only until Cholesky symbolic AMD runs or PCG is selected (`#67.5`).
+    pairs: Mutex<Vec<(usize, usize, f64)>>,
+    /// Twice the kinship by position in `members` (lazily built AMD sparse Cholesky structure).
+    shared: OnceLock<Arc<SparseMatrix>>,
     /// Matrix-free CSR representation for PCG fallback when Cholesky fill-in exceeds memory.
     csr: Arc<SparseCsr>,
     /// When set, `precision()` uses Jacobi-PCG + SLQ instead of direct Cholesky factorization.
@@ -55,19 +59,56 @@ impl Clan {
                 }
             }
         }
-        let shared = Arc::new(SparseMatrix::new(members.len(), &pairs));
+        let edge_count = pairs.len();
         let csr = Arc::new(SparseCsr::new(members.len(), &pairs));
         Self {
             members,
-            shared,
+            edge_count,
+            pairs: Mutex::new(pairs),
+            shared: OnceLock::new(),
             csr,
             use_pcg: AtomicBool::new(false),
         }
     }
 
-    /// Switches this clan to matrix-free Jacobi-PCG solves (`O(nnz)` memory).
+    /// Lazily runs symbolic AMD + supernodal Cholesky panel fill-in only when direct Cholesky is
+    /// actually needed (`#67.5`).
+    pub(crate) fn shared(&self) -> &Arc<SparseMatrix> {
+        self.shared.get_or_init(|| {
+            let pairs = self
+                .pairs
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            Arc::new(SparseMatrix::new(self.members.len(), &pairs))
+        })
+    }
+
+    /// Lower bound on direct Cholesky factor bytes (`(n + nnz_lower) * 8`) without running AMD.
+    const fn min_factor_bytes(&self) -> usize {
+        self.members
+            .len()
+            .saturating_add(self.edge_count)
+            .saturating_mul(size_of::<f64>())
+    }
+
+    /// Bytes required by this clan when using PCG across `traits` traits.
+    fn pcg_bytes(&self, traits: usize) -> usize {
+        self.csr.bytes().saturating_add(
+            self.members
+                .len()
+                .saturating_mul(size_of::<f64>() * 2)
+                .saturating_mul(traits),
+        )
+    }
+
+    /// Switches this clan to matrix-free Jacobi-PCG solves (`O(nnz)` memory) and frees deferred
+    /// Cholesky edge lists without running symbolic AMD.
     pub(crate) fn enable_pcg(&self) {
         self.use_pcg.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.pairs.lock() {
+            *guard = Vec::new();
+        }
     }
 
     /// Returns whether this clan is using the matrix-free PCG backend.
@@ -77,6 +118,8 @@ impl Clan {
 
     /// Ensures clans fit into `free` bytes by switching the largest Cholesky factors to matrix-free
     /// Jacobi-PCG (`O(nnz)` memory) before failing only if even CSR storage exceeds `free`.
+    /// Defers symbolic AMD + panel fill-in until a clan is confirmed not to exceed `free` on its
+    /// own (`#67.5`).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if even the sparse CSR representation does not fit in `free`.
@@ -85,55 +128,84 @@ impl Clan {
         traits: usize,
         free: u64,
     ) -> Result<(), CoreError> {
-        if Self::ensure_fit(clans, traits, free).is_ok() {
-            return Ok(());
-        }
         let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
-        // Switch largest Cholesky clans to PCG until total memory fits within `free`.
-        let mut order: Vec<usize> = (0..clans.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let ba = clans.get(a).map_or(0, |c| c.shared.bytes_of_factor());
-            let bb = clans.get(b).map_or(0, |c| c.shared.bytes_of_factor());
-            bb.cmp(&ba)
+        // Fail fast only if even the lower bound across BOTH PCG and Cholesky exceeds `free`.
+        let min_possible = clans.iter().fold(0_usize, |acc, c| {
+            let pcg = c.pcg_bytes(traits);
+            let chol_lb = c
+                .min_factor_bytes()
+                .saturating_mul(2)
+                .saturating_mul(traits);
+            acc.saturating_add(pcg.min(chol_lb))
         });
-        let total_bytes = |clans: &[Arc<Self>]| -> usize {
-            clans.iter().fold(0_usize, |acc, c| {
-                let per_clan = if c.uses_pcg() {
-                    c.csr.bytes().saturating_add(
-                        c.members
-                            .len()
-                            .saturating_mul(size_of::<f64>() * 2)
-                            .saturating_mul(traits),
-                    )
-                } else {
-                    c.shared
-                        .bytes_of_factor()
-                        .saturating_mul(2)
-                        .saturating_mul(traits)
-                };
-                acc.saturating_add(per_clan)
-            })
-        };
-        for idx in order {
-            if total_bytes(clans) <= free_usize {
-                break;
-            }
-            if let Some(clan) = clans.get(idx) {
+        if min_possible > free_usize {
+            let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
+            let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
+            return Err(CoreError::Codec(format!(
+                "{largest} subjects are linked by relatives of relatives. Even the smallest \
+                 sparse solver needs {:.2} GB for {traits} traits, above the {:.2} GB limit",
+                gigabytes(min_possible),
+                gigabytes(free_usize),
+            )));
+        }
+        // Pre-emptively switch clans whose Cholesky lower bound alone exceeds `free` (or exceeds
+        // their PCG cost when already above `free`) so we never run symbolic AMD + fill-in on them.
+        for clan in clans {
+            let lb = clan
+                .min_factor_bytes()
+                .saturating_mul(2)
+                .saturating_mul(traits);
+            if lb > free_usize {
                 clan.enable_pcg();
             }
         }
-        let needed = total_bytes(clans);
-        if needed <= free_usize {
-            return Ok(());
+        // Build symbolic Cholesky for remaining non-PCG clans from smallest to largest; keep
+        // whichever backend (Cholesky vs PCG) fits best within `free`.
+        let mut active: Vec<usize> = (0..clans.len())
+            .filter(|&i| clans.get(i).is_some_and(|c| !c.uses_pcg()))
+            .collect();
+        active.sort_unstable_by_key(|&i| clans.get(i).map_or(0, |c| c.min_factor_bytes()));
+        let mut total = clans
+            .iter()
+            .fold(0_usize, |acc, c| acc.saturating_add(c.pcg_bytes(traits)));
+        for &idx in &active {
+            let Some(clan) = clans.get(idx) else {
+                continue;
+            };
+            let pcg_cost = clan.pcg_bytes(traits);
+            let cholesky_lb = clan
+                .min_factor_bytes()
+                .saturating_mul(2)
+                .saturating_mul(traits);
+            if cholesky_lb >= pcg_cost
+                && total.saturating_sub(pcg_cost).saturating_add(cholesky_lb) > free_usize
+            {
+                clan.enable_pcg();
+                continue;
+            }
+            let exact_cost = clan
+                .shared()
+                .bytes_of_factor()
+                .saturating_mul(2)
+                .saturating_mul(traits);
+            let candidate = total.saturating_sub(pcg_cost).saturating_add(exact_cost);
+            if exact_cost <= pcg_cost || candidate <= free_usize {
+                total = candidate;
+            } else {
+                clan.enable_pcg();
+            }
         }
-        let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
-        let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
-        Err(CoreError::Codec(format!(
-            "{largest} subjects are linked by relatives of relatives. Even sparse PCG needs \
-             {:.2} GB for {traits} traits, above the {:.2} GB limit",
-            gigabytes(needed),
-            gigabytes(free_usize),
-        )))
+        if total > free_usize {
+            let largest = clans.iter().map(|c| c.members.len()).max().unwrap_or(0);
+            let gigabytes = |bytes: usize| usize_to_f64(bytes) / 1e9;
+            return Err(CoreError::Codec(format!(
+                "{largest} subjects are linked by relatives of relatives. Neither Cholesky nor \
+                 sparse PCG fits within the {:.2} GB limit ({:.2} GB needed for {traits} traits)",
+                gigabytes(free_usize),
+                gigabytes(total),
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the inverse covariances of so many traits fit into `free` bytes, usually half of the free
@@ -141,6 +213,7 @@ impl Clan {
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if not.
+    #[cfg(test)]
     pub(crate) fn ensure_fit(
         clans: &[Arc<Self>],
         traits: usize,
@@ -149,7 +222,7 @@ impl Clan {
         let Some(largest) = clans.iter().map(|clan| clan.members.len()).max() else {
             return Ok(());
         };
-        let bytes = clans.iter().map(|clan| clan.shared.bytes_of_factor());
+        let bytes = clans.iter().map(|clan| clan.shared().bytes_of_factor());
         let needed = bytes.fold(0_usize, usize::saturating_add);
         // `Factor::diagonal()` allocates a second factor-sized buffer while `self.values` is live.
         let needed = needed.saturating_mul(2).saturating_mul(traits);
@@ -178,7 +251,7 @@ impl Clan {
         let backend = if self.uses_pcg() {
             ClanBackend::Pcg(self.csr.precision(&noise, polygenic)?)
         } else {
-            ClanBackend::Cholesky(self.shared.factor(&noise, polygenic)?)
+            ClanBackend::Cholesky(self.shared().factor(&noise, polygenic)?)
         };
         Some(ClanPrecision {
             clan: Arc::clone(self),
@@ -191,10 +264,10 @@ impl Clan {
         let own = |s: &usize| x.get(*s).copied().unwrap_or(0.0);
         let own: Vec<f64> = self.members.iter().map(own).collect();
         let mut effect = vec![0.0; own.len()];
-        if self.uses_pcg() {
-            self.csr.add_product(size, &own, &mut effect);
+        if let Some(shared) = self.shared.get().filter(|_| !self.uses_pcg()) {
+            shared.add_product(size, &own, &mut effect);
         } else {
-            self.shared.add_product(size, &own, &mut effect);
+            self.csr.add_product(size, &own, &mut effect);
         }
         for (s, effect) in self.members.iter().zip(effect) {
             if let Some(out) = out.get_mut(*s) {

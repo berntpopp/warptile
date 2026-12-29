@@ -30,6 +30,7 @@ impl ColdSection {
         section: ModalitySection,
         words: usize,
         aux_band0: Option<&TileAuxData>,
+        band0_is_pass: bool,
     ) -> Result<Self, CoreError> {
         let cursor = section.callability.forward_cursor()?;
         let group = section.modality.as_u8();
@@ -49,9 +50,13 @@ impl ColdSection {
         });
         let band0 = aux_band0.map(|aux| {
             let mut sweep = IntervalSweep::new(words);
+            let kind = if band0_is_pass {
+                crate::query_overlay::PlaneKind::RefPass
+            } else {
+                crate::query_overlay::PlaneKind::ExplicitMissing
+            };
             for &(modality, local, start, end) in &aux.band0_intervals {
                 if modality == section.modality {
-                    let kind = crate::query_overlay::PlaneKind::RefPass;
                     sweep.push(group, kind, local, start..end);
                 }
             }

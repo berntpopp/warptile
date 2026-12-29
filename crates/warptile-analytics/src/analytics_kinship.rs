@@ -9,14 +9,15 @@ use std::collections::BTreeSet;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_core::{ContigId, CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::analytics::u64_to_f64;
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
-use crate::analytics_site_planes::{SiteLimits, SitePlan, SitePlanes};
+use crate::analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, SitePlanes};
 use crate::analytics_sites::SubjectIndex;
+use warptile_catalog::AssumeHomRef;
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::ordered::map_in_order;
 
@@ -95,6 +96,21 @@ impl KinshipPlan {
     /// Uses only the positions of `region`.
     pub fn restrict(&mut self, region: GwasRegion) {
         self.sites.restrict(region, None);
+    }
+
+    /// Uses only the alleles in `alleles` (e.g. from `--where` or `--alleles`, `#72.1`).
+    pub fn keep_alleles(&mut self, alleles: AllelesByWindow) {
+        self.sites.keep_alleles(alleles);
+    }
+
+    /// Restricts kinship calculation to `contigs` (e.g. canonical autosomes `1..=22`, `#72.1`).
+    pub fn restrict_contigs(&mut self, contigs: BTreeSet<ContigId>) {
+        self.sites.restrict_contigs(contigs);
+    }
+
+    /// Restricts kinship calculation to loci covered by `intervals` (e.g. `--bed`, `#72.1`).
+    pub fn restrict_intervals(&mut self, intervals: AssumeHomRef) {
+        self.sites.restrict_intervals(intervals);
     }
 
     /// Subjects in the order of the results.
@@ -247,7 +263,7 @@ pub(crate) fn kinship(engine: &WarptileEngine, plan: &KinshipPlan) -> Result<Kin
                     continue;
                 }
                 if let Some(level) = levels.get_mut(level) {
-                    level.add(site);
+                    level.add(site, subjects);
                     kept = kept.saturating_add(1);
                 }
                 while kept > limit && lowest < LEVELS.saturating_sub(1) {
@@ -261,10 +277,20 @@ pub(crate) fn kinship(engine: &WarptileEngine, plan: &KinshipPlan) -> Result<Kin
             Ok(())
         },
     )?;
+    // Coalesce partial trailing waiting buffers across all surviving levels into one shared tail
+    // level so high thinning levels do not allocate up to 48 mostly-empty chunks (`#67.5`).
+    let mut tail = Level::default();
     for level in &mut levels {
-        level.complete.finish(subjects);
-        level.incomplete.finish(subjects);
+        for row in level.complete.take_waiting() {
+            tail.complete.push(row, subjects);
+        }
+        for row in level.incomplete.take_waiting() {
+            tail.incomplete.push(row, subjects);
+        }
     }
+    tail.complete.finish(subjects);
+    tail.incomplete.finish(subjects);
+    levels.push(tail);
     Ok(Kinship {
         chromosomes: contigs.len(),
         ..summarise(plan, &levels, usable_sites)
@@ -272,13 +298,13 @@ pub(crate) fn kinship(engine: &WarptileEngine, plan: &KinshipPlan) -> Result<Kin
 }
 
 impl Level {
-    fn add(&mut self, site: Site) {
+    fn add(&mut self, site: Site, subjects: usize) {
         self.sites = self.sites.saturating_add(1);
         self.expected_ibs0 += site.expected_ibs0;
         match site.genotypes {
             Genotypes::Listed(entries) => self.lists.push(entries),
-            Genotypes::Complete(row) => self.complete.push(row),
-            Genotypes::Incomplete(row) => self.incomplete.push(row),
+            Genotypes::Complete(row) => self.complete.push(row, subjects),
+            Genotypes::Incomplete(row) => self.incomplete.push(row, subjects),
         }
     }
 }
@@ -321,13 +347,21 @@ fn summarise(plan: &KinshipPlan, levels: &[Level], usable_sites: usize) -> Kinsh
                     return;
                 }
                 let [het_i, het_j] = shared.het;
-                let least = f64::from(het_i.min(het_j));
-                // Sum of the squared differences of the dosages.
-                let apart = f64::from(het_i) + f64::from(het_j) - 2.0 * f64::from(shared.het_het)
-                    + 4.0 * f64::from(shared.ibs0);
-                let kinship = 0.5 - apart / (4.0 * least);
+                let min_het = het_i.min(het_j);
+                let kinship = if min_het == 0 {
+                    // Undefined KING kinship when `min(het_i, het_j) == 0`; formatted as `NA` in
+                    // `--pedigree` tables rather than a synthetic `0.0` or `-inf` (`#67.5`).
+                    f64::NAN
+                } else {
+                    let least = f64::from(min_het);
+                    // Sum of the squared differences of the dosages.
+                    let apart = f64::from(het_i) + f64::from(het_j)
+                        - 2.0 * f64::from(shared.het_het)
+                        + 4.0 * f64::from(shared.ibs0);
+                    0.5 - apart / (4.0 * least)
+                };
                 let wanted = || !plan.wanted.is_empty() && plan.wanted.contains(&(i, j));
-                if kinship >= plan.options.min_kinship || wanted() {
+                if (min_het > 0 && kinship >= plan.options.min_kinship) || wanted() {
                     let without = shared.missing;
                     let sites = u32::try_from(sites).unwrap_or(u32::MAX);
                     found.push(KinshipPair {

@@ -3,11 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::time::Instant;
-use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
 use tracing::warn;
-use warptile_analytics::SexGenotypes;
+use warptile_analytics::{GwasRegion, SexGenotypes, sex_evidence_filtered};
 use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, SexKaryotype};
 
 use crate::args_sex::SexCheckArgs;
@@ -18,9 +17,12 @@ use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
-use crate::selection::chosen_samples;
+use crate::selection::{SelectedAlleles, chosen_samples};
 use crate::sex_estimate::{Cohort, Estimate, RelativeDepth, Sex, het_ratio, part};
-use crate::store_open::{open_store_for_query, open_store_for_read};
+use crate::store_open::{
+    apply_assume_hom_ref, existing_manifest, load_assume_hom_ref_bed, open_store_for_query,
+    open_store_for_read,
+};
 
 /// Samples named in the status.
 const LISTED: usize = 10;
@@ -30,15 +32,26 @@ const LISTED: usize = 10;
 /// # Errors
 /// Returns [`CoreError::Codec`] on a malformed pedigree or a store without data on the sex
 /// chromosomes, or propagates query and write errors.
+#[allow(clippy::too_many_lines)]
 pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, CoreError> {
     let clock = Instant::now();
-    let (mut engine, mut meta, keyring) = if args.no_genotype_depth {
+    let skip_genotype_depth = args.no_genotype_depth
+        || existing_manifest(&args.access)
+            .await?
+            .is_some_and(|m| m.storage_profile.is_locus_only());
+    let (mut engine, mut meta, keyring) = if skip_genotype_depth {
         open_store_for_query(&args.access).await?
     } else {
         // Only this lists the capsules.
         open_store_for_read(&args.access).await?
     };
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
+    )?;
     warn_about_basis(&engine, args.min_gq.is_some());
     meta.ensure_samples_loaded()?;
     let modality = args.modality.map(ModalitySlot::from);
@@ -46,8 +59,28 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         let subjects = meta.samples.keys().map(GlobalSubjectId);
         depth_filter(&meta, depth, subjects)
     });
-    let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
-    let evidence = engine.sex_evidence(modality, filter.transpose()?, chosen.as_deref())?;
+    let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
+    let selected = SelectedAlleles::find(
+        &args.filter,
+        args.annotation.as_deref(),
+        GwasRegion::default(),
+        None,
+        &engine,
+        &mut meta,
+    )?;
+    let intervals = args
+        .bed
+        .as_deref()
+        .map(|p| load_assume_hom_ref_bed(p, &meta.contigs))
+        .transpose()?;
+    let evidence = sex_evidence_filtered(
+        &engine,
+        modality,
+        filter.transpose()?,
+        chosen.as_deref(),
+        selected.as_ref().map(SelectedAlleles::by_window),
+        intervals.as_ref(),
+    )?;
     let stated = match &args.pedigree {
         Some(path) => Some(sexes(&read(path)?)?),
         None => None,
@@ -56,19 +89,48 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
     let coverage = coverage.subjects();
     let cryptor: Option<&dyn EnvelopeCryptor> =
         keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
-    let called = if args.no_genotype_depth {
+    let called = if skip_genotype_depth {
         BTreeMap::new()
     } else {
         let chromosomes = Chromosomes::new(&engine, &meta.contigs);
         chromosomes.of_genotypes(&engine, cryptor, modality).await?
     };
-    let parts = evidence.genotypes.iter();
-    let parts = parts.filter_map(|g| part(g.y_called, evidence.y_sites));
-    let cohort = Cohort {
+    let mut y_parts: Vec<f64> = evidence
+        .genotypes
+        .iter()
+        .filter_map(|g| part(g.y_called, evidence.y_sites))
+        .collect();
+    y_parts.sort_unstable_by(f64::total_cmp);
+    let mut y_alts: Vec<u32> = evidence.genotypes.iter().map(|g| g.y_alt).collect();
+    y_alts.sort_unstable();
+    let mut cohort = Cohort {
         samples: evidence.subjects.len(),
         y_sites: evidence.y_sites,
-        y_called: parts.fold((1.0, 0.0), |(low, high), v| (v.min(low), v.max(high))),
+        y_called: tail_pair_f64(&y_parts),
+        y_alt: tail_pair_u32(&y_alts),
+        has_x_female: false,
+        has_two_x_clusters: false,
     };
+    let mut has_x_male = false;
+    let mut has_x_female = false;
+    for g in &evidence.genotypes {
+        match cohort.looks_like_one_x(g) {
+            Some(true) => has_x_male = true,
+            Some(false) => has_x_female = true,
+            None => {}
+        }
+    }
+    cohort.has_x_female = has_x_female;
+    cohort.has_two_x_clusters = has_x_male && has_x_female;
+    if cohort.y_called_is_uniformly_high() {
+        warn!(
+            "chrY call rate is uniformly high across the cohort ({:.2}..{:.2}) despite diploid \
+             chrX samples, likely 0/0-padded from `bcftools merge -0` or `--assume-hom-ref`; \
+             ignoring uniform `Y_CALLED` and using chrY non-ref alternate counts (`Y_ALT`) when \
+             supported by chrX clusters",
+            cohort.y_called.0, cohort.y_called.1
+        );
+    }
     let samples = evidence.subjects.iter().zip(&evidence.genotypes);
     let samples: Vec<Sample> = samples
         .map(|(subject, genotypes)| {
@@ -183,18 +245,51 @@ impl Sample {
     }
 }
 
+/// Outlier-resistant lower/upper tail pair: trims a single extreme sample on each side when
+/// `n >= 40` so 1 outlier cannot spoof bimodality, while still detecting `< 5%` minority sexes
+/// (e.g. a 97:3 cohort has 3 minority samples, `#72.3` M3).
+fn tail_pair_f64(sorted: &[f64]) -> (f64, f64) {
+    let n = sorted.len();
+    if n == 0 {
+        return (1.0, 0.0);
+    }
+    let trim = usize::from(n >= 40);
+    let lo = sorted.get(trim).copied().unwrap_or(1.0);
+    let hi = sorted
+        .get(n.saturating_sub(1 + trim))
+        .or_else(|| sorted.last())
+        .copied()
+        .unwrap_or(0.0);
+    (lo, hi)
+}
+
+fn tail_pair_u32(sorted: &[u32]) -> (u32, u32) {
+    let n = sorted.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let trim = usize::from(n >= 40);
+    let lo = sorted.get(trim).copied().unwrap_or(0);
+    let hi = sorted
+        .get(n.saturating_sub(1 + trim))
+        .or_else(|| sorted.last())
+        .copied()
+        .unwrap_or(0);
+    (lo, hi)
+}
+
 fn table(samples: &[Sample], y_sites: u32) -> String {
     let number = |value: Option<f64>| value.map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}"));
     let mut out = String::from(
         "#IID\tSEX\tKARYOTYPE\tSTATED\tDIFFERS\tX_CALLED\tX_F\tX_HET_PER_HOMALT\tX_HAPLOID\t\
-         Y_CALLED\tDEPTH_SOURCE\tX_DEPTH\tY_DEPTH\tY_READS\n",
+         Y_CALLED\tDEPTH_SOURCE\tX_DEPTH\tY_DEPTH\tY_READS\tY_ALT\n",
     );
     for sample in samples {
         let genotypes = &sample.genotypes;
         // Formatting into a `String` cannot fail.
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             sample.name,
             sample.estimate.sex.label(),
             sample.estimate.karyotype.unwrap_or("NA"),
@@ -213,6 +308,7 @@ fn table(samples: &[Sample], y_sites: u32) -> String {
             number(sample.depth.and_then(|d| d.x)),
             number(sample.depth.and_then(|d| d.y)),
             number(sample.depth.and_then(|d| d.y_reads)),
+            genotypes.y_alt,
         );
     }
     out

@@ -7,7 +7,9 @@ use warptile_codec::RoaringBitmap as Bitmap;
 
 use crate::facts::OwnFact;
 use crate::query_bits::Bits;
-use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
+use crate::query_eval::{
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+};
 use crate::query_stripe::StripeScan;
 
 /// Own calls of one modality on one allele.
@@ -29,6 +31,11 @@ impl ModEvidence {
             &mut self.inferred_hom,
         ] {
             bits.andnot(&own.missing);
+        }
+        if !own.missing.is_empty() {
+            // Preserve explicit `./.` on the allele's own record against `--assume-hom-ref` (`H2`).
+            self.explicit_missing.or(&own.missing);
+            self.has_explicit_missing = true;
         }
         if own.single.is_empty() {
             return;
@@ -149,7 +156,11 @@ impl StripeScan<'_> {
             tile_idx.is_some_and(|idx| section.own_calls_of(idx).is_some())
         };
         let has_own_calls = !hot_own.is_empty() || self.sections().any(tile_own);
-        if !has_own_calls && !self.rejects_only(*uid) {
+        let needs_span_promote = self
+            .ctx
+            .assume_hom_ref_for_uid(self.contig, self.pos, Some(*uid))
+            && !self.ctx.assume_hom_ref_at(self.contig, self.pos);
+        if !has_own_calls && !needs_span_promote && !self.rejects_only(*uid) {
             return;
         }
         let shared = SharedLocus {
@@ -157,12 +168,17 @@ impl StripeScan<'_> {
             state: self.state.clone(),
         };
         let par = self.ctx.in_par(self.contig, self.pos);
+        if needs_span_promote {
+            apply_assume_hom_ref_all(&mut self.evidence);
+        }
         if has_own_calls {
             for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {
                 let section = cold.as_ref().map(|c| &*c.section);
                 let tile = section.and_then(|s| s.own_calls_of(tile_idx?));
                 ev.apply_own_calls(tile, self.cold_mask.as_ref(), hot_own);
             }
+        }
+        if needs_span_promote || has_own_calls {
             self.state.evaluate(&self.evidence, &self.expected, par);
             self.reject_calls(None, par);
         }

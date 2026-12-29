@@ -80,7 +80,7 @@ pub(crate) fn load_tile(
     has_wal: bool,
 ) -> Result<(TileView, Option<Arc<TileAuxData>>), CoreError> {
     let band0 = ctx.policy.min_ref_band == CallabilityBand::Band0Uncallable;
-    if sref.may_have_aux() && (band0 || has_wal) {
+    if sref.may_have_aux() && (band0 || has_wal || ctx.assume_hom_ref.is_some()) {
         let cached = ctx.tile_cache.get_or_load_tile(sref)?;
         Ok((cached.view, cached.aux))
     } else {

@@ -147,8 +147,15 @@ fn beyond(value: f64, [low, high]: [f64; 2]) -> Option<bool> {
 pub struct Cohort {
     pub samples: usize,
     pub y_sites: u32,
-    /// Lowest and highest part of the positions of chrY at which a sample has a genotype.
+    /// Outlier-resistant lower and upper tail chrY call rates across the cohort (2nd lowest/highest
+    /// when `samples >= 40`, min/max otherwise, `#72.3` M3).
     pub y_called: (f64, f64),
+    /// Outlier-resistant lower and upper tail chrY non-ref alt-carrying site counts (`#72.3`).
+    pub y_alt: (u32, u32),
+    /// Whether chrX genotypes independently show at least one diploid female sample (`#72.3` M3).
+    pub has_x_female: bool,
+    /// Whether chrX genotypes independently show both haploid-X and diploid-X clusters (`#72.3` H4).
+    pub has_two_x_clusters: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +172,24 @@ impl Cohort {
         (!one || genotypes.x_parts >= FEW_X_PARTS).then_some(one)
     }
 
-    fn looks_like_one_x(&self, genotypes: &SexGenotypes) -> Option<bool> {
+    /// Whether the genotypes on chrX look like one copy (before the multi-region check).
+    pub fn looks_like_one_x(&self, genotypes: &SexGenotypes) -> Option<bool> {
         if genotypes.x_called < FEW_GENOTYPES {
             return None;
         }
         if self.samples >= COHORT {
-            return beyond(genotypes.x_inbreeding()?, X_INBREEDING);
+            let f = genotypes.x_inbreeding()?;
+            if let Some(one) = beyond(f, X_INBREEDING) {
+                return Some(one);
+            }
+            // On `bcftools merge -0` / sex-imbalanced WES cohorts, female `X_F` can be moderately
+            // inflated (`0.20..0.50`) despite unambiguous diploid heterozygosity (`X_HET_PER_HOMALT
+            // >= 0.50`, ~16x higher than males, `#72.3`). Keep higher-F or low-het ambiguous cases
+            // as `None` so mosaic/contaminated samples remain unclear.
+            if f < 0.5 && het_ratio(genotypes).is_some_and(|r| r >= 0.5) {
+                return Some(false);
+            }
+            return None;
         }
         let ratio = het_ratio(genotypes)?;
         beyond(ratio, X_HET_RATIO).map(|two| !two)
@@ -181,17 +200,42 @@ impl Cohort {
         self.looks_like_one_x(genotypes) == Some(true) && genotypes.x_parts < FEW_X_PARTS
     }
 
-    /// Whether the genotypes on chrY show a copy. They cannot if nobody has most of them, as after
-    /// loading files that list only variants, or if everybody has as many: all positions among women
-    /// are errors in similar sequences.
+    /// Returns `true` when chrY call rate is uniformly high across a cohort that includes diploid
+    /// chrX females (e.g. `0/0`-padded females from `bcftools merge -0` or `--assume-hom-ref`,
+    /// `#72.3` M3). An all-male cohort has `has_x_female == false` and is NOT flagged as padded.
+    pub fn y_called_is_uniformly_high(&self) -> bool {
+        let [_, most] = Y_CALLED;
+        let (lowest, highest) = self.y_called;
+        self.samples >= COHORT
+            && self.y_sites >= FEW_Y_SITES
+            && self.has_x_female
+            && highest >= most
+            && lowest > Y_LOWEST * highest
+    }
+
+    /// Whether the genotypes on chrY show a copy. Uses chrY call rate when bimodal, or uses high
+    /// `y_alt` as positive Y-presence evidence ONLY when `y_called` is uniformly `0/0`-padded and
+    /// chrX confirms two sex clusters (`#72.3` H4). Low `y_alt` never asserts absence of chrY
+    /// (protecting reference-close male Y haplogroups).
     fn has_y(&self, genotypes: &SexGenotypes) -> Option<bool> {
         let [_, most] = Y_CALLED;
         let (lowest, highest) = self.y_called;
-        let differ = highest >= most && lowest <= Y_LOWEST * highest;
-        if self.samples < COHORT || self.y_sites < FEW_Y_SITES || !differ {
+        if self.samples < COHORT || self.y_sites < FEW_Y_SITES {
             return None;
         }
-        beyond(part(genotypes.y_called, self.y_sites)?, Y_CALLED)
+        if highest >= most && lowest <= Y_LOWEST * highest {
+            return beyond(part(genotypes.y_called, self.y_sites)?, Y_CALLED);
+        }
+        if self.y_called_is_uniformly_high() && self.has_two_x_clusters {
+            let (low_alt, high_alt) = self.y_alt;
+            if high_alt >= 10 && f64::from(low_alt) <= 0.25 * f64::from(high_alt) {
+                let frac = f64::from(genotypes.y_alt) / f64::from(high_alt);
+                if frac >= 0.50 {
+                    return Some(true);
+                }
+            }
+        }
+        None
     }
 
     pub fn estimate(&self, genotypes: &SexGenotypes, depth: Option<&RelativeDepth>) -> Estimate {
@@ -228,7 +272,10 @@ impl Cohort {
         if has_y.is_none() && is_mixed {
             return unclear(Sex::Unclear);
         }
-        if assumed && has_y.is_none() && x_by_depth.is_none() {
+        // Haploid non-PAR chrX genotypes (`0`/`1`) without depth or chrY still provide strong male
+        // evidence on WES kits lacking chrY targets when `one_x == Some(true)` across >= 3 5-Mb
+        // regions (`#67.2`); only inconclusive/weak haploid calls remain unclear.
+        if assumed && one_x != Some(true) && has_y.is_none() && x_by_depth.is_none() {
             return unclear(Sex::Unclear);
         }
         let x = x_by_depth.or_else(|| {
@@ -287,6 +334,7 @@ mod tests {
             x_expected_hom,
             x_parts: 30.0,
             y_called,
+            y_alt: 0,
         }
     }
 
@@ -295,6 +343,9 @@ mod tests {
             samples,
             y_sites: 100,
             y_called,
+            y_alt: (0, 0),
+            has_x_female: true,
+            has_two_x_clusters: true,
         }
     }
 
@@ -357,10 +408,87 @@ mod tests {
     }
 
     #[test]
-    fn genotypes_written_with_one_copy_are_no_evidence() {
-        let mut assumed = genotypes(0, 700.0, 50);
-        assumed.x_haploid = 900;
-        let found = cohort(50, (0.4, 0.6)).estimate(&assumed, None);
-        assert_eq!(found.sex, Sex::Unclear);
+    fn haploid_x_calls_classify_males_without_y_or_depth_when_evidence_is_strong() {
+        // WES kits without chrY targets or depth: strong haploid chrX evidence across >= 3 5-Mb
+        // regions calls male (`#67.2`), whereas weak/single-region haploid evidence stays unclear.
+        let mut strong = genotypes(0, 700.0, 50);
+        strong.x_haploid = 900;
+        let found = cohort(50, (0.4, 0.6)).estimate(&strong, None);
+        assert_eq!((found.sex, found.karyotype), (Sex::Male, Some("XY")));
+
+        let mut single_region = strong;
+        single_region.x_parts = 1.5;
+        assert_eq!(
+            cohort(50, (0.4, 0.6)).estimate(&single_region, None).sex,
+            Sex::Unclear
+        );
+    }
+
+    #[test]
+    fn merged_zero_padded_females_with_high_het_ratio_are_classified_female() {
+        // Simulates `#72.3`: `bcftools merge -0` gives Y_CALLED=1.0 for both sexes, Y_ALT=0 for
+        // females vs Y_ALT=40 for males, and females with a raised X_F and X_HET_PER_HOMALT.
+        let mut c = cohort(100, (1.0, 1.0));
+        c.y_alt = (0, 40);
+        assert!(c.y_called_is_uniformly_high());
+        let female = SexGenotypes {
+            x_called: 1_000,
+            x_het: 192,
+            x_hom_alt: 200,
+            x_haploid: 0,
+            x_expected_hom: 700.0, // F = (808 - 700) / 300 = 0.36
+            x_parts: 30.0,
+            y_called: 100,
+            y_alt: 1,
+        };
+        let found = c.estimate(&female, None);
+        assert_eq!((found.sex, found.karyotype), (Sex::Female, Some("XX")));
+
+        let male = SexGenotypes {
+            x_called: 1_000,
+            x_het: 10,
+            x_hom_alt: 200,
+            x_haploid: 0,
+            x_expected_hom: 700.0,
+            x_parts: 30.0,
+            y_called: 100,
+            y_alt: 38,
+        };
+        let found_m = c.estimate(&male, None);
+        assert_eq!((found_m.sex, found_m.karyotype), (Sex::Male, Some("XY")));
+
+        // H4a: Reference-close male (`y_alt = 2`, < 20% of high_alt=40) must NOT be asserted
+        // `has_y = Some(false)` — remains Male/XY from haploid chrX!
+        let ref_close_male = SexGenotypes { y_alt: 2, ..male };
+        let ref_close_est = c.estimate(&ref_close_male, None);
+        assert_eq!(
+            (ref_close_est.sex, ref_close_est.karyotype),
+            (Sex::Male, Some("XY"))
+        );
+
+        // H4b: All-female padded cohort with noisy chrY alt calls (`has_two_x_clusters == false`)
+        // must NOT assert `has_y = Some(true)`!
+        let all_female = Cohort {
+            has_x_female: true,
+            has_two_x_clusters: false,
+            ..c
+        };
+        let noisy_female = SexGenotypes {
+            y_alt: 35,
+            ..female
+        };
+        let noisy_est = all_female.estimate(&noisy_female, None);
+        assert_eq!(
+            (noisy_est.sex, noisy_est.karyotype),
+            (Sex::Female, Some("XX"))
+        );
+
+        // M3: All-male cohort (`has_x_female == false`) must NOT be flagged as 0/0-padded.
+        let all_male = Cohort {
+            has_x_female: false,
+            has_two_x_clusters: false,
+            ..c
+        };
+        assert!(!all_male.y_called_is_uniformly_high());
     }
 }

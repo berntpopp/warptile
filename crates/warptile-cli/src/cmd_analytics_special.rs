@@ -11,7 +11,7 @@ use warptile_analytics::AnalyticsEngine;
 
 use rayon::prelude::*;
 use serde_json::json;
-use warptile_analytics::{CoxNullModel, GwasRegion};
+use warptile_analytics::{CoxNullModel, GwasRegion, SurvivalPlan};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, ModalitySlot};
 use warptile_io::encode_uid_hex;
@@ -47,11 +47,6 @@ fn validate_special_gwas_flags<'a>(
     if args.model != GeneticModelArg::Additive {
         return Err(CoreError::Codec(format!(
             "--model is not supported with {mode}"
-        )));
-    }
-    if args.max_p.is_some() {
-        return Err(CoreError::Codec(format!(
-            "--max-p is not supported with {mode}"
         )));
     }
     if args.format != GwasFormatArg::Tsv {
@@ -98,7 +93,8 @@ pub(super) fn maybe_run_special_gwas(
             Err(e) => return Some(Err(e)),
         };
         return Some(run_gwas_interaction(
-            out_path, env_name, engine, meta, traits, region, selected, modality, started,
+            out_path, env_name, engine, meta, traits, region, selected, modality, args.max_p,
+            started,
         ));
     }
     if let (Some(t_col), Some(e_col)) = (
@@ -119,13 +115,14 @@ pub(super) fn maybe_run_special_gwas(
             region,
             selected,
             modality,
+            args.max_p,
             started,
         ));
     }
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_gwas_interaction(
     out_path: &Path,
     env_name: &str,
@@ -135,6 +132,7 @@ fn run_gwas_interaction(
     region: GwasRegion,
     selected: Option<&SelectedAlleles>,
     modality: Option<ModalitySlot>,
+    max_p: Option<f64>,
     started: Instant,
 ) -> Result<serde_json::Value, CoreError> {
     let covs = traits.covariates.as_ref().ok_or_else(|| {
@@ -164,17 +162,32 @@ fn run_gwas_interaction(
         b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE\n",
     )
     .map_err(|e| write_error(out_path, &e))?;
-    let windows = engine.gwas_windows(region);
+    let windows: Vec<_> = match selected {
+        Some(s) => engine
+            .gwas_windows(region)
+            .into_iter()
+            .filter(|w| s.in_window(*w).is_some_and(|a| !a.is_empty()))
+            .collect(),
+        None => engine.gwas_windows(region),
+    };
     let mut sites_count = 0_usize;
+    let mut lines_written = 0_usize;
     for chunk in windows.chunks(16) {
-        let batch: Vec<(String, usize)> = chunk
+        let batch: Vec<(String, usize, usize)> = chunk
             .par_iter()
             .map(|&window| {
-                let alleles = selected.and_then(|s| s.in_window(window));
+                let alleles = match selected {
+                    Some(s) => match s.in_window(window) {
+                        Some(a) if !a.is_empty() => Some(a),
+                        _ => return Ok((String::new(), 0, 0)),
+                    },
+                    None => None,
+                };
                 let sites = engine.gwas_interaction_window(&plan, region, window, alleles)?;
                 let chrom = meta.contigs.name_or_fallback(window.contig);
                 let by_uid = window_ref_alt(&labels, window)?;
                 let mut buf = String::new();
+                let mut written = 0_usize;
                 for site in &sites {
                     let (ref_a, alt_a) = by_uid
                         .get(&site.allele_uid)
@@ -182,6 +195,11 @@ fn run_gwas_interaction(
                     let uid = encode_uid_hex(&site.allele_uid);
                     let pos = u64::from(site.pos_0based).saturating_add(1);
                     for (t_idx, (name, res)) in traits.names.iter().zip(&site.traits).enumerate() {
+                        if let Some(limit) = max_p
+                            && !res.is_some_and(|r| r.p_gxe.is_finite() && r.p_gxe <= limit)
+                        {
+                            continue;
+                        }
                         let (t_n, t_ac) = site
                             .trait_counts
                             .get(t_idx)
@@ -201,24 +219,30 @@ fn run_gwas_interaction(
                             }
                             None => buf.push_str("\tNA\tNA\tNA\tNA\tNA\tNA\n"),
                         }
+                        written = written.saturating_add(1);
                     }
                 }
-                Ok((buf, sites.len()))
+                Ok((buf, sites.len(), written))
             })
             .collect::<Result<_, CoreError>>()?;
-        for (buf, count) in batch {
+        for (buf, count, written) in batch {
             sites_count = sites_count.saturating_add(count);
+            lines_written = lines_written.saturating_add(written);
             file.write_all(buf.as_bytes())
                 .map_err(|e| write_error(out_path, &e))?;
         }
     }
     file.commit()?;
-    let result = json!({
+    let mut result = json!({
         "model": "interaction_hc3",
         "interaction": env_name,
         "sites": sites_count,
         "out": out_path.display().to_string(),
     });
+    if let Some(limit) = max_p {
+        super::set(&mut result, "max_p", json!(limit));
+        super::set(&mut result, "lines_written", json!(lines_written));
+    }
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
@@ -242,7 +266,7 @@ fn window_ref_alt(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_gwas_survival(
     out_path: &Path,
     (time_col, event_col): (&str, &str),
@@ -252,6 +276,7 @@ fn run_gwas_survival(
     region: GwasRegion,
     selected: Option<&SelectedAlleles>,
     modality: Option<ModalitySlot>,
+    max_p: Option<f64>,
     started: Instant,
 ) -> Result<serde_json::Value, CoreError> {
     let find_trait = |name: &str| -> Result<&Vec<Option<f64>>, CoreError> {
@@ -278,24 +303,46 @@ fn run_gwas_survival(
                 .to_owned(),
         )
     })?;
+    let n_subjects = cox_null.n_subjects;
+    let n_events = cox_null.n_events;
+    let survival_plan = SurvivalPlan::new(engine, cox_null, modality)?;
     meta.region_sites()?;
     let labels = meta.window_alleles()?;
     let mut file = TableFile::create(out_path)?;
     file.write_all(b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tN\tAC\tSCORE\tVAR\tZ\tP\tTEST\n")
         .map_err(|e| write_error(out_path, &e))?;
-    let windows = engine.gwas_windows(region);
+    let windows: Vec<_> = match selected {
+        Some(s) => engine
+            .gwas_windows(region)
+            .into_iter()
+            .filter(|w| s.in_window(*w).is_some_and(|a| !a.is_empty()))
+            .collect(),
+        None => engine.gwas_windows(region),
+    };
     let mut sites_count = 0_usize;
+    let mut lines_written = 0_usize;
     for chunk in windows.chunks(16) {
-        let batch: Vec<(String, usize)> = chunk
+        let batch: Vec<(String, usize, usize)> = chunk
             .par_iter()
             .map(|&window| {
-                let alleles = selected.and_then(|s| s.in_window(window));
-                let sites =
-                    engine.gwas_survival_window(&cox_null, region, window, alleles, modality)?;
+                let alleles = match selected {
+                    Some(s) => match s.in_window(window) {
+                        Some(a) if !a.is_empty() => Some(a),
+                        _ => return Ok((String::new(), 0, 0)),
+                    },
+                    None => None,
+                };
+                let sites = survival_plan.scan_window(engine, region, window, alleles)?;
                 let chrom = meta.contigs.name_or_fallback(window.contig);
                 let by_uid = window_ref_alt(&labels, window)?;
                 let mut buf = String::new();
+                let mut written = 0_usize;
                 for site in &sites {
+                    if let Some(limit) = max_p
+                        && (!site.p_value.is_finite() || site.p_value > limit)
+                    {
+                        continue;
+                    }
                     let (ref_a, alt_a) = by_uid
                         .get(&site.allele_uid)
                         .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
@@ -307,25 +354,31 @@ fn run_gwas_survival(
                         "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
                         site.n, site.ac, site.score, site.variance, site.z, site.p_value
                     );
+                    written = written.saturating_add(1);
                 }
-                Ok((buf, sites.len()))
+                Ok((buf, sites.len(), written))
             })
             .collect::<Result<_, CoreError>>()?;
-        for (buf, count) in batch {
+        for (buf, count, written) in batch {
             sites_count = sites_count.saturating_add(count);
+            lines_written = lines_written.saturating_add(written);
             file.write_all(buf.as_bytes())
                 .map_err(|e| write_error(out_path, &e))?;
         }
     }
     file.commit()?;
-    let result = json!({
+    let mut result = json!({
         "model": "spacox",
         "survival_time": time_col,
         "survival_event": event_col,
-        "n_subjects": cox_null.n_subjects,
-        "n_events": cox_null.n_events,
+        "n_subjects": n_subjects,
+        "n_events": n_events,
         "sites": sites_count,
         "out": out_path.display().to_string(),
     });
+    if let Some(limit) = max_p {
+        super::set(&mut result, "max_p", json!(limit));
+        super::set(&mut result, "lines_written", json!(lines_written));
+    }
     Ok(finish(result, started, engine.range_fetch_stats()))
 }

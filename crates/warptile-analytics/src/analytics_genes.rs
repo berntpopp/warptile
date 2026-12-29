@@ -17,21 +17,29 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use warptile_core::{AlleleUid, CoreError, ModalitySlot, PrecedenceOrder, VariantClass, WindowId};
+use warptile_core::{
+    AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
+};
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::{CaseControlTest, Trait, TraitKind, fit_traits};
+use crate::analytics_case_control::{Trait, TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_null::Null;
 use crate::analytics_sites::{SubjectIndex, expected_copies, for_each_site};
-use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
 use warptile_catalog::engine::WarptileEngine;
+use warptile_catalog::query_stripe::window_phased_hets;
 use warptile_catalog::query_window::RegionRequest;
+
+/// Sentinel phase-set identifier assigned to phased heterozygous calls (`0|1`, `1|0`) decoded
+/// from tile `PhasePlane` (`WPHS`), which stores contig-wide haplotype order without per-call `PS`.
+const CONTIG_PHASE_SET_SENTINEL: u64 = u64::MAX;
 
 #[path = "analytics_genes_export.rs"]
 mod export;
 #[path = "analytics_genes_kernel.rs"]
 mod kernel;
+#[path = "analytics_genes_staar.rs"]
+mod staar;
 
 /// Settings of the gene tests.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -84,6 +92,18 @@ impl Default for GeneTestOptions {
     }
 }
 
+/// Phase-loading mode for [`GenePlan`]: off by default so non-recessive gene tests do not decode
+/// tile `PhasePlane` (`M1`), or enabled for subjects whose callsets declare no explicit phase sets
+/// (`PS`/`PSL`/`PID`) so contig-wide phased contigs can exclude confirmed cis pairs without
+/// falsely collapsing distinct read-backed `PS` blocks (`B2`).
+#[derive(Debug, Clone, Default)]
+pub(super) enum GenePhaseMode {
+    #[default]
+    Off,
+    ContigWideAll,
+    ContigWideSubjects(BTreeSet<GlobalSubjectId>),
+}
+
 /// Subjects, traits and covariates of gene tests.
 pub struct GenePlan {
     pub(crate) index: SubjectIndex,
@@ -91,6 +111,23 @@ pub struct GenePlan {
     pub(crate) traits: Vec<Trait>,
     /// Per trait, the covariates left out because all its subjects share one value.
     pub constant_covariates: Vec<Vec<String>>,
+    pub(super) phase_mode: GenePhaseMode,
+}
+
+impl GenePlan {
+    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, treating all subjects as
+    /// contig-wide phased (callsets with no explicit `PS`/`PSL`/`PID` headers, `#71` B2 + M1).
+    pub fn enable_contig_wide_phase_all(&mut self) {
+        self.phase_mode = GenePhaseMode::ContigWideAll;
+    }
+
+    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, assigning the contig-wide
+    /// phase-set sentinel ONLY to subjects in `subjects` (those whose active callsets declare no
+    /// `PS`/`PSL`/`PID` headers; subjects with explicit `PS` headers remain unphased here so
+    /// cross-`PS` `0|1` pairs are never falsely excluded as cis, `#71` B2 + M1).
+    pub fn enable_contig_wide_phase(&mut self, subjects: BTreeSet<GlobalSubjectId>) {
+        self.phase_mode = GenePhaseMode::ContigWideSubjects(subjects);
+    }
 }
 
 /// Genotypes of an allele, to be tested with others.
@@ -194,6 +231,7 @@ pub(crate) fn gene_plan(
         modality,
         traits,
         constant_covariates,
+        phase_mode: GenePhaseMode::Off,
     })
 }
 
@@ -215,8 +253,9 @@ pub(crate) fn gene_alleles(
         only: plan.modality,
         alleles: Some(alleles),
     };
+    let need_phase = !matches!(plan.phase_mode, GenePhaseMode::Off);
     let ctx = engine.query_context();
-    engine.leaving_tile_cache(window, || {
+    let phased_hets = engine.leaving_tile_cache(window, || {
         for_each_site(ctx, &plan.index, window, &request, |site| {
             let copies = |subject: u32| {
                 let id = plan.index.subjects.get(usize::try_from(subject).ok()?)?;
@@ -224,8 +263,25 @@ pub(crate) fn gene_alleles(
             };
             out.extend(GeneAllele::new(site, copies));
             Ok(())
-        })
+        })?;
+        if !need_phase || out.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        window_phased_hets(ctx, window, request.order, plan.modality, alleles)
     })?;
+    if !phased_hets.is_empty() {
+        kernel::attach_phased_hets(
+            &plan.index,
+            &phased_hets,
+            &mut out,
+            CONTIG_PHASE_SET_SENTINEL,
+            |subject| match &plan.phase_mode {
+                GenePhaseMode::Off => false,
+                GenePhaseMode::ContigWideAll => true,
+                GenePhaseMode::ContigWideSubjects(set) => set.contains(&subject),
+            },
+        );
+    }
     Ok(out)
 }
 
@@ -405,56 +461,6 @@ impl<'a> Fitted<'a> {
         })
     }
 
-    /// Tests one column. `None` if it is constant or explained by the covariates.
-    fn marker(
-        &self,
-        entries: Vec<(usize, f64)>,
-        frequency: f64,
-        calibrate: bool,
-        use_spa: bool,
-    ) -> Option<Marker> {
-        let null = self.null();
-        let found = null.project(&entries, &self.of.rows)?;
-        let (score, variance) = (found.score, found.variance()?);
-        let mut out = Marker {
-            frequency,
-            score,
-            variance,
-            explained: found.explained,
-            p: chi_square_1_tail(score * score / variance),
-            effect: (score / variance, variance.sqrt().recip()),
-            correction: 1.0,
-            entries,
-        };
-        match self.of.kind {
-            TraitKind::Quantitative => {
-                let left = null.squares();
-                let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
-                (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
-            }
-            TraitKind::CaseControl if use_spa => {
-                self.apply_spa_calibration(null, &mut out);
-            }
-            TraitKind::CaseControl if calibrate => {
-                let effort = self.of.effort(
-                    self.groups,
-                    u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
-                );
-                let (test, estimate) =
-                    self.of
-                        .test(null, &null.recode(&out.entries), effort, None)?;
-                let chi_square = estimate.z * estimate.z;
-                out.p = chi_square_1_tail(chi_square);
-                out.effect = (estimate.beta, estimate.se);
-                if test == CaseControlTest::Firth && chi_square > 0.0 && score != 0.0 {
-                    out.correction = score * score / chi_square / variance;
-                }
-            }
-            TraitKind::CaseControl => {}
-        }
-        Some(out)
-    }
-
     #[allow(clippy::too_many_lines)]
     fn test_set(
         &self,
@@ -490,6 +496,37 @@ impl<'a> Fitted<'a> {
         if all.is_empty() {
             return (out, None);
         }
+        let frequency = |entries: &[(usize, f64)]| {
+            let copies: f64 = entries.iter().map(|e| e.1).sum();
+            copies / (2.0 * u64_to_f64(cases.saturating_add(controls)))
+        };
+        let use_spa = self.uses_spa(options);
+        if options.recessive_compound_het {
+            // Pure biallelic recessive / compound-het burden test without mixing additive SKAT/ACAT
+            // into `P` (#35 Part B M9), tallying biallelic carriers directly (#71).
+            let (entries, biallelic_carriers) = self.combine_recessive(&all);
+            if biallelic_carriers.is_empty() {
+                // Never emit a BETA / P-value purely from imputed missingness probabilities when
+                // zero observed biallelic carriers exist (`#71` H3).
+                return (out, None);
+            }
+            for group in biallelic_carriers.iter().filter_map(|&s| self.group(s)) {
+                let group = if group == 0 {
+                    &mut out.cases
+                } else {
+                    &mut out.controls
+                };
+                group.carriers = group.carriers.saturating_add(1);
+            }
+            let f = frequency(&entries);
+            let burden = self.marker(entries, f, options.calibrate, use_spa);
+            if let Some(b) = &burden {
+                (out.beta, out.se) = (Some(b.effect.0), Some(b.effect.1));
+                out.p_burden = Some(b.p);
+                out.p = Some(b.p);
+            }
+            return (out, burden);
+        }
         let mut carriers: Vec<u32> = Vec::new();
         for u in &all {
             carriers.extend(u.allele.carriers.iter().map(|c| c.0));
@@ -504,24 +541,6 @@ impl<'a> Fitted<'a> {
             };
             group.carriers = group.carriers.saturating_add(1);
         }
-        let frequency = |entries: &[(usize, f64)]| {
-            let copies: f64 = entries.iter().map(|e| e.1).sum();
-            copies / (2.0 * u64_to_f64(cases.saturating_add(controls)))
-        };
-        let use_spa = self.uses_spa(options);
-        if options.recessive_compound_het {
-            // Pure biallelic recessive / compound-het burden test without mixing additive SKAT/ACAT
-            // into `P` (#35 Part B M9).
-            let entries = self.combine_recessive(&all);
-            let f = frequency(&entries);
-            let burden = self.marker(entries, f, options.calibrate, use_spa);
-            if let Some(b) = &burden {
-                (out.beta, out.se) = (Some(b.effect.0), Some(b.effect.1));
-                out.p_burden = Some(b.p);
-                out.p = Some(b.p);
-            }
-            return (out, burden);
-        }
         let entries = kernel::combine(self, &all);
         let f = frequency(&entries);
         let burden = self.marker(entries, f, options.calibrate, use_spa);
@@ -531,7 +550,7 @@ impl<'a> Fitted<'a> {
         } else {
             let entries = kernel::combine(self, &few_usable);
             let f = frequency(&entries);
-            self.marker(entries, f, options.calibrate, use_spa)
+            self.marker_with_firth(entries, f, options.calibrate, use_spa, false)
         };
         if let Some(c) = &collapsed {
             markers.push(c);
@@ -542,11 +561,13 @@ impl<'a> Fitted<'a> {
             out.p_burden = Some(burden.p);
         }
         let mut kept_markers = Vec::with_capacity(markers.len());
-        let mut kept_indices = Vec::with_capacity(markers.len());
+        let mut kept_common: Vec<(&Marker, usize)> = Vec::new();
         for (m, idx) in markers.into_iter().zip(marker_indices) {
             if m.frequency > 0.0 && m.frequency < 1.0 {
                 kept_markers.push(m);
-                kept_indices.push(idx);
+                if let Some(i) = idx {
+                    kept_common.push((m, i));
+                }
             }
         }
         let weights: Vec<f64> = kept_markers
@@ -560,15 +581,7 @@ impl<'a> Fitted<'a> {
         });
         out.p_acatv = cauchy_combination(single_p);
         if options.staar_o {
-            let few_ids: Vec<usize> = few.iter().map(|&(i, _)| i).collect();
-            out.p_staar_o = self.staar_o(
-                &kept_markers,
-                &kept_indices,
-                &few_ids,
-                tracks,
-                scales,
-                options,
-            );
+            out.p_staar_o = self.staar_o(&kept_common, &few, tracks, scales, options);
         }
         let three = [out.p_burden, out.p_skat, out.p_acatv];
         out.p = cauchy_combination(three.into_iter().flatten().map(|p| (p, 1.0)));

@@ -1,23 +1,26 @@
 //! Evaluates one `(window, stripe)` at a sequence of loci, combining compacted `.wtl` planes with
 //! the `MemWAL` overlay through the shared evaluator in [`crate::query_eval`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
-    AlleleUid, CallabilityBand, ContigId, CoreError, ModalitySlot, PrecedenceOrder,
-    SubjectStripeId, WindowId,
+    AlleleUid, CallabilityBand, ContigId, CoreError, GlobalSubjectId, ModalitySlot,
+    PrecedenceOrder, SubjectStripeId, WindowId,
 };
 use warptile_stripe::{ModalitySection, SectionPhase, TileView};
 
 use crate::call_filter::RejectedHere;
 use crate::deletion_vectors::StripeMvccVector;
-use crate::facts::{Fact, fold_facts, is_fact_live};
+use crate::facts::{Fact, allele_scan_locus, fold_facts, is_fact_live};
 use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
-use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
+use crate::query_eval::{
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+};
 use crate::query_overlay::{HotOverlay, add_hot_calls, wal_subjects};
 use crate::query_own::SharedLocus;
 use crate::query_phase::{CarrierPhase, PhaseScan, hot_carriers};
@@ -146,6 +149,7 @@ impl<'a> StripeScan<'a> {
     }
 
     /// As [`Self::load`]. `ready` are the sections of a tile that is not in the store yet.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn load_with(
         ctx: QueryContext<'a>,
         window: WindowId,
@@ -211,15 +215,20 @@ impl<'a> StripeScan<'a> {
         }
         let hot_modalities = hot.as_ref().map_or(0, |h| h.modalities);
         let with_band0 = min_band == CallabilityBand::Band0Uncallable;
-        let band0_aux = aux.as_deref().filter(|_| with_band0);
+        let band0_aux = aux
+            .as_deref()
+            .filter(|_| with_band0 || ctx.assume_hom_ref.is_some());
         let (mut cold, mut evidence) = (Vec::new(), Vec::new());
         for ((modality, active), section) in modalities.into_iter().zip(sections) {
-            if section.is_none() && hot_modalities & modality.bit() == 0 {
+            if section.is_none()
+                && hot_modalities & modality.bit() == 0
+                && ctx.assume_hom_ref.is_none()
+            {
                 continue;
             }
             cold.push(
                 section
-                    .map(|s| ColdSection::new(s, words, band0_aux))
+                    .map(|s| ColdSection::new(s, words, band0_aux, with_band0))
                     .transpose()?,
             );
             let active = Bits::from_bitmap(words, &active);
@@ -297,6 +306,9 @@ impl<'a> StripeScan<'a> {
         self.shared = None;
         let win_start = u32::try_from(self.window.start_pos_0based()).unwrap_or(0);
         let min_band = self.ctx.policy.min_ref_band;
+        let assume_hom_ref = self.ctx.assume_hom_ref_at(self.contig, pos);
+        let fill_called_for_homref =
+            self.ctx.assume_hom_ref.is_some() && min_band > CallabilityBand::Band1Low;
         for (ev, cold) in self.evidence.iter_mut().zip(&mut self.cold) {
             ev.reset();
             ev.in_scope = self.ctx.locus_in_scope(ev.modality, self.contig, pos);
@@ -305,6 +317,10 @@ impl<'a> StripeScan<'a> {
             }
             if let Some(cold) = cold {
                 cold.add_to(pos, win_start, min_band, tile_alleles, ev)?;
+                if fill_called_for_homref && !ev.has_inferred {
+                    cold.cursor
+                        .fill_words(CallabilityBand::Band1Low, ev.called.words_mut());
+                }
                 if let Some(mask) = &self.cold_mask {
                     ev.retain(mask);
                 }
@@ -312,6 +328,9 @@ impl<'a> StripeScan<'a> {
             if let Some(hot) = &mut self.hot {
                 hot.add_to(pos, ev.modality, ev);
             }
+        }
+        if assume_hom_ref {
+            apply_assume_hom_ref_all(&mut self.evidence);
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);
@@ -481,4 +500,99 @@ impl<'a> StripeScan<'a> {
         }
         Ok(())
     }
+}
+
+/// Returns, for each allele in `alleles` anchored in `window` that has phased heterozygous
+/// carriers, a sorted list of `(GlobalSubjectId, hap_bit)` where `0` means the alternate allele
+/// is written first (`1|0`) and `1` means second (`0|1`).
+///
+/// Unphased calls (`0/1`), haploid calls, and sections without stored haplotype order
+/// (`SectionPhase::Unknown`) are omitted.
+///
+/// # Errors
+/// Returns `.wtl` storage or decoding errors.
+pub fn window_phased_hets(
+    ctx: QueryContext<'_>,
+    window: WindowId,
+    order: PrecedenceOrder,
+    only: Option<ModalitySlot>,
+    alleles: &BTreeSet<AlleleUid>,
+) -> Result<BTreeMap<AlleleUid, Vec<(GlobalSubjectId, u8)>>, CoreError> {
+    ctx.ensure_hydrated()?;
+    let win_start = u32::try_from(window.start_pos_0based()).unwrap_or(u32::MAX);
+    let win_end = u32::try_from(window.end_pos_0based()).unwrap_or(u32::MAX);
+    let mut sites: Vec<(u32, AlleleUid)> = alleles
+        .iter()
+        .filter_map(|&uid| {
+            let (contig, pos) = allele_scan_locus(&uid)?;
+            (contig == window.contig && pos >= win_start && pos < win_end).then_some((pos, uid))
+        })
+        .collect();
+    if sites.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    sites.sort_unstable();
+    let mut positions: Vec<u32> = sites.iter().map(|&(pos, _)| pos).collect();
+    positions.dedup();
+    let request = ScanRequest {
+        contig: window.contig,
+        range: win_start..win_end,
+        order,
+        only,
+        phase: true,
+        positions: Some(positions),
+    };
+    let mut out: BTreeMap<AlleleUid, Vec<(GlobalSubjectId, u8)>> = BTreeMap::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for stripe in ctx.stripes_in_window(window) {
+        let Some(mut scan) = StripeScan::load(ctx, window, stripe, &request)? else {
+            continue;
+        };
+        let has_loaded_phase = scan.has_hot()
+            || scan
+                .cold
+                .iter()
+                .flatten()
+                .any(|c| matches!(c.section.phase, SectionPhase::Loaded(_)));
+        if !has_loaded_phase {
+            continue;
+        }
+        for group in sites.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(pos, _)) = group.first() else {
+                continue;
+            };
+            indices.clear();
+            if let Some(view) = &scan.view {
+                indices.extend(view.alleles_at_pos(pos)?.into_iter().map(|(idx, _)| idx));
+            }
+            scan.seek(pos, &indices)?;
+            for &(_, uid) in group {
+                let tile_idx = scan.view.as_ref().and_then(|v| v.allele_index(&uid));
+                scan.load_dose(tile_idx, &uid);
+                scan.load_order(tile_idx, &uid);
+                let Some(phase) = &scan.phase else {
+                    continue;
+                };
+                for local in scan.dose.one.iter() {
+                    let ploidy = scan.state.ploidy_of(local.0);
+                    if ploidy < 2 {
+                        continue;
+                    }
+                    let cell = phase.cell(local.0, ploidy, true);
+                    if cell.is_phased() {
+                        let hap_bit = u8::from(!cell.is_allele_first());
+                        out.entry(uid).or_default().push((
+                            GlobalSubjectId::from_stripe_and_local(stripe, local),
+                            hap_bit,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Ok(out)
 }

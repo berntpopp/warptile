@@ -12,6 +12,134 @@ const ETA_CLAMP: f64 = 30.0;
 const CGF_HALF_GRID: usize = 256;
 /// Sinh stretch scale for empirical CGF grid (`u(s) = sinh(s)`, covering `[-40, 40]`).
 const CGF_GRID_S_MAX: f64 = 4.4;
+/// Maximum number of missingness-pattern Cox null refits cached per window (`#67.4`).
+const MAX_REFIT_CACHE_ENTRIES: usize = 16;
+/// Per-window memory ceiling for cached Cox null refits (prevents 500k-scale OOM, `#65 H1`).
+const REFIT_CACHE_MAX_BYTES: usize = 64 << 20;
+
+/// Discrete empirical support extremes `(min, max)` and their log probabilities in `active_m`,
+/// enabling exact discrete boundary probabilities when `v0 == 0` (`#67.4`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EmpiricalSupport {
+    pub(super) m_min: f64,
+    pub(super) m_max: f64,
+    pub(super) log_p_min: f64,
+    pub(super) log_p_max: f64,
+}
+
+impl EmpiricalSupport {
+    pub(super) fn of(active_m: &[f64]) -> Self {
+        let mut m_min = f64::INFINITY;
+        let mut m_max = f64::NEG_INFINITY;
+        for &m in active_m {
+            m_min = m_min.min(m);
+            m_max = m_max.max(m);
+        }
+        let tol_min = 1e-12 * m_min.abs().max(1.0);
+        let tol_max = 1e-12 * m_max.abs().max(1.0);
+        let (mut c_min, mut c_max) = (0_usize, 0_usize);
+        for &m in active_m {
+            if (m - m_min).abs() <= tol_min {
+                c_min = c_min.saturating_add(1);
+            }
+            if (m - m_max).abs() <= tol_max {
+                c_max = c_max.saturating_add(1);
+            }
+        }
+        let n_f = usize_to_f64(active_m.len().max(1));
+        Self {
+            m_min,
+            m_max,
+            log_p_min: (usize_to_f64(c_min.max(1)) / n_f).ln(),
+            log_p_max: (usize_to_f64(c_max.max(1)) / n_f).ln(),
+        }
+    }
+
+    /// Evaluates the discrete boundary probability when `v0 == 0` and `target` reaches or exceeds
+    /// the finite empirical support of `sum_j g_j M_j`. Returns `None` when `target` lies strictly
+    /// inside the support (requiring standard saddlepoint root-finding).
+    pub(super) fn discrete_boundary_tail(
+        self,
+        grouped_g: &[(f64, f64)],
+        target: f64,
+        upper: bool,
+    ) -> Option<f64> {
+        let mut bound = 0.0_f64;
+        let mut log_p = 0.0_f64;
+        for &(g, mult) in grouped_g {
+            let take_max = (upper && g > 0.0) || (!upper && g < 0.0);
+            if take_max {
+                bound += mult * g * self.m_max;
+                log_p += mult * self.log_p_max;
+            } else {
+                bound += mult * g * self.m_min;
+                log_p += mult * self.log_p_min;
+            }
+        }
+        let tol = 1e-12 * bound.abs().max(1.0);
+        let at_or_beyond = if upper {
+            target >= bound - tol
+        } else {
+            target <= bound + tol
+        };
+        // Floor at the finite discrete boundary probability mass rather than `0.0` so extreme
+        // scores never emit `P = 0` / `z = inf` (`#67.4` M6).
+        at_or_beyond.then(|| log_p.exp().clamp(f64::MIN_POSITIVE, 1.0))
+    }
+}
+
+/// Bounded LRU cache of refitted Cox null models keyed by missingness pattern (`#67.4`), avoiding
+/// 1-slot thrashing on WES capture edges while respecting a per-window memory cap (`#65 H1`).
+pub(super) struct CoxRefitCache<T> {
+    capacity: usize,
+    entries: Vec<(u64, Vec<usize>, Option<T>)>,
+}
+
+impl<T> CoxRefitCache<T> {
+    pub(super) fn with_model_bytes(bytes_per_model: usize) -> Self {
+        let cap =
+            (REFIT_CACHE_MAX_BYTES / bytes_per_model.max(1)).clamp(1, MAX_REFIT_CACHE_ENTRIES);
+        Self {
+            capacity: cap,
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    pub(super) fn get_or_insert(
+        &mut self,
+        key: Vec<usize>,
+        build: impl FnOnce(&[usize]) -> Option<T>,
+    ) -> Option<&T> {
+        let hash = fnv_hash_usize(&key);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(h, k, _)| *h == hash && *k == key)
+        {
+            let last = self.entries.len().saturating_sub(1);
+            if pos < last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return self.entries.last().and_then(|(_, _, val)| val.as_ref());
+        }
+        let value = build(&key);
+        if self.entries.len() >= self.capacity {
+            let _ = self.entries.remove(0);
+        }
+        self.entries.push((hash, key, value));
+        self.entries.last().and_then(|(_, _, val)| val.as_ref())
+    }
+}
+
+fn fnv_hash_usize(values: &[usize]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in values {
+        h ^= u64::try_from(v).unwrap_or(u64::MAX);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 /// Tabulated empirical CGF `(K(u), K'(u), K''(u))` on a sinh-stretched grid for `O(1)` cubic
 /// Hermite interpolation (`O(h^4)` accuracy, `#51 A-H1`).

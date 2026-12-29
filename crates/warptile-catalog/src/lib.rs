@@ -237,6 +237,7 @@ pub use partitions::{CS_BUCKET_SHIFT, CatalogPartitions, DirtyPartitions, PACK_B
 pub use query::expected_copies;
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
+pub use query_eval::AssumeHomRef;
 pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_people::PersonCall;
 pub use query_phase::CellPhase;

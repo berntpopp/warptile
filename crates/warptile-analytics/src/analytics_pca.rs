@@ -467,9 +467,16 @@ pub(crate) fn pca_loadings(
     let bytes = as_u64(plan.subjects().len()).saturating_mul(64);
     let ahead = plan.check_memory(bytes.saturating_mul(as_u64(blocks.len())))?;
     let sums: Vec<Wide> = blocks.iter().map(|block| sum_of(block)).collect();
-    let lengths = pca.eigenvalues.iter();
-    let lengths: Vec<f64> = lengths
-        .map(|value| (value * usize_to_f64(pca.alleles)).sqrt())
+    let lengths: Vec<f64> = pca
+        .eigenvalues
+        .iter()
+        .map(|&value| {
+            if value.is_finite() && value > 0.0 {
+                (value * usize_to_f64(pca.alleles)).sqrt()
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mut out = PcaLoadings {
         count: pca.alleles,
@@ -488,8 +495,10 @@ pub(crate) fn pca_loadings(
             out.alleles.push(site.uid);
             out.frequencies.push(site.frequency);
             let row = products.iter().filter_map(|block| block.get(nth)).flatten();
-            out.values
-                .extend(row.zip(&lengths).map(|(x, length)| x / length));
+            out.values.extend(
+                row.zip(&lengths)
+                    .map(|(x, &length)| if length > 0.0 { x / length } else { 0.0 }),
+            );
         }
     })?;
     Ok(out)

@@ -24,6 +24,11 @@ use crate::query::QueryContext;
 use crate::query_bits::Bits;
 use crate::query_overlay::PlaneKind;
 
+#[path = "query_homref.rs"]
+mod homref;
+pub use homref::AssumeHomRef;
+pub(crate) use homref::apply_assume_hom_ref_all;
+
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
 #[derive(Debug, Clone)]
 #[expect(
@@ -53,10 +58,14 @@ pub struct ModEvidence {
     /// Subjects whose inferred `*` comes from a deletion called on one / two copies.
     pub(crate) star_hap: Bits,
     pub(crate) star_dip: Bits,
+    /// Explicit `./.` (`Band0Uncallable`) no-call intervals that must stay missing even under
+    /// `--assume-hom-ref` (`bcftools merge -0` semantics).
+    pub(crate) explicit_missing: Bits,
     pub(crate) has_star: bool,
     pub(crate) has_inferred: bool,
     pub(crate) has_ploidy: bool,
     pub(crate) has_star_ploidy: bool,
+    pub(crate) has_explicit_missing: bool,
 }
 
 impl ModEvidence {
@@ -78,10 +87,12 @@ impl ModEvidence {
             ploidy_dip: empty(),
             star_hap: empty(),
             star_dip: empty(),
+            explicit_missing: empty(),
             has_star: false,
             has_inferred: false,
             has_ploidy: false,
             has_star_ploidy: false,
+            has_explicit_missing: false,
         }
     }
 
@@ -107,6 +118,9 @@ impl ModEvidence {
             self.star_hap.clear_all();
             self.star_dip.clear_all();
         }
+        if std::mem::take(&mut self.has_explicit_missing) {
+            self.explicit_missing.clear_all();
+        }
     }
 
     /// Drops every subject outside `mask` from the locus evidence.
@@ -131,6 +145,9 @@ impl ModEvidence {
             self.star_hap.and(mask);
             self.star_dip.and(mask);
         }
+        if self.has_explicit_missing {
+            self.explicit_missing.and(mask);
+        }
     }
 
     /// Records a ploidy exception of one subject.
@@ -151,6 +168,35 @@ impl ModEvidence {
             _ => self.star_dip.set(local),
         }
         self.has_star_ploidy = true;
+    }
+
+    pub(crate) fn any_evidence_word(&self, w: usize) -> u64 {
+        if !self.in_scope {
+            return 0;
+        }
+        let active = self.active.as_words().get(w).copied().unwrap_or(0);
+        if active == 0 {
+            return 0;
+        }
+        let mut mask = self.called.as_words().get(w).copied().unwrap_or(0)
+            | self.carriers.as_words().get(w).copied().unwrap_or(0);
+        if self.has_star {
+            mask |= self.star_het.as_words().get(w).copied().unwrap_or(0)
+                | self.star_hom.as_words().get(w).copied().unwrap_or(0);
+        }
+        if self.has_inferred {
+            mask |= self.inferred_het.as_words().get(w).copied().unwrap_or(0)
+                | self.inferred_hom.as_words().get(w).copied().unwrap_or(0);
+        }
+        if self.has_explicit_missing {
+            mask |= self
+                .explicit_missing
+                .as_words()
+                .get(w)
+                .copied()
+                .unwrap_or(0);
+        }
+        active & mask
     }
 
     fn explicit(&self, out: &mut Bits) {

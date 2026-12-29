@@ -1,19 +1,26 @@
 //! Opening a store for reading, querying or writing.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use tracing::warn;
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_catalog::{EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine};
-use warptile_core::{
-    CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile, WindowId,
-    assembly_names,
+use warptile_catalog::{
+    AssumeHomRef, EngineConfig, ManifestManager, ManifestSnapshot, StoreUri, WarptileEngine,
 };
+use warptile_core::{
+    ContigId, CoordSystemDigest, CoreError, EnvelopeCryptor, ParIntervals, StorageProfile,
+    WindowId, assembly_names,
+};
+use warptile_io::ContigRegistry;
 
 use crate::args::StoreAccessArgs;
 use crate::cleanup::{after_change, announce_reader};
 use crate::erasure::{self, PendingErasure};
+use crate::filter::{Bed, plain_chrom};
 use crate::sample_values;
 use crate::shared_read::{before_reading, busy};
 use crate::shared_state::SharedState;
@@ -391,6 +398,80 @@ pub fn settle_coord_system(
         warn!(
             coord_system = %name,
             "unknown assembly: chrX is treated as if it had no pseudoautosomal regions"
+        );
+    }
+    Ok(())
+}
+
+/// Parses a 3+-column 0-based half-open target BED file into [`AssumeHomRef`] (`#70`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O failure or [`CoreError::Codec`] on malformed BED lines or
+/// if no intervals match any contig registered in `contigs`.
+pub fn load_assume_hom_ref_bed(
+    path: &Path,
+    contigs: &ContigRegistry,
+) -> Result<AssumeHomRef, CoreError> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+    let bed =
+        Bed::parse(&text, 0).map_err(|e| CoreError::Codec(format!("{}: {e}", path.display())))?;
+    let known: BTreeMap<&str, ContigId> = contigs
+        .iter()
+        .map(|(id, name)| (plain_chrom(name), id))
+        .collect();
+    let mut intervals: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut total = 0_usize;
+    for (chrom, start, end) in bed.intervals() {
+        let Some(&contig) = known.get(chrom) else {
+            continue;
+        };
+        let Ok(start_u32) = u32::try_from(start) else {
+            return Err(CoreError::Codec(format!(
+                "{}: BED start {start} exceeds u32::MAX",
+                path.display()
+            )));
+        };
+        let Ok(end_u32) = u32::try_from(end) else {
+            return Err(CoreError::Codec(format!(
+                "{}: BED end {end} exceeds u32::MAX",
+                path.display()
+            )));
+        };
+        intervals
+            .entry(contig)
+            .or_default()
+            .push((start_u32, end_u32));
+        total = total.saturating_add(1);
+    }
+    if total == 0 {
+        return Err(CoreError::Codec(format!(
+            "{}: no BED intervals matched any contig in this store",
+            path.display()
+        )));
+    }
+    Ok(AssumeHomRef::with_targets(intervals))
+}
+
+/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` on `engine` (`#70`).
+///
+/// # Errors
+/// Propagates BED reading or validation errors from [`load_assume_hom_ref_bed`].
+pub fn apply_assume_hom_ref(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    enabled: bool,
+    bed_path: Option<&Path>,
+) -> Result<(), CoreError> {
+    if let Some(path) = bed_path {
+        engine.set_assume_hom_ref(Some(load_assume_hom_ref_bed(path, &meta.contigs)?));
+    } else if enabled {
+        engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
+    }
+    if (enabled || bed_path.is_some()) && !engine.storage_profile().has_aux_column() {
+        warn!(
+            "--assume-hom-ref on this storage profile cannot distinguish explicit `./.` no-calls \
+             from absent sites because Band0 no-call intervals are not stored without an aux column"
         );
     }
     Ok(())

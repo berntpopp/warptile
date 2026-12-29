@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader};
+use std::io::BufRead as _;
 use std::path::Path;
 use warptile_analytics::AnalyticsEngine;
 
@@ -54,7 +54,7 @@ type Associated = Vec<([String; 4], f64)>;
 fn read_table(path: &Path, wanted: Option<&str>, most: f64) -> Result<Associated, CoreError> {
     let bad = |what: &str| CoreError::Codec(format!("{}: {what}", path.display()));
     let unread = |e: std::io::Error| CoreError::Storage(format!("read {}: {e}", path.display()));
-    let mut lines = BufReader::new(std::fs::File::open(path).map_err(unread)?).lines();
+    let mut lines = warptile_io::open_text(path)?.lines();
     let header = lines
         .next()
         .transpose()

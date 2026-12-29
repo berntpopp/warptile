@@ -25,6 +25,7 @@ use crate::model::{
     CarrierCall, LocusQuery, LocusQueryResult, PairwiseConcordance, SomaticHit, WitnessHit,
 };
 use crate::partitions::CatalogPartitions;
+use crate::query_eval::AssumeHomRef;
 use crate::query_resolve::LocusCollector;
 use crate::query_stripe::load_live_facts;
 use crate::tile_cache::LruSuperTileCache;
@@ -111,6 +112,8 @@ pub struct QueryContext<'a> {
     pub(crate) scanned: ScanSubjects<'a>,
     /// Genotypes that count as missing in them.
     pub(crate) call_filter: Option<&'a CallFilter>,
+    /// Optional opt-in policy treating `Band0Uncallable` as hom-ref (`0/0`) (`#70`).
+    pub(crate) assume_hom_ref: Option<&'a AssumeHomRef>,
     /// True when the engine was opened with `lazy_directory: true` and has not hydrated partitions.
     pub(crate) lazy_readonly: bool,
 }
@@ -155,7 +158,36 @@ impl QueryContext<'_> {
     pub(crate) fn stripes_in_window(&self, window: WindowId) -> BTreeSet<SubjectStripeId> {
         let mut stripes = self.wal.stripes_in_window(window);
         stripes.extend(self.partitions.compacted_stripes_in_window(window));
+        if self.assume_hom_ref.is_some() {
+            stripes.extend(self.vectors.keys().copied());
+        }
         stripes
+    }
+
+    /// Returns `true` when `--assume-hom-ref` applies at `(contig, pos)`.
+    pub(crate) fn assume_hom_ref_at(&self, contig: ContigId, pos: u32) -> bool {
+        self.assume_hom_ref_span(contig, pos, 1)
+    }
+
+    /// Returns `true` when `--assume-hom-ref` applies to the half-open span `[pos, pos + len)`.
+    pub(crate) fn assume_hom_ref_span(&self, contig: ContigId, pos: u32, len: u32) -> bool {
+        self.assume_hom_ref
+            .is_some_and(|mode| mode.covers_span(contig, pos, len))
+    }
+
+    /// Returns `true` when `--assume-hom-ref` applies to the queried allele's REF span (symbolic
+    /// alleles and `None` use a 1-base span at `pos`, independent of stripe contents, `#70` M1).
+    pub(crate) fn assume_hom_ref_for_uid(
+        &self,
+        contig: ContigId,
+        pos: u32,
+        uid: Option<AlleleUid>,
+    ) -> bool {
+        let len = uid
+            .filter(|u| u.anchor_sort_key.first() != Some(&3))
+            .and_then(|u| allele_linear_locus(&u))
+            .map_or(1, |(_, _, bases)| bases);
+        self.assume_hom_ref_span(contig, pos, len)
     }
 
     /// `true` when `modality` may contribute at `(contig, pos)`: inside its assay scope and not

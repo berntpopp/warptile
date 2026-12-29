@@ -3,16 +3,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use warptile_core::{AlleleUid, GlobalSubjectId};
+
 use super::{Fitted, GeneAllele, GenePlan, GeneTest, GeneTestOptions, Marker, Usable};
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::TraitKind;
+use crate::analytics_case_control::{CaseControlTest, TraitKind};
 use crate::analytics_kernel::{Excess, Kernel};
 use crate::analytics_linalg::dot;
 use crate::analytics_null::Null;
 use crate::analytics_sbat::sbat;
-use crate::analytics_sites::SiteGenotypes;
+use crate::analytics_sites::{SiteGenotypes, SubjectIndex};
 use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa};
-use crate::analytics_staar::{AnnotationScale, evaluate_staar_with_builder};
+use crate::analytics_staar::AnnotationScale;
+use crate::analytics_stats::{StudentT, chi_square_1_tail, slope_of};
+
+/// Attaches tile-decoded phased heterozygous haplotype bits to `alleles`, assigning
+/// `Some(sentinel_ps)` ONLY to subjects for which `is_contig_wide(subject)` returns `true`
+/// (`#71` B2: callsets declaring explicit `PS`/`PSL`/`PID` receive `None` so distinct `PS` blocks
+/// are never collapsed into confirmed cis).
+pub(super) fn attach_phased_hets(
+    index: &SubjectIndex,
+    phased_hets: &BTreeMap<AlleleUid, Vec<(GlobalSubjectId, u8)>>,
+    alleles: &mut [GeneAllele],
+    sentinel_ps: u64,
+    is_contig_wide: impl Fn(GlobalSubjectId) -> bool,
+) {
+    for allele in alleles {
+        let Some(hets) = phased_hets.get(&allele.allele_uid) else {
+            continue;
+        };
+        let mut entries = Vec::with_capacity(hets.len());
+        for &(subject, hap_bit) in hets {
+            if let Ok(idx) = index.subjects.binary_search(&subject)
+                && let Ok(sub_idx) = u32::try_from(idx)
+            {
+                let ps = is_contig_wide(subject).then_some(sentinel_ps);
+                entries.push((sub_idx, hap_bit, ps));
+            }
+        }
+        entries.sort_unstable_by_key(|&(sub, _, _)| sub);
+        entries.dedup_by_key(|entry| entry.0);
+        allele.phased_hap = entries;
+    }
+}
 
 impl GeneAllele {
     pub(crate) fn new(
@@ -112,6 +145,7 @@ impl GenePlan {
             modality: None,
             traits,
             constant_covariates: vec![Vec::new(); n],
+            phase_mode: super::GenePhaseMode::Off,
         }
     }
 
@@ -144,11 +178,12 @@ impl GenePlan {
                 if u.copies <= options.collapse_copies {
                     return None;
                 }
-                fitted.marker(
+                fitted.marker_with_firth(
                     combine(&fitted, &[u]),
                     u.frequency,
                     options.calibrate,
                     use_spa,
+                    false,
                 )
             })
             .collect();
@@ -164,6 +199,69 @@ impl GenePlan {
 }
 
 impl Fitted<'_> {
+    /// Tests one column. `None` if it is constant or explained by the covariates.
+    pub(super) fn marker(
+        &self,
+        entries: Vec<(usize, f64)>,
+        frequency: f64,
+        calibrate: bool,
+        use_spa: bool,
+    ) -> Option<Marker> {
+        self.marker_with_firth(entries, frequency, calibrate, use_spa, true)
+    }
+
+    /// Tests one column, optionally skipping exact Firth effect escalation under SPA when
+    /// `marker.effect` will be discarded (`#71`).
+    pub(super) fn marker_with_firth(
+        &self,
+        entries: Vec<(usize, f64)>,
+        frequency: f64,
+        calibrate: bool,
+        use_spa: bool,
+        escalate_firth: bool,
+    ) -> Option<Marker> {
+        let null = self.null();
+        let found = null.project(&entries, &self.of.rows)?;
+        let (score, variance) = (found.score, found.variance()?);
+        let mut out = Marker {
+            frequency,
+            score,
+            variance,
+            explained: found.explained,
+            p: chi_square_1_tail(score * score / variance),
+            effect: (score / variance, variance.sqrt().recip()),
+            correction: 1.0,
+            entries,
+        };
+        match self.of.kind {
+            TraitKind::Quantitative => {
+                let left = null.squares();
+                let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
+                (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
+            }
+            TraitKind::CaseControl if use_spa => {
+                self.apply_spa_calibration(null, &mut out, escalate_firth);
+            }
+            TraitKind::CaseControl if calibrate => {
+                let effort = self.of.effort(
+                    self.groups,
+                    u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
+                );
+                let (test, estimate) =
+                    self.of
+                        .test(null, &null.recode(&out.entries), effort, None)?;
+                let chi_square = estimate.z * estimate.z;
+                out.p = chi_square_1_tail(chi_square);
+                out.effect = (estimate.beta, estimate.se);
+                if test == CaseControlTest::Firth && chi_square > 0.0 && score != 0.0 {
+                    out.correction = score * score / chi_square / variance;
+                }
+            }
+            TraitKind::CaseControl => {}
+        }
+        Some(out)
+    }
+
     /// Whether this trait uses fast logistic CGF `SPA` calibration: requires explicit `--spa`
     /// so default binary `gene-test` preserves exact Firth `BETA`/`SE` (`#35 BLOCKER 5`).
     pub(super) const fn uses_spa(&self, options: &GeneTestOptions) -> bool {
@@ -218,9 +316,14 @@ impl Fitted<'_> {
     }
 
     /// Applies fast `O(k)` partial-CGF logistic SPA to `marker`. On strong hits (`P_SPA < 0.01`),
-    /// escalates `effect = (beta, se)` to exact Firth so log-OR `BETA` never explodes while
-    /// keeping SPA `p` and `correction >= 1.0` (`#35 BLOCKER 5`).
-    pub(super) fn apply_spa_calibration(&self, null: &Null, marker: &mut Marker) {
+    /// escalates `effect = (beta, se)` to exact Firth when `escalate_firth` is true so log-OR
+    /// `BETA` never explodes while keeping SPA `p` and `correction >= 1.0` (`#35 BLOCKER 5`, `#71`).
+    pub(super) fn apply_spa_calibration(
+        &self,
+        null: &Null,
+        marker: &mut Marker,
+        escalate_firth: bool,
+    ) {
         let Some(spa) = logistic_spa(
             null,
             &self.of.rows,
@@ -236,7 +339,7 @@ impl Fitted<'_> {
             marker.p = spa.p_value;
             marker.effect = (spa.estimate.beta, spa.estimate.se);
             marker.correction = spa.correction.max(1.0);
-            if spa.p_value < 0.01 {
+            if escalate_firth && spa.p_value < 0.01 {
                 let mut effort = self.of.effort(
                     self.groups,
                     u64::try_from(marker.entries.len()).unwrap_or(u64::MAX),
@@ -252,21 +355,32 @@ impl Fitted<'_> {
         }
     }
 
-    /// Phase-aware recessive / compound-het biallelic carrier collapse (`#35 B-H1 & #51 B-H5`):
+    /// Phase-aware recessive / compound-het biallelic carrier collapse (`#35 B-H1`, `#51 B-H5`,
+    /// `#71`):
     /// - Hom-alt (`copies >= 2`) or true haploid hemizygous (`true_haploid`, excluding autosomal
     ///   `./1` half-calls) -> biallelic (`1.0`).
     /// - `>= 2` heterozygous hits: excluded as confirmed `cis` ONLY when EVERY hit shares a known
     ///   identical phase-set `Some(ps)` AND identical haplotype bit. Cross-PS or missing-PS pairs
     ///   are retained as putative compound-het (never falsely dropped as cis).
-    pub(super) fn combine_recessive(&self, alleles: &[&Usable<'_>]) -> Vec<(usize, f64)> {
-        type RecessiveState = (bool, u32, Option<(u8, u64)>, bool);
+    /// - Missing genotypes in non-biallelic subjects receive the exact independent probability of
+    ///   reaching a biallelic state given allele frequencies and observed het hits (`#71`).
+    ///
+    /// Returns `(dosage_entries, observed_biallelic_subjects)`.
+    pub(super) fn combine_recessive(
+        &self,
+        alleles: &[&Usable<'_>],
+    ) -> (Vec<(usize, f64)>, Vec<u32>) {
+        // `(hom_or_hemi, het_n, first_hp, all_same_cis, p0_miss, p1_miss, has_missing)`
+        type RecessiveState = (bool, u32, Option<(u8, u64)>, bool, f64, f64, bool);
         let mut by_subj: BTreeMap<u32, RecessiveState> = BTreeMap::new();
         for u in alleles {
             for &(s, d) in &u.allele.carriers {
                 if self.group(s).is_none() || d == 0 {
                     continue;
                 }
-                let entry = by_subj.entry(s).or_insert((false, 0, None, true));
+                let entry = by_subj
+                    .entry(s)
+                    .or_insert((false, 0, None, true, 1.0, 0.0, false));
                 let is_true_hap = u.allele.true_haploid.binary_search(&s).is_ok();
                 if d >= 2 || is_true_hap {
                     entry.0 = true;
@@ -286,101 +400,49 @@ impl Fitted<'_> {
                     }
                 }
             }
-        }
-        by_subj
-            .into_iter()
-            .filter_map(|(s, (hom_or_hemi, het_n, first_hp, all_same_cis))| {
-                let confirmed_cis = het_n >= 2 && first_hp.is_some() && all_same_cis;
-                let is_biallelic = hom_or_hemi || (het_n >= 2 && !confirmed_cis);
-                if is_biallelic {
-                    Some((usize::try_from(s).ok()?, 1.0))
-                } else {
-                    None
+            let f = u.frequency.clamp(0.0, 1.0);
+            for &(s, copies) in &u.allele.missing {
+                if self.group(s).is_none() || copies == 0 {
+                    continue;
                 }
-            })
-            .collect()
-    }
-
-    /// Evaluates calibrated multi-annotation `STAAR-O` for `markers` with per-weight kurtosis
-    /// `Excess` and binary SPA/Firth burden variance calibration (`#35 BLOCKER 6`).
-    pub(super) fn staar_o(
-        &self,
-        markers: &[&Marker],
-        marker_indices: &[Option<usize>],
-        few_indices: &[usize],
-        tracks: &[Vec<Option<f64>>],
-        scales: &[AnnotationScale],
-        options: &GeneTestOptions,
-    ) -> Option<f64> {
-        if markers.is_empty() {
-            return None;
-        }
-        let freqs: Vec<f64> = markers.iter().map(|m| m.frequency).collect();
-        let marker_p: Vec<f64> = markers.iter().map(|m| m.p).collect();
-        let aligned_tracks: Vec<Vec<Option<f64>>> = tracks
-            .iter()
-            .map(|track| {
-                marker_indices
-                    .iter()
-                    .map(|opt_idx| {
-                        if let Some(idx) = opt_idx {
-                            track.get(*idx).copied().flatten()
-                        } else {
-                            let (mut sum, mut cnt) = (0.0_f64, 0_u64);
-                            for &fi in few_indices {
-                                if let Some(val) = track.get(fi).copied().flatten() {
-                                    sum += val;
-                                    cnt = cnt.saturating_add(1);
-                                }
-                            }
-                            (cnt > 0).then(|| sum / u64_to_f64(cnt))
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let track_refs: Vec<(&[Option<f64>], AnnotationScale)> = aligned_tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let scale = scales.get(i).copied().unwrap_or(AnnotationScale::Phred);
-                (t.as_slice(), scale)
-            })
-            .collect();
-
-        evaluate_staar_with_builder(&freqs, &marker_p, &track_refs, |w_burden, w_skat| {
-            let pb = self.weighted_burden_calibrated(markers, w_burden, options);
-            let ps = self
-                .kernel(markers, w_skat, options.calibrate)
-                .and_then(|k| k.skat());
-            (pb, ps)
-        })
-        .p_staar_o
-    }
-
-    /// Calibrated weighted linear burden p-value (using SPA/Firth on the weighted genotype sum for
-    /// case-control traits, matching SAIGE-GENE+/STAAR).
-    fn weighted_burden_calibrated(
-        &self,
-        markers: &[&Marker],
-        weights: &[f64],
-        options: &GeneTestOptions,
-    ) -> Option<f64> {
-        let mut sums: Vec<(usize, f64)> = Vec::new();
-        for (marker, &weight) in markers.iter().zip(weights) {
-            if weight == 0.0 {
-                continue;
+                let entry = by_subj
+                    .entry(s)
+                    .or_insert((false, 0, None, true, 1.0, 0.0, false));
+                let (p_bi, p_het) = if copies == 1 {
+                    (f, 0.0)
+                } else {
+                    (f * f, 2.0 * f * (1.0 - f))
+                };
+                let p_ref = (1.0 - p_bi - p_het).max(0.0);
+                let (p0, p1) = (entry.4, entry.5);
+                entry.4 = p0 * p_ref;
+                entry.5 = p1 * p_ref + p0 * p_het;
+                entry.6 = true;
             }
-            sums.extend(marker.entries.iter().map(|&(s, d)| (s, d * weight)));
         }
-        sums.sort_unstable_by_key(|e| e.0);
-        let collapsed: Vec<(usize, f64)> = sums
-            .chunk_by(|a, b| a.0 == b.0)
-            .filter_map(|own| Some((own.first()?.0, own.iter().map(|e| e.1).sum())))
-            .collect();
-        let use_spa = self.uses_spa(options);
-        self.marker(collapsed, 0.0, options.calibrate, use_spa)
-            .map(|m| m.p)
+        let mut entries = Vec::new();
+        let mut biallelic = Vec::new();
+        for (s, (hom_or_hemi, het_n, first_hp, all_same_cis, p0, p1, has_missing)) in by_subj {
+            let Ok(idx) = usize::try_from(s) else {
+                continue;
+            };
+            let confirmed_cis = het_n >= 2 && first_hp.is_some() && all_same_cis;
+            let is_biallelic = hom_or_hemi || (het_n >= 2 && !confirmed_cis);
+            if is_biallelic {
+                entries.push((idx, 1.0));
+                biallelic.push(s);
+            } else if has_missing {
+                let prob = if het_n >= 1 {
+                    (1.0 - p0).clamp(0.0, 1.0)
+                } else {
+                    (1.0 - p0 - p1).clamp(0.0, 1.0)
+                };
+                if prob > 0.0 {
+                    entries.push((idx, prob));
+                }
+            }
+        }
+        (entries, biallelic)
     }
 
     /// The weighted scores of the markers and their covariance, corrected if `calibrate`.
@@ -474,7 +536,7 @@ impl Fitted<'_> {
             let sums = sums.chunk_by(|a, b| a.0 == b.0);
             let sums = sums.filter_map(|own| Some((own.first()?.0, own.iter().map(|e| e.1).sum())));
             let use_spa = self.uses_spa(options);
-            if let Some(sum) = self.marker(sums.collect(), 0.0, true, use_spa) {
+            if let Some(sum) = self.marker_with_firth(sums.collect(), 0.0, true, use_spa, false) {
                 kernel.raise_to(sum.variance * sum.correction);
             }
         }

@@ -33,20 +33,31 @@ pub(crate) struct Dense<const PLANES: usize> {
 }
 
 impl<const PLANES: usize> Dense<PLANES> {
-    /// Adds a site, given by one bit per subject for each plane. [`Self::finish`] has to follow.
-    pub(crate) fn push(&mut self, site: Vec<u64>) {
+    /// Adds a site, given by one bit per subject for each plane, streaming full `SITES_PER_CHUNK`
+    /// batches directly into transposed chunks to avoid a 2x RAM spike in [`Self::finish`] (`#67.5`).
+    pub(crate) fn push(&mut self, site: Vec<u64>, subjects: usize) {
         self.waiting.push(site);
+        if self.waiting.len() >= SITES_PER_CHUNK {
+            let sites = std::mem::take(&mut self.waiting);
+            self.chunks.push(Self::chunk(&sites, subjects));
+        }
     }
 
-    /// Turns the sites into chunks, one after the other, because both have the same size.
+    /// Moves any still-unflushed trailing sites out of this buffer so multiple levels can coalesce
+    /// into one shared trailing chunk instead of allocating one chunk per level (`#67.5`).
+    pub(crate) fn take_waiting(&mut self) -> Vec<Vec<u64>> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// Turns any remaining waiting sites into chunks, freeing each batch immediately after
+    /// transposing so peak RAM never doubles.
     pub(crate) fn finish(&mut self, subjects: usize) {
-        let mut waiting = std::mem::take(&mut self.waiting).into_iter();
-        loop {
-            let sites: Vec<Vec<u64>> = waiting.by_ref().take(SITES_PER_CHUNK).collect();
-            if sites.is_empty() {
-                return;
-            }
-            self.chunks.push(Self::chunk(&sites, subjects));
+        let mut waiting = std::mem::take(&mut self.waiting);
+        while !waiting.is_empty() {
+            let take = waiting.len().min(SITES_PER_CHUNK);
+            let rest = waiting.split_off(take);
+            self.chunks.push(Self::chunk(&waiting, subjects));
+            waiting = rest;
         }
     }
 

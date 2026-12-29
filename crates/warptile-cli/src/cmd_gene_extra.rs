@@ -352,6 +352,7 @@ fn parse_staar_field_spec(spec: &str) -> Result<(&str, Option<AnnotationScale>),
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if a requested field is absent or has out-of-range scores.
+#[allow(clippy::too_many_lines)]
 pub fn load_staar_weights(
     field_specs: &[String],
     layer: &mut AnnotationLayer,
@@ -385,37 +386,45 @@ pub fn load_staar_weights(
         vec.resize(total_tracks, None);
     }
 
-    let wanted_windows: BTreeSet<WindowId> = picks.iter().map(|(w, _)| *w).collect();
-    let mut wanted_pairs: BTreeSet<(u32, AlleleUid)> = BTreeSet::new();
+    let mut wanted_by_uid: BTreeMap<AlleleUid, Vec<u32>> = BTreeMap::new();
     for (_, list) in picks {
         for p in list {
-            wanted_pairs.insert((p.set, p.uid));
+            let sets = wanted_by_uid.entry(p.uid).or_default();
+            if !sets.contains(&p.set) {
+                sets.push(p.set);
+            }
         }
     }
+    let wanted_windows: BTreeSet<WindowId> = picks.iter().map(|(w, _)| *w).collect();
     let layer_windows: Vec<WindowId> = layer
         .windows()
         .map(|(id, _)| id)
         .filter(|id| wanted_windows.contains(id))
         .collect();
-    for win_id in layer_windows {
-        let loaded = layer.load(win_id, win_id)?;
-        for (_, window) in &loaded {
+    for chunk in layer_windows.chunks(64) {
+        let chunk_set: BTreeSet<WindowId> = chunk.iter().copied().collect();
+        for (_, window) in &layer.load_where(|w| chunk_set.contains(&w))? {
             let labels = window.sites.labels()?;
             for (site_idx, (label, row)) in labels.iter().zip(&window.rows).enumerate() {
                 let Ok(mat) = crate::store_meta_v2::materialize_site(label) else {
                     continue;
                 };
-                let uid = mat.allele_uid;
-                for (pos_idx, entry) in row.iter().flatten().enumerate() {
-                    if !wanted_pairs.contains(&(entry.gene, uid)) {
-                        continue;
-                    }
+                let Some(target_sets) = wanted_by_uid.get(&mat.allele_uid) else {
+                    continue;
+                };
+                for &set_id in target_sets {
+                    let pos_idx = row
+                        .as_ref()
+                        .and_then(|e| e.iter().position(|x| x.gene == set_id));
                     let slot_vec = extra
                         .scores
-                        .entry((entry.gene, uid))
+                        .entry((set_id, mat.allele_uid))
                         .or_insert_with(|| vec![None; total_tracks]);
                     for (offset, &(field_idx, _, _)) in parsed_specs.iter().enumerate() {
-                        let val = f64::from(window.number(field_idx, site_idx, Some(pos_idx)));
+                        // Use per-gene score when `pos_idx` is `Some(_)`, falling back to the
+                        // site-level score ONLY when `pos_idx` is `None` (noncoding `--mask-bed`
+                        // variants without gene rows, `#71` M2).
+                        let val = f64::from(window.number(field_idx, site_idx, pos_idx));
                         if val.is_finite()
                             && let Some(dst) = slot_vec.get_mut(base_slot.saturating_add(offset))
                         {

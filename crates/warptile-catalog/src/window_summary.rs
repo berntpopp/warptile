@@ -204,7 +204,9 @@ impl WarptileEngine {
             .partitions
             .window_summary(window)
             .filter(|s| !s.object_key.is_empty());
-        let Some(stored) = stored.filter(|_| ctx.call_filter.is_none()) else {
+        let Some(stored) =
+            stored.filter(|_| ctx.call_filter.is_none() && ctx.assume_hom_ref.is_none())
+        else {
             return Ok(None);
         };
         let summary = self.fetch_summary(stored)?;

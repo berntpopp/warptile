@@ -64,6 +64,7 @@ impl Cohort {
             modality: None,
             traits,
             constant_covariates,
+            phase_mode: GenePhaseMode::Off,
         }
     }
 }
@@ -342,6 +343,7 @@ fn issue48_quantitative_mixed_related_monte_carlo_calibration() {
         modality: None,
         traits: unadj_traits,
         constant_covariates: vec![Vec::new(); n_traits],
+        phase_mode: GenePhaseMode::Off,
     };
     let (cal_traits, _) =
         fit_traits(TraitKind::Quantitative, &phenos, Some(&covs), &[], n).unwrap();
@@ -350,6 +352,7 @@ fn issue48_quantitative_mixed_related_monte_carlo_calibration() {
         modality: None,
         traits: cal_traits,
         constant_covariates: vec![Vec::new(); n_traits],
+        phase_mode: GenePhaseMode::Off,
     };
     cal_plan.correct_for_relatives(&pairs).unwrap();
 
@@ -483,6 +486,7 @@ fn recessive_compound_het_excludes_cis_and_autosomal_half_calls() {
         modality: None,
         traits,
         constant_covariates: vec![Vec::new()],
+        phase_mode: GenePhaseMode::Off,
     };
     // Subjects 0..5: confirmed trans on PS=100 (1|0 at v0, 0|1 at v1) -> MUST be biallelic.
     // Subjects 5..10: cross-PS same-hap (1|0 PS=100 at v0, 1|0 PS=200 at v1) -> MUST be biallelic (#51 B-H5)!
@@ -608,6 +612,7 @@ fn unbalanced_binary_staar_o_kurtosis_calibration() {
             modality: None,
             traits,
             constant_covariates: vec![Vec::new()],
+            phase_mode: GenePhaseMode::Off,
         };
         let r = plan
             .test_sets_with_annotations(0, &refs, &[vec![0, 1, 2, 3]], &tracks, &scales, &opts)

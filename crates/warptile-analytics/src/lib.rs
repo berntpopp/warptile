@@ -147,14 +147,14 @@ pub use analytics_pon::{
 };
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
 pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
-pub use analytics_sex::{SexEvidence, SexGenotypes};
+pub use analytics_sex::{SexEvidence, SexGenotypes, sex_evidence_filtered};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
 pub use analytics_somatic::{
     FilteredSomaticCall, SomaticCallEvidence, SomaticFilterConfig, SomaticFilterFlag, SpecimenRole,
     TmbReport, TumorNormalPair, compute_tmb, filter_somatic_calls,
 };
 pub use analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
-pub use analytics_spa_cox::{CoxNullModel, GwasSurvivalSite, SpaCoxResult};
+pub use analytics_spa_cox::{CoxNullModel, GwasSurvivalSite, SpaCoxResult, SurvivalPlan};
 pub use analytics_spa_gxe::{
     GwasInteractionSite, InteractionPlan, InteractionResult, genotypic_2df_f_test, interaction_ols,
 };

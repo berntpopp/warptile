@@ -21,10 +21,16 @@ use crate::manifest::StripeStateRef;
 use crate::model::{LocusQueryResult, SomaticHit};
 use crate::query::{Locus, LocusResolution, QueryContext, ResolvedSubject, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
-use crate::query_eval::{AlleleDose, ExpectedPloidy, LocusState, ModEvidence};
+use crate::query_eval::{
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+};
 use crate::query_overlay::{add_hot_calls, ploidy_kind};
 use crate::query_stripe::{ScanRequest, StripeScan};
 use crate::tile_codec::TileAuxData;
+
+#[path = "query_resolve_merge.rs"]
+mod merge;
+use merge::{apply_aux_band0, collect_tiles_merged};
 
 /// Carrier bitplanes of the queried allele in one modality.
 #[derive(Clone, Copy)]
@@ -383,12 +389,24 @@ impl QueryContext<'_> {
         if found.len() > 1 && has_listed && !sref.may_have_aux() {
             drop_common_bins(&mut found);
         }
-        // Parts have different people, so their counts add up.
-        for tile in &found {
-            out.resolution.somatic.extend_from_slice(&tile.somatic);
-            self.collect_tile(locus, order, vector, tile, out)?;
+        let assume_hom_ref = self.assume_hom_ref_for_locus(locus);
+        if found.len() > 1 && assume_hom_ref {
+            for tile in &found {
+                out.resolution.somatic.extend_from_slice(&tile.somatic);
+            }
+            collect_tiles_merged(*self, locus, order, vector, &found, out)?;
+        } else {
+            // Parts have different people, so their counts add up.
+            for tile in &found {
+                out.resolution.somatic.extend_from_slice(&tile.somatic);
+                self.collect_tile(locus, order, vector, tile, assume_hom_ref, out)?;
+            }
         }
         Ok(())
+    }
+
+    fn assume_hom_ref_for_locus(&self, locus: Locus) -> bool {
+        self.assume_hom_ref_for_uid(locus.contig, locus.pos, locus.allele)
     }
 
     /// Reads what a tile without parts has at `locus`.
@@ -400,8 +418,8 @@ impl QueryContext<'_> {
         materialize: bool,
     ) -> Result<TileLocus, CoreError> {
         let band0 = self.policy.min_ref_band == CallabilityBand::Band0Uncallable;
-        let need_aux =
-            sref.aux_column_key.is_some() && (materialize || band0 || sref.needs_aux_for_an());
+        let need_aux = sref.aux_column_key.is_some()
+            && (materialize || band0 || self.assume_hom_ref.is_some() || sref.needs_aux_for_an());
         let mut out = TileLocus::default();
         if need_aux {
             out.aux = self.tile_cache.get_or_load_tile(sref)?.aux;
@@ -424,6 +442,7 @@ impl QueryContext<'_> {
         order: PrecedenceOrder,
         vector: &StripeMvccVector,
         tile: &TileLocus,
+        assume_hom_ref: bool,
         out: &mut LocusCollector,
     ) -> Result<(), CoreError> {
         let stripe = vector.stripe;
@@ -434,10 +453,15 @@ impl QueryContext<'_> {
             aux,
             ..
         } = tile;
-        let mut present: Vec<(ModalitySlot, Bitmap, &LocusSectionSlice)> = Vec::new();
+        let mut present: Vec<(ModalitySlot, Bitmap, Option<&LocusSectionSlice>)> = Vec::new();
         for modality in order.0 {
             if let Some((_, slice)) = slices.iter().find(|(m, _)| *m == modality) {
-                present.push((modality, vector.effective_active(modality), slice));
+                present.push((modality, vector.effective_active(modality), Some(slice)));
+            } else if assume_hom_ref && self.locus_in_scope(modality, locus.contig, locus.pos) {
+                let active = vector.effective_active(modality);
+                if !active.is_empty() {
+                    present.push((modality, active, None));
+                }
             }
         }
         let words = present.iter().map(|(_, a, _)| words_for(a)).max();
@@ -446,26 +470,29 @@ impl QueryContext<'_> {
         };
         let mut evidence = Vec::with_capacity(present.len());
         let mut planes = Vec::with_capacity(present.len());
+        let mut own_calls = Vec::with_capacity(present.len());
         for (modality, active, slice) in &present {
             let mut ev = ModEvidence::new(*modality, Bits::from_bitmap(words, active), words);
-            slice_evidence(slice, &mut ev);
-            if band0 && let Some(aux) = aux.as_deref() {
-                for &(m, local, start, end) in &aux.band0_intervals {
-                    if m == *modality && (start..end).contains(&locus.pos) {
-                        ev.ref_pass.set(local);
-                    }
-                }
+            if let Some(slice) = slice {
+                slice_evidence(slice, &mut ev);
             }
-            let site = target.and_then(|idx| slice.site(idx));
-            if let Some(own) = slice
-                .own_calls
-                .iter()
-                .find(|o| Some(o.allele_idx) == *target)
-            {
-                ev.apply_own_calls(Some(own), None, &[]);
+            if let Some(aux) = aux.as_deref() {
+                apply_aux_band0(aux, *modality, locus.pos, band0, assume_hom_ref, &mut ev);
             }
+            let site = slice.and_then(|s| target.and_then(|idx| s.site(idx)));
+            let own =
+                slice.and_then(|s| s.own_calls.iter().find(|o| Some(o.allele_idx) == *target));
             evidence.push(ev);
             planes.push(site.map(EntryPlanes::from));
+            own_calls.push(own);
+        }
+        if assume_hom_ref {
+            apply_assume_hom_ref_all(&mut evidence);
+        }
+        for (ev, own) in evidence.iter_mut().zip(own_calls) {
+            if let Some(own) = own {
+                ev.apply_own_calls(Some(own), None, &[]);
+            }
         }
         let expected = ExpectedPloidy::new(*self, locus.contig, stripe, words)?;
         StripeLocus {
@@ -558,10 +585,10 @@ fn slice_evidence(slice: &LocusSectionSlice, ev: &mut ModEvidence) {
     }
     ev.star_het.or_bitmap(&slice.star_het);
     ev.star_hom.or_bitmap(&slice.star_hom);
-    ev.has_star = !slice.star_het.is_empty() || !slice.star_hom.is_empty();
+    ev.has_star |= !slice.star_het.is_empty() || !slice.star_hom.is_empty();
     ev.inferred_het.or_bitmap(&slice.inferred_het);
     ev.inferred_hom.or_bitmap(&slice.inferred_hom);
-    ev.has_inferred = !slice.inferred_het.is_empty() || !slice.inferred_hom.is_empty();
+    ev.has_inferred |= !slice.inferred_het.is_empty() || !slice.inferred_hom.is_empty();
     for p in &slice.ploidy {
         ev.set_ploidy(ploidy_kind(p.exception.copy_count()), p.local.0);
     }

@@ -302,7 +302,7 @@ impl<'a> WindowScan<'a> {
                     if let Some(allele) = allele {
                         stripe.scan.load_dose(allele.tile_idx, uid);
                     } else {
-                        stripe.scan.deselect();
+                        stripe.scan.select(None, uid);
                         stripe.scan.dose.reset();
                     }
                     visit(Visit::Stripe {

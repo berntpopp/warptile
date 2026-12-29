@@ -36,3 +36,16 @@ pub struct FilterArgs {
     #[arg(long, value_name = "FILE", requires = USES_DEFINITIONS)]
     pub definitions: Vec<PathBuf>,
 }
+
+/// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` options flattened ONLY into commands that
+/// wire [`crate::store_open::apply_assume_hom_ref`] (`#70` B3).
+#[derive(Debug, Clone, Default, Args)]
+pub struct AssumeHomRefArgs {
+    /// Opt in to treating absent (`Band0Uncallable`) sites as homozygous-reference (`0/0`) on
+    /// variant-only stores (`total_ref_blocks == 0`, matching `bcftools merge -0`).
+    #[arg(long, default_value_t = false)]
+    pub assume_hom_ref: bool,
+    /// Scope `--assume-hom-ref` to 0-based target BED intervals (implies `--assume-hom-ref`).
+    #[arg(long, value_name = "BED")]
+    pub assume_hom_ref_bed: Option<PathBuf>,
+}
