@@ -209,6 +209,7 @@ async fn ingest_vcf_by_callset(
             cap_cryptor,
             args,
             params,
+            options.effective_min_witness_ad(),
             sample_map,
             &mut callsets,
             &incoming_sites,

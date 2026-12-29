@@ -163,7 +163,10 @@ pub(crate) async fn ingest_per_chrom_files(
         &planned,
         same_order,
         merged_header_sha,
-        params.storage_profile.is_locus_only(),
+        (
+            params.storage_profile.is_locus_only(),
+            options.effective_min_witness_ad(),
+        ),
         cap_cryptor,
     )
     .await?;
@@ -323,7 +326,7 @@ async fn stream_merged_callsets_to_engine(
     planned: &[PlannedCallset],
     same_order: bool,
     merged_header_sha: Option<[u8; 32]>,
-    skip_caps: bool,
+    (skip_caps, min_witness_ad): (bool, u16),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<Value>, CoreError> {
     let mut per_callset = Vec::with_capacity(planned.len());
@@ -356,7 +359,7 @@ async fn stream_merged_callsets_to_engine(
                     p,
                     data,
                     merged_header_sha,
-                    skip_caps,
+                    (skip_caps, min_witness_ad),
                     cap_cryptor,
                 )
                 .await?;
@@ -390,9 +393,15 @@ async fn stream_merged_callsets_to_engine(
     }
     for p in planned {
         if let Some((data, _)) = by_sample.remove(&p.sample) {
-            let entry =
-                submit_merged_sample(engine, p, data, merged_header_sha, skip_caps, cap_cryptor)
-                    .await?;
+            let entry = submit_merged_sample(
+                engine,
+                p,
+                data,
+                merged_header_sha,
+                (skip_caps, min_witness_ad),
+                cap_cryptor,
+            )
+            .await?;
             per_callset.push(entry);
         }
     }
@@ -428,7 +437,7 @@ async fn submit_merged_sample(
     p: &PlannedCallset,
     mut data: WarpCapsuleData,
     merged_header_sha: Option<[u8; 32]>,
-    skip_caps: bool,
+    (skip_caps, min_witness_ad): (bool, u16),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Value, CoreError> {
     sort_capsule_by_contig(&mut data);
@@ -452,6 +461,7 @@ async fn submit_merged_sample(
         provenance,
     };
     let mut sub = into_callset_submission(item);
+    sub.min_witness_ad = min_witness_ad;
     if skip_caps {
         sub.capsule_bytes.clear();
     }

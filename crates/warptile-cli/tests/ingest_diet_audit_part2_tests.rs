@@ -233,3 +233,145 @@ chr1\t2000\trs2\tC\tT\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:18,2:20:40
         "replace --min-witness-ad 2 on locus-bcf must suppress ad_alt=1"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m1_make_current_multi_file_and_sequential_chrom_append_respect_min_witness_ad() {
+    let header_chr1 = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=248956422>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1
+";
+    let header_chr2 = "\
+##fileformat=VCFv4.2
+##contig=<ID=chr2,length=242193529>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1
+";
+    let chr1_vcf = format!(
+        "{header_chr1}\
+         chr1\t1000\trs1\tA\tG\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:19,1:20:40\t0/1:10,10:20:60\n\
+         chr1\t2000\trs2\tC\tT\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:18,2:20:40\t1/1:0,20:20:70\n"
+    );
+    let chr1_v2_vcf = format!(
+        "{header_chr1}\
+         chr1\t1000\trs1\tA\tG\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:19,1:20:40\t0/1:10,10:20:60\n\
+         chr1\t2000\trs2\tC\tT\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:18,2:20:40\t1/1:0,20:20:70\n\
+         chr1\t3000\trs3\tG\tA\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:20,0:20:40\t0/1:10,10:20:60\n"
+    );
+    let chr2_vcf = format!(
+        "{header_chr2}\
+         chr2\t1000\trs4\tA\tG\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:19,1:20:40\t0/1:10,10:20:60\n\
+         chr2\t2000\trs5\tC\tT\t50\tPASS\t.\tGT:AD:DP:GQ\t0/0:18,2:20:40\t1/1:0,20:20:70\n"
+    );
+    let wit_pos = |store: &Store| -> Vec<String> {
+        let out = store.path("wit.tsv");
+        store.run(
+            "query",
+            &[
+                "--where",
+                "any(\"S0\", noncarrier and ad >= 1)",
+                "--out",
+                &out,
+            ],
+        );
+        fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let mut cols = l.split('\t');
+                let chr = cols.next().unwrap();
+                let pos = cols.next().unwrap();
+                format!("{chr}:{pos}")
+            })
+            .collect()
+    };
+
+    // 1. `locus-bcf --make-current`: ingest v1 with `--min-witness-ad 1` (keeps chr1:1000 & 2000),
+    //    then `--make-current` v2 with default `locus-bcf` threshold (2) -> suppresses chr1:1000!
+    let s_ver = Store::init(&["--plaintext"]);
+    let p_v1 = s_ver.write("v1.vcf", &chr1_vcf);
+    let p_v2 = s_ver.write("v2.vcf", &chr1_v2_vcf);
+    s_ver.run(
+        "ingest",
+        &[
+            "--input",
+            &p_v1,
+            "--profile",
+            "locus-bcf",
+            "--min-witness-ad",
+            "1",
+        ],
+    );
+    assert_eq!(wit_pos(&s_ver), vec!["chr1:1000", "chr1:2000"]);
+    s_ver.run(
+        "ingest",
+        &["--input", &p_v2, "--profile", "locus-bcf", "--make-current"],
+    );
+    assert_eq!(
+        wit_pos(&s_ver),
+        vec!["chr1:2000"],
+        "locus-bcf --make-current must apply default min_witness_ad=2"
+    );
+
+    // 2. Per-chromosome multi-file `clinical-dual` with `--min-witness-ad 2` suppresses 2
+    //    WitnessFacts (one per chromosome) vs default `min_witness_ad=1`.
+    let mf_ad1 = Store::init(&["--plaintext"]);
+    let a1 = mf_ad1.write("c1.vcf", &chr1_vcf);
+    let a2 = mf_ad1.write("c2.vcf", &chr2_vcf);
+    let r_mf1 = mf_ad1.run("ingest", &["--input", &a1, "--input", &a2]);
+    let mf_ad2 = Store::init(&["--plaintext"]);
+    let b1 = mf_ad2.write("c1.vcf", &chr1_vcf);
+    let b2 = mf_ad2.write("c2.vcf", &chr2_vcf);
+    let r_mf2 = mf_ad2.run(
+        "ingest",
+        &["--input", &b1, "--input", &b2, "--min-witness-ad", "2"],
+    );
+    let ev_mf1 = r_mf1["callsets"][0]["added_events"].as_u64().unwrap();
+    let ev_mf2 = r_mf2["callsets"][0]["added_events"].as_u64().unwrap();
+    assert_eq!(
+        ev_mf2 + 2,
+        ev_mf1,
+        "clinical-dual multi-file --min-witness-ad 2 must suppress ad_alt=1 on both chromosomes"
+    );
+
+    // 3. Sequential chromosome append on `clinical-dual` (`--collapse-hom-ref --min-witness-ad 2`)
+    //    suppresses `ad_alt=1` on both chr1 and chr2 while retaining `ad_alt=2` on both.
+    let seq_ad2 = Store::init(&["--plaintext"]);
+    let s1 = seq_ad2.write("c1.vcf", &chr1_vcf);
+    let s2 = seq_ad2.write("c2.vcf", &chr2_vcf);
+    seq_ad2.run(
+        "ingest",
+        &[
+            "--input",
+            &s1,
+            "--collapse-hom-ref",
+            "--min-witness-ad",
+            "2",
+        ],
+    );
+    let app = seq_ad2.run(
+        "ingest",
+        &[
+            "--input",
+            &s2,
+            "--collapse-hom-ref",
+            "--min-witness-ad",
+            "2",
+        ],
+    );
+    assert_eq!(app["appended_chromosomes"], true);
+    assert_eq!(
+        wit_pos(&seq_ad2),
+        vec!["chr1:2000", "chr2:2000"],
+        "sequential chromosome append with --min-witness-ad 2 must suppress ad_alt=1 on both contigs"
+    );
+}
