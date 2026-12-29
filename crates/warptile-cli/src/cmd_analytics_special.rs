@@ -179,11 +179,15 @@ fn run_gwas_interaction(
                         .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
                     let uid = encode_uid_hex(&site.allele_uid);
                     let pos = u64::from(site.pos_0based).saturating_add(1);
-                    for (name, res) in traits.names.iter().zip(&site.traits) {
+                    for (t_idx, (name, res)) in traits.names.iter().zip(&site.traits).enumerate() {
+                        let (t_n, t_ac) = site
+                            .trait_counts
+                            .get(t_idx)
+                            .copied()
+                            .unwrap_or((site.n, site.ac));
                         let _ = write!(
                             buf,
-                            "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{}\t{}",
-                            site.n, site.ac
+                            "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{t_n}\t{t_ac}"
                         );
                         match res {
                             Some(r) => {

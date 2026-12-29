@@ -108,8 +108,9 @@ pub struct GeneAllele {
     /// Carrier subjects whose expected locus ploidy is 1 (chrX non-PAR males, chrY), excluding
     /// autosomal `./1` half-calls (`#35 B-H1`).
     pub(super) true_haploid: Vec<u32>,
-    /// Optional phased heterozygous haplotype (`0` = `1|0`, `1` = `0|1`) sorted by subject index.
-    pub(super) phased_hap: Vec<(u32, u8)>,
+    /// Optional phased heterozygous haplotype `(subject_idx, hap_bit, phase_set_id)` sorted by
+    /// subject index (`#51 B-H5`: `cis` exclusion requires matching `Some(phase_set)`).
+    pub(super) phased_hap: Vec<(u32, u8, Option<u64>)>,
 }
 
 /// Subjects of one group and those who carry any allele of the set.
@@ -260,6 +261,8 @@ struct Fitted<'a> {
     dispersion: f64,
     /// Excess kurtosis of the residuals of a quantitative trait.
     kurtosis: f64,
+    /// Sum of per-subject 4th cumulants `sum_i kappa_{4,i}` over all active subjects (`#51 B-H1`).
+    sum_kappa4_all: f64,
 }
 
 impl GenePlan {
@@ -308,6 +311,7 @@ impl<'a> Fitted<'a> {
             groups: [0; 2],
             dispersion: 1.0,
             kurtosis: 0.0,
+            sum_kappa4_all: 0.0,
         };
         let everyone = 0..u32::try_from(of.y.len()).ok()?;
         let mut groups = [0_u64; 2];
@@ -336,6 +340,22 @@ impl<'a> Fitted<'a> {
                 0.0
             };
         }
+        let null = out.null();
+        let mut sum_k4 = 0.0_f64;
+        for (id, (&weight, &precision)) in null.weight.iter().zip(null.precisions()).enumerate() {
+            if precision <= 0.0 {
+                continue;
+            }
+            if let Ok(s) = u32::try_from(id)
+                && out.group(s).is_some()
+            {
+                sum_k4 += match of.kind {
+                    TraitKind::CaseControl => weight * 6.0_f64.mul_add(-weight, 1.0),
+                    TraitKind::Quantitative => out.kurtosis * precision * precision,
+                };
+            }
+        }
+        out.sum_kappa4_all = sum_k4;
         Some(out)
     }
 

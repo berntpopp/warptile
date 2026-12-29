@@ -256,7 +256,7 @@ impl GwasPlan {
         let sum_site = GeneticModel::code_sum_add_het(site);
         if let Model::CaseControl(model) | Model::Related(model) = &self.model {
             let is_binary = matches!(self.model, Model::CaseControl(_));
-            return test_genotypic_model(model, site, &het_site, &sum_site, copies, is_binary);
+            return test_genotypic_model(model, site, &het_site, &sum_site, is_binary, cache);
         }
         let (mut add_traits, groups) = self.regress(site, copies, cache);
         let (het_traits, _) = self.regress(&het_site, |_| 2, cache);
@@ -349,18 +349,23 @@ fn test_genotypic_model(
     add_site: &SiteGenotypes,
     het_site: &SiteGenotypes,
     sum_site: &SiteGenotypes,
-    copies: impl Fn(u32) -> u8 + Copy,
     is_binary: bool,
+    cache: &mut NullCache,
 ) -> (Vec<GwasTraitResult>, Vec<CaseControlCounts>) {
     let counts = model.count(add_site);
+    if cache.len() < model.traits.len() {
+        cache.resize_with(model.traits.len(), || None);
+    }
     let mut results = Vec::with_capacity(model.traits.len());
     let mut groups = Vec::with_capacity(if is_binary { model.traits.len() } else { 0 });
-    for (trait_ref, (mut res, mut cc)) in model.traits.iter().zip(counts) {
+    for ((trait_ref, (mut res, mut cc)), slot) in
+        model.traits.iter().zip(counts).zip(cache.iter_mut())
+    {
         res.beta = None;
         res.se = None;
         res.t_stat = None;
         res.p_value = None;
-        let tested = project_genotypic_trait(trait_ref, add_site, het_site, sum_site, copies);
+        let tested = project_genotypic_trait(trait_ref, add_site, het_site, sum_site, slot);
         if let Some((stat, p_val)) = tested {
             res.t_stat = Some(stat);
             res.p_value = Some(p_val);
@@ -376,12 +381,68 @@ fn test_genotypic_model(
     (results, groups)
 }
 
+/// Extracts sorted `(subject_idx, dosage)` entries from BOTH `site.planes`, `site.carriers`, and
+/// `site.differences` (imputed dosages), excluding missing/absent and non-participating subjects
+/// (`#51 A-B1 & A-M1`).
+fn extract_genotypic_entries(
+    t: &crate::analytics_case_control::Trait,
+    site: &SiteGenotypes,
+    excluded: &[u32],
+) -> Vec<(usize, f64)> {
+    let mut entries: Vec<(usize, f64)> = Vec::new();
+    let keep = |s: u32| t.y(s).is_some() && excluded.binary_search(&s).is_err();
+    for (plane, dose) in site.planes.iter().zip([1.0_f64, 2.0_f64]) {
+        for (word_idx, &word) in plane.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx.saturating_mul(64);
+            while bits != 0 {
+                let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                bits &= bits - 1;
+                let idx = base.saturating_add(bit);
+                if let Ok(s) = u32::try_from(idx)
+                    && keep(s)
+                {
+                    entries.push((idx, dose));
+                }
+            }
+        }
+    }
+    for &(s, d) in &site.carriers {
+        if keep(s)
+            && let Ok(idx) = usize::try_from(s)
+        {
+            entries.push((idx, f64::from(d)));
+        }
+    }
+    if !site.differences.is_empty() {
+        entries.sort_unstable_by_key(|e| e.0);
+        for d in &site.differences {
+            if !keep(d.subject) {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(d.subject) else {
+                continue;
+            };
+            if let Ok(pos) = entries.binary_search_by_key(&idx, |e| e.0) {
+                if let Some(slot) = entries.get_mut(pos) {
+                    slot.1 += d.more;
+                }
+            } else if d.copies + d.more != 0.0 {
+                entries.push((idx, d.copies + d.more));
+            }
+        }
+    }
+    entries.sort_unstable_by_key(|e| e.0);
+    entries.retain(|&(_, v)| v != 0.0);
+    entries
+}
+
 fn project_genotypic_trait(
     t: &crate::analytics_case_control::Trait,
     add_site: &SiteGenotypes,
     het_site: &SiteGenotypes,
     sum_site: &SiteGenotypes,
-    copies: impl Fn(u32) -> u8 + Copy,
+    cache_slot: &mut Option<(Vec<u32>, Option<crate::analytics_null::Null>)>,
 ) -> Option<(f64, f64)> {
     let mut excluded: Vec<u32> = add_site
         .missing
@@ -392,29 +453,24 @@ fn project_genotypic_trait(
         .collect();
     excluded.sort_unstable();
     excluded.dedup();
-    let refit;
     let null = if excluded.is_empty() {
         &t.null
     } else {
-        refit = t.null_without(&excluded)?;
-        &refit
-    };
-    let collect = |site: &SiteGenotypes, cp: &dyn Fn(u32) -> u8| -> Vec<(usize, f64)> {
-        let mut out = Vec::with_capacity(site.carriers.len());
-        for &(s, d) in &site.carriers {
-            if t.y(s).is_some()
-                && excluded.binary_search(&s).is_err()
-                && let Ok(idx) = usize::try_from(s)
-            {
-                out.push((idx, f64::from(d)));
-            }
+        let hit = cache_slot
+            .as_ref()
+            .is_some_and(|(prev, _)| prev == &excluded);
+        if !hit {
+            let fitted = t.null_without(&excluded);
+            *cache_slot = Some((excluded.clone(), fitted));
         }
-        let _ = cp;
-        out
+        cache_slot.as_ref()?.1.as_ref()?
     };
-    let pa = null.project(&collect(add_site, &copies), &t.rows)?;
-    let ph = null.project(&collect(het_site, &|_| 2), &t.rows)?;
-    let ps = null.project(&collect(sum_site, &copies), &t.rows)?;
+    if !null.fitted {
+        return None;
+    }
+    let pa = null.project(&extract_genotypic_entries(t, add_site, &excluded), &t.rows)?;
+    let ph = null.project(&extract_genotypic_entries(t, het_site, &excluded), &t.rows)?;
+    let ps = null.project(&extract_genotypic_entries(t, sum_site, &excluded), &t.rows)?;
     let a11 = pa.variance()?;
     let a22 = ph.variance()?;
     let a12 = 0.5 * (ps.left() - a11 - a22);
@@ -456,184 +512,5 @@ fn project_genotypic_trait(
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
-    use super::*;
-
-    #[test]
-    fn genotypes_are_coded_alike_in_lists_and_planes() {
-        // 0/0, 0/1, 1/1, haploid 1, half-called 1, missing, and the same from 70 on.
-        let mut listed = SiteGenotypes {
-            haploid: vec![73, 74, 4, 3],
-            missing: vec![5, 75],
-            ..SiteGenotypes::default()
-        };
-        listed.carriers = vec![
-            (1, 1),
-            (3, 1),
-            (4, 1),
-            (71, 1),
-            (73, 1),
-            (74, 1),
-            (2, 2),
-            (72, 2),
-        ];
-        let mut planes = SiteGenotypes {
-            planes: [vec![0; 2], vec![0; 2]],
-            carriers: Vec::new(),
-            ..listed.clone()
-        };
-        for &(s, copies) in &listed.carriers {
-            let word = usize::try_from(s / 64).unwrap();
-            planes.planes[usize::from(copies - 1)][word] |= 1 << (s % 64);
-        }
-        for (model, expected) in [
-            (GeneticModel::Dominant, vec![1, 2, 3, 71, 72, 73]),
-            (GeneticModel::Recessive, vec![2, 3, 72, 73]),
-            (GeneticModel::HetOnly, vec![1, 71]),
-        ] {
-            let [a, b] = [&listed, &planes].map(|site| model.code(&without(site, &[4, 74])));
-            let mut found: Vec<u32> = a.carriers.iter().map(|c| c.0).collect();
-            found.sort_unstable();
-            assert_eq!(found, expected, "{model:?}");
-            assert!(a.carriers.iter().all(|c| c.1 == 1));
-            let bits = |s: &u32| b.planes[0][usize::try_from(s / 64).unwrap()] >> (s % 64) & 1 == 1;
-            assert_eq!((0..128).filter(bits).collect::<Vec<_>>(), expected);
-            assert_eq!(b.planes[1], [0, 0]);
-            for site in [a, b] {
-                assert_eq!(site.missing, [5, 75, 4, 74]);
-                assert_eq!(site.haploid, [] as [u32; 0]);
-            }
-        }
-    }
-
-    #[test]
-    fn dosages_are_coded_between_whole_copies() {
-        let difference = |subject, copies, more| Difference {
-            subject,
-            copies,
-            more,
-        };
-        let site = SiteGenotypes {
-            haploid: vec![9],
-            differences: vec![
-                difference(0, 0.0, 0.25),
-                difference(1, 1.0, 0.25),
-                difference(2, 1.0, -0.25),
-                difference(3, 2.0, -0.25),
-                difference(9, 1.0, -0.25),
-            ],
-            ..SiteGenotypes::default()
-        };
-        for (model, expected) in [
-            (
-                GeneticModel::Dominant,
-                vec![(0, 0.0, 0.25), (2, 1.0, -0.25), (9, 1.0, -0.25)],
-            ),
-            (
-                GeneticModel::Recessive,
-                vec![(1, 0.0, 0.25), (3, 1.0, -0.25), (9, 1.0, -0.25)],
-            ),
-            (
-                GeneticModel::HetOnly,
-                vec![
-                    (0, 0.0, 0.25),
-                    (1, 1.0, -0.25),
-                    (2, 1.0, -0.25),
-                    (3, 0.0, 0.25),
-                ],
-            ),
-        ] {
-            let expected = expected.into_iter().map(|(s, c, m)| difference(s, c, m));
-            let found = model.code(&site).differences;
-            assert_eq!(found, expected.collect::<Vec<_>>(), "{model:?}");
-        }
-    }
-
-    #[test]
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    fn genotypic_2df_is_calibrated_under_stratification_and_rejects_degenerate_loci() {
-        use crate::analytics_case_control::fit_traits;
-        use crate::analytics_covariates::GwasCovariates;
-
-        let n = 400_usize;
-        let hash = |seed: usize| {
-            (((seed as f64 + 1.0) * 12.9898).sin() * 43_758.545)
-                .fract()
-                .abs()
-        };
-        let gauss = |seed: usize| {
-            let u1 = hash(seed * 7 + 3).clamp(1e-4, 0.9999);
-            let u2 = hash(seed * 11 + 19);
-            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-        };
-        // Strong ancestry stratification (PC1 separates 2 populations with different MAF and trait mean).
-        let pc1: Vec<Option<f64>> = (0..n)
-            .map(|i| Some(if i < n / 2 { 0.0 } else { 1.0 }))
-            .collect();
-        let y: Vec<Option<f64>> = (0..n)
-            .map(|i| Some(3.0 * pc1[i].unwrap() + gauss(i + 50)))
-            .collect();
-        let covs = GwasCovariates {
-            names: vec!["pc1".to_owned()],
-            columns: vec![pc1],
-        };
-        let (traits, _) = fit_traits(TraitKind::Quantitative, &[y], Some(&covs), &[], n).unwrap();
-        let t = &traits[0];
-
-        // 1. 400 null stratified sites with wildly different pop1 vs pop2 allele frequencies.
-        let mut fp_01 = 0_usize;
-        let mut fp_1e4 = 0_usize;
-        for rep in 0..400_usize {
-            let mut carriers = Vec::new();
-            for s in 0..n {
-                let af = if s < n / 2 { 0.05 } else { 0.65 };
-                let a1 = u8::from(hash(rep * 997 + s * 13 + 1) < af);
-                let a2 = u8::from(hash(rep * 997 + s * 17 + 2) < af);
-                if a1 + a2 > 0 {
-                    carriers.push((u32::try_from(s).unwrap(), a1 + a2));
-                }
-            }
-            let site = SiteGenotypes {
-                carriers,
-                ..SiteGenotypes::default()
-            };
-            let het = GeneticModel::HetOnly.code(&site);
-            let sum = GeneticModel::code_sum_add_het(&site);
-            if let Some((_, p)) = project_genotypic_trait(t, &site, &het, &sum, |_| 2) {
-                if p < 0.01 {
-                    fp_01 += 1;
-                }
-                if p < 1e-4 {
-                    fp_1e4 += 1;
-                }
-            }
-        }
-        assert_eq!(fp_1e4, 0, "stratified genotypic 2-df inflated at 1e-4");
-        assert!(
-            fp_01 <= 12,
-            "stratified genotypic 2-df FP at 0.01: {fp_01}/400"
-        );
-
-        // 2. Degenerate chrX-male-only haploid locus (no heterozygotes) must return None.
-        let hap = SiteGenotypes {
-            haploid: (0..n).map(|i| u32::try_from(i).unwrap()).collect(),
-            carriers: (0..n)
-                .step_by(5)
-                .map(|i| (u32::try_from(i).unwrap(), 1))
-                .collect(),
-            ..SiteGenotypes::default()
-        };
-        assert!(
-            project_genotypic_trait(
-                t,
-                &hap,
-                &GeneticModel::HetOnly.code(&hap),
-                &GeneticModel::code_sum_add_het(&hap),
-                |_| 1
-            )
-            .is_none()
-        );
-    }
-}
+#[path = "analytics_model_tests.rs"]
+mod tests;

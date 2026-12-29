@@ -13,11 +13,13 @@ const CGF_HALF_GRID: usize = 256;
 /// Sinh stretch scale for empirical CGF grid (`u(s) = sinh(s)`, covering `[-40, 40]`).
 const CGF_GRID_S_MAX: f64 = 4.4;
 
-/// Tabulated empirical CGF `(K(u), K'(u), K''(u))` on a sinh-stretched grid for `O(1)` lookup.
+/// Tabulated empirical CGF `(K(u), K'(u), K''(u))` on a sinh-stretched grid for `O(1)` cubic
+/// Hermite interpolation (`O(h^4)` accuracy, `#51 A-H1`).
 #[derive(Debug, Clone)]
 pub(super) struct EmpiricalCgfTable {
     step_s: f64,
     u_max: f64,
+    u_grid: Vec<f64>,
     k0: Vec<f64>,
     k1: Vec<f64>,
     k2: Vec<f64>,
@@ -27,6 +29,7 @@ impl EmpiricalCgfTable {
     pub(super) fn build(active_m: &[f64], m_var: f64) -> Self {
         let total = CGF_HALF_GRID.saturating_mul(2).saturating_add(1);
         let step_s = CGF_GRID_S_MAX / usize_to_f64(CGF_HALF_GRID);
+        let mut u_grid = Vec::with_capacity(total);
         let mut k0 = Vec::with_capacity(total);
         let mut k1 = Vec::with_capacity(total);
         let mut k2 = Vec::with_capacity(total);
@@ -34,6 +37,7 @@ impl EmpiricalCgfTable {
             let signed = usize_to_f64(idx) - usize_to_f64(CGF_HALF_GRID);
             let u = (signed * step_s).sinh();
             let (v0, v1, v2) = exact_emp_cgf(active_m, m_var, u);
+            u_grid.push(u);
             k0.push(v0);
             k1.push(v1);
             k2.push(v2);
@@ -42,6 +46,7 @@ impl EmpiricalCgfTable {
         Self {
             step_s,
             u_max,
+            u_grid,
             k0,
             k1,
             k2,
@@ -64,17 +69,41 @@ impl EmpiricalCgfTable {
         )]
         let lo = (pos.floor().clamp(0.0, usize_to_f64(max_idx))) as usize;
         let hi = lo.saturating_add(1);
-        let t = (pos - usize_to_f64(lo)).clamp(0.0, 1.0);
-        let lerp = |arr: &[f64]| -> f64 {
-            let a = arr.get(lo).copied().unwrap_or(0.0);
-            let b = arr.get(hi).copied().unwrap_or(a);
-            t.mul_add(b - a, a)
-        };
-        (lerp(&self.k0), lerp(&self.k1), lerp(&self.k2).max(0.0))
+        let u_lo = self.u_grid.get(lo).copied().unwrap_or(0.0);
+        let u_hi = self.u_grid.get(hi).copied().unwrap_or(u_lo);
+        let h = u_hi - u_lo;
+        if h <= 0.0 {
+            return exact_emp_cgf(active_m, m_var, u);
+        }
+        let t = ((u - u_lo) / h).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+
+        let k0_lo = self.k0.get(lo).copied().unwrap_or(0.0);
+        let k0_hi = self.k0.get(hi).copied().unwrap_or(k0_lo);
+        let k1_lo = self.k1.get(lo).copied().unwrap_or(0.0);
+        let k1_hi = self.k1.get(hi).copied().unwrap_or(k1_lo);
+        let k2_lo = self.k2.get(lo).copied().unwrap_or(0.0);
+        let k2_hi = self.k2.get(hi).copied().unwrap_or(k2_lo);
+
+        // Cubic Hermite interpolation for K(u) from (K, K') and K'(u) from (K', K'') -> O(h^4).
+        let k = h00 * k0_lo + h10 * h * k1_lo + h01 * k0_hi + h11 * h * k1_hi;
+        let k1 = h00 * k1_lo + h10 * h * k2_lo + h01 * k1_hi + h11 * h * k2_hi;
+        // Exact derivative of the cubic Hermite interpolant for K'(u) gives O(h^3) K''(u).
+        let dh00 = (6.0 * t2 - 6.0 * t) / h;
+        let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+        let dh01 = (-6.0 * t2 + 6.0 * t) / h;
+        let dh11 = 3.0 * t2 - 2.0 * t;
+        let k2 = (dh00 * k1_lo + dh10 * k2_lo + dh01 * k1_hi + dh11 * k2_hi).max(0.0);
+        (k, k1, k2)
     }
 }
 
-fn exact_emp_cgf(active_m: &[f64], m_var: f64, u: f64) -> (f64, f64, f64) {
+pub(super) fn exact_emp_cgf(active_m: &[f64], m_var: f64, u: f64) -> (f64, f64, f64) {
     if u == 0.0 {
         return (0.0, 0.0, m_var);
     }

@@ -133,6 +133,13 @@ fn layout(args: &GwasArgs, traits: &Traits) -> Result<Layout, CoreError> {
 }
 
 fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, CoreError> {
+    if args.model == GeneticModelArg::Genotypic && (args.spa || args.exact_firth || args.fast_firth)
+    {
+        return Err(CoreError::Codec(
+            "--model genotypic uses a 2-df score test and cannot be combined with --spa, --exact-firth, or --fast-firth"
+                .to_owned(),
+        ));
+    }
     let is_ssf = layout == Layout::Ssf;
     if args.spa {
         if is_ssf {

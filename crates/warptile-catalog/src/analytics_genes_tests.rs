@@ -484,25 +484,32 @@ fn recessive_compound_het_excludes_cis_and_autosomal_half_calls() {
         traits,
         constant_covariates: vec![Vec::new()],
     };
-    // Subjects 0..10: confirmed trans (1|0 at v0, 0|1 at v1) -> MUST be biallelic.
-    // Subjects 10..20: confirmed cis (1|0 at v0, 1|0 at v1) -> MUST be excluded!
+    // Subjects 0..5: confirmed trans on PS=100 (1|0 at v0, 0|1 at v1) -> MUST be biallelic.
+    // Subjects 5..10: cross-PS same-hap (1|0 PS=100 at v0, 1|0 PS=200 at v1) -> MUST be biallelic (#51 B-H5)!
+    // Subjects 10..20: confirmed cis on PS=100 (1|0 at v0, 1|0 at v1) -> MUST be excluded!
     // Subjects 20..25: autosomal half-call `./1` (`haploid` set, `true_haploid` empty) -> MUST be excluded!
     let mut c0 = Vec::new();
     let mut p0 = Vec::new();
     let mut h0 = Vec::new();
     let mut c1 = Vec::new();
     let mut p1 = Vec::new();
-    for s in 0..10_u32 {
+    for s in 0..5_u32 {
         c0.push((s, 1));
-        p0.push((s, 0));
+        p0.push((s, 0, Some(100)));
         c1.push((s, 1));
-        p1.push((s, 1));
+        p1.push((s, 1, Some(100)));
+    }
+    for s in 5..10_u32 {
+        c0.push((s, 1));
+        p0.push((s, 0, Some(100)));
+        c1.push((s, 1));
+        p1.push((s, 0, Some(200)));
     }
     for s in 10..20_u32 {
         c0.push((s, 1));
-        p0.push((s, 0));
+        p0.push((s, 0, Some(100)));
         c1.push((s, 1));
-        p1.push((s, 0));
+        p1.push((s, 0, Some(100)));
     }
     for s in 20..25_u32 {
         c0.push((s, 1));

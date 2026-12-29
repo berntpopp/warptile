@@ -101,7 +101,10 @@ fn build_cohort_store(start: usize, count: usize, include_cohort_indicator: bool
 
 fn read_tsv(path: &str) -> Vec<Row> {
     let text = fs::read_to_string(path).unwrap();
-    let mut lines = text.lines().map(|l| l.split('\t').map(str::to_owned));
+    let mut lines = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').map(str::to_owned));
     let header: Vec<String> = lines.next().unwrap().collect();
     lines
         .map(|cells| header.iter().cloned().zip(cells).collect())
@@ -425,8 +428,8 @@ fn federated_meta_gene_exact_binary_parity_export_min_mac_and_mixed_trait_reject
     assert!(
         mac_rows
             .iter()
-            .any(|r| r["REF"] == "COLLAPSED" && r["ALT"] == "MAC9"),
-        "expected collapsed super-marker in {mac_rows:?}"
+            .any(|r| r["REF"] == "COLLAPSED" && r["ALT"] == "MAC9" && r["POS"] == "0"),
+        "expected collapsed super-marker with sentinel POS=0 in {mac_rows:?}"
     );
 
     // Verify `meta-gene` rejects mixing quantitative and case-control summaries (#35 Part B M7).

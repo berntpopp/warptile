@@ -222,7 +222,7 @@ pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
 pub use analytics_pca_project::Projection;
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
-pub use analytics_relatives::{RelatedPair, RelativesReport};
+pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
 pub use analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;

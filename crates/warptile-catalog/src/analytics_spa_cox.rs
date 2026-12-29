@@ -10,7 +10,7 @@
 #[path = "analytics_spa_cox_fit.rs"]
 mod fit;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -52,6 +52,9 @@ pub struct CoxNullModel {
     xtx: Vec<Vec<f64>>,
     /// Cholesky factor of `X' X` over participating subjects.
     lower: Vec<Vec<f64>>,
+    /// Precomputed `X' m` over participating subjects so `m` can be projected strictly orthogonal
+    /// to `[1, X]` over called subjects (`#51 A-B2`).
+    xm_all: Vec<f64>,
     /// Participating martingale residuals for exact out-of-grid CGF fallback.
     active_m: Vec<f64>,
     /// Precomputed empirical CGF lookup table (`O(1)` per evaluation).
@@ -77,7 +80,7 @@ pub struct SpaCoxResult {
     pub used_spa: bool,
 }
 
-type DowndatedCox = (f64, f64, Option<Vec<Vec<f64>>>);
+type DowndatedCox = (Vec<f64>, f64, Option<Vec<Vec<f64>>>);
 
 impl CoxNullModel {
     /// Fits the null Cox proportional-hazards model on `(time, event)` and optional `covariates`.
@@ -133,6 +136,16 @@ impl CoxNullModel {
         let (martingale, active_m, m_sq_total, m_var) =
             breslow_martingale(&active, &std_covs, &beta, n_all, n_f)?;
         let (rows, width, xtx, lower) = build_design_cholesky(&active, &std_covs, n_all, n_f)?;
+        let mut xm_all = vec![0.0_f64; width];
+        for &(subj, _, _) in &active {
+            let mv = martingale.get(subj).copied().unwrap_or(0.0);
+            let base = subj.checked_mul(width)?;
+            if let Some(row) = rows.get(base..base.checked_add(width)?) {
+                for (acc, &xv) in xm_all.iter_mut().zip(row) {
+                    *acc += mv * xv;
+                }
+            }
+        }
         let cgf_table = EmpiricalCgfTable::build(&active_m, m_var);
 
         Some(Self {
@@ -146,6 +159,7 @@ impl CoxNullModel {
             width,
             xtx,
             lower,
+            xm_all,
             active_m,
             cgf_table,
             raw_time: time.to_vec(),
@@ -171,6 +185,16 @@ impl CoxNullModel {
         carriers: &[(usize, f64)],
         excluded: &[usize],
     ) -> Option<SpaCoxResult> {
+        let mut cache = HashMap::new();
+        self.test_site_carriers_cached(carriers, excluded, &mut cache)
+    }
+
+    fn test_site_carriers_cached(
+        &self,
+        carriers: &[(usize, f64)],
+        excluded: &[usize],
+        refit_cache: &mut HashMap<Vec<usize>, Option<Self>>,
+    ) -> Option<SpaCoxResult> {
         let mut active_excl: Vec<usize> = excluded
             .iter()
             .copied()
@@ -179,22 +203,25 @@ impl CoxNullModel {
         active_excl.sort_unstable();
         active_excl.dedup();
         if active_excl.len().saturating_mul(10) > self.n_subjects {
-            let mut sub_time = self.raw_time.clone();
-            for &s in &active_excl {
-                if let Some(slot) = sub_time.get_mut(s) {
-                    *slot = None;
+            let cached = refit_cache.entry(active_excl.clone()).or_insert_with(|| {
+                let mut sub_time = self.raw_time.clone();
+                for &s in &active_excl {
+                    if let Some(slot) = sub_time.get_mut(s) {
+                        *slot = None;
+                    }
                 }
-            }
-            let sub_null = Self::fit(&sub_time, &self.raw_event, &self.raw_covs)?;
-            return sub_null.test_carriers(carriers);
+                Self::fit(&sub_time, &self.raw_event, &self.raw_covs)
+            });
+            return cached.as_ref()?.test_carriers(carriers);
         }
         let n_called = self.n_subjects.saturating_sub(active_excl.len());
         if n_called < 4 {
             return None;
         }
-        let (m_mean, m_var, lower_owned) = self.downdate_for_excluded(&active_excl, n_called)?;
+        let (m_proj_coef, m_var, lower_owned) =
+            self.downdate_for_excluded(&active_excl, n_called)?;
         let lower: &[Vec<f64>] = lower_owned.as_deref().unwrap_or(&self.lower);
-        self.score_and_spa(carriers, &active_excl, m_mean, m_var, lower)
+        self.score_and_spa(carriers, &active_excl, &m_proj_coef, m_var, lower)
     }
 
     fn downdate_for_excluded(
@@ -202,40 +229,46 @@ impl CoxNullModel {
         active_excl: &[usize],
         n_called: usize,
     ) -> Option<DowndatedCox> {
-        if active_excl.is_empty() {
-            return Some((0.0, self.m_var, None));
-        }
         let n_called_f = usize_to_f64(n_called);
-        let mut excl_m_sum = 0.0_f64;
+        let mut xm_called = self.xm_all.clone();
         let mut excl_m_sq = 0.0_f64;
-        let mut xtx = self.xtx.clone();
-        for &s in active_excl {
-            let mv = self.martingale.get(s).copied().unwrap_or(0.0);
-            excl_m_sum += mv;
-            excl_m_sq += mv * mv;
-            let base = s.checked_mul(self.width)?;
-            let row = self.rows.get(base..base.checked_add(self.width)?)?;
-            for (line, &a) in xtx.iter_mut().zip(row) {
-                for (sum, &b) in line.iter_mut().zip(row) {
-                    *sum -= a * b;
+        let lower_owned = if active_excl.is_empty() {
+            None
+        } else {
+            let mut xtx = self.xtx.clone();
+            for &s in active_excl {
+                let mv = self.martingale.get(s).copied().unwrap_or(0.0);
+                excl_m_sq += mv * mv;
+                let base = s.checked_mul(self.width)?;
+                let row = self.rows.get(base..base.checked_add(self.width)?)?;
+                for (acc, &xv) in xm_called.iter_mut().zip(row) {
+                    *acc -= mv * xv;
+                }
+                for (line, &a) in xtx.iter_mut().zip(row) {
+                    for (sum, &b) in line.iter_mut().zip(row) {
+                        *sum -= a * b;
+                    }
                 }
             }
-        }
-        let m_mean = -excl_m_sum / n_called_f;
-        let called_sq = (self.m_sq_total - excl_m_sq - n_called_f * m_mean * m_mean).max(0.0);
+            Some(cholesky(&xtx, 1e-8 * n_called_f)?)
+        };
+        let lower: &[Vec<f64>] = lower_owned.as_deref().unwrap_or(&self.lower);
+        // Project martingale residuals strictly orthogonal to `[1, X_called]` (`#51 A-B2`).
+        let z_xm = solve_lower(lower, &xm_called);
+        let m_proj_coef = solve_lower_transposed(lower, &z_xm);
+        let called_sq = (self.m_sq_total - excl_m_sq - dot(&z_xm, &z_xm)).max(0.0);
         let m_var = called_sq / n_called_f;
         if !m_var.is_finite() || m_var <= 0.0 {
             return None;
         }
-        let lower = cholesky(&xtx, 1e-8 * n_called_f)?;
-        Some((m_mean, m_var, Some(lower)))
+        Some((m_proj_coef, m_var, lower_owned))
     }
 
     fn score_and_spa(
         &self,
         carriers: &[(usize, f64)],
         active_excl: &[usize],
-        m_mean: f64,
+        m_proj_coef: &[f64],
         m_var: f64,
         lower: &[Vec<f64>],
     ) -> Option<SpaCoxResult> {
@@ -246,11 +279,11 @@ impl CoxNullModel {
             if self.taking_part.get(s) != Some(&true) || dosage == 0.0 || is_excl(s) {
                 continue;
             }
-            let resid = self.martingale.get(s).copied().unwrap_or(0.0) - m_mean;
-            score += dosage * resid;
-            g_sq += dosage * dosage;
             let base = s.checked_mul(self.width)?;
             let row = self.rows.get(base..base.checked_add(self.width)?)?;
+            let resid = self.martingale.get(s).copied().unwrap_or(0.0) - dot(row, m_proj_coef);
+            score += dosage * resid;
+            g_sq += dosage * dosage;
             for (acc, &x) in along.iter_mut().zip(row) {
                 *acc += dosage * x;
             }
@@ -393,6 +426,7 @@ impl WarptileEngine {
         };
         let ctx = self.query_context();
         let mut out = Vec::new();
+        let mut refit_cache: HashMap<Vec<usize>, Option<CoxNullModel>> = HashMap::new();
         self.leaving_tile_cache(window, || {
             for_each_site(ctx, &index, window, &request, |site| {
                 let Some(uid) = site.uid else {
@@ -427,7 +461,9 @@ impl WarptileEngine {
                 }
                 let n = u64::try_from(null.n_subjects.saturating_sub(excluded.len()))
                     .unwrap_or(u64::MAX);
-                if let Some(res) = null.test_site_carriers(&carriers, &excluded) {
+                if let Some(res) =
+                    null.test_site_carriers_cached(&carriers, &excluded, &mut refit_cache)
+                {
                     out.push(GwasSurvivalSite {
                         contig: window.contig,
                         pos_0based: site.pos,
@@ -502,29 +538,24 @@ mod tests {
     #[test]
     fn spacox_null_calibration_with_differential_missingness_and_absent() {
         let n = 400_usize;
-        let mut time = Vec::with_capacity(n);
-        let mut event = Vec::with_capacity(n);
-        let mut cov = Vec::with_capacity(n);
-        for i in 0..n {
-            let age = hash01(i + 10);
-            cov.push(Some(age));
-            let ev = i % 6 == 0;
-            let t = if ev {
-                0.5 + 2.0 * hash01(i + 500)
-            } else {
-                1.5 + 3.0 * hash01(i + 900)
-            };
-            time.push(Some(t));
-            event.push(Some(ev));
-        }
+        let cov: Vec<_> = (0..n).map(|i| Some(hash01(i + 10))).collect();
+        let event: Vec<_> = (0..n).map(|i| Some(i % 6 == 0)).collect();
+        let time: Vec<_> = (0..n)
+            .map(|i| {
+                Some(if i % 6 == 0 {
+                    0.5 + 2.0 * hash01(i + 500)
+                } else {
+                    1.5 + 3.0 * hash01(i + 900)
+                })
+            })
+            .collect();
         let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
         let mut excl: Vec<usize> = (0..n).filter(|&i| i % 6 == 0 && (i / 6) % 3 == 0).collect();
-        excl.extend((0..n).filter(|&i| i >= 300));
+        excl.extend(300..n);
         excl.sort_unstable();
         excl.dedup();
         let called: Vec<usize> = (0..n).filter(|i| excl.binary_search(i).is_err()).collect();
-        let mut fp_01 = 0_usize;
-        let mut fp_extreme = 0_usize;
+        let (mut fp_01, mut fp_extreme) = (0_usize, 0_usize);
         for rep in 0..200_usize {
             let carriers: Vec<(usize, f64)> = called
                 .iter()
@@ -543,5 +574,72 @@ mod tests {
         }
         assert_eq!(fp_extreme, 0, "differential missingness inflated SPACox!");
         assert!(fp_01 <= 8, "SPACox null FP at 0.01 too high: {fp_01}/200");
+    }
+
+    #[test]
+    fn spacox_low_missingness_projects_covariates_and_hermite_cgf_is_accurate() {
+        // 5% covariate-correlated missingness + covariate-correlated genotype (`#51 A-B2`):
+        // without projecting `M` orthogonal to `[1, X]` over called subjects, mean(Z) drifts far
+        // from 0 (`|mean(Z)| > 5`). Also checks cubic Hermite CGF accuracy `< 1e-8` (`#51 A-H1`).
+        let n = 400_usize;
+        let mut time = Vec::with_capacity(n);
+        let mut event = Vec::with_capacity(n);
+        let mut cov = Vec::with_capacity(n);
+        for i in 0..n {
+            let x: f64 = if i < n / 2 { -1.0 } else { 1.0 };
+            cov.push(Some(x));
+            let hazard = (1.5 * x).exp();
+            let u = hash01(i * 13 + 7).clamp(1e-4, 0.9999);
+            let t_ev = -u.ln() / hazard;
+            let t_cens = 0.8 + 1.2 * hash01(i * 17 + 19);
+            time.push(Some(t_ev.min(t_cens)));
+            event.push(Some(t_ev <= t_cens));
+        }
+        let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
+        // Verify cubic Hermite CGF matches exact_emp_cgf across interior knots to < 1e-8.
+        for u in [-2.37, -0.41, 0.17, 1.83, 5.12] {
+            let interp = model.cgf_table.eval(&model.active_m, model.m_var, u);
+            let exact = fit::exact_emp_cgf(&model.active_m, model.m_var, u);
+            assert!(
+                (interp.0 - exact.0).abs() < 1e-8,
+                "K({u}): {interp:?} vs {exact:?}"
+            );
+            assert!(
+                (interp.1 - exact.1).abs() < 1e-7,
+                "K'({u}): {interp:?} vs {exact:?}"
+            );
+            assert!(
+                (interp.2 - exact.2).abs() < 1e-5,
+                "K''({u}): {interp:?} vs {exact:?}"
+            );
+        }
+        // Exclude 5% of subjects (20 subjects, ALL in x = +1 arm and with events -> <= 10% path).
+        let excl: Vec<usize> = (n / 2..n)
+            .filter(|&i| event[i] == Some(true))
+            .take(20)
+            .collect();
+        let called: Vec<usize> = (0..n).filter(|i| excl.binary_search(i).is_err()).collect();
+        let (mut z_sum, mut tested, mut fp_01) = (0.0_f64, 0_usize, 0_usize);
+        for rep in 0..200_usize {
+            let carriers: Vec<(usize, f64)> = called
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    let maf = if s < n / 2 { 0.05 } else { 0.45 };
+                    hash01(rep * 997 + s * 31 + 3) < maf
+                })
+                .map(|s| (s, 1.0))
+                .collect();
+            if let Some(r) = model.test_site_carriers(&carriers, &excl) {
+                z_sum += r.z;
+                tested += 1;
+                if r.p_value < 0.01 {
+                    fp_01 += 1;
+                }
+            }
+        }
+        let mean_z = z_sum / (tested as f64);
+        assert!(mean_z.abs() < 0.35, "biased mean Z={mean_z:.3} ({tested})");
+        assert!(fp_01 <= 8, "cov-correlated missingness FP={fp_01}/{tested}");
     }
 }

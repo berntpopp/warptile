@@ -3,7 +3,7 @@
 use tracing::warn;
 use warptile_catalog::{
     DepthFilter, DosageSource, FirthAccuracy, GeneticModel, GwasPlan, RelativesReport, TraitKind,
-    WarptileEngine,
+    WarptileEngine, relatives_memory_budget,
 };
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
@@ -21,6 +21,7 @@ pub struct Models<'a> {
     firth: FirthAccuracy,
     firth_p_threshold: f64,
     genetic: GeneticModel,
+    relatives_budget: u64,
     depth: Option<DepthFilter>,
     dosages: Option<DosageSource>,
     loco: LocoTraits<'a>,
@@ -50,6 +51,7 @@ impl<'a> Models<'a> {
             firth,
             firth_p_threshold: args.firth_p_threshold,
             genetic: genetic_model(args.model),
+            relatives_budget: relatives_memory_budget(),
             depth,
             dosages,
             loco,
@@ -77,7 +79,8 @@ impl<'a> Models<'a> {
             engine.gwas_plan(&columns, covariates, self.modality)?
         };
         let related = traits.related.as_ref();
-        let reports = related.map(|pairs| plan.correct_for_relatives(pairs));
+        let reports = related
+            .map(|pairs| plan.correct_for_relatives_with_budget(pairs, self.relatives_budget));
         let reports = reports.transpose()?;
         let constant = || plan.constant_covariates().to_vec();
         self.first.get_or_insert_with(|| (reports, constant()));

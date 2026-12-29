@@ -54,6 +54,9 @@ pub struct GwasInteractionSite {
     pub n: u64,
     /// Alternate allele count (for trait 0).
     pub ac: u64,
+    /// Per-trait `(n, ac)` counts aligned with [`Self::traits`] (`#51 A-M3`).
+    #[serde(default)]
+    pub trait_counts: Vec<(u64, u64)>,
     /// Per-trait interaction results (`None` when undefined/collinear/high-leverage).
     pub traits: Vec<Option<InteractionResult>>,
 }
@@ -155,6 +158,10 @@ fn orthonormalize_basis(n: usize, cols: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>
     let n_f = usize_to_f64(n);
     let mut basis: Vec<Vec<f64>> = vec![vec![n_f.sqrt().recip(); n]];
     for col in cols {
+        let col_norm = dot(col, col).sqrt();
+        if !col_norm.is_finite() || col_norm <= 1e-12 {
+            continue;
+        }
         let mut q = col.clone();
         for b in &basis {
             let proj = dot(&q, b);
@@ -163,7 +170,7 @@ fn orthonormalize_basis(n: usize, cols: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>
             }
         }
         let norm = dot(&q, &q).sqrt();
-        if norm > 1e-8 {
+        if norm > 1e-8 * col_norm {
             for qi in &mut q {
                 *qi /= norm;
             }
@@ -227,15 +234,22 @@ fn build_trait_env_design(
     let env: Vec<f64> = env_raw.iter().map(|v| v - env_mean).collect();
 
     let mut design_cols: Vec<Vec<f64>> = Vec::with_capacity(cov_cols.len().saturating_add(1));
+    let mut has_env = false;
     for col in cov_cols {
-        design_cols.push(
-            active
-                .iter()
-                .filter_map(|&s| col.get(s).copied().flatten())
-                .collect(),
-        );
+        let vals: Vec<f64> = active
+            .iter()
+            .filter_map(|&s| col.get(s).copied().flatten())
+            .collect();
+        if !has_env && vals == env_raw {
+            has_env = true;
+            design_cols.push(env.clone());
+        } else {
+            design_cols.push(vals);
+        }
     }
-    design_cols.push(env.clone());
+    if !has_env {
+        design_cols.push(env.clone());
+    }
     let (basis, q_rows, hat_diag) = orthonormalize_basis(active.len(), &design_cols);
     let rank = basis.len();
     let y_raw: Vec<f64> = active
@@ -273,6 +287,7 @@ fn test_interaction_site(
     }
     let mut first_n = 0_u64;
     let mut first_ac = 0_u64;
+    let mut trait_counts = Vec::with_capacity(plan.traits.len());
     let mut results = Vec::with_capacity(plan.traits.len());
     for (idx, design) in plan.traits.iter().enumerate() {
         let (n_called, ac, res) = test_trait_interaction(design, site);
@@ -280,9 +295,10 @@ fn test_interaction_site(
             first_n = n_called;
             first_ac = ac;
         }
+        trait_counts.push((n_called, ac));
         results.push(res);
     }
-    if first_ac == 0 && results.iter().all(Option::is_none) {
+    if trait_counts.iter().all(|&(_, ac)| ac == 0) && results.iter().all(Option::is_none) {
         return None;
     }
     Some(GwasInteractionSite {
@@ -291,6 +307,7 @@ fn test_interaction_site(
         allele_uid: uid,
         n: first_n,
         ac: first_ac,
+        trait_counts,
         traits: results,
     })
 }
@@ -467,6 +484,11 @@ pub fn interaction_ols(
         let r = y - beta_g * g - beta_gxe * ge;
         let h_cov = hat_diag.and_then(|h| h.get(i).copied()).unwrap_or(0.0);
         let h_g = g * (inv11 * g + inv12 * ge) + ge * (inv12 * g + inv22 * ge);
+        // Skip 0-weight non-carriers sitting in a saturated covariate stratum (`h_cov >= 0.99`,
+        // `h_g < 1e-10`) so a single-subject batch does not abort every variant (`#51 A-M3`).
+        if h_cov >= 1.0 - MIN_ONE_MINUS_H && h_g < 1e-10 {
+            continue;
+        }
         let one_minus_h = 1.0 - (h_cov + h_g);
         if !one_minus_h.is_finite() || one_minus_h < MIN_ONE_MINUS_H {
             return None;

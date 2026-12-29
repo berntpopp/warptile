@@ -4,9 +4,10 @@
 //! Compatible with `MetaSTAARlite` (Li et al. 2023) and `BRaVa` summary-statistic formats:
 //! each cohort exports dispersion-standardized scores `U_k = S_k / sigma_k^2`, score covariance
 //! `Phi_k = G_k' P_k G_k / sigma_k^2`, cohort `AN` (so monomorphic cohorts contribute to meta-AF),
-//! and per-variant 4th-cumulant `excess_4` (for unbalanced binary kurtosis calibration). Across
-//! cohorts, `U_meta = sum_k U_k` and `Phi_meta = sum_k Phi_k` yield exact fixed-effect parity
-//! with stratified pooled analysis.
+//! and per-variant flip-invariant 4th-cumulant `excess_4` (diagonal kurtosis approximation for
+//! unbalanced binary traits; off-diagonal 4th cross-cumulants are not exported in regional LD
+//! summaries). Across cohorts, `U_meta = sum_k U_k` and `Phi_meta = sum_k Phi_k` yield exact
+//! fixed-effect parity with stratified pooled analysis.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use warptile_core::CoreError;
 
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::TraitKind;
-use crate::analytics_staar::StaarResult;
+use crate::analytics_staar::{AnnotationScale, StaarResult};
 
 #[path = "analytics_meta_score.rs"]
 mod score;
@@ -44,6 +45,23 @@ impl VariantKey {
             pos_1based,
             ref_allele: ref_a.to_ascii_uppercase(),
             alt_allele: alt_a.to_ascii_uppercase(),
+        }
+    }
+
+    fn is_snv(&self) -> bool {
+        self.ref_allele.len() == 1
+            && self.alt_allele.len() == 1
+            && self.ref_allele != self.alt_allele
+    }
+
+    /// Returns `(canonical_key, sign)` where SNVs (`len == 1`) are canonicalized
+    /// order-independently to lexicographic `ref <= alt` (`#51 B-B1 & B-H2`), while indels and
+    /// collapsed super-markers are never swapped (preventing `A:AT` vs `AT:A` collisions).
+    fn canonicalize(self) -> (Self, f64) {
+        if self.is_snv() && self.ref_allele > self.alt_allele {
+            (self.swapped(), -1.0_f64)
+        } else {
+            (self, 1.0_f64)
         }
     }
 
@@ -134,6 +152,13 @@ pub struct GeneSummary {
     /// Names of annotation tracks corresponding to `VariantSummary::annotations` (`#35 B-H6`).
     #[serde(default)]
     pub annotation_names: Vec<String>,
+    /// Optional explicit annotation scales aligned to `annotation_names` (`#51 Part B M`).
+    #[serde(default)]
+    pub annotation_scales: Vec<Option<AnnotationScale>>,
+    /// Variants in this cohort's mask that failed call-rate QC (so they are NOT treated as
+    /// monomorphic with full `cohort_an`, `#51 B-H3`).
+    #[serde(default)]
+    pub qc_dropped_variants: Vec<String>,
     /// Variant-level score summaries.
     pub variants: Vec<VariantSummary>,
     /// Sparse regional score covariance entries (off-diagonal pairs; diagonal is `variant.variance`).
@@ -269,7 +294,7 @@ pub fn meta_analyze_gene_checked(
     };
 
     let cohort_ans = accumulate_cohort_sizes(summaries, &mut out);
-    let track_union = build_track_union(summaries);
+    let (track_union, track_scales) = build_track_union(summaries);
     let (kept, cohort_maps) =
         pool_and_validate_variants(summaries, &cohort_ans, &track_union, options.max_af)?;
     if kept.len() > MAX_META_VARIANTS {
@@ -290,7 +315,7 @@ pub fn meta_analyze_gene_checked(
     }
 
     let cov = assemble_meta_covariance(summaries, &kept, &cohort_maps)?;
-    score_meta_gene(&kept, &cov, options, &mut out);
+    score_meta_gene(&kept, &cov, &track_scales, options, &mut out);
     Ok(Some(out))
 }
 
@@ -305,42 +330,18 @@ pub fn meta_analyze_gene(
 
 fn accumulate_cohort_sizes(summaries: &[&GeneSummary], out: &mut MetaGeneResult) -> Vec<u64> {
     let mut cohort_ans = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        let cohort_n = if summary.cohort_n > 0 {
-            summary.cohort_n
-        } else {
-            summary.variants.iter().map(|v| v.n).max().unwrap_or(0)
+    for s in summaries {
+        let pick = |val: u64, f: fn(&VariantSummary) -> u64, fallback: u64| {
+            if val > 0 {
+                val
+            } else {
+                s.variants.iter().map(f).max().unwrap_or(fallback)
+            }
         };
-        let cohort_cases = if summary.cohort_cases > 0 {
-            summary.cohort_cases
-        } else {
-            summary
-                .variants
-                .iter()
-                .map(|v| v.n_cases)
-                .max()
-                .unwrap_or(cohort_n)
-        };
-        let cohort_ctrls = if summary.cohort_controls > 0 {
-            summary.cohort_controls
-        } else {
-            summary
-                .variants
-                .iter()
-                .map(|v| v.n_controls)
-                .max()
-                .unwrap_or(0)
-        };
-        let total_an = if summary.cohort_an > 0 {
-            summary.cohort_an
-        } else {
-            summary
-                .variants
-                .iter()
-                .map(|v| v.an)
-                .max()
-                .unwrap_or_else(|| cohort_n.saturating_mul(2))
-        };
+        let cohort_n = pick(s.cohort_n, |v| v.n, 0);
+        let cohort_cases = pick(s.cohort_cases, |v| v.n_cases, cohort_n);
+        let cohort_ctrls = pick(s.cohort_controls, |v| v.n_controls, 0);
+        let total_an = pick(s.cohort_an, |v| v.an, cohort_n.saturating_mul(2));
         out.n_total = out.n_total.saturating_add(cohort_n);
         out.n_cases = out.n_cases.saturating_add(cohort_cases);
         out.n_controls = out.n_controls.saturating_add(cohort_ctrls);
@@ -349,8 +350,14 @@ fn accumulate_cohort_sizes(summaries: &[&GeneSummary], out: &mut MetaGeneResult)
     cohort_ans
 }
 
-fn build_track_union(summaries: &[&GeneSummary]) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
+fn build_track_union(summaries: &[&GeneSummary]) -> (Vec<String>, Vec<Option<AnnotationScale>>) {
+    let mut map: BTreeMap<String, Option<AnnotationScale>> = BTreeMap::new();
+    let mut insert = |name: String, scale: Option<AnnotationScale>| {
+        let entry = map.entry(name).or_insert(scale);
+        if entry.is_none() {
+            *entry = scale;
+        }
+    };
     for s in summaries {
         if s.annotation_names.is_empty() {
             let max_len = s
@@ -360,15 +367,21 @@ fn build_track_union(summaries: &[&GeneSummary]) -> Vec<String> {
                 .max()
                 .unwrap_or(0);
             for idx in 0..max_len {
-                set.insert(format!("TRACK_{idx}"));
+                insert(
+                    format!("TRACK_{idx}"),
+                    s.annotation_scales.get(idx).copied().flatten(),
+                );
             }
         } else {
-            for name in &s.annotation_names {
-                set.insert(name.clone());
+            for (idx, name) in s.annotation_names.iter().enumerate() {
+                insert(
+                    name.clone(),
+                    s.annotation_scales.get(idx).copied().flatten(),
+                );
             }
         }
     }
-    set.into_iter().collect()
+    (map.keys().cloned().collect(), map.into_values().collect())
 }
 
 type PooledResult = (Vec<(VariantKey, MetaVariant, f64)>, Vec<CohortVariantMap>);
@@ -408,22 +421,22 @@ fn pool_and_validate_variants(
                 )));
             }
             let raw_key = VariantKey::new(&v.chrom, v.pos_1based, &v.ref_allele, &v.alt_allele);
-            let swapped_key = raw_key.swapped();
-            let (canon_key, sign) = if pooled.contains_key(&raw_key) {
-                (raw_key, 1.0_f64)
-            } else if raw_key.ref_allele != raw_key.alt_allele && pooled.contains_key(&swapped_key)
-            {
-                (swapped_key, -1.0_f64)
-            } else {
-                (raw_key, 1.0_f64)
-            };
+            let (canon_key, sign) = raw_key.canonicalize();
             if !seen_in_cohort.insert(canon_key.clone()) {
                 return Err(CoreError::Codec(format!(
                     "duplicate variant {} in cohort {} for gene {}",
                     v.variant_id, c_idx, summary.gene
                 )));
             }
-            vmap.insert(v.variant_id.clone(), (canon_key.clone(), sign));
+            if vmap
+                .insert(v.variant_id.clone(), (canon_key.clone(), sign))
+                .is_some()
+            {
+                return Err(CoreError::Codec(format!(
+                    "duplicate variant_id {} in cohort {} for gene {}",
+                    v.variant_id, c_idx, summary.gene
+                )));
+            }
             let entry = pooled.entry(canon_key).or_insert_with(|| MetaVariant {
                 chrom_display: v.chrom.clone(),
                 pos_1based: v.pos_1based,
@@ -473,10 +486,55 @@ fn pool_and_validate_variants(
         cohort_maps.push(vmap);
     }
 
-    // Add monomorphic cohorts' AN so rare variants absent from large cohorts keep true meta-AF.
-    for mv in pooled.values_mut() {
+    // Parse per-cohort QC-dropped variant keys so they are NOT treated as monomorphic (`#51 B-H3`).
+    let dropped_by_cohort: Vec<BTreeSet<VariantKey>> = summaries
+        .iter()
+        .map(|s| {
+            s.qc_dropped_variants
+                .iter()
+                .filter_map(|vid| {
+                    let mut parts = vid.split(':');
+                    let (ch, pos_s, r, a) =
+                        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+                    let pos: u32 = pos_s.parse().ok()?;
+                    Some(VariantKey::new(ch, pos, r, a).canonicalize().0)
+                })
+                .collect()
+        })
+        .collect();
+
+    // Orient SNVs to observed pooled minor allele BEFORE adding monomorphic cohort ANs so pooling
+    // is order-independent (`#51 B-H2`), keeps minor-allele Burden signs, and counts absent cohorts
+    // as zero minor copies.
+    let mut flipped: BTreeSet<VariantKey> = BTreeSet::new();
+    for (key, mv) in &mut pooled {
+        if key.is_snv() && mv.ac.saturating_mul(2) > mv.an {
+            mv.ac = mv.an.saturating_sub(mv.ac);
+            mv.score = -mv.score;
+            flipped.insert(key.clone());
+        }
+    }
+    if !flipped.is_empty() {
+        for (ck, s) in cohort_maps.iter_mut().flat_map(BTreeMap::values_mut) {
+            if flipped.contains(ck) {
+                *s = -*s;
+            }
+        }
+    }
+
+    // Add monomorphic cohorts' AN, skipping QC-dropped variants and collapsed super-markers.
+    for (key, mv) in &mut pooled {
+        if key.ref_allele == "COLLAPSED" {
+            continue;
+        }
         for (c_idx, &seen) in mv.seen_cohorts.iter().enumerate() {
-            if !seen && let Some(&c_an) = cohort_ans.get(c_idx) {
+            let dropped = dropped_by_cohort
+                .get(c_idx)
+                .is_some_and(|s| s.contains(key));
+            if !seen
+                && !dropped
+                && let Some(&c_an) = cohort_ans.get(c_idx)
+            {
                 mv.an = mv.an.saturating_add(c_an);
             }
         }
@@ -488,9 +546,14 @@ fn pool_and_validate_variants(
             if mv.ac == 0 || mv.an == 0 || !mv.variance.is_finite() || mv.variance <= 0.0 {
                 return None;
             }
+            let is_collapsed = key.ref_allele == "COLLAPSED";
             let af = u64_to_f64(mv.ac) / u64_to_f64(mv.an);
             let maf = af.min(1.0 - af);
-            (maf > 0.0 && af <= max_af).then_some((key, mv, af))
+            if is_collapsed {
+                Some((key, mv, maf.clamp(1e-8, 0.5)))
+            } else {
+                (maf > 0.0 && maf <= max_af).then_some((key, mv, maf))
+            }
         })
         .collect();
     kept.sort_unstable_by(|a, b| {

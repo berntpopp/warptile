@@ -9,7 +9,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde_json::json;
 use warptile_catalog::{
-    GeneAllele, GenePlan, GeneTest, GeneTestOptions, GwasRegion, WarptileEngine, cauchy_combination,
+    GeneAllele, GenePlan, GeneTest, GeneTestOptions, GwasRegion, WarptileEngine,
+    cauchy_combination, relatives_memory_budget,
 };
 use warptile_core::{AlleleUid, ContigId, CoreError, ModalitySlot, WindowId};
 
@@ -63,6 +64,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     if let Some(f) = call_filter.filter(|_| args.loco.loco) {
         f.reset_for_region(&mut engine, region)?;
     }
+    let relatives_budget = relatives_memory_budget();
     let mut first: Option<Described> = None;
     let mut plan = |contig: Option<ContigId>| {
         build_gene_plan(
@@ -71,6 +73,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
             &loco,
             modality,
             depth.as_ref(),
+            relatives_budget,
             contig,
             &mut first,
         )
@@ -89,7 +92,12 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         .export_summary
         .as_deref()
         .map(|prefix| {
-            SummaryExporter::create(prefix, &alleles.extra.track_names, args.export_min_mac)
+            SummaryExporter::create(
+                prefix,
+                &alleles.extra.track_names,
+                &alleles.extra.track_scales,
+                args.export_min_mac,
+            )
         })
         .transpose()?;
     let allele_labels = if exporter.is_some() {
@@ -229,12 +237,14 @@ fn finalize_gene_test_result(
     finish(result, started, engine.range_fetch_stats())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_gene_plan(
     engine: &WarptileEngine,
     traits: &Traits,
     loco: &LocoTraits<'_>,
     modality: Option<ModalitySlot>,
     depth: Option<&warptile_catalog::DepthFilter>,
+    relatives_budget: u64,
     contig: Option<ContigId>,
     first: &mut Option<Described>,
 ) -> Result<GenePlan, CoreError> {
@@ -249,7 +259,7 @@ fn build_gene_plan(
     let reports = traits
         .related
         .as_ref()
-        .map(|p| plan.correct_for_relatives(p))
+        .map(|p| plan.correct_for_relatives_with_budget(p, relatives_budget))
         .transpose()?;
     first.get_or_insert_with(|| (reports, plan.constant_covariates.clone()));
     if let Some(depth) = depth {
@@ -470,6 +480,7 @@ impl Table<'_> {
     ) -> Result<(), CoreError> {
         let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
         alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
+        exporter.write_trait_metadata(plan, self.traits)?;
         let Some((name, id)) = self.sets.name(gene) else {
             return Ok(());
         };

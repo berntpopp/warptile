@@ -106,8 +106,11 @@ pub(super) fn combine(fitted: &Fitted<'_>, alleles: &[&Usable<'_>]) -> Vec<(usiz
 }
 
 impl WarptileEngine {
-    /// Populates haplotype phase (`0 = 1|0`, `1 = 0|1`) on heterozygous carriers of `alleles` so
-    /// `--recessive-compound-het` excludes confirmed `cis` variant pairs (`#35 B-H1`).
+    /// Populates sparse haplotype phase on heterozygous carriers who carry `>= 2` alleles in
+    /// `alleles` (avoiding dense `alleles x N` scans and respecting `plan.modality`, `#51 B-H5`).
+    ///
+    /// Because `.wtl` bitplanes do not carry per-variant phase-set (`PS`) identifiers, phase-set
+    /// provenance is recorded as `None` here so cross-PS pairs are never falsely excluded as `cis`.
     ///
     /// # Errors
     /// Returns `.wtl` storage or decoding errors.
@@ -117,9 +120,33 @@ impl WarptileEngine {
         window: WindowId,
         alleles: &mut [GeneAllele],
     ) -> Result<(), CoreError> {
-        if alleles.is_empty() {
+        if alleles.len() < 2 {
             return Ok(());
         }
+        let mut het_counts: BTreeMap<u32, u32> = BTreeMap::new();
+        for allele in alleles.iter() {
+            for &(subj_idx, copies) in &allele.carriers {
+                if copies == 1 {
+                    let count = het_counts.entry(subj_idx).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        let multi_het: Vec<(u32, warptile_core::GlobalSubjectId)> = het_counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= 2)
+            .filter_map(|(subj_idx, _)| {
+                let gid = *plan.index.subjects.get(usize::try_from(subj_idx).ok()?)?;
+                Some((subj_idx, gid))
+            })
+            .collect();
+        if multi_het.is_empty() {
+            return Ok(());
+        }
+        let gids: Vec<warptile_core::GlobalSubjectId> = multi_het.iter().map(|&(_, g)| g).collect();
+        let precedence = plan
+            .modality
+            .map(|m| warptile_core::PrecedenceOrder([m; 8]));
         let loci: Vec<LocusQuery> = alleles
             .iter()
             .map(|a| LocusQuery {
@@ -127,28 +154,27 @@ impl WarptileEngine {
                 pos_0based: a.pos_0based,
                 allele: Some(a.allele_uid),
                 class: VariantClass::Snv,
-                precedence: None,
+                precedence,
             })
             .collect();
-        let columns = CohortColumns::new(&plan.index.subjects)?;
+        let columns = CohortColumns::new(&gids)?;
         let rows = self.scan_genotypes(&loci, &columns)?;
         for (allele, cells) in alleles.iter_mut().zip(rows) {
             let mut phased = Vec::new();
-            for &(subj_idx, copies) in &allele.carriers {
-                if copies != 1 {
-                    continue;
-                }
-                let Ok(idx) = usize::try_from(subj_idx) else {
-                    continue;
-                };
-                if let Some(cell) = cells.get(idx)
+            for (&(subj_idx, _), cell) in multi_het.iter().zip(&cells) {
+                if allele
+                    .carriers
+                    .binary_search_by_key(&subj_idx, |&(s, _)| s)
+                    .ok()
+                    .and_then(|p| allele.carriers.get(p))
+                    .is_some_and(|&(_, c)| c == 1)
                     && cell.phase.is_phased()
                 {
                     let hap = u8::from(!cell.phase.is_allele_first());
-                    phased.push((subj_idx, hap));
+                    phased.push((subj_idx, hap, None));
                 }
             }
-            phased.sort_unstable();
+            phased.sort_unstable_by_key(|&(s, _, _)| s);
             allele.phased_hap = phased;
         }
         Ok(())
@@ -225,27 +251,51 @@ impl Fitted<'_> {
         matches!(self.of.kind, TraitKind::CaseControl) && options.spa
     }
 
-    /// Computes per-variant 4th-cumulant excess term `sum_i kappa_{4,i} (g_i * sqrt(corr))^4`
-    /// in dispersion-standardized units (`#35 BLOCKER 6`).
+    /// Computes flip-invariant centered 4th-cumulant excess term
+    /// `sum_i kappa_{4,i} ((g_i - mean_g) * sqrt(corr))^4 / disp^2` (`#51 B-H1`).
     pub(super) fn marker_excess_4(&self, marker: &Marker) -> f64 {
         let null = self.null();
-        let scale2 = marker.correction;
-        let mut total = 0.0_f64;
-        for &(id, dosage) in &marker.entries {
-            let Some(&weight) = null.weight.get(id) else {
-                continue;
-            };
-            let Some(precision) = null.precision(id) else {
-                continue;
-            };
-            let cumulant = match self.of.kind {
+        let n_active = u64_to_f64(self.groups[0].saturating_add(self.groups[1]).max(1));
+        let mean_g = marker.entries.iter().map(|e| e.1).sum::<f64>() / n_active;
+        let cumulant_of = |id: usize| -> Option<f64> {
+            let weight = *null.weight.get(id)?;
+            let precision = null.precision(id)?;
+            (precision > 0.0).then(|| match self.of.kind {
                 TraitKind::CaseControl => weight * 6.0_f64.mul_add(-weight, 1.0),
                 TraitKind::Quantitative => self.kurtosis * precision * precision,
-            };
-            let d2 = dosage * dosage * scale2;
-            total += cumulant * d2 * d2;
-        }
-        total * (self.dispersion * self.dispersion).recip()
+            })
+        };
+        let total = if mean_g <= 1.0 {
+            let mean4 = mean_g.powi(4);
+            let mut acc = self.sum_kappa4_all * mean4;
+            for &(id, dosage) in &marker.entries {
+                if let Some(c) = cumulant_of(id) {
+                    acc += c * ((dosage - mean_g).powi(4) - mean4);
+                }
+            }
+            acc
+        } else {
+            // When ALT-major (`mean_g > 1`), sum `(d_i - mean_g)^4` directly over all active
+            // subjects (O(N) == O(k)) to avoid subtracting `mean_g^4` cancellation.
+            let mut acc = 0.0_f64;
+            for id in 0..null.weight.len() {
+                if let Ok(s) = u32::try_from(id)
+                    && self.group(s).is_some()
+                    && let Some(c) = cumulant_of(id)
+                {
+                    let dosage = marker
+                        .entries
+                        .binary_search_by_key(&id, |&(sub, _)| sub)
+                        .ok()
+                        .and_then(|pos| marker.entries.get(pos))
+                        .map_or(0.0, |&(_, d)| d);
+                    acc += c * (dosage - mean_g).powi(4);
+                }
+            }
+            acc
+        };
+        let scale4 = marker.correction * marker.correction;
+        (total * scale4) / (self.dispersion * self.dispersion)
     }
 
     /// Applies fast `O(k)` partial-CGF logistic SPA to `marker`. On strong hits (`P_SPA < 0.01`),
@@ -283,46 +333,46 @@ impl Fitted<'_> {
         }
     }
 
-    /// Phase-aware recessive / compound-het biallelic carrier collapse (`#35 B-H1`):
+    /// Phase-aware recessive / compound-het biallelic carrier collapse (`#35 B-H1 & #51 B-H5`):
     /// - Hom-alt (`copies >= 2`) or true haploid hemizygous (`true_haploid`, excluding autosomal
     ///   `./1` half-calls) -> biallelic (`1.0`).
-    /// - `>= 2` heterozygous hits: if ALL hits are phased on the SAME haplotype (`cis`) -> excluded;
-    ///   otherwise (`trans` or unphased putative compound-het) -> biallelic (`1.0`).
+    /// - `>= 2` heterozygous hits: excluded as confirmed `cis` ONLY when EVERY hit shares a known
+    ///   identical phase-set `Some(ps)` AND identical haplotype bit. Cross-PS or missing-PS pairs
+    ///   are retained as putative compound-het (never falsely dropped as cis).
     pub(super) fn combine_recessive(&self, alleles: &[&Usable<'_>]) -> Vec<(usize, f64)> {
-        // Per subject: (hom_or_hemi, het_count, saw_hap0, saw_hap1, saw_unphased)
-        let mut by_subj: BTreeMap<u32, (bool, u32, bool, bool, bool)> = BTreeMap::new();
+        type RecessiveState = (bool, u32, Option<(u8, u64)>, bool);
+        let mut by_subj: BTreeMap<u32, RecessiveState> = BTreeMap::new();
         for u in alleles {
             for &(s, d) in &u.allele.carriers {
                 if self.group(s).is_none() || d == 0 {
                     continue;
                 }
-                let entry = by_subj.entry(s).or_insert((false, 0, false, false, false));
+                let entry = by_subj.entry(s).or_insert((false, 0, None, true));
                 let is_true_hap = u.allele.true_haploid.binary_search(&s).is_ok();
                 if d >= 2 || is_true_hap {
                     entry.0 = true;
                 } else {
                     entry.1 = entry.1.saturating_add(1);
-                    if let Ok(pos) = u
+                    let phased_info = u
                         .allele
                         .phased_hap
-                        .binary_search_by_key(&s, |&(sub, _)| sub)
-                        && let Some(&(_, hap)) = u.allele.phased_hap.get(pos)
-                    {
-                        if hap == 0 {
-                            entry.2 = true;
-                        } else {
-                            entry.3 = true;
-                        }
-                    } else {
-                        entry.4 = true;
+                        .binary_search_by_key(&s, |&(sub, _, _)| sub)
+                        .ok()
+                        .and_then(|pos| u.allele.phased_hap.get(pos))
+                        .and_then(|&(_, hap, ps)| ps.map(|id| (hap, id)));
+                    match (phased_info, entry.2) {
+                        (Some(hp), None) => entry.2 = Some(hp),
+                        (Some(hp), Some(first)) if hp == first => {}
+                        _ => entry.3 = false,
                     }
                 }
             }
         }
         by_subj
             .into_iter()
-            .filter_map(|(s, (hom_or_hemi, het_n, hap0, hap1, unphased))| {
-                let is_biallelic = hom_or_hemi || (het_n >= 2 && ((hap0 && hap1) || unphased));
+            .filter_map(|(s, (hom_or_hemi, het_n, first_hp, all_same_cis))| {
+                let confirmed_cis = het_n >= 2 && first_hp.is_some() && all_same_cis;
+                let is_biallelic = hom_or_hemi || (het_n >= 2 && !confirmed_cis);
                 if is_biallelic {
                     Some((usize::try_from(s).ok()?, 1.0))
                 } else {

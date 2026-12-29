@@ -23,7 +23,7 @@ use crate::output::OutputFile;
 #[path = "cmd_meta_io.rs"]
 mod io;
 pub use self::io::format_summary_block;
-use self::io::read_cohort_summary;
+use self::io::{CohortTraitMeta, read_cohort_summary};
 
 /// Companion file suffixes written by `warptile gene-test --export-summary <PREFIX>`.
 pub const SUMSTATS_SUFFIX: &str = ".sumstats.tsv";
@@ -56,11 +56,13 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
         ));
     }
 
-    let mut by_group: BTreeMap<GroupKey, Vec<GeneSummary>> = BTreeMap::new();
+    let mut by_group: BTreeMap<GroupKey, Vec<(usize, GeneSummary)>> = BTreeMap::new();
+    let mut cohort_traits: Vec<BTreeMap<String, CohortTraitMeta>> = Vec::with_capacity(pairs.len());
     let mut has_annotations = false;
     let mut warned_uncalibrated_binary = false;
-    for (sum_path, cov_path) in &pairs {
-        let summaries = read_cohort_summary(sum_path, cov_path.as_deref())?;
+    for (c_idx, (sum_path, cov_path)) in pairs.iter().enumerate() {
+        let (summaries, trait_meta) = read_cohort_summary(sum_path, cov_path.as_deref())?;
+        cohort_traits.push(trait_meta);
         for s in summaries {
             if s.variants.iter().any(|v| !v.annotations.is_empty()) {
                 has_annotations = true;
@@ -79,7 +81,7 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
                 warned_uncalibrated_binary = true;
             }
             let key = (s.gene.clone(), s.mask.clone(), s.trait_name.clone());
-            by_group.entry(key).or_default().push(s);
+            by_group.entry(key).or_default().push((c_idx, s));
         }
     }
 
@@ -89,8 +91,39 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
     }
 
     let mut results: Vec<MetaGeneResult> = Vec::with_capacity(by_group.len());
-    for summaries in by_group.values() {
-        let refs: Vec<&GeneSummary> = summaries.iter().collect();
+    for ((gene, mask, trait_name), entries) in &by_group {
+        let mut all_blocks: Vec<GeneSummary> = entries.iter().map(|(_, s)| s.clone()).collect();
+        let present: std::collections::BTreeSet<usize> =
+            entries.iter().map(|&(idx, _)| idx).collect();
+        let gene_id = all_blocks
+            .first()
+            .map_or_else(|| ".".to_owned(), |s| s.gene_id.clone());
+        // Include 0-variant cohorts via their `#COHORT_TRAIT` metadata so monomorphic `COHORT_AN`
+        // is never lost from meta-AF (`#51 B-H3`).
+        for (c_idx, tmap) in cohort_traits.iter().enumerate() {
+            if !present.contains(&c_idx)
+                && let Some(meta) = tmap.get(trait_name)
+            {
+                all_blocks.push(GeneSummary {
+                    gene: gene.clone(),
+                    gene_id: gene_id.clone(),
+                    mask: mask.clone(),
+                    trait_name: trait_name.clone(),
+                    trait_kind: meta.trait_kind,
+                    cohort_n: meta.cohort_n,
+                    cohort_cases: meta.cohort_cases,
+                    cohort_controls: meta.cohort_controls,
+                    cohort_an: meta.cohort_an,
+                    dispersion: 1.0,
+                    annotation_names: Vec::new(),
+                    annotation_scales: Vec::new(),
+                    qc_dropped_variants: Vec::new(),
+                    variants: Vec::new(),
+                    covariance: Vec::new(),
+                });
+            }
+        }
+        let refs: Vec<&GeneSummary> = all_blocks.iter().collect();
         if let Some(res) = meta_analyze_gene_checked(&refs, &opts)?
             && res.alleles > 0
         {

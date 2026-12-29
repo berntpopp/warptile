@@ -16,6 +16,7 @@ use crate::analytics_stats::chi_square_1_tail;
 pub(super) fn score_meta_gene(
     kept: &[(VariantKey, MetaVariant, f64)],
     cov: &[Vec<f64>],
+    track_scales: &[Option<AnnotationScale>],
     options: &MetaGeneOptions,
     out: &mut MetaGeneResult,
 ) {
@@ -100,8 +101,13 @@ pub(super) fn score_meta_gene(
     if options.staar_o {
         let track_refs: Vec<(&[Option<f64>], AnnotationScale)> = m_annos
             .iter()
-            .map(|t| {
-                let scale = infer_annotation_scale(t.iter().flatten().copied());
+            .enumerate()
+            .map(|(i, t)| {
+                let scale = track_scales
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(|| infer_annotation_scale(t.iter().flatten().copied()));
                 (t.as_slice(), scale)
             })
             .collect();
@@ -272,6 +278,8 @@ mod tests {
             cohort_an: 1_000,
             dispersion: 1.0,
             annotation_names: vec!["CADD".to_owned()],
+            annotation_scales: vec![Some(AnnotationScale::Phred)],
+            qc_dropped_variants: vec![],
             variants: vec![
                 mk_var("chr17:100:A:G", "chr17", 100, "A", "G", 6, 4.2, 5.0),
                 mk_var("chr17:200:C:T", "chr17", 200, "C", "T", 3, 2.5, 2.8),
@@ -294,6 +302,8 @@ mod tests {
             cohort_an: 200_000,
             dispersion: 1.0,
             annotation_names: vec!["CADD".to_owned()],
+            annotation_scales: vec![Some(AnnotationScale::Phred)],
+            qc_dropped_variants: vec![],
             variants: vec![VariantSummary {
                 variant_id: "17:100:G:A".to_owned(),
                 chrom: "17".to_owned(),
@@ -322,10 +332,42 @@ mod tests {
         let res = meta_analyze_gene_checked(&[&c1, &c2], &opts)
             .unwrap()
             .unwrap();
+        let res_rev = meta_analyze_gene_checked(&[&c2, &c1], &opts)
+            .unwrap()
+            .unwrap();
         assert_eq!(res.alleles, 2);
+        // Order-independent canonicalization (`#51 B-H2`): [c1, c2] == [c2, c1].
+        assert!((res.beta.unwrap() - res_rev.beta.unwrap()).abs() < 1e-12);
+        assert!((res.p_skat.unwrap() - res_rev.p_skat.unwrap()).abs() < 1e-12);
         assert!((res.beta.unwrap() - 10.5 / 13.5).abs() < 1e-12);
         assert!(res.p_skat.unwrap() < 0.01);
         assert!(res.staar.unwrap().p_staar_o.unwrap() < 0.01);
+
+        // Same-position insertion `A:AT` and deletion `AT:A` MUST stay distinct (`#51 B-B1`).
+        let indels = GeneSummary {
+            gene: "INDELG".to_owned(),
+            gene_id: ".".to_owned(),
+            mask: "lof".to_owned(),
+            trait_name: "T".to_owned(),
+            trait_kind: TraitKind::Quantitative,
+            cohort_n: 500,
+            cohort_cases: 500,
+            cohort_controls: 0,
+            cohort_an: 1_000,
+            dispersion: 1.0,
+            annotation_names: vec![],
+            annotation_scales: vec![],
+            qc_dropped_variants: vec![],
+            variants: vec![
+                mk_var("chr1:100:A:AT", "chr1", 100, "A", "AT", 4, 2.0, 3.0),
+                mk_var("chr1:100:AT:A", "chr1", 100, "AT", "A", 5, -1.5, 4.0),
+            ],
+            covariance: vec![],
+        };
+        let indel_res = meta_analyze_gene_checked(&[&indels], &opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(indel_res.alleles, 2);
     }
 
     #[test]
@@ -342,6 +384,8 @@ mod tests {
             cohort_an: 1_000,
             dispersion: 1.0,
             annotation_names: vec![],
+            annotation_scales: vec![],
+            qc_dropped_variants: vec![],
             variants: vec![
                 mk_var("1:10:A:G", "1", 10, "A", "G", 5, 1.0, 2.0),
                 mk_var("1:20:C:T", "1", 20, "C", "T", 5, 1.0, 2.0),
@@ -468,6 +512,7 @@ mod tests {
                 ("G", ".", "m", "cc"),
                 &[],
                 &[],
+                &[],
                 0,
                 &opts,
             )
@@ -479,6 +524,7 @@ mod tests {
                 &[0, 1],
                 &labels,
                 ("G", ".", "m", "cc"),
+                &[],
                 &[],
                 &[],
                 0,
@@ -527,6 +573,7 @@ mod tests {
                 ("G", ".", "m", "qt"),
                 &[],
                 &[],
+                &[],
                 0,
                 &opts,
             )
@@ -538,6 +585,7 @@ mod tests {
                 &[0, 1],
                 &labels,
                 ("G", ".", "m", "qt"),
+                &[],
                 &[],
                 &[],
                 0,

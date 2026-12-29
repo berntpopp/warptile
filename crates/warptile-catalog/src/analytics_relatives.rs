@@ -99,6 +99,13 @@ pub(crate) struct Precision {
 /// Subjects of a group, the inverse of their covariance, and the logarithm of its determinant.
 type Inverse = (Vec<usize>, Vec<Vec<f64>>, f64);
 
+/// Captures half of currently available system memory once per run so all LOCO contigs share
+/// an identical Cholesky-vs-PCG threshold (`#51 A-H2`).
+#[must_use]
+pub fn relatives_memory_budget() -> u64 {
+    half_of_free_memory()
+}
+
 impl GwasPlan {
     /// Accounts for the covariance between relatives in every trait. Missing genotypes then get the
     /// expected dosage, as gene tests do.
@@ -110,7 +117,21 @@ impl GwasPlan {
         &mut self,
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
-        let relatives = Relatives::new(pairs, self.index.subjects.len());
+        self.correct_for_relatives_with_budget(pairs, relatives_memory_budget())
+    }
+
+    /// Like [`Self::correct_for_relatives`], using a caller-captured `memory_budget` so LOCO
+    /// contigs never flip between sparse Cholesky and PCG mid-run.
+    ///
+    /// # Errors
+    /// Same as [`Self::correct_for_relatives`].
+    pub fn correct_for_relatives_with_budget(
+        &mut self,
+        pairs: &[RelatedPair],
+        memory_budget: u64,
+    ) -> Result<Vec<RelativesReport>, CoreError> {
+        let mut relatives = Relatives::new(pairs, self.index.subjects.len());
+        relatives.memory_budget = memory_budget;
         self.related_model_mut()?.correct_for(&relatives)
     }
 }
@@ -124,7 +145,20 @@ impl GenePlan {
         &mut self,
         pairs: &[RelatedPair],
     ) -> Result<Vec<RelativesReport>, CoreError> {
-        let relatives = Relatives::new(pairs, self.index.subjects.len());
+        self.correct_for_relatives_with_budget(pairs, relatives_memory_budget())
+    }
+
+    /// Like [`Self::correct_for_relatives`], using a caller-captured `memory_budget`.
+    ///
+    /// # Errors
+    /// Same as [`GwasPlan::correct_for_relatives`].
+    pub fn correct_for_relatives_with_budget(
+        &mut self,
+        pairs: &[RelatedPair],
+        memory_budget: u64,
+    ) -> Result<Vec<RelativesReport>, CoreError> {
+        let mut relatives = Relatives::new(pairs, self.index.subjects.len());
+        relatives.memory_budget = memory_budget;
         relatives.correct(&mut self.traits)
     }
 }

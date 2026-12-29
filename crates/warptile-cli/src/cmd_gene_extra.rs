@@ -465,7 +465,9 @@ pub struct SummaryExporter {
     sum_file: OutputFile,
     cov_file: OutputFile,
     track_names: Vec<String>,
+    track_scales: Vec<AnnotationScale>,
     export_min_mac: u64,
+    wrote_trait_meta: bool,
     pub blocks_written: usize,
 }
 
@@ -477,6 +479,7 @@ impl SummaryExporter {
     pub fn create(
         prefix: &Path,
         anno_names: &[String],
+        anno_scales: &[AnnotationScale],
         export_min_mac: u64,
     ) -> Result<Self, CoreError> {
         let sum_path = PathBuf::from(format!("{}{SUMSTATS_SUFFIX}", prefix.display()));
@@ -484,9 +487,14 @@ impl SummaryExporter {
         let mut sum_file = OutputFile::create(&sum_path)?;
         let mut cov_file = OutputFile::create(&cov_path)?;
         let mut header = SUMSTATS_HEADER.to_owned();
-        for name in anno_names {
+        for (idx, name) in anno_names.iter().enumerate() {
+            let suffix = match anno_scales.get(idx).copied() {
+                Some(AnnotationScale::Prob) => ":prob",
+                _ => ":phred",
+            };
             header.push_str("\tANNO_");
             header.push_str(name);
+            header.push_str(suffix);
         }
         header.push('\n');
         sum_file
@@ -501,9 +509,43 @@ impl SummaryExporter {
             sum_file,
             cov_file,
             track_names: anno_names.to_vec(),
+            track_scales: anno_scales.to_vec(),
             export_min_mac,
+            wrote_trait_meta: false,
             blocks_written: 0,
         })
+    }
+
+    /// Writes cohort-level trait size metadata (`#COHORT_TRAIT`) once so cohorts with 0 variants
+    /// in a gene still contribute `COHORT_AN` to `warptile meta-gene` (`#51 B-H3`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on write error.
+    pub fn write_trait_metadata(
+        &mut self,
+        plan: &GenePlan,
+        trait_names: &[String],
+    ) -> Result<(), CoreError> {
+        if self.wrote_trait_meta {
+            return Ok(());
+        }
+        self.wrote_trait_meta = true;
+        let mut buf = String::new();
+        for (idx, name) in trait_names.iter().enumerate() {
+            if let Some((kind, n, cases, ctrls, an)) = plan.trait_cohort_meta(idx) {
+                let kind_s = match kind {
+                    warptile_catalog::TraitKind::Quantitative => "quantitative",
+                    warptile_catalog::TraitKind::CaseControl => "case_control",
+                };
+                let _ = std::fmt::Write::write_fmt(
+                    &mut buf,
+                    format_args!("#COHORT_TRAIT\t{name}\t{kind_s}\t{n}\t{cases}\t{ctrls}\t{an}\n"),
+                );
+            }
+        }
+        self.sum_file
+            .write_all(buf.as_bytes())
+            .map_err(|e| CoreError::Storage(format!("write {}: {e}", self.sum_path.display())))
     }
 
     /// Exports one `(gene, mask, trait)` set summary block.
@@ -530,6 +572,7 @@ impl SummaryExporter {
             gene_info,
             tracks,
             &self.track_names,
+            &self.track_scales,
             self.export_min_mac,
             options,
         ) else {

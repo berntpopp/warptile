@@ -618,6 +618,17 @@ fn issue26_and_27_spa_gwas_genotypic_interaction_spacox_and_recessive_gene() {
         ("gwas", gxe_args.as_slice(), &["--loco"][..]),
         ("gwas", surv_args.as_slice(), &["--rank-normalize"][..]),
         (
+            "gwas",
+            &[
+                "--phenotypes",
+                gxe_path.as_str(),
+                "--model",
+                "genotypic",
+                "--spa",
+            ][..],
+            &["--out", gxe_out.as_str()][..],
+        ),
+        (
             "gene-test",
             rec_args.as_slice(),
             &["--export-summary", bad_export.as_str()][..],
