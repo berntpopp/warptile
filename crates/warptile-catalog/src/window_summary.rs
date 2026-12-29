@@ -240,8 +240,12 @@ impl WarptileEngine {
                 return Ok(None);
             };
             stripes.push((subjects, tile.data_key()));
-            for entry in ctx.tile_cache.get_or_load_view(tile)?.section_directory()? {
-                modalities |= entry.modality.bit();
+            if let Some(mods) = self.counted_tiles.modalities_of(ctx, window, stripe) {
+                modalities |= mods;
+            } else {
+                for entry in ctx.tile_cache.get_or_load_view(tile)?.section_directory()? {
+                    modalities |= entry.modality.bit();
+                }
             }
         }
         let mut inputs = Vec::with_capacity(stripes.len());

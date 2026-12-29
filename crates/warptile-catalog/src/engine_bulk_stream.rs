@@ -1,17 +1,23 @@
 //! Window-chunked streaming bulk-ingest and compaction session on [`WarptileEngine`].
 //!
-//! [`BulkWindowIngestSession`] caps peak RAM at `O(chunk_windows * samples)` by compacting and
-//! uploading `.wtl` + `.wtl.col` Super-Tiles window-chunk by window-chunk, immediately dropping
-//! chunk facts and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until
-//! all windows and `.warp` capsules finish.
+//! [`BulkWindowIngestSession`] caps peak RAM at `O(chunk_windows * samples)` by compacting
+//! `.wtl` + `.wtl.col` Super-Tiles window-chunk by window-chunk, immediately dropping chunk facts
+//! and `.wtl` byte buffers while deferring the atomic MVCC CAS manifest commit until all windows
+//! and `.warp` capsules finish. Single-wave sessions stream tiles directly to object storage;
+//! multi-wave sessions can opt into local tile-part spooling via
+//! [`BulkWindowIngestSession::enable_wave_spool`] so each `(stripe, window)` is united once at
+//! commit with zero intermediate `.wtls` rewrites.
 
 #[path = "engine_bulk_columns.rs"]
 mod columns;
+#[path = "engine_bulk_parts.rs"]
+mod parts;
 #[path = "engine_bulk_windows.rs"]
 mod windows;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,9 +38,9 @@ use crate::hidden_slots::HiddenSlots;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION, StripeStateRef};
 use crate::memwal::CATALOG_WINDOW;
 use crate::model::CallsetStatus;
-use crate::tile_codec::EncodedStripeTile;
 use crate::tile_writer::TileWriter;
 use crate::window_handover::CountedTiles;
+use parts::{CompactedTile, TilePartSpool};
 use windows::{Added, Newcomers, WindowWork};
 
 /// Stateful streaming bulk-ingest session compacting and uploading `.wtl` Super-Tiles
@@ -60,6 +66,8 @@ pub struct BulkWindowIngestSession {
     stripe_meta: BTreeMap<SubjectStripeId, (u64, u64)>,
     /// Per-stripe staged window outcomes: `Some(sref)` uploaded tile, `None` removed window.
     staged_windows: BTreeMap<SubjectStripeId, BTreeMap<WindowId, Option<StripeStateRef>>>,
+    /// Temporary local `$TMPDIR` spool of per-wave tile parts united once at commit (#62).
+    spooled_parts: TilePartSpool,
     /// Tiles on their way to the store.
     writers: BTreeMap<SubjectStripeId, TileWriter<WindowId>>,
     /// Windows with a tile that was built again from facts, which tells nothing about what it has
@@ -71,7 +79,7 @@ pub struct BulkWindowIngestSession {
     report: BulkIngestReport,
 }
 
-type CompactedWin = (SubjectStripeId, WindowId, Option<EncodedStripeTile>);
+type CompactedWin = (SubjectStripeId, WindowId, Option<CompactedTile>);
 
 fn newcomers(
     engine: &WarptileEngine,
@@ -185,6 +193,7 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
         open_guard: Arc::clone(&engine.writer.bulk_sessions),
         stripe_meta,
         staged_windows: BTreeMap::new(),
+        spooled_parts: TilePartSpool::default(),
         writers: BTreeMap::new(),
         rebuilt_windows: BTreeSet::new(),
         counted_tiles: Box::default(),
@@ -195,6 +204,16 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
 }
 
 impl BulkWindowIngestSession {
+    /// Enables temporary local tile-part spooling for multi-wave ingests so each `(stripe, window)`
+    /// is united once at commit with zero intermediate `.wtls` rewrites or orphaned tile files.
+    ///
+    /// Uses `dir` when provided, or `std::env::temp_dir()` otherwise. When the engine has an
+    /// active [`EnvelopeCryptor`](warptile_core::EnvelopeCryptor), spooled parts are encrypted
+    /// under an ephemeral per-session ChaCha20-Poly1305 key before touching disk.
+    pub fn enable_wave_spool(&mut self, dir: Option<PathBuf>) {
+        self.spooled_parts.enable(dir);
+    }
+
     /// Accumulates parsed record and reference-block counts reported in [`BulkIngestReport`].
     pub const fn record_counts(&mut self, records: usize, ref_blocks: usize) {
         self.report.total_records = self.report.total_records.saturating_add(records);
@@ -204,11 +223,16 @@ impl BulkWindowIngestSession {
     /// Returns the number of `(stripe, window)` `.wtl` tiles built so far in this session.
     #[must_use]
     pub fn compacted_tile_count(&self) -> usize {
-        self.staged_windows
+        let staged = self
+            .staged_windows
             .values()
             .flat_map(BTreeMap::values)
             .filter(|v| v.is_some())
-            .count()
+            .count();
+        staged.saturating_add(
+            self.spooled_parts
+                .window_count_excluding(&self.staged_windows),
+        )
     }
 
     /// Returns the number of `.warp` capsules sealed and uploaded so far in this session.
@@ -240,7 +264,11 @@ impl BulkWindowIngestSession {
 
     /// As [`Self::compact_and_upload_window_chunk`], but uploads may go on until the commit, which
     /// waits for them.
-    pub(super) async fn start_window_chunk(
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] for unregistered stripes or `.wtl` encoding failures, or
+    /// [`CoreError::Storage`] on temporary spool or object-store upload failures.
+    pub async fn start_window_chunk(
         &mut self,
         engine: &mut WarptileEngine,
         window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
@@ -413,6 +441,7 @@ impl BulkWindowIngestSession {
                     .to_owned(),
             ));
         }
+        self.flush_spooled_parts(engine).await?;
         self.compact_untouched_incremental_windows(engine).await?;
         self.place_tiles().await?;
 
