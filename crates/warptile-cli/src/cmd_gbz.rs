@@ -31,6 +31,8 @@ pub fn run_gbz(args: &GbzArgs) -> Result<Value, CoreError> {
             let name = input.to_string_lossy();
             let (node_count, walk_count, snarl_count, record_count) = if name.ends_with(".gbz")
                 || name.ends_with(".gbz.gz")
+                || name.ends_with(".wgbz")
+                || name.ends_with(".wgbz.gz")
             {
                 let gbz = GbzGraph::from_path(input)?;
                 let (snarls, recs) = gbz.to_capsule_records_checked(reference_sample.as_deref())?;

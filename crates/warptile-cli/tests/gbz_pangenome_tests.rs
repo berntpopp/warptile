@@ -179,6 +179,21 @@ P\tGRCh38#0#chr1\t1+,2+,4+\t*
     assert_eq!(insp_json["snarls"], 2);
     assert_eq!(insp_json["variant_records"], 3);
 
+    // `.wgbz` extension must also dispatch to the binary WGBZ reader in `gbz inspect`.
+    let wgbz_path = dir.path().join("hprc.wgbz");
+    fs::write(&wgbz_path, &raw_wgbz).unwrap();
+    let insp_wgbz = Command::new(warptile_bin())
+        .args(["gbz", "inspect", "--input", wgbz_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        insp_wgbz.status.success(),
+        "gbz inspect on .wgbz failed: {}",
+        String::from_utf8_lossy(&insp_wgbz.stderr)
+    );
+    let insp_wgbz_json: Value = serde_json::from_slice(&insp_wgbz.stdout).unwrap();
+    assert_eq!(insp_wgbz_json["snarls"], 2);
+
     let gbz = GbzGraph::from_path(&gbz_path).unwrap();
     assert_eq!(gbz.detect_snarls(), snarls_sr0);
 

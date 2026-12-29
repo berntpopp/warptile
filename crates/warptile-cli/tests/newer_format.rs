@@ -14,7 +14,7 @@ fn version_at(bytes: &[u8]) -> Option<(String, usize)> {
     // A catalog value frames another file: `WKV1 | seq u64 | crc32 u32 | payload`.
     let at = if bytes.starts_with(b"WKV1") { 16 } else { 0 };
     let magic = bytes.get(at..at + 8)?;
-    let versioned = magic[0] == b'W' && (1..9).contains(&magic[4]) && magic[5..] == [0, 0, 0];
+    let versioned = magic[0] == b'W' && (1..10).contains(&magic[4]) && magic[5..] == [0, 0, 0];
     versioned.then(|| (String::from_utf8_lossy(&magic[..4]).into_owned(), at + 4))
 }
 
@@ -63,7 +63,7 @@ fn files_of_a_newer_release_are_named_as_such() {
     for (kind, of_kind) in files {
         for (path, at, good) in &of_kind {
             let mut newer = good.clone();
-            newer[*at] = 9;
+            newer[*at] = 10;
             if *at > 4 {
                 let crc = crc32(&newer[16..]).to_le_bytes();
                 newer[12..16].copy_from_slice(&crc);
@@ -77,7 +77,7 @@ fn files_of_a_newer_release_are_named_as_such() {
             if !run.status.success() {
                 assert!(
                     message.contains("this store was written by a newer Warptile; needs at least")
-                        && message.contains(&format!("format 9 of {kind} files")),
+                        && message.contains(&format!("format 10 of {kind} files")),
                     "{command} with a newer {kind}: {message}"
                 );
                 told = true;
