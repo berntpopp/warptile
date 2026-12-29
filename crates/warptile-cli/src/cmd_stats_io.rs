@@ -9,14 +9,15 @@ use std::path::Path;
 
 pub(crate) use caps::collect_capsule_call_rejections;
 use warptile_analytics::{StatsCountReport, StatsSummary};
-use warptile_catalog::AssumeHomRef;
+use warptile_catalog::{AssumeHomRef, allele_linear_locus};
 use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, WindowId};
-use warptile_io::{ContigRegistry, IngestRegion};
+use warptile_io::{CohortVariantSite, ContigRegistry, IngestRegion};
 
 use crate::analytics_input::listed_alleles;
 use crate::cmd_relatedness::name_of;
 use crate::region_set::RegionSet;
 use crate::store_meta::StoreMeta;
+use crate::store_sites::RegionSites;
 
 /// Parsed genomic interval filter combining `--regions` and `--bed`.
 #[derive(Debug, Default)]
@@ -103,21 +104,24 @@ impl RegionFilter {
         !self.active || self.intervals.contains_key(&contig)
     }
 
-    /// Returns `true` when `window` (extending by `max_ref_len - 1` bp for boundary-crossing
-    /// deletions) can contain any allele overlapping the filter (or filter inactive).
-    pub(crate) fn overlaps_window(&self, window: WindowId, max_ref_len: u64) -> bool {
-        if !self.active {
-            return true;
-        }
-        let Some(list) = self.intervals.get(&window.contig) else {
-            return false;
-        };
-        let win_start = window.start_pos_0based();
-        let win_end = window
-            .end_pos_0based()
-            .saturating_add(max_ref_len.saturating_sub(1));
-        let idx = list.partition_point(|iv| u64::from(iv.1) <= win_start);
-        list.get(idx).is_some_and(|iv| u64::from(iv.0) < win_end)
+    /// Windows of the site index that can hold an allele overlapping the filter, ascending. A
+    /// window counts `longest - 1` bp further, so that deletions starting in the window before an
+    /// interval are kept (all windows if the filter is inactive).
+    pub(crate) fn admitted_windows(
+        &self,
+        sites: &RegionSites<'_>,
+        contigs: &ContigRegistry,
+    ) -> Vec<WindowId> {
+        let admitted = sites.longest_refs().into_iter().filter(|&(w, longest)| {
+            let Some(list) = self.intervals.get(&w.contig) else {
+                return !self.active && contigs.name_of(w.contig).is_some();
+            };
+            let end = w.end_pos_0based().saturating_add(longest.saturating_sub(1));
+            let idx = list.partition_point(|iv| u64::from(iv.1) <= w.start_pos_0based());
+            contigs.name_of(w.contig).is_some()
+                && list.get(idx).is_some_and(|iv| u64::from(iv.0) < end)
+        });
+        admitted.map(|(w, _)| w).collect()
     }
 
     /// Converts an active filter into an [`AssumeHomRef`] interval mask for streaming analytics.
@@ -184,23 +188,11 @@ pub(crate) fn build_filtered_alleles_by_window(
     let contigs = meta.contigs.clone();
     let mut region_sites = meta.region_sites()?;
     let mut out: warptile_analytics::AllelesByWindow = BTreeMap::new();
-    let mut windows: Vec<WindowId> = Vec::new();
-    for (w, longest_ref) in region_sites.longest_refs() {
-        if contigs.name_of(w.contig).is_none() || !region_filter.admits_contig(w.contig) {
-            continue;
-        }
-        if let Some(prim) = primary_autosomes
-            && !prim.contains(&w.contig)
-        {
-            continue;
-        }
-        if !region_filter.overlaps_window(w, longest_ref) {
-            continue;
-        }
-        if selected.is_none_or(|sel| sel.contains_key(&w)) {
-            windows.push(w);
-        }
-    }
+    let mut windows = region_filter.admitted_windows(&region_sites, &contigs);
+    windows.retain(|w| {
+        primary_autosomes.is_none_or(|prim| prim.contains(&w.contig))
+            && selected.is_none_or(|sel| sel.contains_key(w))
+    });
     if windows.is_empty() {
         return Ok(Some(out));
     }
@@ -216,14 +208,19 @@ pub(crate) fn build_filtered_alleles_by_window(
             {
                 continue;
             }
-            let ref_len = u32::try_from(site.ref_bases.len()).unwrap_or(1);
-            if !region_filter.matches(w.contig, site.pos_0based, ref_len) {
+            if !region_filter.matches(w.contig, site.pos_0based, site_span(&site)) {
                 continue;
             }
             out.entry(w).or_default().insert(site.allele_uid);
         }
     }
     Ok(Some(out))
+}
+
+/// Reference span of a site as its allele identifier records it (the real extent of a symbolic
+/// allele), the same that the analytics use to filter by region.
+pub(crate) fn site_span(site: &CohortVariantSite) -> u32 {
+    allele_linear_locus(&site.allele_uid).map_or(1, |(_, _, span)| span.max(1))
 }
 
 fn resolve_contig_name(name: &str, contigs: &ContigRegistry) -> Result<ContigId, CoreError> {

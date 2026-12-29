@@ -567,3 +567,75 @@ fn issue81_stats_region_window_skip_and_chunked_by_sample_parity() {
         "must skip windows outside --regions: {reg}"
     );
 }
+
+#[test]
+fn issue81_bed_keeps_alleles_reaching_into_targets_from_an_earlier_window_or_start() {
+    let store = Store::init(&["--plaintext"]);
+    let mut vcf = String::from(
+        "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=2000000>\n\
+         ##ALT=<ID=DEL,Description=\"Deletion\">\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for i in 0..12_usize {
+        let _ = write!(vcf, "\tS{i}");
+    }
+    vcf.push('\n');
+    let row = |pos: u32, r: &str, a: &str, info: &str, nth: usize| {
+        let mut line = format!("chr1\t{pos}\t.\t{r}\t{a}\t50\tPASS\t{info}\tGT:GQ");
+        for p in 0..12_usize {
+            let g = ["0/0:40", "0/1:40", "1/1:40", "0/1:40"][(p * 7 + nth) % 4];
+            let _ = write!(line, "\t{g}");
+        }
+        line + "\n"
+    };
+    vcf.push_str(&row(1_000, "A", "G", ".", 0));
+    // 10 bp deletion at 0-based 65530, window 0, reaching into window 1 where the target starts.
+    vcf.push_str(&row(65_531, "ACGTACGTAC", "A", ".", 1));
+    vcf.push_str(&row(70_000, "A", "G", ".", 2));
+    vcf.push_str(&row(75_000, "A", "G", ".", 3));
+    // Symbolic deletion that starts before the second target in the same window.
+    vcf.push_str(&row(80_000, "N", "<DEL>", "END=90000", 4));
+    for (nth, pos) in [95_000_u32, 100_000, 105_000].into_iter().enumerate() {
+        vcf.push_str(&row(pos, "A", "G", ".", nth + 5));
+    }
+    let input = store.write("reach.vcf", &vcf);
+    let bed = store.write("reach.bed", "chr1\t65536\t200000\n");
+    let sv_bed = store.write("sv.bed", "chr1\t85000\t86000\n");
+    store.run("ingest", &["--input", &input]);
+
+    let qc = |bed: &str, extra: &[&str]| {
+        let mut args = vec!["--bed", bed, "--format", "json"];
+        args.extend_from_slice(extra);
+        store.run("qc", &args)
+    };
+    for (target, expected) in [(&bed, 7), (&sv_bed, 1)] {
+        let streamed = qc(target, &[]);
+        let allowlist = qc(target, &["--where", "af >= 0.0"]);
+        assert_eq!(streamed["summary"]["autosomal_sites"], expected);
+        assert_eq!(streamed["sites"], allowlist["sites"], "{target}");
+        assert_eq!(streamed["samples"], allowlist["samples"], "{target}");
+    }
+    let sites = qc(&sv_bed, &[])["sites"].clone();
+    assert_eq!(sites[0]["alt"], "<DEL>", "labels come from the same filter");
+    let sv_stats = store.run("stats", &["--bed", &sv_bed, "--format", "json"]);
+    assert_eq!(sv_stats["cohort"]["records"], 1);
+    assert_eq!(sv_stats["cohort"]["svs"], 1);
+
+    let pca = |extra: &[&str]| {
+        let out = store.path("pca.tsv");
+        let mut args = vec!["--components", "2", "--bed", &bed, "--out", &out];
+        args.extend_from_slice(&["--indep-pairwise", "1kb", "1", "0.99", "--min-maf", "0.05"]);
+        args.extend_from_slice(extra);
+        let status = store.run("pca", &args);
+        (
+            status["usable_sites"].clone(),
+            fs::read_to_string(out).unwrap(),
+        )
+    };
+    let streamed = pca(&[]);
+    assert_eq!(streamed.0, 7, "the deletion of the earlier window is used");
+    assert_eq!(streamed, pca(&["--where", "af >= 0.0"]));
+}

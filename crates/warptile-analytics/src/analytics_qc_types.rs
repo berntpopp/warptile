@@ -61,6 +61,8 @@ pub struct QcOptions {
     /// Optional genomic target intervals (`--regions`/`--bed`) streamed per window without
     /// upfront site-index materialization.
     pub region_intervals: Option<AssumeHomRef>,
+    /// Windows that can hold an allele overlapping `region_intervals` (`None` admits all).
+    pub region_windows: Option<BTreeSet<WindowId>>,
     /// Optional set of allowed primary autosomal contigs (`None` accepts all autosomes).
     pub primary_autosomes: Option<BTreeSet<ContigId>>,
 }

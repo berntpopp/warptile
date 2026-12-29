@@ -23,6 +23,7 @@ use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_stats_io::{
     RegionFilter, collect_capsule_call_rejections, consequence_label, consequence_matches_filter,
     consequence_severity, format_stats_tsv, load_set_list_alleles, normalize_consequence_term,
+    site_span,
 };
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -183,16 +184,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
     let report = {
         let contigs = meta.contigs.clone();
         let mut region_sites = meta.region_sites()?;
-        let windows_vec: Vec<WindowId> = region_sites
-            .longest_refs()
-            .into_iter()
-            .filter(|&(w, longest)| {
-                contigs.name_of(w.contig).is_some()
-                    && region_filter.admits_contig(w.contig)
-                    && region_filter.overlaps_window(w, longest)
-            })
-            .map(|(w, _)| w)
-            .collect();
+        let windows_vec = region_filter.admitted_windows(&region_sites, &contigs);
         let batch_windows = rayon::current_num_threads()
             .saturating_mul(STATS_WINDOWS_PER_THREAD)
             .max(1);
@@ -425,8 +417,7 @@ fn build_window_chunk(
 
         let mut sites = Vec::new();
         for (idx, site) in decoded_sites.iter().enumerate() {
-            let ref_len = u32::try_from(site.ref_bases.len()).unwrap_or(1);
-            if !region_filter.matches(window.contig, site.pos_0based, ref_len) {
+            if !region_filter.matches(window.contig, site.pos_0based, site_span(site)) {
                 continue;
             }
             if let Some(allowed) = set_list_alleles

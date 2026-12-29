@@ -137,6 +137,9 @@ pub struct SitePlan {
     allowed_contigs: Option<BTreeSet<ContigId>>,
     /// Optional 0-based BED intervals restricting which loci are visited (`#72.1`).
     intervals: Option<AssumeHomRef>,
+    /// Windows that can hold alleles overlapping `intervals`, to be used in place of the
+    /// start-based window check when the caller knows the longest allele of each window.
+    allowed_windows: Option<BTreeSet<WindowId>>,
     /// Whether positions with several of the alleles are used.
     shared_positions: bool,
 }
@@ -159,6 +162,7 @@ impl SitePlan {
             alleles: None,
             allowed_contigs: None,
             intervals: None,
+            allowed_windows: None,
             shared_positions: false,
         })
     }
@@ -182,6 +186,12 @@ impl SitePlan {
     /// Restricts scanning to loci covered by `intervals` (parsed from a `--bed` / `--regions` file).
     pub fn restrict_intervals(&mut self, intervals: AssumeHomRef) {
         self.intervals = Some(intervals);
+    }
+
+    /// Reads only these windows of `intervals`, which include those before an interval that have
+    /// a longer allele reaching into it.
+    pub fn restrict_windows(&mut self, windows: BTreeSet<WindowId>) {
+        self.allowed_windows = Some(windows);
     }
 
     /// Whether explicit genomic target intervals are configured on this plan.
@@ -241,7 +251,9 @@ pub(crate) fn common_windows(
     if let Some(allowed) = &plan.allowed_contigs {
         windows.retain(|w| allowed.contains(&w.contig));
     }
-    if let Some(intervals) = &plan.intervals {
+    if let Some(allowed) = &plan.allowed_windows {
+        windows.retain(|w| allowed.contains(w));
+    } else if let Some(intervals) = &plan.intervals {
         windows.retain(|w| intervals.overlaps_window(*w));
     }
     if let Some(alleles) = &plan.alleles {

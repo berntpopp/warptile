@@ -135,6 +135,9 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
                 retain_by_filters(&mut allowed);
                 plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
             } else if region_filter.active {
+                let contigs = meta.contigs.clone();
+                let windows = region_filter.admitted_windows(&meta.region_sites()?, &contigs);
+                plan.restrict_windows(windows.into_iter().collect());
                 plan.restrict_intervals(region_filter.to_assume_hom_ref());
             }
             let found = engine.prune(&plan, &pruning(&args.sites)?)?;

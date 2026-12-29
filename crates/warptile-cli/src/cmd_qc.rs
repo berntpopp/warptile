@@ -20,7 +20,7 @@ use crate::cmd_ancestry::{QcAncestryCall, project_qc_ancestry_oadp};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::cmd_stats_io::{
-    RegionFilter, build_filtered_alleles_by_window, primary_autosome_contigs,
+    RegionFilter, build_filtered_alleles_by_window, primary_autosome_contigs, site_span,
 };
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -68,7 +68,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         &engine,
         &mut meta,
     )?;
-    let (allowed_alleles, region_intervals) = if selected.is_some() {
+    let (allowed_alleles, region_scope) = if selected.is_some() {
         (
             build_filtered_alleles_by_window(
                 selected.as_ref().map(SelectedAlleles::by_window),
@@ -79,10 +79,13 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
             None,
         )
     } else if region_filter.active {
-        (None, Some(region_filter.to_assume_hom_ref()))
+        let contigs = meta.contigs.clone();
+        let windows = region_filter.admitted_windows(&meta.region_sites()?, &contigs);
+        (None, Some((region_filter.to_assume_hom_ref(), windows)))
     } else {
         (None, None)
     };
+    let (region_intervals, region_windows) = region_scope.unzip();
     let primary_autosomes = (!args.all_contigs && !region_filter.active)
         .then(|| primary_autosome_contigs(&meta.contigs));
 
@@ -113,6 +116,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         collect_sites: need_site_labels,
         allowed_alleles,
         region_intervals,
+        region_windows: region_windows.map(|w| w.into_iter().collect()),
         primary_autosomes,
     };
 
@@ -126,8 +130,8 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
                 let mut ts_tv_map = HashMap::new();
                 if let Ok(block) = blocks.window(window) {
                     for site in block.sites()? {
-                        let ref_len = u32::try_from(site.ref_bases.len()).unwrap_or(1);
-                        if !region_filter.matches(window.contig, site.pos_0based, ref_len) {
+                        if !region_filter.matches(window.contig, site.pos_0based, site_span(&site))
+                        {
                             continue;
                         }
                         let cls = classify_ts_tv(&site.ref_bases, &site.alt_bases);

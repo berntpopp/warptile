@@ -129,8 +129,8 @@ pub(crate) fn run_single_pass_qc(
         {
             continue;
         }
-        if let Some(intervals) = &options.region_intervals
-            && !intervals.overlaps_window(window)
+        if let Some(windows) = &options.region_windows
+            && !windows.contains(&window)
         {
             continue;
         }
