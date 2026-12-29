@@ -461,6 +461,11 @@ fn diagnose_wann_annotation_column_matching_small_panel_de_novo_samesite_trans_a
     // 0-star Pathogenic with high gnomAD_AF=0.05 (must NOT rescue!) vs 3-star Pathogenic (DOES rescue!).
     lines.push("chr1 50000 A T GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
     lines.push("chr1 55000 G C GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
+    // H3 + H4: gene-scoped VEP CSQ CLIN_SIG + LOW-impact `splice_donor_5th_base_variant` comp-het partner!
+    lines.push("chr1 60000 A G GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
+    lines.push("chr1 60400 C T GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/1".to_owned());
+    // M4: `gnomADe_AF=0.0001` + `gnomADg_AF=0.05` -> max AF is 0.05 -> filtered out!
+    lines.push("chr1 65000 T A GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
 
     let vcf_path = store.write("small.vcf", &cohort(names, &lines));
     let sex_path = store.write(
@@ -476,21 +481,25 @@ fn diagnose_wann_annotation_column_matching_small_panel_de_novo_samesite_trans_a
         "vep_wann.vcf",
         "\
 ##fileformat=VCFv4.2
-##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene\">
+##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|CLIN_SIG\">
 ##INFO=<ID=SpliceAI_pred_DP_AG,Number=A,Type=Float,Description=\"SpliceAI delta position\">
 ##INFO=<ID=SpliceAI_pred_DS_AG,Number=A,Type=Float,Description=\"SpliceAI delta score AG\">
 ##INFO=<ID=SpliceAI_pred_DS_DL,Number=A,Type=Float,Description=\"SpliceAI delta score DL\">
 ##INFO=<ID=gnomAD_AC,Number=A,Type=Float,Description=\"gnomAD allele count\">
-##INFO=<ID=gnomAD_AF,Number=A,Type=Float,Description=\"gnomAD allele frequency\">
-##INFO=<ID=CLNSIG,Number=A,Type=String,Description=\"ClinVar sig\">
+##INFO=<ID=gnomADe_AF,Number=A,Type=Float,Description=\"gnomAD exome allele frequency\">
+##INFO=<ID=gnomADg_AF,Number=A,Type=Float,Description=\"gnomAD genome allele frequency\">
+##INFO=<ID=CLNSIGCONF,Number=A,Type=String,Description=\"ClinVar conflicting details\">
 ##INFO=<ID=CLNREVSTAT,Number=A,Type=String,Description=\"ClinVar review status\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
-chr1\t20000\t.\tA\tG\t.\t.\tSpliceAI_pred_DP_AG=42;SpliceAI_pred_DS_AG=0.12;SpliceAI_pred_DS_DL=0.88;gnomAD_AC=500;gnomAD_AF=0.0001;CSQ=G|missense_variant|MODERATE|SMALL_DN|E1
-chr1\t30000\t.\tC\tA,T\t.\t.\tgnomAD_AF=0.0001,0.0001;CSQ=A|missense_variant|MODERATE|MULTIALT|E2,T|missense_variant|MODERATE|MULTIALT|E2
-chr1\t40000\t.\tG\tA\t.\t.\tgnomAD_AF=0.0001;CSQ=A|missense_variant|MODERATE|SYN_GENE|E3
-chr1\t40500\t.\tT\tC\t.\t.\tgnomAD_AF=0.0001;CSQ=C|synonymous_variant|LOW|SYN_GENE|E3
-chr1\t50000\t.\tA\tT\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=no_assertion_criteria_provided;CSQ=T|missense_variant|MODERATE|ZERO_STAR|E4
-chr1\t55000\t.\tG\tC\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=reviewed_by_expert_panel;CSQ=C|missense_variant|MODERATE|THREE_STAR|E5
+chr1\t20000\t.\tA\tG\t.\t.\tSpliceAI_pred_DP_AG=42;SpliceAI_pred_DS_AG=0.12;SpliceAI_pred_DS_DL=0.88;gnomAD_AC=500;gnomADe_AF=0.0001;CSQ=G|missense_variant|MODERATE|SMALL_DN|E1|
+chr1\t30000\t.\tC\tA,T\t.\t.\tgnomADe_AF=0.0001,0.0001;CSQ=A|missense_variant|MODERATE|MULTIALT|E2|,T|missense_variant|MODERATE|MULTIALT|E2|
+chr1\t40000\t.\tG\tA\t.\t.\tgnomADe_AF=0.0001;CSQ=A|missense_variant|MODERATE|SYN_GENE|E3|
+chr1\t40500\t.\tT\tC\t.\t.\tgnomADe_AF=0.0001;CSQ=C|synonymous_variant|LOW|SYN_GENE|E3|
+chr1\t50000\t.\tA\tT\t.\t.\tgnomADe_AF=0.05;CLNSIGCONF=Pathogenic(1);CLNREVSTAT=no_assertion_criteria_provided;CSQ=T|missense_variant|MODERATE|ZERO_STAR|E4|pathogenic
+chr1\t55000\t.\tG\tC\t.\t.\tgnomADe_AF=0.05;CLNREVSTAT=reviewed_by_expert_panel;CSQ=C|missense_variant|MODERATE|THREE_STAR|E5|pathogenic
+chr1\t60000\t.\tA\tG\t.\t.\tgnomADe_AF=0.0001;CSQ=G|missense_variant|MODERATE|SPLICE5_GENE|E6|
+chr1\t60400\t.\tC\tT\t.\t.\tgnomADe_AF=0.0001;CSQ=T|splice_donor_5th_base_variant|LOW|SPLICE5_GENE|E6|
+chr1\t65000\t.\tT\tA\t.\t.\tgnomADe_AF=0.0001;gnomADg_AF=0.05;CSQ=A|missense_variant|MODERATE|MAXAF_GENE|E7|
 ",
     );
     store.run(
@@ -501,9 +510,9 @@ chr1\t55000\t.\tG\tC\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=reviewed
             "--name",
             "vep_clin",
             "--fields",
-            "SpliceAI_pred_DP_AG,SpliceAI_pred_DS_AG,SpliceAI_pred_DS_DL,gnomAD_AC,gnomAD_AF",
+            "SpliceAI_pred_DP_AG,SpliceAI_pred_DS_AG,SpliceAI_pred_DS_DL,gnomAD_AC,gnomADe_AF,gnomADg_AF",
             "--text-fields",
-            "CLNSIG,CLNREVSTAT",
+            "CLNSIGCONF,CLIN_SIG,CLNREVSTAT",
         ],
     );
 
@@ -557,6 +566,17 @@ chr1\t55000\t.\tG\tC\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=reviewed
     );
     assert!(
         rows.iter().any(|r| r[1] == "THREE_STAR" && r[14] == "yes"),
-        "3-star expert-panel Pathogenic must rescue: {text}"
+        "H3: gene-scoped CSQ CLIN_SIG + 3-star expert-panel Pathogenic must rescue: {text}"
+    );
+    // H4: LOW-impact `splice_donor_5th_base_variant` must stay eligible for compound-het!
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "SPLICE5_GENE" && r[6] == "compound_het_trans"),
+        "H4: splice_donor_5th_base_variant must pair in compound_het_trans: {text}"
+    );
+    // M4: max across gnomADe_AF (0.0001) and gnomADg_AF (0.05) filters out MAXAF_GENE!
+    assert!(
+        !rows.iter().any(|r| r[1] == "MAXAF_GENE"),
+        "M4: max across gnomADe_AF & gnomADg_AF must filter MAXAF_GENE: {text}"
     );
 }

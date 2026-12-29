@@ -255,7 +255,7 @@ pub fn score_candidate(
     let mut total = 0.0_f64;
 
     if let Some(clnsig) = scores.clinvar_clnsig {
-        let star_bonus = f64::from(scores.clinvar_review_stars.unwrap_or(1).min(4)) * 1.5;
+        let star_bonus = f64::from(scores.clinvar_review_stars.unwrap_or(0).min(4)) * 1.5;
         total += match clnsig {
             ClinVarSignificance::Pathogenic => 42.0 + star_bonus,
             ClinVarSignificance::LikelyPathogenic => 36.0 + star_bonus,

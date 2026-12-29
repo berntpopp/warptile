@@ -376,10 +376,6 @@ fn classify_compound_pair(
     phase_b: Option<((u8, Option<u32>), bool)>,
     trust_parents: bool,
 ) -> InheritanceClass {
-    // Two distinct heterozygous ALT alleles at the same diploid locus (`1/2`) are inherently in trans.
-    if a.contig == b.contig && a.pos == b.pos && a.uid != b.uid {
-        return InheritanceClass::CompoundHetTrans;
-    }
     if trust_parents {
         let origin = |h: &RawHit| -> Option<bool> {
             match (h.father_copies, h.mother_copies) {
@@ -405,6 +401,11 @@ fn classify_compound_pair(
         } else {
             InheritanceClass::CompoundHetTrans
         };
+    }
+    // M2: Only treat same-position distinct ALTs as inherently trans when parental/phase checks
+    // did not prove cis (an SNV and indel sharing a normalized coordinate can reside in cis).
+    if a.contig == b.contig && a.pos == b.pos && a.uid != b.uid {
+        return InheritanceClass::CompoundHetTrans;
     }
     InheritanceClass::CompoundHetPossible
 }

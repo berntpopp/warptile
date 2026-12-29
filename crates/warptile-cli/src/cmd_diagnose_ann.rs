@@ -102,10 +102,16 @@ fn merge_wann_window(
     let am_idx = find_alphamissense_idx(&header.fields);
     let sai_indices = find_spliceai_ds_indices(&header.fields);
     let cadd_idx = find_cadd_idx(&header.fields);
-    let gnomad_idx = find_gnomad_af_idx(&header.fields);
+    let gnomad_indices = find_gnomad_af_indices(&header.fields);
     let clnsig_idx = header.text_fields.iter().position(|f| {
         let low = f.name.to_ascii_lowercase();
-        low.contains("clnsig") || low == "clinvar" || low == "clinvar_clnsig"
+        !low.contains("conf")
+            && (low == "clnsig"
+                || low == "clin_sig"
+                || low == "clinvar"
+                || low == "clinvar_clnsig"
+                || low.ends_with("_clnsig")
+                || low.ends_with("_clin_sig"))
     });
     let revstat_text_idx = header.text_fields.iter().position(|f| {
         let low = f.name.to_ascii_lowercase();
@@ -119,7 +125,9 @@ fn merge_wann_window(
     for (row_idx, &allele_uid) in alleles.iter().enumerate() {
         let mut genes = Vec::new();
         let mut classes = Vec::new();
+        let mut n_genes = 0_usize;
         if let Some(Some(entries)) = win.rows.get(row_idx) {
+            n_genes = entries.len();
             for ge in entries {
                 if let Some(g) = header
                     .genes
@@ -135,14 +143,14 @@ fn merge_wann_window(
                     .effects
                     .get(usize::try_from(ge.effect).unwrap_or(usize::MAX))
                 {
+                    classes.extend(parse_consequence_list(&eff.terms).iter());
+                    // H4: Never map generic LOW/MODIFIER impacts to Synonymous/Intronic so
+                    // splice_donor_5th_base/polypyrimidine/UTR variants stay eligible for comp-het.
                     match eff.impact {
                         Impact::High => classes.push(ConsequenceClass::LossOfFunction),
                         Impact::Moderate => classes.push(ConsequenceClass::Missense),
-                        Impact::Low => classes.push(ConsequenceClass::Synonymous),
-                        Impact::Modifier => classes.push(ConsequenceClass::Intronic),
-                        Impact::Unknown => {}
+                        Impact::Low | Impact::Modifier | Impact::Unknown => {}
                     }
-                    classes.extend(parse_consequence_list(&eff.terms).iter());
                 }
             }
         }
@@ -155,13 +163,13 @@ fn merge_wann_window(
             .iter()
             .filter_map(|&ci| num(Some(ci)))
             .reduce(f32::max);
+        let gnomad_af = gnomad_indices
+            .iter()
+            .filter_map(|&ci| num(Some(ci)).map(f64::from))
+            .reduce(f64::max);
         let clnsig = clnsig_idx.and_then(|ci| {
-            let cell = win
-                .text
-                .cell(&header.text_fields, ci, row_idx, std::iter::empty());
-            (cell != "NA")
-                .then_some(cell)
-                .and_then(|s| ClinVarSignificance::from_clnsig_str(&s))
+            let cell = win.text.cell(&header.text_fields, ci, row_idx, 0..n_genes);
+            parse_clnsig_cell(&cell)
         });
         let clinvar_review_stars = revstat_num_idx
             .and_then(|ci| num(Some(ci)))
@@ -176,12 +184,8 @@ fn merge_wann_window(
             })
             .or_else(|| {
                 revstat_text_idx.and_then(|ci| {
-                    let cell = win
-                        .text
-                        .cell(&header.text_fields, ci, row_idx, std::iter::empty());
-                    (cell != "NA")
-                        .then_some(cell)
-                        .and_then(|s| parse_clnrevstat_stars(&s))
+                    let cell = win.text.cell(&header.text_fields, ci, row_idx, 0..n_genes);
+                    parse_clnrevstat_cell(&cell)
                 })
             });
         let scores = ClinicalScores {
@@ -191,7 +195,7 @@ fn merge_wann_window(
             cadd_v17_phred: num(cadd_idx),
             clinvar_clnsig: clnsig,
             clinvar_review_stars,
-            gnomad_af: num(gnomad_idx).map(f64::from),
+            gnomad_af,
         };
         let ann = DiagnoseAlleleAnnotation {
             consequences: ConsequenceSet::of(&classes),
@@ -247,23 +251,74 @@ fn find_cadd_idx(fields: &[String]) -> Option<usize> {
     })
 }
 
-/// Matches gnomAD allele-frequency (`*_AF`) columns, excluding allele counts (`_AC`), `AN`, `nhomalt`.
-fn find_gnomad_af_idx(fields: &[String]) -> Option<usize> {
-    let is_af = |low: &str| {
-        low.contains("gnomad")
-            && !low.contains("_ac")
-            && !low.contains("_an")
-            && !low.contains("nhomalt")
-            && !low.contains("_hom")
-            && (low.ends_with("_af") || low.contains("_af_popmax") || low.ends_with("_af_joint"))
-    };
+/// Matches ALL global `gnomAD*_AF` / `AF_grpmax` columns (excluding `_AC`/`_AN`/`nhomalt`/`_hom`).
+fn find_gnomad_af_indices(fields: &[String]) -> Vec<usize> {
     fields
         .iter()
-        .position(|f| {
+        .enumerate()
+        .filter_map(|(i, f)| {
             let low = f.to_ascii_lowercase();
-            low == "gnomad_af" || low == "gnomade_af" || low == "gnomadg_af"
+            let ok = !low.contains("_ac")
+                && !low.contains("_an")
+                && !low.contains("nhomalt")
+                && !low.contains("_hom")
+                && (low == "af_grpmax"
+                    || low.ends_with("_af_grpmax")
+                    || (low.contains("gnomad")
+                        && (low.ends_with("_af")
+                            || low.contains("_af_popmax")
+                            || low.contains("_af_grpmax")
+                            || low.ends_with("_af_joint"))));
+            ok.then_some(i)
         })
-        .or_else(|| fields.iter().position(|f| is_af(&f.to_ascii_lowercase())))
+        .collect()
+}
+
+fn parse_clnsig_cell(cell: &str) -> Option<ClinVarSignificance> {
+    let mut best: Option<ClinVarSignificance> = None;
+    let (mut has_plp, mut has_blb) = (false, false);
+    for part in cell.split([';', ',']) {
+        let tok = part.trim();
+        if tok.is_empty() || tok == "NA" || tok == "." {
+            continue;
+        }
+        let Some(sig) = ClinVarSignificance::from_clnsig_str(tok) else {
+            continue;
+        };
+        has_plp |= sig.is_pathogenic_or_likely();
+        has_blb |= sig.is_benign_or_likely();
+        best = Some(match (best, sig) {
+            (Some(ClinVarSignificance::Conflicting), _) | (_, ClinVarSignificance::Conflicting) => {
+                ClinVarSignificance::Conflicting
+            }
+            (Some(ClinVarSignificance::Pathogenic), _) | (_, ClinVarSignificance::Pathogenic) => {
+                ClinVarSignificance::Pathogenic
+            }
+            (Some(ClinVarSignificance::LikelyPathogenic), _)
+            | (_, ClinVarSignificance::LikelyPathogenic) => ClinVarSignificance::LikelyPathogenic,
+            (Some(ClinVarSignificance::Uncertain), _) | (_, ClinVarSignificance::Uncertain) => {
+                ClinVarSignificance::Uncertain
+            }
+            (Some(ClinVarSignificance::LikelyBenign), _)
+            | (_, ClinVarSignificance::LikelyBenign) => ClinVarSignificance::LikelyBenign,
+            (Some(ClinVarSignificance::Benign), _) | (_, ClinVarSignificance::Benign) => {
+                ClinVarSignificance::Benign
+            }
+            (_, other) => other,
+        });
+    }
+    if has_plp && has_blb {
+        Some(ClinVarSignificance::Conflicting)
+    } else {
+        best
+    }
+}
+
+fn parse_clnrevstat_cell(cell: &str) -> Option<u8> {
+    cell.split(';')
+        .filter(|s| !matches!(s.trim(), "" | "NA" | "."))
+        .filter_map(parse_clnrevstat_stars)
+        .max()
 }
 
 fn parse_clnrevstat_stars(raw: &str) -> Option<u8> {
@@ -319,9 +374,10 @@ pub(super) fn merge_annotation_entry(
             existing.scores.cadd_v17_phred = incoming.scores.cadd_v17_phred;
         }
         if incoming.scores.clinvar_clnsig.is_some() {
+            // M3: Replace (clinvar_clnsig, clinvar_review_stars) atomically as a pair.
             existing.scores.clinvar_clnsig = incoming.scores.clinvar_clnsig;
-        }
-        if incoming.scores.clinvar_review_stars.is_some() {
+            existing.scores.clinvar_review_stars = incoming.scores.clinvar_review_stars;
+        } else if incoming.scores.clinvar_review_stars.is_some() {
             existing.scores.clinvar_review_stars = incoming.scores.clinvar_review_stars;
         }
         if incoming.scores.gnomad_af.is_some() {
@@ -567,10 +623,17 @@ fn parse_consequence_list(raw: &str) -> ConsequenceSet {
             "missense" | "missense_variant" => Some(ConsequenceClass::Missense),
             "splice" | "splice_region" | "splice_region_variant" => Some(ConsequenceClass::Splice),
             "synonymous" | "synonymous_variant" => Some(ConsequenceClass::Synonymous),
-            "intronic" | "intron_variant" => Some(ConsequenceClass::Intronic),
-            "regulatory" => Some(ConsequenceClass::Regulatory),
+            "intronic" | "intron_variant" | "intergenic_variant" => {
+                Some(ConsequenceClass::Intronic)
+            }
+            "regulatory"
+            | "regulatory_region_variant"
+            | "tf_binding_site_variant"
+            | "5_prime_utr_variant"
+            | "3_prime_utr_variant" => Some(ConsequenceClass::Regulatory),
             "structural" => Some(ConsequenceClass::Structural),
             "repeat_expansion" => Some(ConsequenceClass::RepeatExpansion),
+            other if other.starts_with("splice_") => Some(ConsequenceClass::Splice),
             _ => None,
         };
         if let Some(c) = class {

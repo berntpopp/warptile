@@ -13,8 +13,8 @@ use sha2::{Digest as _, Sha256};
 use warptile_core::{AllelePayload, ContigId, GlobalSubjectId, LocusAnchor};
 
 pub use clinical::{
-    ClinicalRepeatThreshold, RepeatInheritance, TrClinicalClass, canonical_motif,
-    known_pathogenic_units, match_clinical_threshold,
+    ClinicalRepeatThreshold, RepeatInheritance, TrClinicalClass, UNMEASURED_MOTIF_COUNT,
+    canonical_motif, known_pathogenic_units, match_clinical_threshold,
 };
 use clinical::{
     classify_with_threshold, remap_incoming_motifs, robust_scale_loo_sums, sorted_median,
@@ -57,7 +57,10 @@ impl TrAlleleCall {
     /// Repeat unit count for `motif_idx` (`None` if that motif was not measured on this allele).
     #[must_use]
     pub fn units_for(&self, motif_idx: usize) -> Option<u32> {
-        self.motif_counts.get(motif_idx).copied()
+        self.motif_counts
+            .get(motif_idx)
+            .copied()
+            .filter(|&v| v != UNMEASURED_MOTIF_COUNT)
     }
 }
 

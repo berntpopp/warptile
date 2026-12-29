@@ -204,38 +204,63 @@ pub fn known_pathogenic_units(trid: &str, motifs: &[String]) -> Option<u32> {
     match_clinical_threshold(trid, motifs).map(|(t, _)| t.pathogenic_units)
 }
 
-/// Remaps `incoming` per-motif counts by canonical motif onto `existing_motifs` (extending
-/// `existing_motifs` with any new motifs) so cross-caller merges never misalign motif counts.
+/// Sentinel stored in [`super::TrAlleleCall::motif_counts`] when a motif was not measured on an
+/// allele (e.g. after cross-caller merge of single-motif and multi-motif loci).
+pub const UNMEASURED_MOTIF_COUNT: u32 = u32::MAX;
+
+/// Remaps `incoming` per-motif counts by exact motif first, then canonical motif (each destination
+/// slot used at most once), extending `existing_motifs` with any new motifs. Unmeasured motifs are
+/// marked with [`UNMEASURED_MOTIF_COUNT`] so they remain `None` (`unknown`) rather than `0`.
 pub(super) fn remap_incoming_motifs(
     existing_motifs: &mut Vec<String>,
     incoming_motifs: &[String],
     incoming_calls: &mut [super::TrSampleCall],
 ) {
+    if existing_motifs.as_slice() == incoming_motifs {
+        return;
+    }
+    let mut used = vec![false; existing_motifs.len()];
     let mut map_idx = Vec::with_capacity(incoming_motifs.len());
     for m in incoming_motifs {
-        let canon = canonical_motif(m);
-        let dst = if let Some(pos) = existing_motifs
+        let exact = existing_motifs
             .iter()
-            .position(|em| canonical_motif(em) == canon)
-        {
+            .enumerate()
+            .position(|(i, em)| !used.get(i).copied().unwrap_or(false) && em == m);
+        let dst = if let Some(pos) = exact {
+            if let Some(u) = used.get_mut(pos) {
+                *u = true;
+            }
             pos
         } else {
-            existing_motifs.push(m.clone());
-            existing_motifs.len().saturating_sub(1)
+            let canon = canonical_motif(m);
+            let by_canon = existing_motifs.iter().enumerate().position(|(i, em)| {
+                !used.get(i).copied().unwrap_or(false) && canonical_motif(em) == canon
+            });
+            if let Some(pos) = by_canon {
+                if let Some(u) = used.get_mut(pos) {
+                    *u = true;
+                }
+                pos
+            } else {
+                existing_motifs.push(m.clone());
+                used.push(true);
+                existing_motifs.len().saturating_sub(1)
+            }
         };
         map_idx.push(dst);
     }
-    if !map_idx.iter().enumerate().any(|(i, &d)| i != d) {
+    let max_motifs = existing_motifs.len();
+    if incoming_motifs.len() == max_motifs && map_idx.iter().enumerate().all(|(i, &d)| i == d) {
         return;
     }
-    let max_motifs = existing_motifs.len();
     for call in incoming_calls {
         for slot in &mut call.alleles {
             if let Some(a) = slot.as_mut() {
-                let mut remapped = vec![0_u32; max_motifs];
+                let mut remapped = vec![UNMEASURED_MOTIF_COUNT; max_motifs];
                 let mut any = false;
                 for (src_i, &dst_i) in map_idx.iter().enumerate() {
                     if let Some(&cnt) = a.motif_counts.get(src_i)
+                        && cnt != UNMEASURED_MOTIF_COUNT
                         && let Some(slot_mc) = remapped.get_mut(dst_i)
                     {
                         *slot_mc = cnt;
@@ -276,7 +301,8 @@ pub(super) fn classify_with_threshold(
             }
         }
         RepeatInheritance::XLinkedRecessive => {
-            let hemizygous = is_one_x == Some(true) || counts.len() == 1;
+            // M1: Only fall back to `counts.len() == 1` when sex is unknown (`None`).
+            let hemizygous = is_one_x == Some(true) || (is_one_x.is_none() && counts.len() == 1);
             if (hemizygous && expanded >= 1) || expanded >= 2 {
                 TrClinicalClass::Pathogenic
             } else if expanded == 1 {
@@ -377,7 +403,7 @@ pub(super) fn u32_to_f64_len(n: usize) -> f64 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 mod tests {
     use warptile_core::{ContigId, GlobalSubjectId};
 
@@ -554,5 +580,66 @@ chr4\t39350045\t.\tAAAAG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;MOTIFS=AAAAG
                 .clinical_class,
             TrClinicalClass::Pathogenic
         );
+
+        // H1: same-caller merge on `CA,TG` (revcomp pair) preserves [25, 15].
+        let mut ca = parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             chr1\t5000\t.\tCA\t<STR40>\t.\tPASS\tTRID=CA_TG;END=5080;MOTIFS=CA,TG\tGT:AL:MC\t1|1:80,80:30_10,30_10\n",
+            &|_| Ok(GlobalSubjectId(1)), &|_| Ok(ContigId(1)),
+        ).unwrap();
+        ca.merge(parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\n\
+             chr1\t5000\t.\tCA\t<STR40>\t.\tPASS\tTRID=CA_TG;END=5080;MOTIFS=CA,TG\tGT:AL:MC\t1|1:80,80:25_15,25_15\n",
+            &|_| Ok(GlobalSubjectId(2)), &|_| Ok(ContigId(1)),
+        ).unwrap());
+        let s2c = ca.loci["CA_TG"]
+            .calls
+            .iter()
+            .find(|c| c.subject_id == GlobalSubjectId(2))
+            .unwrap();
+        assert_eq!(
+            (
+                s2c.hap1().unwrap().units_for(0),
+                s2c.hap1().unwrap().units_for(1)
+            ),
+            (Some(25), Some(15))
+        );
+
+        // H2: merging EH `AAAAG`-only into `[AAGGG, AAAAG]` leaves AAGGG unmeasured (`Unknown`).
+        let mut rfc2 = parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\n\
+             chr4\t39350045\t.\tAAGGG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;MOTIFS=AAGGG,AAAAG\tGT:AL:MC\t1|1:2500,2500:500_0,500_0\n",
+            &|_| Ok(GlobalSubjectId(2)), &|_| Ok(ContigId(1)),
+        ).unwrap();
+        rfc2.merge(parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             chr4\t39350045\t.\tAAAAG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;RU=AAAAG\tGT:REPCN\t1/1:500/500\n",
+            &|_| Ok(GlobalSubjectId(1)), &|_| Ok(ContigId(1)),
+        ).unwrap());
+        let h_s1 = rfc2.query_outliers(&TrOutlierQuery {
+            trid: Some("RFC1".to_owned()),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(
+            h_s1.iter()
+                .find(|h| h.sample_name == "S1")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Unknown
+        );
+
+        // M1: XX female (`is_one_x=Some(false)`) with 1 missing + 1 expanded AR allele -> Carrier.
+        let ar_p = parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tF1\n\
+             chrX\t67545317\t.\tCAG\t<STR45>\t.\tPASS\tTRID=AR;END=67545385;MOTIFS=CAG\tGT:AL:MC\t.|1:.,135:.,45\n",
+            &|_| Ok(GlobalSubjectId(9)), &|_| Ok(ContigId(1)),
+        ).unwrap();
+        let f_map = std::collections::BTreeMap::from([(GlobalSubjectId(9), false)]);
+        let ar_f = ar_p.query_outliers(&TrOutlierQuery {
+            trid: Some("AR".to_owned()),
+            subject_is_one_x: Some(f_map),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(ar_f[0].clinical_class, TrClinicalClass::Carrier);
     }
 }
