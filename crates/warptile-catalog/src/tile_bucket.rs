@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind, bitmap_from_u16s};
 use warptile_core::{AssayScope, CoreError, LocalSubjectId, WindowId};
 use warptile_stripe::{

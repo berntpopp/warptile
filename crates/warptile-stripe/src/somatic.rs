@@ -2,7 +2,7 @@
 //!
 //! Somatic planes are never consulted by germline `AC`/`AN` aggregation.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, LocalSubjectId, LogMicroVaf, ModalitySlot, SubjectStripeId};
 

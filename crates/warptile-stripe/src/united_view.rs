@@ -469,7 +469,7 @@ impl TileView {
 
 #[cfg(test)]
 mod tests {
-    use croaring::Bitmap;
+    use warptile_codec::RoaringBitmap as Bitmap;
     use warptile_codec::{PhasePlane, SpanningDeletionBuilder};
     use warptile_core::{
         AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId, PloidyException,

@@ -1,7 +1,7 @@
 //! Partly covered callability windows (`WBS4` and `WBS5`): evidence at listed positions only.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{BSI_V4_TAG, BSI_V5_TAG, ComplementBsiBuilder, ComplementBsiWindow};
 use warptile_core::{AssayScope, CallabilityBand, ContigId, LocalSubjectId, WindowId};
 

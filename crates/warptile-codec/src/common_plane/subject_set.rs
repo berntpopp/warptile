@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::bits::{count_bits, has_bit};
 
 use crate::bitmap_from_words;

@@ -14,12 +14,12 @@ use std::hint::black_box;
 use std::sync::Once;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use croaring::{Bitmap, Portable};
 use warptile_codec::{
     BitSlicedProjection, CommonPlaneBlock, CommonSiteRef, NibbleLut, RoaringStripeView,
     STRIPE_WORD_COUNT, WsylBlock, WsylSiteInput, bitmap_from_words, harley_seal_and_popcnt,
     harley_seal_diploid_dot, harley_seal_diploid_gram, harley_seal_popcnt,
 };
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 
 #[derive(Clone)]
 struct SplitMix64(u64);

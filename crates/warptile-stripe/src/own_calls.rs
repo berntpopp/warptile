@@ -5,7 +5,7 @@
 //! record of an allele decides for that allele, so a section lists the subjects for which it differs
 //! from the position. It is empty unless such records disagree.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 
 use crate::bitset::StripeBitset;

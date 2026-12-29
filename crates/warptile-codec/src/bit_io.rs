@@ -3,7 +3,7 @@
 //! A set of `k` ids below `universe` costs close to its entropy when the ids are spread evenly,
 //! and decodes in a few instructions per id.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 
 use crate::bitmap_from_ids;

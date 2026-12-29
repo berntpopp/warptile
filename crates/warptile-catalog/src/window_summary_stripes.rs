@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{ContigPloidyKind, CoreError, ModalitySlot, SubjectStripeId, WindowId};
 

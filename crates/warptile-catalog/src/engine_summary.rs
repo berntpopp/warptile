@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use croaring::Bitmap;
 use rayon::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, VariantClass,
     WindowId,

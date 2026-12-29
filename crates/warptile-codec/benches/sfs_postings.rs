@@ -13,7 +13,7 @@ use std::hint::black_box;
 use std::sync::Once;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     AlleleSnvCodec, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow,
     EpochDeltaStreamDecoder, EpochDeltaStreamEncoder, FsstSymbolTable, PostingEncoding,

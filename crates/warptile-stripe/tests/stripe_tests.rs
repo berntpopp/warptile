@@ -10,8 +10,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AllelePayload, AlleleUid, CallabilityBand, ContigId, CoordSystemDigest, CoreError, FieldId,

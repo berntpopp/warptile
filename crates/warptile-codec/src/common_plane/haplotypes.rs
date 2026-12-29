@@ -97,7 +97,7 @@ pub(super) fn decode_site(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use croaring::Bitmap;
+    use crate::RoaringBitmap as Bitmap;
 
     use super::super::CommonPlaneBlock;
     use super::*;

@@ -21,6 +21,7 @@ pub mod filters;
 pub mod fsst;
 pub mod phase_plane;
 pub mod rare_plane;
+pub mod roaring;
 pub mod roaring_view;
 pub mod roaring_view_lut;
 pub mod roaring_view_rare;
@@ -28,6 +29,7 @@ pub mod roaring_view_simd;
 pub mod snv;
 mod wire_ext;
 pub mod wsyl;
+mod wsyl_mailman;
 mod wsyl_ops;
 pub mod zstd_block;
 
@@ -62,6 +64,9 @@ pub use rare_plane::{
     RARE_CHECKPOINT_STRIDE, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
     dequantize_gq, quantize_gq,
 };
+pub use roaring::{
+    Portable, RoaringBitmap, RoaringCursor, RoaringDeserializer, RoaringIter, RoaringSerializer,
+};
 pub use roaring_view::{
     EMPTY_PORTABLE_ROARING, ROARING_BITMAP_BYTES, RoaringStripeView, STRIPE_WORD_COUNT,
 };
@@ -77,9 +82,10 @@ pub use snv::{
     SNV_OFFSET_BITS,
 };
 pub use wsyl::{
-    WSYL_MAX_SITES, WSYL_SPLIT_DICT_LIMIT, WSYL_SPLIT_SITES, WSYL_TAG, WSYL_VERSION,
-    WSYL_WSTP_FLAG, WsylBlock, WsylSiteInput,
+    WSYL_FLAG_PASS_FAIL, WSYL_MAX_SITES, WSYL_MIN_CARRIERS, WSYL_SPLIT_DICT_LIMIT,
+    WSYL_SPLIT_SITES, WSYL_TAG, WSYL_VERSION, WSYL_WSTP_FLAG, WsylBlock, WsylSiteInput,
 };
+pub use wsyl_mailman::{WsylDecodedSite, WsylGwasBlockStats};
 pub use zstd_block::{
     BLOCK_ZSTD_LEVEL, COMP_FLAG_RAW, COMP_FLAG_ZSTD, MAX_COMMON_BLOCK_RAW_BYTES,
     MAX_WBS3_SUBBLOCK_RAW_BYTES, PLANE_BLOCK_ZSTD_MAGIC, compress_flagged_zstd,

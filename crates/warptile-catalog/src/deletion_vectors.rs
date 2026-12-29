@@ -10,7 +10,7 @@
 //! manifest (`'I' | body | crc32`); larger vectors are written as standalone **Puffin** blobs
 //! (`PFA1 | body | body_len | crc32 | flags | PFA1`).
 
-use croaring::{Bitmap, Portable};
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::wire::{MAGIC_PUFFIN_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{CoreError, LocalSubjectId, ModalitySlot, SubjectStripeId};
 

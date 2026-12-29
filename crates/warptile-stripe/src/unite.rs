@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AlleleUid, CoreError, LocalSubjectId, ModalitySlot, SubjectStripeId};
 
 use crate::boundary::{BoundaryIndex, BoundarySurrogate};

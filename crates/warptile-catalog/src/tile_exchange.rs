@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AlleleUid, CoreError, SubjectStripeId, WindowId};
 use warptile_stripe::{SuperTile, SuperTileView, TileView};
 

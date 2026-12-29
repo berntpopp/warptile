@@ -60,7 +60,7 @@ impl WarptileEngine {
         let mut subjects = StripeSubjectSets::new();
         for (stripe, before) in &self.deactivated.before {
             let now = self.vectors.get(stripe)?;
-            let mut changed = croaring::Bitmap::new();
+            let mut changed = warptile_codec::RoaringBitmap::new();
             for modality in ModalitySlot::ALL {
                 let active = [before, now].map(|v| v.effective_active(modality));
                 changed.or_inplace(&active[0].xor(&active[1]));
@@ -145,7 +145,7 @@ fn change(
             continue;
         };
         let is_known = |local: &u32| u16::try_from(*local).is_ok_and(|l| known.contains(l));
-        let changed: croaring::Bitmap = changed.iter().filter(is_known).collect();
+        let changed: warptile_codec::RoaringBitmap = changed.iter().filter(is_known).collect();
         if changed.is_empty() {
             continue;
         }

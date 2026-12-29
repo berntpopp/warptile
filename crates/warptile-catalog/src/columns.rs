@@ -7,8 +7,8 @@
 
 use std::collections::BTreeSet;
 
-use croaring::{Bitmap, Portable};
 use rayon::prelude::*;
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, AlleleUidHashSet, CoreError, GlobalSubjectId, LocalSubjectId,
     ModalitySlot, SubjectStripeId,

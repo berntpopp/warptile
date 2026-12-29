@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::WireWriter;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,

@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };

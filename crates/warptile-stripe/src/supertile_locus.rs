@@ -5,7 +5,7 @@
 //! exceptions covering `pos_0based` — skipping the other 15 BSI sub-blocks and all unrelated
 //! sites in the `64 kb` window.
 
-use croaring::{Bitmap, Portable};
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_codec::{RareSiteEntry, SpanningDeletionPlane};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
@@ -158,6 +158,51 @@ fn decode_target_sites(
                         gq_bins: Vec::new(),
                     },
                 ));
+            }
+        }
+    }
+
+    if !parsed.wsyl_dir.is_empty() && out.len() < wanted.len() {
+        let wsyl_payload = sites_slice
+            .get(parsed.wsyl_payload_off..parsed.wsyl_payload_off + parsed.wsyl_payload_len)
+            .ok_or_else(|| CoreError::Codec("wsyl payload out of bounds".to_owned()))?;
+        for &(first, last, off, len) in &parsed.wsyl_dir {
+            if !wanted.iter().any(|&idx| first <= idx && idx <= last) {
+                continue;
+            }
+            let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
+            let block = warptile_codec::WsylBlock::decode_wire(block_slice)?;
+            if !wanted
+                .iter()
+                .any(|idx| block.site_keys().binary_search(idx).is_ok())
+            {
+                continue;
+            }
+            for decoded in block.decode_site_word_planes() {
+                if wanted.binary_search(&decoded.site_key).is_ok() {
+                    let carriers = warptile_codec::bitmap_from_words(&decoded.carriers);
+                    let hom_alt = warptile_codec::bitmap_from_words(&decoded.hom_alt);
+                    let phased = if decoded.unphased.is_empty() {
+                        carriers.clone()
+                    } else {
+                        carriers.andnot(&warptile_codec::bitmap_from_u16s(&decoded.unphased))
+                    };
+                    let pass = if decoded.pass_fail.is_empty() {
+                        carriers.clone()
+                    } else {
+                        carriers.andnot(&warptile_codec::bitmap_from_u16s(&decoded.pass_fail))
+                    };
+                    out.push((
+                        decoded.site_key,
+                        SitePosting {
+                            carriers,
+                            hom_alt,
+                            phased,
+                            pass,
+                            gq_bins: Vec::new(),
+                        },
+                    ));
+                }
             }
         }
     }

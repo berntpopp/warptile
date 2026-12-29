@@ -10,8 +10,8 @@
 #[path = "../../warptile-core/tests/support/mutate.rs"]
 mod mutate;
 
-use croaring::Bitmap;
 use mutate::{check_never_panics, no_repair};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow, IndelAllele,
     IndelDictionaryCodec, LocusPloidyMasks, RareCarrierCall, RarePlaneCodec, RareSiteEntry,

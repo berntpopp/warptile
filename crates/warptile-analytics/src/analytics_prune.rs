@@ -17,6 +17,9 @@ use crate::analytics_site_planes::{
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::ordered::map_few_in_order;
 
+#[path = "analytics_prune_wsyl.rs"]
+pub(crate) mod wsyl_ld;
+
 /// Common alleles that a window of the store rarely exceeds, to estimate its memory.
 pub(crate) const SITES_PER_WINDOW: usize = 1_000;
 /// Minimum `active_pairs * words` work to dispatch pairwise LD checks across Rayon.
@@ -59,10 +62,10 @@ pub(crate) struct Correlated {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Sums {
-    people: i64,
-    x: i64,
-    xx: i64,
+pub(crate) struct Sums {
+    pub(crate) people: i64,
+    pub(crate) x: i64,
+    pub(crate) xx: i64,
 }
 
 impl Sums {
@@ -126,6 +129,22 @@ fn below_bound(base: i64, x: Sums, y: Sums, (of_x, of_y): (i64, i64), limit: f64
 }
 
 impl Correlated {
+    pub(crate) const fn from_wsyl_parts(
+        pairs: Vec<[u64; 2]>,
+        sums: Sums,
+        rarer: u64,
+        copies: u64,
+    ) -> Self {
+        Self {
+            pairs,
+            missing: Vec::new(),
+            without: 0,
+            sums,
+            rarer,
+            copies,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         as_u64(self.pairs.len().saturating_mul(2) + self.missing.len()).saturating_mul(8)
     }
@@ -441,6 +460,10 @@ pub(crate) fn prune(
         .unwrap_or(usize::MAX)
         .clamp(1, groups.len().min(threads));
     let load = |&w: &WindowId| {
+        if let Some(fast) = wsyl_ld::try_load_wsyl_pruning_window(engine, plan, w, pruning.limits)?
+        {
+            return Ok(fast);
+        }
         crate::analytics_site_planes::common_sites(engine, plan, w, |site| {
             let p = SitePlanes::within(pruning.limits, site, people)?;
             Some((site.pos, site.uid?, Correlated::from(&p)))

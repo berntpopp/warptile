@@ -6,8 +6,8 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use croaring::Bitmap;
 use rayon::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, ContigId, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,
     WindowId,

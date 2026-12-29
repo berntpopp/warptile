@@ -12,7 +12,6 @@ description = "Coordinate, SNV, pure-Rust FSST, PBWT/LD-difflist, Rare mini-bloc
 workspace = true
 
 [dependencies]
-croaring.workspace = true
 rayon.workspace = true
 serde.workspace = true
 smallvec.workspace = true

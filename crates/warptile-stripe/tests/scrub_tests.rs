@@ -1,8 +1,8 @@
 //! Integration and property tests for direct in-place `.wtl` subject scrubbing
 //! ([`SuperTile::scrub_subjects`]) verified against a full from-scratch rebuild oracle.
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,
     LogHeteroplasmy, LogMicroVaf, ModalitySlot, PloidyException, PrecedenceOrder, SubjectStripeId,

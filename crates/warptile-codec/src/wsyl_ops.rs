@@ -9,6 +9,48 @@ use warptile_core::CoreError;
 use crate::wsyl::WsylBlock;
 
 impl WsylBlock {
+    /// Number of subjects in this block.
+    #[must_use]
+    pub const fn universe(&self) -> u32 {
+        self.universe
+    }
+
+    /// Site keys (`allele_idx`) stored in this block.
+    #[must_use]
+    pub fn site_keys(&self) -> &[u32] {
+        &self.site_keys
+    }
+
+    /// Unique haplotype syllable dictionary (`U = dict().len()`).
+    #[must_use]
+    pub fn dict(&self) -> &[u64] {
+        &self.dict
+    }
+
+    /// Per-subject haplotype-0 syllable IDs (`len == universe`).
+    #[must_use]
+    pub fn h0_syl(&self) -> &[u16] {
+        &self.h0_syl
+    }
+
+    /// Per-subject haplotype-1 syllable IDs (`len == universe`).
+    #[must_use]
+    pub fn h1_syl(&self) -> &[u16] {
+        &self.h1_syl
+    }
+
+    /// Strictly ascending `(site_bit, subject)` unphased exception list.
+    #[must_use]
+    pub fn unphased(&self) -> &[(u8, u16)] {
+        &self.unphased
+    }
+
+    /// Strictly ascending `(site_bit, subject)` `FILTER != PASS` exception list.
+    #[must_use]
+    pub fn pass_fail(&self) -> &[(u8, u16)] {
+        &self.pass_fail
+    }
+
     /// `O(1)` diploid genotype `(hap0, hap1)` for `subject` at `site_bit` (`0..site_keys.len()`).
     #[must_use]
     #[inline]
@@ -46,6 +88,48 @@ impl WsylBlock {
         self.unphased.binary_search(&(site_bit, subject)).is_err()
     }
 
+    /// Returns `true` if `subject` at `site_bit` has `FILTER == PASS` (not in `pass_fail`).
+    #[must_use]
+    pub fn is_pass(&self, site_bit: u8, subject: u16) -> bool {
+        self.pass_fail.binary_search(&(site_bit, subject)).is_err()
+    }
+
+    /// Overwrites `het_out` and `hom_out` with the bitsets for `site_bit` directly from the
+    /// syllable dictionary in one pass with zero intermediate allocations. Returns `(has_het, has_hom)`.
+    pub fn fill_site_het_hom(
+        &self,
+        site_bit: u8,
+        het_out: &mut [u64],
+        hom_out: &mut [u64],
+    ) -> (bool, bool) {
+        het_out.fill(0);
+        hom_out.fill(0);
+        if usize::from(site_bit) >= self.site_keys.len() {
+            return (false, false);
+        }
+        let bit_mask = 1_u64 << site_bit;
+        let dict_bit: Vec<bool> = self.dict.iter().map(|&p| (p & bit_mask) != 0).collect();
+        let (mut has_het, mut has_hom) = (false, false);
+        for (s, (&u0, &u1)) in self.h0_syl.iter().zip(&self.h1_syl).enumerate() {
+            let a = dict_bit.get(usize::from(u0)).copied().unwrap_or(false);
+            let b = dict_bit.get(usize::from(u1)).copied().unwrap_or(false);
+            if a || b {
+                let w = s >> 6;
+                let m = 1_u64 << (s & 63);
+                if a && b {
+                    if let Some(slot) = hom_out.get_mut(w) {
+                        *slot |= m;
+                        has_hom = true;
+                    }
+                } else if let Some(slot) = het_out.get_mut(w) {
+                    *slot |= m;
+                    has_het = true;
+                }
+            }
+        }
+        (has_het, has_hom)
+    }
+
     /// `O(|subjects|)` subset dosage extraction (10% `--samples` touches only 10% of subjects).
     pub fn subset_dosages(&self, site_bit: u8, subjects: &[u16], out: &mut Vec<u8>) {
         out.clear();
@@ -75,6 +159,8 @@ impl WsylBlock {
             }
         }
         self.unphased
+            .retain(|&(_, s)| sorted.binary_search(&s).is_err());
+        self.pass_fail
             .retain(|&(_, s)| sorted.binary_search(&s).is_err());
 
         let mut used = vec![false; self.dict.len()];

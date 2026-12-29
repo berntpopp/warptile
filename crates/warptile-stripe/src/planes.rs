@@ -6,16 +6,19 @@
 //!   direct/complement LD-difflist, portable Roaring, and deficit attribute planes).
 //! * **Rare** sites (`k_stripe < 512`) are packed into `< 32 KiB` columnar v2 mini-blocks via
 //!   [`RarePlaneCodec`] and decoded into pure-Rust [`InlineRareList`]s with zero C-heap
-//!   `croaring::Bitmap` allocations; legacy `&Bitmap`/`&SubjectSet` views materialize lazily.
+//!   `warptile_codec::RoaringBitmap` allocations; legacy `&Bitmap`/`&SubjectSet` views materialize lazily.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 pub use warptile_codec::{
     CarrierSubset, CommonPlaneBlock, CommonSitePosting, CommonSiteRef, EncodedCommonBlock,
     GQ_BIN_FLOORS, InlineRareList, LD_ANCHOR_WINDOW, LEGACY_GQ_BIN_BASE, PostingEncoding,
     RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
     WitnessEntry as CodecWitnessEntry, WitnessPlane, dequantize_gq, quantize_gq,
 };
-use warptile_codec::{DecodedCommonSite, RareSiteBacking, SubjectSet, is_subset_plane};
+use warptile_codec::{
+    DecodedCommonSite, RareSiteBacking, SubjectSet, WsylDecodedSite, bitmap_from_u16s,
+    is_subset_plane,
+};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};
 
 use crate::bitset::StripeBitset;
@@ -159,7 +162,7 @@ fn validate_gq_bins(gq_bins: &mut Vec<u8>, n: u64) -> Result<(), CoreError> {
 }
 
 impl SitePlane {
-    /// Creates an empty rare site plane with zero C-heap `croaring::Bitmap` allocations.
+    /// Creates an empty rare site plane with zero C-heap `warptile_codec::RoaringBitmap` allocations.
     #[must_use]
     pub fn empty(allele_idx: u32) -> Self {
         Self {
@@ -275,6 +278,30 @@ impl SitePlane {
         }
     }
 
+    /// From a site decoded out of a `WSYL` 64-site biological haplotype syllable block.
+    pub(crate) fn from_wsyl_site(site: WsylDecodedSite) -> Self {
+        let carriers = SubjectSet::from(site.carriers);
+        let hom_alt = SubjectSet::from(site.hom_alt);
+        let phased = (!site.unphased.is_empty()).then(|| {
+            let unph = bitmap_from_u16s(&site.unphased);
+            carriers.bitmap().andnot(&unph)
+        });
+        let pass = (!site.pass_fail.is_empty()).then(|| {
+            let pf = bitmap_from_u16s(&site.pass_fail);
+            carriers.bitmap().andnot(&pf)
+        });
+        Self {
+            allele_idx: site.site_key,
+            storage: SitePlaneStorage::Dense(Box::new(DenseSiteStorage {
+                carriers,
+                hom_alt,
+                phased,
+                pass,
+            })),
+            gq_bins: Vec::new(),
+        }
+    }
+
     /// Converts this site plane into a [`CommonSitePosting`].
     #[must_use]
     pub fn to_common_posting(&self) -> CommonSitePosting {
@@ -385,7 +412,7 @@ impl SitePlane {
         }
     }
 
-    /// Tests carrier membership without materializing a `croaring::Bitmap`.
+    /// Tests carrier membership without materializing a `warptile_codec::RoaringBitmap`.
     #[must_use]
     pub fn contains_carrier(&self, local: u16) -> bool {
         match &self.storage {
@@ -394,7 +421,7 @@ impl SitePlane {
         }
     }
 
-    /// Overwrites `het_out` and `hom_out` directly without `croaring::Bitmap` allocation when
+    /// Overwrites `het_out` and `hom_out` directly without `warptile_codec::RoaringBitmap` allocation when
     /// backed by inline rare lists or decoded `u64` words; returns `(has_het, has_hom)`.
     ///
     /// # Errors

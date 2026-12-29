@@ -3,7 +3,6 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use croaring::{Bitmap, Portable};
 use proptest::prelude::*;
 use warptile_codec::{
     BitSlicedProjection, EMPTY_PORTABLE_ROARING, InlineRareList, NibbleLut, RoaringStripeView,
@@ -11,6 +10,7 @@ use warptile_codec::{
     harley_seal_diploid_counts, harley_seal_diploid_dot, harley_seal_diploid_gram,
     harley_seal_popcnt,
 };
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 
 fn rand_words(seed: u64, len: usize) -> Vec<u64> {
     let mut state = seed;

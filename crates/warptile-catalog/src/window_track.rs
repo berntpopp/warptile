@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     AlleleUid, AssayScope, CoreError, ModalitySlot, PrecedenceOrder, SubjectStripeId, WindowId,

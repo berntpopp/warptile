@@ -1,7 +1,7 @@
 //! `2W` (`2 × universe`, up to `131,072`) phased-haplotype PBWT state and L1d `8 KiB` bitset
 //! helpers for [`super::CommonPlaneBlock`].
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 

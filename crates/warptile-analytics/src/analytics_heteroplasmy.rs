@@ -3,7 +3,7 @@
 use crate::AnalyticsEngine;
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LogHeteroplasmy, ModalitySlot,
     SubjectStripeId, WindowId,

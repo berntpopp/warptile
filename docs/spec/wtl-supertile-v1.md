@@ -72,7 +72,7 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | --- | --- | --- | --- |
 | `0` | `8` | `magic` | `MAGIC_WTL_V1` (`WTL1\x01\x00\x00\x00`) |
 | `8` | `2` | `contig_id` | `ContigId(u16)` (`0xFFFF` for `GRAPH_CONTIG`) |
-| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`), `FLAG_OWN_CALLS` (`0x0020`), `FLAG_HAPLOTYPES` (`0x0040`, some `WCMP` blocks have encoding 3); bits `7..16` must be `0` |
+| `10` | `2` | `flags` | `FLAG_SOMATIC` (`0x0001`), `FLAG_HETEROPLASMY` (`0x0002`), `FLAG_SECTION_SUBTOC` (`0x0004`), `FLAG_PHASE` (`0x0008`, see [phase](wtl-phase-v1.md)), `FLAG_STAR_PLOIDY` (`0x0010`), `FLAG_OWN_CALLS` (`0x0020`), `FLAG_HAPLOTYPES` (`0x0040`, haplotype-encoded site blocks), bit 7 (`0x0080`) reserved for hoisted catalog metadata, `FLAG_WSYL` (`0x0100`, `WSTP` contains `WSYL` 64-site haplotype syllable blocks); bits `9..16` must be `0` |
 | `12` | `4` | `window_idx` | `64 kb` window index (`start = window_idx * 65536`) |
 | `16` | `4` | `stripe_group` | `SubjectStripeId / 256` (`u32`) |
 | `20` | `2` | `stripe_count` | Distinct active stripes in this tile (`u16`, `<= 256`) |
@@ -227,14 +227,17 @@ exact sequence:
 
 ### 5.1 Site Planes Container (`WSTP`)
 
-`"WSTP" | flags: u8 | dir_len: u32 | dir | common_payload | rare_payload`, where
-`flags` has these bits and all others must be `0`:
+`"WSTP" | flags: u8 | dir_len: u32 | dir | common_payload | rare_payload [| wsyl_payload]`,
+where `flags` has these bits and all others must be `0`:
 
 - `0x01` (`FLAG_ORDER_ASCENDING`): sites are in ascending `allele_idx` order.
 - `0x02` (`FLAG_SPLIT_DIR`): the layout above. Always written now.
 - `0x04` (`FLAG_BLOCK_ZSTD`, needs `0x02`): blocks may use the `WZB` envelope, and
   rare `GQ` nibbles use the bin table of Section 6.4. Without it no block may be
   compressed and nibbles use the older linear scale.
+- `0x08` (`FLAG_WSYL`, needs `0x02`): `dir` appends item 5 below and `wsyl_payload`
+  follows `rare_payload`. Tiles setting `0x08` also set header `FLAG_WSYL` (`0x0100`)
+  and `FLAG_HAPLOTYPES` (`0x0040`).
 
 The writer sets `0x04`, except when it rewrites a section read from a tile without
 it: the old `GQ` values have no exact bin in the new table, so the section stays in
@@ -254,6 +257,14 @@ len: u32`, with offsets relative to the payload and keys being `allele_idx`):
    `gq_presence` (bit `i % 8` of byte `i / 8` is set when rare site `i` has `GQ`),
    `rare_block_count: u32 | count × block entry | rare_payload_len: u32`. Each block
    is one bare `RareMiniBlock` (Section 6.4) without the `WRAR` wrapper.
+5. If `0x08` (`FLAG_WSYL`): `wsyl_block_count: u32 | count × block entry | wsyl_payload_len: u32`.
+   Each block is a `WSYL` v1 64-site biological haplotype syllable block (`warptile-codec/src/wsyl.rs`,
+   see [phase](wtl-phase-v1.md) Section 7): `"WSYL" | version(1): u8 | flags: u8 | site_count: u8 |
+   reserved(0): u8 | universe: u32 | site_keys: site_count × u32 | dict_len: u32 |
+   syllables: dict_len × u64 | hap_idx_mode: u8 | hap0_indices | hap1_indices |
+   unphased_count: u32 | unphased × (site_bit: u8, local: u16)` plus, when `flags & 0x01`
+   (`WSYL_FLAG_PASS_FAIL`) is set, `pass_fail_count: u32 | pass_fail × (site_bit: u8, local: u16)`,
+   wrapped in `WZB` when smaller. Legacy tiles without `0x08` remain 100% readable.
 
 **`WZB` envelope** (`zstd_block.rs`): `"WZB" | 1: u8 | raw_len: u32 | Zstd frame`,
 used per block only when it is smaller than the plain block. `raw_len` is at most

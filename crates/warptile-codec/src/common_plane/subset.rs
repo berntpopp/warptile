@@ -1,6 +1,6 @@
 //! Planes of a part of the carriers of a site.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 use warptile_core::bits::count_bits;
 use warptile_core::wire::{WireCursor, WireWriter};

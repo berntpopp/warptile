@@ -1,6 +1,6 @@
 //! An explicit genotype in any modality beats a `*` inferred from an upstream deletion.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,
     ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId, VariantClass, WindowId,

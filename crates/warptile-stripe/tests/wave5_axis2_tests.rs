@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     BSI_V2_TAG, BSI_V3_TAG, BSI_V5_TAG, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder,
     GQ_BIN_FLOORS, PostingEncoding, RarePlaneCodec, SUBBLOCKS_PER_WINDOW, compress_plane_block,

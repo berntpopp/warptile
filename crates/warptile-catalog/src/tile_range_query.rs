@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytes::Bytes;
-use croaring::{Bitmap, Portable};
 use warptile_codec::{
     BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, CommonPlaneBlock, ComplementBsiWindow,
     RareMiniBlock, SpanningDeletionPlane,
 };
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
     CallabilityBand, ContigId, CoreError, ModalitySlot, SubjectStripeId, WindowId,
@@ -22,7 +22,7 @@ use warptile_stripe::{
     FLAG_SOMATIC, LocusSectionSlice, OwnCalls, PloidyEntry, PloidyItem, SECTION_SUBTOC_LEN_U32,
     SectionDirEntry, SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset,
     WbsiSubblockRange, add_own_record, plan_locus_leaf_ranges, plan_rare_site_block_range,
-    read_ploidy,
+    plan_wsyl_site_block_range, read_ploidy, wsyl_block_contains_allele,
 };
 
 use crate::facts::covers;
@@ -192,18 +192,48 @@ impl QueryContext<'_> {
             .enumerate()
         {
             for (sb_idx, &(a_idx, kind, r_idx)) in req.site_blocks.iter().enumerate() {
-                if kind == SiteBlockKind::Common
-                    && let Some(bytes) = fetched.get(r_idx)
-                    && !crate::tile_range_cache::common_block_contains_allele(bytes, a_idx)?
-                    && let Some(rare_block) = plan_rare_site_block_range(
+                let missing_in_block = match kind {
+                    SiteBlockKind::Common => {
+                        fetched
+                            .get(r_idx)
+                            .map(|b| {
+                                crate::tile_range_cache::common_block_contains_allele(b, a_idx)
+                            })
+                            .transpose()?
+                            == Some(false)
+                    }
+                    SiteBlockKind::Wsyl => {
+                        fetched
+                            .get(r_idx)
+                            .map(|b| wsyl_block_contains_allele(b, a_idx))
+                            .transpose()?
+                            == Some(false)
+                    }
+                    SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => false,
+                };
+                if missing_in_block {
+                    let wsyl_fb = if kind == SiteBlockKind::Common {
+                        plan_wsyl_site_block_range(
+                            u64::from(entry.file_offset),
+                            &meta.subtoc,
+                            &meta.wstp_dir,
+                            a_idx,
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some(fb) = wsyl_fb {
+                        fallback_ranges.push(fb.range);
+                        fallback_slots.push((sec_idx, sb_idx, fb.kind));
+                    } else if let Some(rare_block) = plan_rare_site_block_range(
                         u64::from(entry.file_offset),
                         &meta.subtoc,
                         &meta.wstp_dir,
                         a_idx,
-                    )?
-                {
-                    fallback_ranges.push(rare_block.range);
-                    fallback_slots.push((sec_idx, sb_idx, rare_block.kind));
+                    )? {
+                        fallback_ranges.push(rare_block.range);
+                        fallback_slots.push((sec_idx, sb_idx, rare_block.kind));
+                    }
                 }
             }
         }
@@ -359,6 +389,12 @@ fn decode_site_postings_from_blocks(
                             gq_bins: Vec::new(),
                         },
                     ));
+                }
+            }
+            SiteBlockKind::Wsyl => {
+                if let Some(posting) = warptile_stripe::decode_wsyl_site_posting(bytes, allele_idx)?
+                {
+                    out.push((allele_idx, posting));
                 }
             }
             SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {

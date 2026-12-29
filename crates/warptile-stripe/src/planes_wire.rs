@@ -10,19 +10,23 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
 use rayon::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     CommonBlockWireRecord, CommonPlaneBlock, CommonSiteRef, DecodedCommonSite, RareMiniBlock,
-    RarePlaneCodec, RareSiteEntry, SubjectSet, compress_plane_block, is_compressed_plane_block,
+    RarePlaneCodec, RareSiteEntry, SubjectSet, WsylBlock, compress_plane_block,
+    is_compressed_plane_block,
 };
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};
 
+#[path = "planes_wire_wsyl.rs"]
+mod wsyl_wire;
+
 use crate::bitset::StripeBitset;
 use crate::planes::{PBWT_BLOCK_SITES, PlaneKind, SitePlane};
 pub(crate) use crate::planes_wire_dir::{
-    BlockDirEntry, FLAG_BLOCK_ZSTD, FLAG_ORDER_ASCENDING, FLAG_SPLIT_DIR, ParsedWstpDir,
+    BlockDirEntry, FLAG_BLOCK_ZSTD, FLAG_ORDER_ASCENDING, FLAG_SPLIT_DIR, FLAG_WSYL, ParsedWstpDir,
     SITES_WIRE_TAG, SplitDirInputs, encode_split_dir_bytes, parse_wstp_full,
     parse_wstp_split_dir_prefix, split_dir_header_len,
 };
@@ -98,10 +102,19 @@ pub(crate) fn lookup_rare_block(
     })
 }
 
-fn compute_common_universe(active: &Bitmap, common_refs: &[CommonSiteRef<'_>]) -> u32 {
+fn compute_common_universe(
+    active: &Bitmap,
+    common_refs: &[CommonSiteRef<'_>],
+    wsyl_refs: &[&SitePlane],
+) -> u32 {
     let mut max_id = active.maximum();
     for site in common_refs {
         if let Some(m) = site.carriers.maximum() {
+            max_id = Some(max_id.map_or(m, |cur| cur.max(m)));
+        }
+    }
+    for site in wsyl_refs {
+        if let Some(m) = site.carriers().maximum() {
             max_id = Some(max_id.map_or(m, |cur| cur.max(m)));
         }
     }
@@ -233,34 +246,42 @@ pub(crate) fn encode_sites(
     }
 
     let mut empty_idxs: Vec<u32> = Vec::new();
+    let mut wsyl_refs: Vec<&SitePlane> = Vec::new();
     let mut common_refs: Vec<CommonSiteRef<'_>> = Vec::new();
     let mut rare_entries: Vec<RareSiteEntry> = Vec::new();
     let mut rare_has_gq: Vec<bool> = Vec::new();
 
     for site in sorted_refs {
-        match (site.kind(), site.k_stripe()) {
-            (PlaneKind::Rare, 0) => empty_idxs.push(site.allele_idx()),
-            (PlaneKind::Rare, _) => {
-                rare_entries.push(site.to_rare_entry()?);
-                rare_has_gq.push(!site.gq_bins().is_empty());
+        if site.k_stripe() == 0 {
+            empty_idxs.push(site.allele_idx());
+        } else if haplotypes.contains_key(&site.allele_idx()) {
+            wsyl_refs.push(site);
+        } else {
+            match site.kind() {
+                PlaneKind::Rare => {
+                    rare_entries.push(site.to_rare_entry()?);
+                    rare_has_gq.push(!site.gq_bins().is_empty());
+                }
+                PlaneKind::Common => common_refs.push(CommonSiteRef {
+                    site_key: site.allele_idx(),
+                    carriers: site.carriers(),
+                    hom_alt: site.hom_alt(),
+                    phased: site.phased(),
+                    pass: site.pass(),
+                    first: None,
+                }),
             }
-            (PlaneKind::Common, _) => common_refs.push(CommonSiteRef {
-                site_key: site.allele_idx(),
-                carriers: site.carriers(),
-                hom_alt: site.hom_alt(),
-                phased: site.phased(),
-                pass: site.pass(),
-                first: haplotypes.get(&site.allele_idx()).copied(),
-            }),
         }
     }
 
     let use_block_zstd = !section_uses_legacy_gq(&rare_entries, &rare_has_gq)?;
-    let universe = compute_common_universe(active, &common_refs);
+    let universe = compute_common_universe(active, &common_refs, &wsyl_refs);
     let run_parallel = rayon::current_thread_index().is_none();
     let (common_data, common_dir) =
         encode_common_blocks(&common_refs, universe, use_block_zstd, run_parallel)?;
     let (rare_data, rare_dir) = encode_rare_blocks(&rare_entries, use_block_zstd, run_parallel)?;
+    let (wsyl_data, wsyl_dir) =
+        wsyl_wire::encode_wsyl_blocks(&wsyl_refs, haplotypes, universe, run_parallel)?;
 
     let dir_bytes = encode_split_dir_bytes(&SplitDirInputs {
         sites,
@@ -271,6 +292,8 @@ pub(crate) fn encode_sites(
         rare_has_gq: &rare_has_gq,
         rare_dir: &rare_dir,
         rare_data_len: rare_data.len(),
+        wsyl_dir: &wsyl_dir,
+        wsyl_data_len: wsyl_data.len(),
     })?;
 
     w.write_raw(&SITES_WIRE_TAG);
@@ -280,12 +303,14 @@ pub(crate) fn encode_sites(
         } else {
             0
         }
-        | if use_block_zstd { FLAG_BLOCK_ZSTD } else { 0 };
+        | if use_block_zstd { FLAG_BLOCK_ZSTD } else { 0 }
+        | if wsyl_dir.is_empty() { 0 } else { FLAG_WSYL };
     w.write_u8(flags);
     w.write_u32(len_u32(dir_bytes.len(), "WSTP dir length")?);
     w.write_raw(&dir_bytes);
     w.write_raw(common_data.as_slice());
     w.write_raw(rare_data.as_slice());
+    w.write_raw(wsyl_data.as_slice());
     Ok(())
 }
 
@@ -386,6 +411,8 @@ pub(crate) fn decode_sites(
         }
     }
 
+    wsyl_wire::decode_wsyl_blocks(wstp_bytes, &parsed, only, &mut planes, &mut haplotypes)?;
+
     // The empty, common and rare ones are three ascending runs, which a stable sort only merges.
     planes.sort_by_key(SitePlane::allele_idx);
     let is_twice = |pair: &[SitePlane]| matches!(pair, [a, b] if a.allele_idx() == b.allele_idx());
@@ -448,6 +475,26 @@ pub(crate) fn lookup_site_carriers_in_wire(
                 het_out.fill_from_roaring(&het)?;
             }
             return Ok(true);
+        }
+    }
+
+    let w_idx = parsed
+        .wsyl_dir
+        .partition_point(|&(_, last, _, _)| last < allele_idx);
+    if let Some(&(first, _, off, len)) = parsed.wsyl_dir.get(w_idx)
+        && first <= allele_idx
+    {
+        let wsyl_payload = wstp_bytes
+            .get(parsed.wsyl_payload_off..parsed.wsyl_payload_off + parsed.wsyl_payload_len)
+            .ok_or_else(|| CoreError::Codec("wsyl payload out of bounds".to_owned()))?;
+        let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
+        let block = WsylBlock::decode_wire(block_slice)?;
+        if let Ok(bit_idx) = block.site_keys().binary_search(&allele_idx)
+            && let Ok(bit_u8) = u8::try_from(bit_idx)
+        {
+            let (has_het, has_hom) =
+                block.fill_site_het_hom(bit_u8, het_out.words_mut(), hom_out.words_mut());
+            return Ok(has_het || has_hom);
         }
     }
 

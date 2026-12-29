@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     RoaringStripeView, SpanningDeletionPlane, WitnessEntry as CodecWitnessEntry, WitnessPlane,
 };

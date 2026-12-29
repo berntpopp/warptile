@@ -5,8 +5,8 @@
 //! * `[C-P0-2]` Vectorized `LocusPloidyMasks` & `locus_an_summary_masked` vs. scalar oracle
 //! * `[C-P2-1]` `AlleleSnvCodec` 24-byte `DEC_LUT` decode parity
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     AlleleSnvCodec, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, DecodedAllele,
     EscapeTag, FSST_ESCAPE, FsstSymbolTable, LD_ANCHOR_WINDOW, LocusPloidyMasks, Nucleotide,

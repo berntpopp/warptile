@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{CoreError, LocalSubjectId};
 
 /// Number of `u64` words in a [`StripeBitset`] (`1024 * 64 = 65,536` subjects).
@@ -262,7 +262,7 @@ impl StripeBitset {
             })
     }
 
-    /// Overwrites `self` from a `croaring::Bitmap` without allocating a temporary bitset.
+    /// Overwrites `self` from a `warptile_codec::RoaringBitmap` without allocating a temporary bitset.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the bitmap holds a value `>= 65,536`.
@@ -360,7 +360,7 @@ impl StripeBitset {
         Ok(())
     }
 
-    /// Converts a `croaring::Bitmap` into a dense stripe bitset.
+    /// Converts a `warptile_codec::RoaringBitmap` into a dense stripe bitset.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the bitmap holds a value `>= 65,536`.
@@ -370,7 +370,7 @@ impl StripeBitset {
         Ok(out)
     }
 
-    /// Converts this bitset into a run-optimized `croaring::Bitmap`.
+    /// Converts this bitset into a run-optimized `warptile_codec::RoaringBitmap`.
     #[must_use]
     pub fn to_roaring(&self) -> Bitmap {
         let mut bitmap: Bitmap = self.iter_ones().map(|id| u32::from(id.0)).collect();

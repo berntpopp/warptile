@@ -79,7 +79,10 @@ pub use dosage_column::{
     DOSAGE_MAX_Q100, DOSAGE_MISSING, DosageColumn, DosageEntry, MAGIC_DOSAGE_COL_V1, decode_ds,
     decode_gp, encode_ds, encode_gp,
 };
-pub use matmul::{TraitWeights, gwas_xty_wire, score_batch_xw_section, score_batch_xw_wire};
+pub use matmul::{
+    TraitWeights, WsylSectionWire, decode_wsyl_section_wire, gwas_xty_wire,
+    open_clean_wsyl_section_wire, score_batch_xw_section, score_batch_xw_wire,
+};
 pub use own_calls::OwnCalls;
 pub use planes::{
     CodecWitnessEntry, CommonEncoding, CommonPlaneBlock, CommonSitePosting, CommonSiteRef,
@@ -91,10 +94,10 @@ pub use ploidy_wire::{PloidyItem, add_own_record, read_ploidy};
 pub use range_read::{
     LocusLeafPlan, PrefixParseOutcome, SECTION_SUBTOC_LEN, SECTION_SUBTOC_LEN_U32,
     SECTION_SUBTOC_TAG, SECTION_SUBTOC_VERSION, SectionDirRanges, SectionLeafBytes, SectionSubToc,
-    SiteBlockKind, SiteBlockRange, TilePrefixIndex, WbsiSubblockRange,
+    SiteBlockKind, SiteBlockRange, TilePrefixIndex, WbsiSubblockRange, decode_wsyl_site_posting,
     eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes, parse_tile_prefix,
     plan_locus_leaf_ranges, plan_rare_site_block_range, plan_section_dir_ranges,
-    wstp_dir_required_range,
+    plan_wsyl_site_block_range, wstp_dir_required_range, wsyl_block_contains_allele,
 };
 pub use scrub::ScrubReport;
 pub use section::{
@@ -106,8 +109,8 @@ pub use section_phase::SectionPhase;
 pub use somatic::{MAGIC_SOMATIC_V1, SomaticPlane};
 pub use supertile::{
     AlleleSoaIndex, FLAG_HAPLOTYPES, FLAG_HETEROPLASMY, FLAG_OWN_CALLS, FLAG_PHASE,
-    FLAG_SECTION_SUBTOC, FLAG_SOMATIC, FLAG_STAR_PLOIDY, LocusQuery, PlaneCensus, SectionDirEntry,
-    SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
+    FLAG_SECTION_SUBTOC, FLAG_SOMATIC, FLAG_STAR_PLOIDY, FLAG_WSYL, LocusQuery, PlaneCensus,
+    SectionDirEntry, SuperTile, SuperTileBuilder, SuperTileHeader, TileAllele, WTL_HEADER_LEN,
 };
 pub use supertile_locus::{LocusSectionSlice, PloidyEntry, SitePosting};
 pub use supertile_view::SuperTileView;

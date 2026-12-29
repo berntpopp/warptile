@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{MAGIC_ANNOTATION_V1, WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, FieldId, WindowId};
 pub use warptile_core::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};

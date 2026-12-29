@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use croaring::Bitmap;
 use serde_json::{Map, Value, json};
 use warptile_capsule::ReadOnlyStripeKeyring;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::duo::AccessRequest;
 use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{

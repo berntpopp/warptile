@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use smallvec::SmallVec;
 use warptile_core::{CoreError, LocalSubjectId};
 
@@ -173,7 +173,7 @@ impl InlineRareList {
         self.ids.retain(|id| !excluded.contains(u32::from(*id)));
     }
 
-    /// Materializes this rare list into a `croaring::Bitmap` on demand (cold path only).
+    /// Materializes this rare list into a `crate::RoaringBitmap` on demand (cold path only).
     #[must_use]
     pub fn to_bitmap(&self) -> Bitmap {
         bitmap_from_u16s(&self.ids)
@@ -274,7 +274,7 @@ impl RareSiteBacking {
             .map(|list| self.lazy_pass.get_or_init(|| list.to_bitmap()))
     }
 
-    /// Converts directly to [`RareCarrierCall`]s without materializing any `croaring::Bitmap`.
+    /// Converts directly to [`RareCarrierCall`]s without materializing any `crate::RoaringBitmap`.
     #[must_use]
     pub fn to_rare_calls(&self, gq_bins: &[u8]) -> Vec<RareCarrierCall> {
         self.carriers

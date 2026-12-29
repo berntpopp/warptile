@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 pub use warptile_codec::{
     BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, BSI_V4_TAG, BSI_V5_TAG, ComplementBsiBuilder,
     ComplementBsiWindow, PlaneTransition, SUBBLOCKS_PER_WINDOW, clip_interval_to_window,

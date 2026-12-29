@@ -2,8 +2,8 @@
 //! (`score_batch_xw_section`, `score_batch_xw_wire`, `gwas_xty_wire`) verified against a
 //! brute-force dense `f64` matrix oracle, including direct and 1-bit complement `LdDifflist` sites.
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{CommonCarriersWire, CommonPlaneBlock, CommonSitePosting};
 use warptile_core::{
     AlleleUid, AssayScope, ContigId, CoordSystemDigest, ModalitySlot, STRIPE_WIDTH,

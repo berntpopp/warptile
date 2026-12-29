@@ -11,14 +11,14 @@ use crate::analytics_stats::RegressionSums;
 
 /// One phenotype, centred to keep the regression sums well conditioned.
 pub(crate) struct TraitColumn {
-    mean: f64,
+    pub(crate) mean: f64,
     /// Centred values; `NaN` marks a missing phenotype.
-    centred: Vec<f64>,
+    pub(crate) centred: Vec<f64>,
     /// Subjects with a non-missing phenotype, one bit per subject.
     mask: Plane,
-    n: u64,
-    y: f64,
-    yy: f64,
+    pub(crate) n: u64,
+    pub(crate) y: f64,
+    pub(crate) yy: f64,
 }
 
 impl TraitColumn {

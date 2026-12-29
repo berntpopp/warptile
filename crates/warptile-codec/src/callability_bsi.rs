@@ -27,7 +27,7 @@ pub mod timeline;
 mod unite;
 mod wire;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::{
     AssayScope, CallabilityBand, CoreError, LocalSubjectId, ReferenceBlockInterval, STRIPE_WIDTH,
     WINDOW_SIZE_BP, WindowId,

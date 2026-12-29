@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use croaring::Bitmap;
 use rayon::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
 };

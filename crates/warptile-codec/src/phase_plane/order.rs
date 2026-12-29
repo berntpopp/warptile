@@ -8,7 +8,7 @@
 mod dense;
 mod segments;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 
 use self::dense::DenseScratch;

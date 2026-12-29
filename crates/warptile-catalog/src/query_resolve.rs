@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, COMMON_PLANE_THRESHOLD, CallabilityBand, CoreError, GlobalSubjectId, LocalSubjectId,
     ModalitySlot, PrecedenceOrder, SubjectStripeId,

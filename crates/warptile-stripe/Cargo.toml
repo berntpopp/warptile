@@ -15,7 +15,6 @@ workspace = true
 bytes.workspace = true
 coitrees.workspace = true
 crc32fast.workspace = true
-croaring.workspace = true
 rayon.workspace = true
 serde.workspace = true
 warptile-codec.workspace = true

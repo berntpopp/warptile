@@ -16,7 +16,7 @@ use std::sync::Once;
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AllelePayload, AlleleUid, AssayScope, BILLION_SUBJECT_STRIPES, CallabilityBand, ContigId,
     CoordSystemDigest, LocalSubjectId, LocusAnchor, ModalitySlot, PrecedenceOrder, STRIPE_WIDTH,

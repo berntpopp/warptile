@@ -1,6 +1,6 @@
 //! The subjects of one group in one stripe, and how many of them have each kind of genotype.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::SubjectSet;
 use warptile_core::LocalSubjectId;
 use warptile_stripe::SitePlane;

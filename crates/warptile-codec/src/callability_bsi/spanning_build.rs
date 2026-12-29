@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use rayon::prelude::*;
 use warptile_core::{
     CoreError, LocalSubjectId, SpanningDeletionInterval, WINDOW_SIZE_BP, WindowId,

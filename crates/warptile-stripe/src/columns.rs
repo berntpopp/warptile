@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{MAGIC_COLUMN_V1, WireCursor, WireWriter};
 use warptile_core::{CoreError, FieldId, LocalSubjectId, SubjectStripeId, WindowId};
 

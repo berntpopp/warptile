@@ -12,7 +12,8 @@ pub(crate) const SITES_WIRE_TAG: [u8; 4] = *b"WSTP";
 pub(crate) const FLAG_ORDER_ASCENDING: u8 = 1 << 0;
 pub(crate) const FLAG_SPLIT_DIR: u8 = 1 << 1;
 pub(crate) const FLAG_BLOCK_ZSTD: u8 = 1 << 2;
-const KNOWN_FLAGS: u8 = FLAG_ORDER_ASCENDING | FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD;
+pub(crate) const FLAG_WSYL: u8 = warptile_codec::WSYL_WSTP_FLAG;
+const KNOWN_FLAGS: u8 = FLAG_ORDER_ASCENDING | FLAG_SPLIT_DIR | FLAG_BLOCK_ZSTD | FLAG_WSYL;
 
 /// One block directory entry `(first_allele_idx, last_allele_idx, rel_offset, byte_len)`.
 pub(crate) type BlockDirEntry = (u32, u32, u32, u32);
@@ -32,6 +33,9 @@ pub(crate) struct ParsedWstpDir {
     pub(crate) rare_dir: Vec<BlockDirEntry>,
     pub(crate) rare_payload_off: usize,
     pub(crate) rare_payload_len: usize,
+    pub(crate) wsyl_dir: Vec<BlockDirEntry>,
+    pub(crate) wsyl_payload_off: usize,
+    pub(crate) wsyl_payload_len: usize,
 }
 
 impl ParsedWstpDir {
@@ -98,6 +102,7 @@ pub(crate) fn parse_wstp_split_dir_prefix(wstp_prefix: &[u8]) -> Result<ParsedWs
         dir_bytes,
         flags & FLAG_ORDER_ASCENDING != 0,
         flags & FLAG_BLOCK_ZSTD != 0,
+        flags & FLAG_WSYL != 0,
         payload_base,
     )
 }
@@ -106,6 +111,7 @@ fn parse_split_dir_body(
     dir_bytes: &[u8],
     is_ascending: bool,
     block_zstd: bool,
+    has_wsyl: bool,
     payload_base: usize,
 ) -> Result<ParsedWstpDir, CoreError> {
     let mut dcur = WireCursor::new(dir_bytes);
@@ -161,6 +167,22 @@ fn parse_split_dir_body(
     } else {
         (Vec::new(), Vec::new(), 0)
     };
+    let (wsyl_dir, wsyl_payload_len) = if has_wsyl {
+        let wb_count = read_count(&mut dcur, 16, "wsyl block count")?;
+        let mut wdir = Vec::with_capacity(wb_count);
+        for _ in 0..wb_count {
+            wdir.push((
+                dcur.read_u32()?,
+                dcur.read_u32()?,
+                dcur.read_u32()?,
+                dcur.read_u32()?,
+            ));
+        }
+        let wlen = to_usize(dcur.read_u32()?, "wsyl payload len")?;
+        (wdir, wlen)
+    } else {
+        (Vec::new(), 0)
+    };
     if !dcur.is_eof() {
         return Err(CoreError::Codec(
             "trailing bytes in WSTP split directory".to_owned(),
@@ -172,6 +194,12 @@ fn parse_split_dir_body(
             .checked_add(common_payload_len)
             .ok_or(CoreError::IntegerOverflow {
                 context: "WSTP rare payload offset",
+            })?;
+    let wsyl_payload_off =
+        rare_payload_off
+            .checked_add(rare_payload_len)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "WSTP wsyl payload offset",
             })?;
     Ok(ParsedWstpDir {
         block_zstd,
@@ -185,6 +213,9 @@ fn parse_split_dir_body(
         rare_dir,
         rare_payload_off,
         rare_payload_len,
+        wsyl_dir,
+        wsyl_payload_off,
+        wsyl_payload_len,
     })
 }
 
@@ -201,14 +232,16 @@ pub(crate) fn parse_wstp_full(wstp_bytes: &[u8]) -> Result<ParsedWstpDir, CoreEr
     }
     let is_ascending = flags & FLAG_ORDER_ASCENDING != 0;
     let block_zstd = flags & FLAG_BLOCK_ZSTD != 0;
+    let has_wsyl = flags & FLAG_WSYL != 0;
     if flags & FLAG_SPLIT_DIR != 0 {
         let dir_len = to_usize(cur.read_u32()?, "WSTP dir length")?;
         let dir_bytes = cur.read_slice(dir_len)?;
         let payload_base = cur.position();
-        let parsed = parse_split_dir_body(dir_bytes, is_ascending, block_zstd, payload_base)?;
+        let parsed =
+            parse_split_dir_body(dir_bytes, is_ascending, block_zstd, has_wsyl, payload_base)?;
         let expected_end = parsed
-            .rare_payload_off
-            .checked_add(parsed.rare_payload_len)
+            .wsyl_payload_off
+            .checked_add(parsed.wsyl_payload_len)
             .ok_or(CoreError::IntegerOverflow {
                 context: "WSTP payload end",
             })?;
@@ -219,9 +252,9 @@ pub(crate) fn parse_wstp_full(wstp_bytes: &[u8]) -> Result<ParsedWstpDir, CoreEr
         }
         return Ok(parsed);
     }
-    if block_zstd {
+    if block_zstd || has_wsyl {
         return Err(CoreError::Codec(
-            "FLAG_BLOCK_ZSTD requires FLAG_SPLIT_DIR".to_owned(),
+            "FLAG_BLOCK_ZSTD and FLAG_WSYL require FLAG_SPLIT_DIR".to_owned(),
         ));
     }
     parse_wstp_legacy(&mut cur, is_ascending)
@@ -295,6 +328,12 @@ fn parse_wstp_legacy(
     if !cur.is_eof() {
         return Err(CoreError::Codec("trailing bytes after WSTP".to_owned()));
     }
+    let wsyl_payload_off =
+        rare_payload_off
+            .checked_add(rare_payload_len)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "legacy wsyl payload offset",
+            })?;
     Ok(ParsedWstpDir {
         block_zstd: false,
         explicit_order,
@@ -307,6 +346,9 @@ fn parse_wstp_legacy(
         rare_dir,
         rare_payload_off,
         rare_payload_len,
+        wsyl_dir: Vec::new(),
+        wsyl_payload_off,
+        wsyl_payload_len: 0,
     })
 }
 
@@ -319,6 +361,8 @@ pub(crate) struct SplitDirInputs<'a> {
     pub(crate) rare_has_gq: &'a [bool],
     pub(crate) rare_dir: &'a [BlockDirEntry],
     pub(crate) rare_data_len: usize,
+    pub(crate) wsyl_dir: &'a [BlockDirEntry],
+    pub(crate) wsyl_data_len: usize,
 }
 
 pub(crate) fn encode_split_dir_bytes(inp: &SplitDirInputs<'_>) -> Result<Vec<u8>, CoreError> {
@@ -359,6 +403,16 @@ pub(crate) fn encode_split_dir_bytes(inp: &SplitDirInputs<'_>) -> Result<Vec<u8>
             dir_w.write_u32(len);
         }
         dir_w.write_u32(len_u32(inp.rare_data_len, "rare payload len")?);
+    }
+    if !inp.wsyl_dir.is_empty() {
+        write_count(&mut dir_w, inp.wsyl_dir.len(), "wsyl block count")?;
+        for &(first, last, off, len) in inp.wsyl_dir {
+            dir_w.write_u32(first);
+            dir_w.write_u32(last);
+            dir_w.write_u32(off);
+            dir_w.write_u32(len);
+        }
+        dir_w.write_u32(len_u32(inp.wsyl_data_len, "wsyl payload len")?);
     }
     Ok(dir_w.into_bytes())
 }

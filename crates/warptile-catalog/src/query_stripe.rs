@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, CallabilityBand, ContigId, CoreError, ModalitySlot, PrecedenceOrder,
     SubjectStripeId, WindowId,

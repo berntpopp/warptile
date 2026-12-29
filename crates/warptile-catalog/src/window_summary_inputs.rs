@@ -1,7 +1,7 @@
 //! What a stored window summary depends on.
 
-use croaring::Bitmap;
 use sha2::{Digest as _, Sha256};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::WireWriter;
 use warptile_core::{
     AssayScope, ContigPloidyKind, CoreError, ModalitySlot, PrecedenceOrder, SexKaryotype,

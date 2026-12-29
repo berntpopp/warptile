@@ -5,7 +5,7 @@
 //! $O(|D| \cdot T)$ compressed-space linear algebra (`X^T Y` and `X W`) directly over `.wtl` wire
 //! bytes.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 use warptile_core::wire::WireCursor;
 

@@ -6,7 +6,7 @@
 //! `XOR` deltas. Reconstructing the planes at any offset therefore touches one checkpoint plus
 //! the transitions of a single sub-block, never the full 65,536-base window.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, WINDOW_SIZE_BP};

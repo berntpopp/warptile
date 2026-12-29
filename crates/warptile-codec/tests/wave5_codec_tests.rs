@@ -9,7 +9,6 @@
     clippy::cast_possible_truncation
 )]
 
-use croaring::{Bitmap, Portable};
 use warptile_codec::{
     BSI_TAG, BSI_V2_TAG, BSI_V3_TAG, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder,
     ComplementBsiWindow, GQ_BIN_FLOORS, MAX_RARE_MINIBLOCK_BYTES, MAX_WBS3_SUBBLOCK_RAW_BYTES,
@@ -17,6 +16,7 @@ use warptile_codec::{
     SUBBLOCKS_PER_WINDOW, compress_flagged_zstd, compress_plane_block, decompress_flagged_zstd,
     decompress_plane_block, dequantize_gq, is_compressed_plane_block, quantize_gq,
 };
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::wire::WireWriter;
 use warptile_core::{
     AssayScope, CallabilityBand, ContigId, LocalSubjectId, WINDOW_SIZE_BP, WindowId,

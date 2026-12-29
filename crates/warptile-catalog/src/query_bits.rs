@@ -3,7 +3,7 @@
 //! A stripe holds up to 65,536 subjects but most cohorts fill a fraction of it. Every mask of one
 //! stripe evaluation shares the same word count, derived from the highest active subject.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::SubjectSet;
 use warptile_core::LocalSubjectId;
 

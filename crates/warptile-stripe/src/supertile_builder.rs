@@ -321,8 +321,9 @@ impl SuperTile {
             expected.flags &= !crate::supertile::FLAG_SECTION_SUBTOC;
         }
         // Tells how it was written, not what is in it. Older tiles have carriers and order bits.
-        expected.flags &= !crate::supertile::FLAG_HAPLOTYPES;
-        expected.flags |= header.flags & crate::supertile::FLAG_HAPLOTYPES;
+        let layout_flags = crate::supertile::FLAG_HAPLOTYPES | crate::supertile::FLAG_WSYL;
+        expected.flags &= !layout_flags;
+        expected.flags |= header.flags & layout_flags;
         if expected != header {
             return Err(CoreError::Codec(
                 "header does not match decoded body".to_owned(),

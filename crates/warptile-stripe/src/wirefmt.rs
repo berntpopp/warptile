@@ -1,9 +1,9 @@
 //! Crate-internal wire helpers shared by every `.wtl` sub-format.
 //!
-//! All helpers are panic-free and avoid slice indexing; `croaring::Bitmap`
+//! All helpers are panic-free and avoid slice indexing; `warptile_codec::RoaringBitmap`
 //! payloads are always written in the portable Roaring format.
 
-use croaring::{Bitmap, Portable};
+use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
 use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 

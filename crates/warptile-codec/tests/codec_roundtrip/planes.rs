@@ -1,7 +1,7 @@
 //! Common Plane (PBWT / LD-difflist / Roaring), Rare Plane mini-blocks, and witness tests.
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     CommonPlaneBlock, CommonSitePosting, MAX_RARE_MINIBLOCK_BYTES, PostingEncoding,
     RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry, WitnessEntry, WitnessPlane,
@@ -103,7 +103,7 @@ fn common_plane_pbwt_exploits_haplotype_structure() {
         .iter()
         .map(|s| {
             s.carriers
-                .get_serialized_size_in_bytes::<croaring::Portable>()
+                .get_serialized_size_in_bytes::<warptile_codec::Portable>()
         })
         .sum();
     assert!(encoded.bytes.len() < roaring_total);
@@ -376,7 +376,7 @@ fn rare_plane_singletons_beat_roaring_headers() {
         .iter()
         .map(|e| {
             e.carrier_bitmap()
-                .get_serialized_size_in_bytes::<croaring::Portable>()
+                .get_serialized_size_in_bytes::<warptile_codec::Portable>()
         })
         .sum();
     assert!(bytes.len() <= 16 * entries.len(), "{} bytes", bytes.len());

@@ -4,7 +4,7 @@
 //! corrupt or adversarial inputs surface as [`CoreError`] values instead of panics or
 //! unbounded allocations.
 
-use croaring::{Bitmap, Portable};
+use crate::{Portable, RoaringBitmap as Bitmap};
 use warptile_core::CoreError;
 use warptile_core::wire::{WireCursor, WireWriter};
 

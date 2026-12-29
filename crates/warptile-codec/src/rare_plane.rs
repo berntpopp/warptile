@@ -12,7 +12,7 @@ mod miniblock_v2;
 mod planes_v2;
 pub mod witness;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use smallvec::SmallVec;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, LocalSubjectId};

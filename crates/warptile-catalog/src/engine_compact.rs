@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     CallsetId, CoreError, GlobalSubjectId, LocalSubjectId, SubjectStripeId, WindowId,
 };

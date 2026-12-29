@@ -407,7 +407,7 @@ async fn columns_followed_by_facts_in_same_window_match_monolithic() -> Result<(
         )),
     );
 
-    let mut sub0_bm = croaring::Bitmap::new();
+    let mut sub0_bm = warptile_codec::RoaringBitmap::new();
     sub0_bm.add(0);
     let col_win = ColumnarWindow {
         modality: ModalitySlot::SrsWgs,

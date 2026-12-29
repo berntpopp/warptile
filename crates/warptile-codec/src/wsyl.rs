@@ -25,8 +25,12 @@ use crate::zstd_block::{compress_flagged_zstd, decompress_flagged_zstd};
 pub const WSYL_TAG: [u8; 4] = *b"WSYL";
 /// Current wire format version for `WSYL` blocks.
 pub const WSYL_VERSION: u8 = 1;
-/// Reserved opt-in `WSTP` flag bit for future `WSYL` section integration (not emitted by default).
+/// Wire flag bit inside a `WSYL` block indicating a trailing sparse `FILTER != PASS` exception list.
+pub const WSYL_FLAG_PASS_FAIL: u8 = 1 << 0;
+/// Opt-in `WSTP` flag bit for production `WSYL` haplotype syllable sections.
 pub const WSYL_WSTP_FLAG: u8 = 1 << 3;
+/// Minimum stripe carrier count for routing phased GQ-less sites into `WSYL` blocks.
+pub const WSYL_MIN_CARRIERS: u64 = 16;
 /// Default number of phased sites packed per `u64` biological haplotype syllable.
 pub const WSYL_MAX_SITES: usize = 64;
 /// Fallback syllable width when unique haplotypes in a 64-site block exceed [`WSYL_SPLIT_DICT_LIMIT`].
@@ -60,6 +64,8 @@ pub struct WsylBlock {
     pub(crate) h1_syl: Vec<u16>,
     /// Strictly ascending `(site_bit, subject)` records for unphased genotypes.
     pub(crate) unphased: Vec<(u8, u16)>,
+    /// Strictly ascending `(site_bit, subject)` records for carriers with `FILTER != PASS`.
+    pub(crate) pass_fail: Vec<(u8, u16)>,
 }
 
 fn codec_err(msg: impl Into<String>) -> CoreError {
@@ -173,7 +179,7 @@ impl WsylBlock {
     /// `site_key`s, has out-of-range `unphased` subject IDs, `universe > 65,536`, or unique
     /// syllables exceed `65,535`.
     pub fn encode(universe: u32, sites: &[WsylSiteInput<'_>]) -> Result<Self, CoreError> {
-        Self::encode_with_limit(universe, sites, usize::from(u16::MAX))?
+        Self::encode_with_limit(universe, sites, None, usize::from(u16::MAX))?
             .ok_or_else(|| codec_err("WSYL unique haplotype dictionary exceeds 65535"))
     }
 
@@ -182,10 +188,16 @@ impl WsylBlock {
     fn encode_with_limit(
         universe: u32,
         sites: &[WsylSiteInput<'_>],
+        pass_fail_in: Option<&[&[u16]]>,
         max_dict: usize,
     ) -> Result<Option<Self>, CoreError> {
         if sites.is_empty() || sites.len() > WSYL_MAX_SITES {
             return Err(codec_err("WSYL block requires 1..=64 sites"));
+        }
+        if let Some(pf) = pass_fail_in
+            && pf.len() != sites.len()
+        {
+            return Err(codec_err("WSYL pass_fail length does not match sites"));
         }
         if universe == 0 || universe > 65_536 {
             return Err(codec_err("WSYL universe must be in 1..=65536"));
@@ -200,6 +212,7 @@ impl WsylBlock {
         let mut h0_raw = vec![0_u64; n];
         let mut h1_raw = vec![0_u64; n];
         let mut unphased = Vec::new();
+        let mut pass_fail = Vec::new();
         for (bit_idx, site) in sites.iter().enumerate() {
             let bit = 1_u64 << bit_idx;
             let bit_u8 = u8::try_from(bit_idx).map_err(|_| codec_err("WSYL bit index overflow"))?;
@@ -217,9 +230,19 @@ impl WsylBlock {
                 }
                 unphased.push((bit_u8, subj));
             }
+            if let Some(pf_list) = pass_fail_in.and_then(|all| all.get(bit_idx)) {
+                for &subj in *pf_list {
+                    if u32::from(subj) >= universe {
+                        return Err(codec_err("WSYL pass_fail subject exceeds universe"));
+                    }
+                    pass_fail.push((bit_u8, subj));
+                }
+            }
         }
         unphased.sort_unstable();
         unphased.dedup();
+        pass_fail.sort_unstable();
+        pass_fail.dedup();
 
         let limit = max_dict.min(usize::from(u16::MAX));
         let mut unique: Vec<u64> = Vec::with_capacity(256);
@@ -260,12 +283,14 @@ impl WsylBlock {
             h0_syl,
             h1_syl,
             unphased,
+            pass_fail,
         }))
     }
 
     fn encode_chunk_adaptive(
         universe: u32,
         chunk: &[WsylSiteInput<'_>],
+        pf_chunk: Option<&[&[u16]]>,
         out: &mut Vec<Self>,
     ) -> Result<(), CoreError> {
         let limit = if chunk.len() > WSYL_SPLIT_SITES {
@@ -273,7 +298,7 @@ impl WsylBlock {
         } else {
             usize::from(u16::MAX)
         };
-        if let Some(block) = Self::encode_with_limit(universe, chunk, limit)? {
+        if let Some(block) = Self::encode_with_limit(universe, chunk, pf_chunk, limit)? {
             out.push(block);
             return Ok(());
         }
@@ -288,8 +313,15 @@ impl WsylBlock {
             chunk.len() / 2
         };
         let (left, right) = chunk.split_at(mid);
-        Self::encode_chunk_adaptive(universe, left, out)?;
-        Self::encode_chunk_adaptive(universe, right, out)
+        let (pf_left, pf_right) = match pf_chunk {
+            Some(pf) => {
+                let (l, r) = pf.split_at(mid);
+                (Some(l), Some(r))
+            }
+            None => (None, None),
+        };
+        Self::encode_chunk_adaptive(universe, left, pf_left, out)?;
+        Self::encode_chunk_adaptive(universe, right, pf_right, out)
     }
 
     /// Adaptively encodes `sites` into 64-site `WSYL` blocks, automatically splitting any chunk
@@ -304,7 +336,29 @@ impl WsylBlock {
     ) -> Result<Vec<Self>, CoreError> {
         let mut out = Vec::new();
         for chunk in sites.chunks(WSYL_MAX_SITES) {
-            Self::encode_chunk_adaptive(universe, chunk, &mut out)?;
+            Self::encode_chunk_adaptive(universe, chunk, None, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Same as [`Self::encode_adaptive`], also recording sparse `FILTER != PASS` carriers per site.
+    ///
+    /// # Errors
+    /// Propagates validation errors from [`Self::encode`] or if `pass_fail.len() != sites.len()`.
+    pub fn encode_adaptive_with_pass_fail(
+        universe: u32,
+        sites: &[WsylSiteInput<'_>],
+        pass_fail: &[&[u16]],
+    ) -> Result<Vec<Self>, CoreError> {
+        if pass_fail.len() != sites.len() {
+            return Err(codec_err("WSYL pass_fail length does not match sites"));
+        }
+        let mut out = Vec::new();
+        for (chunk, pf_chunk) in sites
+            .chunks(WSYL_MAX_SITES)
+            .zip(pass_fail.chunks(WSYL_MAX_SITES))
+        {
+            Self::encode_chunk_adaptive(universe, chunk, Some(pf_chunk), &mut out)?;
         }
         Ok(out)
     }
@@ -318,7 +372,12 @@ impl WsylBlock {
         let mut w = WireWriter::new();
         w.write_raw(&WSYL_TAG);
         w.write_u8(WSYL_VERSION);
-        w.write_u8(0);
+        let flags = if self.pass_fail.is_empty() {
+            0
+        } else {
+            WSYL_FLAG_PASS_FAIL
+        };
+        w.write_u8(flags);
         w.write_u32(self.universe);
         w.write_u8(u8::try_from(self.site_keys.len()).map_err(|_| codec_err("WSYL site count"))?);
         w.write_u16(
@@ -358,6 +417,13 @@ impl WsylBlock {
             w.write_u8(bit);
             w.write_u16(subj);
         }
+        if !self.pass_fail.is_empty() {
+            w.write_varint_u64(u64::try_from(self.pass_fail.len()).unwrap_or(u64::MAX));
+            for &(bit, subj) in &self.pass_fail {
+                w.write_u8(bit);
+                w.write_u16(subj);
+            }
+        }
         Ok(w.into_bytes())
     }
 
@@ -376,7 +442,7 @@ impl WsylBlock {
             return Err(codec_err(format!("unsupported WSYL version {version}")));
         }
         let flags = cur.read_u8()?;
-        if flags != 0 {
+        if flags & !WSYL_FLAG_PASS_FAIL != 0 {
             return Err(codec_err(format!("unknown WSYL flags {flags:#04x}")));
         }
         let universe = cur.read_u32()?;
@@ -419,6 +485,11 @@ impl WsylBlock {
         }
 
         let unphased = decode_unphased(&mut cur, site_count, universe)?;
+        let pass_fail = if flags & WSYL_FLAG_PASS_FAIL != 0 {
+            decode_unphased(&mut cur, site_count, universe)?
+        } else {
+            Vec::new()
+        };
         if !cur.is_eof() {
             return Err(codec_err("trailing bytes after WSYL block"));
         }
@@ -429,25 +500,8 @@ impl WsylBlock {
             h0_syl,
             h1_syl,
             unphased,
+            pass_fail,
         })
-    }
-
-    /// Number of subjects in this block.
-    #[must_use]
-    pub const fn universe(&self) -> u32 {
-        self.universe
-    }
-
-    /// Site keys (`allele_idx`) stored in this block.
-    #[must_use]
-    pub fn site_keys(&self) -> &[u32] {
-        &self.site_keys
-    }
-
-    /// Unique haplotype syllable dictionary (`U = dict().len()`).
-    #[must_use]
-    pub fn dict(&self) -> &[u64] {
-        &self.dict
     }
 }
 

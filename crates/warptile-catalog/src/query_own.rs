@@ -3,7 +3,7 @@
 //! The evidence of a position is shared by all alleles there. For the few subjects and alleles with
 //! [own calls](crate::facts::OwnFact) it is adjusted before the evaluator runs.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 
 use crate::facts::OwnFact;
 use crate::query_bits::Bits;

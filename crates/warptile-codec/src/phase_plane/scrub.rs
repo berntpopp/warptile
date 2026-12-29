@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::CoreError;
 
 use super::order::{HaplotypeOrder, Scrubber, SiteCalls};

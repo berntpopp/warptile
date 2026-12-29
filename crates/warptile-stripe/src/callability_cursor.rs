@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::SpanningDeletionPlane;
 use warptile_core::{CallabilityBand, CoreError, WindowId};
 

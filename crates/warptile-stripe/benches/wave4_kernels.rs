@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::sync::Once;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest,
     LocalSubjectId, LocusAnchor, ModalitySlot, PrecedenceOrder, SubjectStripeId, SuperTileId,

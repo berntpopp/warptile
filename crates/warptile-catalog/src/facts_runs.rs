@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     ContigId, GlobalSubjectId, LocalSubjectId, ModalitySlot, ReferenceBlockInterval,
     SubjectStripeId, WindowId,

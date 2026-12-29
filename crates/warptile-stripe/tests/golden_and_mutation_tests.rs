@@ -13,8 +13,8 @@
 #[path = "../../warptile-core/tests/support/mutate.rs"]
 mod mutate;
 
-use croaring::Bitmap;
 use mutate::{check_never_panics, crc32, fix_trailing_crc};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{RareCarrierCall, RareSiteEntry, dequantize_gq};
 use warptile_core::{
     CallabilityBand, ContigId, CoreError, FieldId, LocalSubjectId, ModalitySlot, PrecedenceOrder,

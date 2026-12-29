@@ -223,7 +223,7 @@ fn sort_by_class(sorted: &[u32], classes: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
-    use croaring::Bitmap;
+    use crate::RoaringBitmap as Bitmap;
 
     use super::*;
 

@@ -182,10 +182,10 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use croaring::Bitmap;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjPath;
     use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+    use warptile_codec::RoaringBitmap as Bitmap;
     use warptile_core::{
         AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, ContigPloidyKind,
         CoordSystemDigest, LocalSubjectId, LocusAnchor, ModalitySlot, ParIntervals,

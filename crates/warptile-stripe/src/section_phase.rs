@@ -4,12 +4,15 @@
 //! has phase to keep. The `WSEC` sub-TOC does not describe it, so readers that only count never
 //! fetch or parse it.
 
-use croaring::Bitmap;
-use warptile_codec::{PhasePlane, PhaseSiteRef, StoredPhase, SubjectSet};
+use warptile_codec::RoaringBitmap as Bitmap;
+use warptile_codec::{
+    PhasePlane, PhaseSiteRef, StoredPhase, SubjectSet, WSYL_MAX_SITES, WSYL_MIN_CARRIERS,
+    is_subset_plane,
+};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, ModalitySlot, SubjectStripeId};
 
-use crate::planes::{DecodedHaplotypes, Haplotypes, PBWT_BLOCK_SITES, PlaneKind, SitePlane};
+use crate::planes::{DecodedHaplotypes, Haplotypes, SitePlane};
 use crate::range_read::split_section_subtoc;
 use crate::section::ModalitySection;
 use crate::section_wire::SectionPart;
@@ -112,23 +115,28 @@ impl ModalitySection {
         self
     }
 
-    /// The common sites to store with haplotypes, which are those of the blocks where most carriers are
-    /// phased. `none` is an empty set.
-    ///
-    /// Carriers alone take as long to sort and hardly less space, and the order bits of common sites
-    /// are the larger part of the phase of a cohort.
+    /// The sites to store as `WSYL` 64-site biological haplotype syllables: GQ-less sites with
+    /// `k_stripe >= 16` in 64-site blocks where most carriers are phased and `first` is valid.
+    /// `none` is an empty set.
     pub(crate) fn haplotypes<'a>(&'a self, none: &'a Bitmap) -> Haplotypes<'a> {
         let SectionPhase::Loaded(plane) = &self.phase else {
             return Haplotypes::new();
         };
-        let common = |site: &&SitePlane| site.kind() == PlaneKind::Common;
-        let mut sites: Vec<&SitePlane> = self.sites.iter().filter(common).collect();
+        let eligible =
+            |site: &&SitePlane| site.k_stripe() >= WSYL_MIN_CARRIERS && site.gq_bins().is_empty();
+        let mut sites: Vec<&SitePlane> = self.sites.iter().filter(eligible).collect();
         sites.sort_unstable_by_key(|site| site.allele_idx());
-        let blocks = sites.chunks(usize::try_from(PBWT_BLOCK_SITES).unwrap_or(32));
+        let blocks = sites.chunks(WSYL_MAX_SITES);
         let is_phased = |block: &&[&SitePlane]| {
             let phased: u64 = block.iter().map(|s| s.phased().cardinality()).sum();
             let carriers: u64 = block.iter().map(|s| s.k_stripe()).sum();
-            phased.saturating_mul(2) > carriers
+            if phased.saturating_mul(2) <= carriers {
+                return false;
+            }
+            block.iter().all(|s| {
+                let first = plane.first.get(&s.allele_idx()).unwrap_or(none);
+                is_subset_plane(first, &s.het())
+            })
         };
         let first = |site: &&SitePlane| {
             let allele = site.allele_idx();

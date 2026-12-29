@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 pub use warptile_codec::{
     LocusPloidyMasks, SpanningDeletionBuilder, SpanningDeletionPlane, locus_an_summary,
     locus_an_summary_masked,

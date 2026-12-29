@@ -1,7 +1,7 @@
 //! `WBS4` partly covered callability through the stripe readers.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AssayScope, CallabilityBand, ContigId, LocalSubjectId, WindowId};
 use warptile_stripe::{CallabilityPlane, ComplementBsiBuilder, StripeBitset};
 

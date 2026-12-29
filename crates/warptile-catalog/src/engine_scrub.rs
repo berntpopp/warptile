@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
 use serde::{Deserialize, Serialize};
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AlleleUid, CoreError, LocalSubjectId, SubjectStripeId};
 use warptile_stripe::{BoundaryIndex, SuperTile, dequantize_gq, quantize_gq};
 

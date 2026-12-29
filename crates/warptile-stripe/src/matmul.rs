@@ -9,20 +9,24 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{CommonBlockWireRecord, CommonCarriersWire, HomAltWire, RareSiteEntry};
-use warptile_core::wire::WireCursor;
 use warptile_core::{CoreError, ModalitySlot, SubjectStripeId};
+
+#[path = "matmul_wsyl.rs"]
+mod wsyl_bridge;
+use wsyl_bridge::extract_wstp_slice;
+pub use wsyl_bridge::{
+    WsylSectionWire, decode_wsyl_section_wire, decode_wsyl_site_posting,
+    open_clean_wsyl_section_wire, wsyl_block_contains_allele,
+};
 
 use crate::planes_wire::{
     ParsedWstpDir, decode_common_records, decode_rare_block, lookup_rare_block, parse_wstp_full,
     slice_block,
 };
-use crate::range_read::SectionSubToc;
 use crate::section::ModalitySection;
-use crate::supertile::FLAG_SECTION_SUBTOC;
 use crate::supertile_view::SuperTileView;
-use crate::wirefmt::{read_count, to_usize};
 
 /// Per-allele multi-trait weight vector (length `n_traits`) for batch `X · W` scoring.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,46 +134,6 @@ fn gather_bitmap(
             gather_add_row(acc, phenotypes, s, n_traits, scale);
         }
     }
-}
-
-fn extract_wstp_slice<B: AsRef<[u8]>>(
-    view: &SuperTileView<B>,
-    stripe: SubjectStripeId,
-    modality: ModalitySlot,
-) -> Result<Option<&[u8]>, CoreError> {
-    let Some(section_slice) = view.section_slice(stripe, modality) else {
-        return Ok(None);
-    };
-    if view.header().flags & FLAG_SECTION_SUBTOC != 0 {
-        let subtoc = SectionSubToc::parse(section_slice)?;
-        let start = to_usize(subtoc.sites_off, "WSEC sites_off")?;
-        let end = start
-            .checked_add(to_usize(subtoc.sites_len, "WSEC sites_len")?)
-            .ok_or(CoreError::IntegerOverflow {
-                context: "WSEC sites end",
-            })?;
-        let framed = section_slice
-            .get(start..end)
-            .ok_or_else(|| CoreError::Codec("WSEC sites range out of bounds".to_owned()))?;
-        let mut cur = WireCursor::new(framed);
-        return Ok(Some(cur.read_bytes_u32()?));
-    }
-
-    // Legacy section without WSEC sub-TOC: skip header prefix + callability.
-    let mut cur = WireCursor::new(section_slice);
-    let _stripe = cur.read_u32()?;
-    let _modality = cur.read_u8()?;
-    let scope_count = read_count(&mut cur, 8, "scope count")?;
-    let _ = cur.read_slice(scope_count.saturating_mul(8))?;
-    let _qc = cur.read_bytes_u32()?;
-    let targeted_count = read_count(&mut cur, 8, "targeted count")?;
-    for _ in 0..targeted_count {
-        let _pos = cur.read_u32()?;
-        let _bmp = cur.read_bytes_u32()?;
-    }
-    let _window = cur.read_array::<6>()?;
-    let _wbsi = cur.read_bytes_u32()?;
-    Ok(Some(cur.read_bytes_u32()?))
 }
 
 fn build_weight_map(
@@ -422,6 +386,15 @@ pub fn score_batch_xw_wire<B: AsRef<[u8]>>(
             }
         }
     }
+
+    wsyl_bridge::score_wsyl_blocks_wire(
+        wstp_slice,
+        &parsed,
+        &weights_by_allele,
+        n_traits,
+        subject_count,
+        out_scores,
+    )?;
     Ok(())
 }
 
@@ -619,6 +592,14 @@ pub fn gwas_xty_wire<B: AsRef<[u8]>>(
     }
 
     gwas_rare_blocks(
+        wstp_slice,
+        &parsed,
+        phenotypes,
+        n_traits,
+        subject_count,
+        &mut out,
+    )?;
+    wsyl_bridge::gwas_wsyl_blocks_wire(
         wstp_slice,
         &parsed,
         phenotypes,

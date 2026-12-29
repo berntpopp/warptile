@@ -51,12 +51,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "allocator-api2"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -643,25 +637,6 @@ checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
  "itertools 0.13.0",
-]
-
-[[package]]
-name = "croaring"
-version = "2.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1ae80a248554e6fad8d6e0021e6bc878470735b7ec1534ac01fdddb4b606132"
-dependencies = [
- "allocator-api2",
- "croaring-sys",
-]
-
-[[package]]
-name = "croaring-sys"
-version = "5.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aed2607cf3bb112a48187466217a1c5c385c67058c7c4d36c825cb5d2e739bbb"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -2896,7 +2871,6 @@ name = "warptile-analytics"
 version = "0.4.0"
 dependencies = [
  "crc32fast",
- "croaring",
  "fastrand",
  "fearless_simd",
  "proptest",
@@ -2942,7 +2916,6 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "crc32fast",
- "croaring",
  "fastrand",
  "futures-util",
  "getrandom 0.4.4",
@@ -3008,7 +2981,6 @@ name = "warptile-codec"
 version = "0.4.0"
 dependencies = [
  "criterion",
- "croaring",
  "fastrand",
  "proptest",
  "rayon",
@@ -3091,7 +3063,6 @@ dependencies = [
  "coitrees",
  "crc32fast",
  "criterion",
- "croaring",
  "fastrand",
  "proptest",
  "rayon",

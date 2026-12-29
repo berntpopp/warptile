@@ -23,6 +23,7 @@ use crate::planes_wire::{
 };
 use crate::wirefmt::to_usize;
 
+pub use crate::matmul::{decode_wsyl_site_posting, wsyl_block_contains_allele};
 pub use crate::range_read_eval::{
     SectionLeafBytes, eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes,
 };
@@ -266,6 +267,8 @@ pub fn wstp_dir_required_range(
 pub enum SiteBlockKind {
     /// `32`-site `WCMP` Common-plane block (`k_stripe >= 512`).
     Common,
+    /// `64`-site `WSYL` biological haplotype syllable block.
+    Wsyl,
     /// `< 32 KiB` columnar v2 Rare-plane mini-block (`k_stripe < 512`).
     Rare,
     /// Like [`Self::Rare`], from a tile that stores `GQ` on the legacy linear scale: apply
@@ -438,6 +441,21 @@ fn plan_site_block_range(
         }));
     }
 
+    let w_idx = parsed
+        .wsyl_dir
+        .partition_point(|&(_, last, _, _)| last < allele_idx);
+    if let Some(&(first, _, off, len)) = parsed.wsyl_dir.get(w_idx)
+        && first <= allele_idx
+    {
+        let start = wstp_base
+            .saturating_add(u64::try_from(parsed.wsyl_payload_off).unwrap_or(0))
+            .saturating_add(u64::from(off));
+        return Ok(Some(SiteBlockRange {
+            kind: SiteBlockKind::Wsyl,
+            range: start..start.saturating_add(u64::from(len)),
+        }));
+    }
+
     let r_idx = parsed
         .rare_dir
         .partition_point(|&(_, last, _, _)| last < allele_idx);
@@ -453,6 +471,44 @@ fn plan_site_block_range(
         }));
     }
 
+    Ok(None)
+}
+
+/// Plans ONLY the `WSYL` block byte range covering `allele_idx` from a prefetched `WSTP`
+/// split directory (used as a fallback when a Common block's `[first, last]` key range spans an
+/// interleaved `WSYL` allele).
+///
+/// # Errors
+/// Returns wire or codec errors on malformed `WSTP` headers.
+pub fn plan_wsyl_site_block_range(
+    section_file_offset: u64,
+    subtoc: &SectionSubToc,
+    wstp_dir_bytes: &[u8],
+    allele_idx: u32,
+) -> Result<Option<SiteBlockRange>, CoreError> {
+    let sites_file_off = section_file_offset.saturating_add(u64::from(subtoc.sites_off));
+    let mut cur = WireCursor::new(wstp_dir_bytes);
+    let _sites_payload_len = cur.read_u32()?;
+    let wstp_prefix = wstp_dir_bytes.get(4..).ok_or(CoreError::WireEof {
+        needed: 13,
+        remaining: wstp_dir_bytes.len(),
+    })?;
+    let parsed = parse_wstp_split_dir_prefix(wstp_prefix)?;
+    let wstp_base = sites_file_off.saturating_add(4);
+    let w_idx = parsed
+        .wsyl_dir
+        .partition_point(|&(_, last, _, _)| last < allele_idx);
+    if let Some(&(first, _, off, len)) = parsed.wsyl_dir.get(w_idx)
+        && first <= allele_idx
+    {
+        let start = wstp_base
+            .saturating_add(u64::try_from(parsed.wsyl_payload_off).unwrap_or(0))
+            .saturating_add(u64::from(off));
+        return Ok(Some(SiteBlockRange {
+            kind: SiteBlockKind::Wsyl,
+            range: start..start.saturating_add(u64::from(len)),
+        }));
+    }
     Ok(None)
 }
 

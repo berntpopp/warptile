@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AlleleUid, CallabilityBand, ContigId, ModalitySlot};
 
 use crate::facts::{

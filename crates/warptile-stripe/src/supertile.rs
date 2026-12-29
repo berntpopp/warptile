@@ -48,6 +48,9 @@ pub const FLAG_STAR_PLOIDY: u16 = 1 << 4;
 pub const FLAG_OWN_CALLS: u16 = 1 << 5;
 /// Header flag: some blocks of common sites store haplotypes, which the phase block leaves out.
 pub const FLAG_HAPLOTYPES: u16 = 1 << 6;
+/// Header flag: phased sites are stored in `WSYL` 64-site biological haplotype syllable blocks
+/// (bit 7 is reserved for hoisted catalog metadata).
+pub const FLAG_WSYL: u16 = 1 << 8;
 
 pub(crate) const TOC_TAG: [u8; 4] = *b"WTOC";
 pub(crate) const TOC_WIRE_LEN: usize = 32;
@@ -132,7 +135,8 @@ impl SuperTileHeader {
                 | FLAG_PHASE
                 | FLAG_STAR_PLOIDY
                 | FLAG_OWN_CALLS
-                | FLAG_HAPLOTYPES)
+                | FLAG_HAPLOTYPES
+                | FLAG_WSYL)
             != 0
         {
             return Err(CoreError::Codec(format!(
@@ -418,10 +422,10 @@ impl SuperTile {
         if self.sections.values().any(|s| !s.own_calls.is_empty()) {
             flags |= FLAG_OWN_CALLS;
         }
-        let none = croaring::Bitmap::new();
+        let none = warptile_codec::RoaringBitmap::new();
         let mut sections = self.sections.values();
         if sections.any(|s| !s.haplotypes(&none).is_empty()) {
-            flags |= FLAG_HAPLOTYPES;
+            flags |= FLAG_HAPLOTYPES | FLAG_WSYL;
         }
         let overflow = |context| CoreError::IntegerOverflow { context };
         Ok(SuperTileHeader {

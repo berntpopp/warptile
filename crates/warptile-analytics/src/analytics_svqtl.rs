@@ -7,6 +7,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use warptile_core::{AlleleUid, CoreError, LocusAnchor};
 
+#[path = "analytics_svqtl_graph.rs"]
+mod graph;
+pub use crate::analytics_gwas::wsyl::build_window_haplotype_graph;
+pub use crate::analytics_prune::wsyl_ld::wsyl_diploid_r2;
+pub use graph::{MAGIC_WHPG_V1, PhasedHaplotypeGraph, WHPG_VERSION};
+
 /// Deserializes a JSON array of numbers or `null` into `Vec<f64>` (`null` -> `f64::NAN`).
 fn deserialize_nullable_f64_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
 where
@@ -278,160 +284,6 @@ pub fn run_dark_gene_svqtl(
     bubbles.sort_by(|a, b| a.omnibus_p_value.total_cmp(&b.omnibus_p_value));
 
     Ok(SvQtlReport { hits, bubbles })
-}
-
-/// Optional kodama-style phased haplotype graph (disposable accelerator derived from phased
-/// hard-call tiles, #6) for fast multi-trait `G^T Y` matrix products on large phased cohorts.
-///
-/// Groups identical haplotype carrier patterns across variants into shared internal nodes so
-/// multiplying against `T` traits computes each shared clade sum once instead of scanning every
-/// variant independently. Exact parity with dense tile multiplication is preserved.
-#[derive(Debug, Clone)]
-pub struct PhasedHaplotypeGraph {
-    n_samples: usize,
-    /// Shared haplotype clades: each node stores either raw sample indices or child node sums.
-    clades: Vec<Vec<u32>>,
-    /// Per-variant mapping to `(clade_indices, extra_singletons)` forming its alt allele carriers.
-    variant_postings: Vec<Vec<(usize, f64)>>,
-}
-
-impl PhasedHaplotypeGraph {
-    /// Builds a compressed phased-haplotype graph from `variant_genotypes` (each variant is a
-    /// slice of `(sample_idx, dosage)` with `sample_idx < n_samples` and finite dosage in
-    /// `{0.0, 1.0, 2.0}`). Duplicate entries for the same sample are summed rather than dropped.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if any sample index is out of bounds (`>= n_samples`), if any
-    /// dosage is non-finite or not in `{0.0, 1.0, 2.0}`, or if a sample's summed dosage exceeds
-    /// `2.0`.
-    pub fn build(
-        n_samples: usize,
-        variant_genotypes: &[Vec<(u32, f64)>],
-    ) -> Result<Self, CoreError> {
-        let mut clade_index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
-        let mut clades: Vec<Vec<u32>> = Vec::new();
-        let mut variant_postings = Vec::with_capacity(variant_genotypes.len());
-
-        for (v_idx, entries) in variant_genotypes.iter().enumerate() {
-            let mut per_sample: BTreeMap<u32, u8> = BTreeMap::new();
-            for &(sample, dos) in entries {
-                let s_usize = usize::try_from(sample).map_err(|_| {
-                    CoreError::Codec(format!("sample index {sample} overflows usize"))
-                })?;
-                if s_usize >= n_samples {
-                    return Err(CoreError::Codec(format!(
-                        "variant {v_idx}: sample index {sample} out of bounds (n_samples={n_samples})"
-                    )));
-                }
-                if !dos.is_finite() {
-                    return Err(CoreError::Codec(format!(
-                        "variant {v_idx}: non-finite dosage for sample {sample}"
-                    )));
-                }
-                let add_w = if dos.abs() < 1e-9 {
-                    0_u8
-                } else if (dos - 1.0).abs() < 1e-9 {
-                    1_u8
-                } else if (dos - 2.0).abs() < 1e-9 {
-                    2_u8
-                } else {
-                    return Err(CoreError::Codec(format!(
-                        "variant {v_idx}: unsupported non-integer dosage {dos} for sample {sample} (expected 0, 1, or 2)"
-                    )));
-                };
-                if add_w > 0 {
-                    let slot = per_sample.entry(sample).or_insert(0);
-                    *slot = slot.saturating_add(add_w);
-                    if *slot > 2 {
-                        return Err(CoreError::Codec(format!(
-                            "variant {v_idx}: summed dosage {} for sample {sample} exceeds diploid max 2",
-                            *slot
-                        )));
-                    }
-                }
-            }
-
-            let mut by_weight: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
-            for (sample, w) in per_sample {
-                if w > 0 {
-                    by_weight.entry(w).or_default().push(sample);
-                }
-            }
-            let mut refs = Vec::new();
-            for (w, members) in by_weight {
-                if members.is_empty() {
-                    continue;
-                }
-                let cid = if let Some(&existing) = clade_index.get(&members) {
-                    existing
-                } else {
-                    let id = clades.len();
-                    clade_index.insert(members.clone(), id);
-                    clades.push(members);
-                    id
-                };
-                refs.push((cid, f64::from(w)));
-            }
-            variant_postings.push(refs);
-        }
-        Ok(Self {
-            n_samples,
-            clades,
-            variant_postings,
-        })
-    }
-
-    /// Number of unique deduplicated haplotype clades stored in the graph.
-    #[must_use]
-    pub fn clade_count(&self) -> usize {
-        self.clades.len()
-    }
-
-    /// Multiplies `G^T * Y` for `traits` (each trait has length `n_samples`), returning a
-    /// `[variant][trait]` matrix identical to dense genotype-trait multiplication.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] if any trait vector length differs from `n_samples`.
-    pub fn multiply_traits(&self, traits: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, CoreError> {
-        for t in traits {
-            if t.len() != self.n_samples {
-                return Err(CoreError::Codec(format!(
-                    "trait length {} does not match graph sample count {}",
-                    t.len(),
-                    self.n_samples
-                )));
-            }
-        }
-        let n_traits = traits.len();
-        // Phase 1: compute each shared clade's trait sums once.
-        let mut clade_sums: Vec<Vec<f64>> = Vec::with_capacity(self.clades.len());
-        for members in &self.clades {
-            let mut sums = vec![0.0_f64; n_traits];
-            for &sample in members {
-                let idx = usize::try_from(sample).unwrap_or(usize::MAX);
-                for (t_idx, trait_vec) in traits.iter().enumerate() {
-                    if let (Some(&val), Some(acc)) = (trait_vec.get(idx), sums.get_mut(t_idx)) {
-                        *acc += val;
-                    }
-                }
-            }
-            clade_sums.push(sums);
-        }
-        // Phase 2: aggregate variant products from precomputed clade sums.
-        let mut out = Vec::with_capacity(self.variant_postings.len());
-        for postings in &self.variant_postings {
-            let mut row = vec![0.0_f64; n_traits];
-            for &(cid, weight) in postings {
-                if let Some(cs) = clade_sums.get(cid) {
-                    for (acc, &val) in row.iter_mut().zip(cs.iter()) {
-                        *acc += weight * val;
-                    }
-                }
-            }
-            out.push(row);
-        }
-        Ok(out)
-    }
 }
 
 /// Modified Gram-Schmidt QR with 2-pass re-orthogonalization and relative scale tolerance.

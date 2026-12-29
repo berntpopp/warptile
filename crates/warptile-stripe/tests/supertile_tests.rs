@@ -8,7 +8,7 @@
     clippy::cast_possible_truncation
 )]
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, CoreError,
     LocalSubjectId, LocusAnchor, LogHeteroplasmy, LogMicroVaf, ModalitySlot, PloidyException,

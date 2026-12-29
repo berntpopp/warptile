@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{PhasePlane, PhaseRun, PhaseRunKind};
 use warptile_core::{
     AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest,

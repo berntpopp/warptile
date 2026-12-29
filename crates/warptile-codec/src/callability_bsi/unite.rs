@@ -3,7 +3,7 @@
 //! The result equals the plane built from the intervals of both sides, so a store that grows in
 //! steps ends up with the same bytes as one that is written at once.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::WINDOW_SIZE_BP;
 
 use super::spanning::SpanningDeletionPlane;

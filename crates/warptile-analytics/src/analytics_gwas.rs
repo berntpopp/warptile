@@ -381,6 +381,10 @@ pub(crate) fn gwas_window(
     };
     let ctx = engine.query_context();
     engine.leaving_tile_cache(window, || {
+        if let Some(fast) = wsyl::try_gwas_window_wsyl(engine, plan, region, window, alleles)? {
+            out = fast;
+            return Ok::<_, CoreError>(());
+        }
         let mut pool: Vec<SiteGenotypes> = Vec::with_capacity(SITES_AT_ONCE);
         let (mut len, mut dosages) = (0_usize, 0_usize);
         let mut test = |pool: &mut [SiteGenotypes], len: &mut usize| {
@@ -447,4 +451,6 @@ fn gwas_sites(
 
 #[path = "analytics_gwas_trait.rs"]
 mod trait_col;
+#[path = "analytics_gwas_wsyl.rs"]
+pub(crate) mod wsyl;
 pub(crate) use trait_col::TraitColumn;

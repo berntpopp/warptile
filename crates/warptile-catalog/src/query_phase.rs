@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{CoreError, ModalitySlot, OneCopy, WindowId};
 use warptile_stripe::ModalitySection;
 

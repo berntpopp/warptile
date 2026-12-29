@@ -20,7 +20,7 @@ use warptile_stripe::{
     PrefixParseOutcome, SECTION_SUBTOC_LEN_U32, SectionDirEntry, SectionLeafBytes, SectionSubToc,
     SiteBlockKind, TilePrefixIndex, eval_locus_counts_from_leaf_bytes, eval_locus_from_leaf_bytes,
     parse_tile_prefix, plan_locus_leaf_ranges, plan_rare_site_block_range, plan_section_dir_ranges,
-    wstp_dir_required_range,
+    plan_wsyl_site_block_range, wstp_dir_required_range, wsyl_block_contains_allele,
 };
 
 use crate::manifest::StripeStateRef;
@@ -356,8 +356,8 @@ impl LruSuperTileCache {
         )?;
         let mut wbsi_bytes = Vec::with_capacity(metas.len());
         let mut site_blocks: Vec<Option<(SiteBlockKind, Bytes)>> = Vec::with_capacity(metas.len());
-        let mut rare_fallback_ranges: Vec<Range<u64>> = Vec::new();
-        let mut rare_fallback_targets: Vec<usize> = Vec::new();
+        let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
+        let mut fallback_targets: Vec<(usize, SiteBlockKind)> = Vec::new();
 
         for (sec_idx, slot) in plan_slots.into_iter().enumerate() {
             let wb = slot
@@ -367,35 +367,26 @@ impl LruSuperTileCache {
             let sb = slot
                 .site_slot
                 .and_then(|(kind, idx)| fetched.get(idx).cloned().map(|b| (kind, b)));
-            // If Common block span overlapped a Rare allele_idx, check if the allele actually
-            // exists in the Common block; if not, schedule a fallback fetch of its Rare mini-block.
-            let needs_rare_fallback = matches!(sb, Some((SiteBlockKind::Common, ref bytes)) if !common_block_contains_allele(bytes, allele_idx)?);
-            if needs_rare_fallback
-                && let (Some(entry), Some(meta)) = (entries.get(sec_idx), metas.get(sec_idx))
-                && let Some(rare_block) = plan_rare_site_block_range(
-                    u64::from(entry.file_offset),
-                    &meta.subtoc,
-                    &meta.wstp_dir,
-                    allele_idx,
-                )?
+            if let (Some(entry), Some(meta)) = (entries.get(sec_idx), metas.get(sec_idx))
+                && let Some(fb) = plan_interleaved_fallback(sb.as_ref(), entry, meta, allele_idx)?
             {
-                rare_fallback_ranges.push(rare_block.range);
-                rare_fallback_targets.push(sec_idx);
+                fallback_ranges.push(fb.range);
+                fallback_targets.push((sec_idx, fb.kind));
             }
             wbsi_bytes.push(wb);
             site_blocks.push(sb);
         }
 
-        if !rare_fallback_ranges.is_empty() {
-            let rare_chunks = self.fetch_ranges_with_cached_slices(
+        if !fallback_ranges.is_empty() {
+            let fb_chunks = self.fetch_ranges_with_cached_slices(
                 &state_ref.object_key,
-                rare_fallback_ranges,
+                fallback_ranges,
                 prefetch,
                 &extra_slices,
             )?;
-            for (sec_idx, chunk) in rare_fallback_targets.into_iter().zip(rare_chunks) {
+            for ((sec_idx, kind), chunk) in fallback_targets.into_iter().zip(fb_chunks) {
                 if let Some(slot) = site_blocks.get_mut(sec_idx) {
-                    *slot = Some((SiteBlockKind::Rare, chunk));
+                    *slot = Some((kind, chunk));
                 }
             }
         }
@@ -571,4 +562,39 @@ pub(crate) fn common_block_contains_allele(
 ) -> Result<bool, CoreError> {
     let block = warptile_codec::CommonPlaneBlock::decode_wire(block_bytes)?;
     Ok(block.site(allele_idx).is_some())
+}
+
+fn plan_interleaved_fallback(
+    sb: Option<&(SiteBlockKind, Bytes)>,
+    entry: &SectionDirEntry,
+    meta: &CachedSectionMeta,
+    allele_idx: u32,
+) -> Result<Option<warptile_stripe::SiteBlockRange>, CoreError> {
+    let missed = match sb {
+        Some((SiteBlockKind::Common, bytes))
+            if !common_block_contains_allele(bytes, allele_idx)? =>
+        {
+            SiteBlockKind::Common
+        }
+        Some((SiteBlockKind::Wsyl, bytes)) if !wsyl_block_contains_allele(bytes, allele_idx)? => {
+            SiteBlockKind::Wsyl
+        }
+        _ => return Ok(None),
+    };
+    if missed == SiteBlockKind::Common
+        && let Some(fb) = plan_wsyl_site_block_range(
+            u64::from(entry.file_offset),
+            &meta.subtoc,
+            &meta.wstp_dir,
+            allele_idx,
+        )?
+    {
+        return Ok(Some(fb));
+    }
+    plan_rare_site_block_range(
+        u64::from(entry.file_offset),
+        &meta.subtoc,
+        &meta.wstp_dir,
+        allele_idx,
+    )
 }

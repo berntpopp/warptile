@@ -6,7 +6,7 @@
 //! Two overlapping heterozygous deletions in one subject must lie on different haplotypes
 //! (a single haplotype cannot carry overlapping deletions), so their overlap is `*/*`.
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
     CallabilityBand, ContigPloidyKind, CoreError, LocalSubjectId, LocusAnSummary, ParIntervals,

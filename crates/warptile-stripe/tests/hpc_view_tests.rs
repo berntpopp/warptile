@@ -13,8 +13,8 @@
 use std::any::TypeId;
 
 use bytes::Bytes;
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{MAGIC_COLUMN_V1, WireWriter};
 use warptile_core::{
     AllelePayload, AlleleUid, AssayScope, CallabilityBand, ContigId, ContigPloidyKind,

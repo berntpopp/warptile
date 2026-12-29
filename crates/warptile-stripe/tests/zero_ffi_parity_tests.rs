@@ -1,10 +1,10 @@
 //! Parity tests verifying that zero-FFI [`SitePlane`] inline rare lists and zero-copy
-//! `RoaringStripeView` callability/section wire readers match legacy `croaring::Bitmap` semantics
+//! `RoaringStripeView` callability/section wire readers match legacy `warptile_codec::RoaringBitmap` semantics
 //! bit-for-bit across `SuperTile`, `SuperTileView`, and `GetRange` leaf evaluation.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::SpanningDeletionBuilder;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH, WINDOW_SIZE_BP};
 

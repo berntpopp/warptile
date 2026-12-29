@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, AlleleUidBuildHasher, AlleleUidHashMap, CoreError, ModalitySlot, SubjectStripeId,
 };

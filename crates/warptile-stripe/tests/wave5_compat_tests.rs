@@ -10,7 +10,7 @@
     clippy::too_many_lines
 )]
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     BSI_TAG, BSI_V2_TAG, CommonPlaneBlock, ComplementBsiBuilder, RareMiniBlock, RareSiteEntry,
     quantize_gq,

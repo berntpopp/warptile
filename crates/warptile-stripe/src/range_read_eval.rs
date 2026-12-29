@@ -5,7 +5,7 @@
 //! `tail`), producing bit-exact [`CascadeCounts`] and [`CascadeResult`] parity with
 //! [`crate::SuperTileView`].
 
-use warptile_codec::{CommonPlaneBlock, RareMiniBlock, RoaringStripeView};
+use warptile_codec::{CommonPlaneBlock, RareMiniBlock, RoaringStripeView, WsylBlock};
 use warptile_core::wire::WireCursor;
 use warptile_core::{
     CallabilityBand, CoreError, LocalSubjectId, ModalitySlot, SubjectStripeId, WindowId,
@@ -267,6 +267,14 @@ fn populate_site_leaf(
                 }
             }
         }
+        SiteBlockKind::Wsyl => {
+            let block = WsylBlock::decode_wire(site_bytes)?;
+            if let Ok(bit_idx) = block.site_keys().binary_search(&allele_idx)
+                && let Ok(bit_u8) = u8::try_from(bit_idx)
+            {
+                let _ = block.fill_site_het_hom(bit_u8, het.words_mut(), hom.words_mut());
+            }
+        }
         SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => {
             if let Some(entry) = RareMiniBlock::lookup_in_wire(site_bytes, allele_idx)? {
                 for rank in 0..entry.carrier_count() {
@@ -421,7 +429,7 @@ pub fn eval_locus_from_leaf_bytes(
 mod tests {
     use std::ops::Range;
 
-    use croaring::Bitmap;
+    use warptile_codec::RoaringBitmap as Bitmap;
     use warptile_codec::SpanningDeletionBuilder;
     use warptile_core::{
         AlleleUid, AssayScope, CallabilityBand, ContigId, CoordSystemDigest, LocalSubjectId,

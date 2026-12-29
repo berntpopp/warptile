@@ -19,7 +19,7 @@ mod unite;
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use rayon::prelude::*;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, STRIPE_WIDTH};

@@ -1,7 +1,7 @@
 //! Complement-Polarity BSI and spanning-deletion plane tests against brute-force per-base arrays.
 
-use croaring::Bitmap;
 use proptest::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
     ComplementBsiBuilder, ComplementBsiWindow, SUBBLOCK_SIZE_BP, SUBBLOCKS_PER_WINDOW,
     SpanningDeletionBuilder, SpanningDeletionPlane, clip_interval_to_window, locus_an_summary,

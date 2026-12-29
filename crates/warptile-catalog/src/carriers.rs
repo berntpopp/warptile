@@ -1,6 +1,6 @@
 //! Carriers of one allele in one stripe: a list if they are few, else bit planes.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{bitmap_from_u16s, bitmap_from_words};
 use warptile_core::LocalSubjectId;
 use warptile_core::bits::{count_bits, set_bit};

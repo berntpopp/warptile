@@ -5,9 +5,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use croaring::Bitmap;
 use rayon::prelude::*;
 use warptile_capsule::GRAPH_CONTIG;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, ContigPloidyKind, CoreError,
     GlobalSubjectId, LocusAnSummary, ModalitySlot, SexKaryotype, SubjectStripeId, WindowId,

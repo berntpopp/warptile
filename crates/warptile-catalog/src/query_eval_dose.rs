@@ -1,6 +1,6 @@
 //! Per-allele carrier dosage bitplanes and counts for one stripe.
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 
 use super::LocusState;
 use crate::query_bits::{Bits, Locals};

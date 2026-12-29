@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 
 use super::{PhasePlane, PhaseRun};
 

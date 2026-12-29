@@ -15,7 +15,7 @@
 //!   non-difflist anchor within the preceding [`LD_ANCHOR_WINDOW`] (`16`) sites, supporting a
 //!   1-bit complement flag (`XOR` against `[0..universe) \ anchor`) for negative-LD yin-yang
 //!   haplotypes.
-//! * [`PostingEncoding::Roaring`]: run-optimized portable `croaring::Bitmap` serialization.
+//! * [`PostingEncoding::Roaring`]: run-optimized portable `crate::RoaringBitmap` serialization.
 //! * [`PostingEncoding::Haplotypes`]: runs of the haplotypes themselves, for all sites of a block if
 //!   the caller names the haplotypes ([`CommonSiteRef::first`]).
 //!
@@ -32,7 +32,7 @@ mod wire_records;
 pub use subject_set::SubjectSet;
 pub use wire_records::{CommonBlockWireRecord, CommonCarriersWire, HomAltWire};
 
-use croaring::Bitmap;
+use crate::RoaringBitmap as Bitmap;
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{COMMON_PLANE_THRESHOLD, CoreError, STRIPE_WIDTH};

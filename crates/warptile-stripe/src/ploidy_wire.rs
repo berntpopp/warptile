@@ -7,7 +7,7 @@
 //! [`OWN_RECORD`] lists the subjects with a less complete call on the record of one allele, see
 //! [`OwnCalls`].
 
-use croaring::Bitmap;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, LocalSubjectId, PloidyException};
 

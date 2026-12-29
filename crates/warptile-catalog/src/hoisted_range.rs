@@ -18,7 +18,8 @@ use warptile_stripe::{
     CascadeConfig, CascadeCounts, LocusQuery as StripeLocusQuery, PrefixParseOutcome,
     SECTION_SUBTOC_LEN_U32, SectionLeafBytes, SectionSubToc, SiteBlockKind, SuperTileView,
     TilePrefixIndex, eval_locus_counts_from_leaf_bytes, parse_tile_prefix, plan_locus_leaf_ranges,
-    plan_rare_site_block_range, plan_section_dir_ranges, wstp_dir_required_range,
+    plan_rare_site_block_range, plan_section_dir_ranges, plan_wsyl_site_block_range,
+    wstp_dir_required_range, wsyl_block_contains_allele,
 };
 
 use crate::frame::{store_err, to_usize};
@@ -397,6 +398,8 @@ impl HoistedRangeReader {
         let mut wbsi_slots: Vec<Option<usize>> = Vec::with_capacity(stripe_sections.len());
         let mut site_slots: Vec<Option<(SiteBlockKind, usize)>> =
             Vec::with_capacity(stripe_sections.len());
+        let mut wsyl_backup_slots: Vec<Option<(SiteBlockKind, usize)>> =
+            Vec::with_capacity(stripe_sections.len());
         let mut rare_backup_slots: Vec<Option<(SiteBlockKind, usize)>> =
             Vec::with_capacity(stripe_sections.len());
 
@@ -416,14 +419,28 @@ impl HoistedRangeReader {
                 push_shifted(&mut leaf_ranges, sb.range.clone(), meta.wtl_base_offset)
                     .map(|idx| (sb.kind, idx))
             });
-            // If Common range matched, speculatively coalesce its Rare fallback in the SAME RTT 2!
-            let r_slot = if matches!(s_slot, Some((SiteBlockKind::Common, _)))
-                && let Some(rare) = plan_rare_site_block_range(
+            // If Common/WSYL range matched, speculatively coalesce WSYL/Rare fallback in RTT 2!
+            let wsyl_slot = if matches!(s_slot, Some((SiteBlockKind::Common, _)))
+                && let Some(wsyl) = plan_wsyl_site_block_range(
                     sec.section_file_offset,
                     &sec.subtoc,
                     &sec.wstp_dir,
                     allele_idx,
                 )? {
+                push_shifted(&mut leaf_ranges, wsyl.range, meta.wtl_base_offset)
+                    .map(|idx| (wsyl.kind, idx))
+            } else {
+                None
+            };
+            let r_slot = if matches!(
+                s_slot,
+                Some((SiteBlockKind::Common | SiteBlockKind::Wsyl, _))
+            ) && let Some(rare) = plan_rare_site_block_range(
+                sec.section_file_offset,
+                &sec.subtoc,
+                &sec.wstp_dir,
+                allele_idx,
+            )? {
                 push_shifted(&mut leaf_ranges, rare.range, meta.wtl_base_offset)
                     .map(|idx| (rare.kind, idx))
             } else {
@@ -431,6 +448,7 @@ impl HoistedRangeReader {
             };
             wbsi_slots.push(w_slot);
             site_slots.push(s_slot);
+            wsyl_backup_slots.push(wsyl_slot);
             rare_backup_slots.push(r_slot);
         }
 
@@ -489,6 +507,25 @@ impl HoistedRangeReader {
             };
             if let Some((SiteBlockKind::Common, ref bytes)) = sb
                 && !common_block_contains_allele(bytes, allele_idx)?
+            {
+                sb = match wsyl_backup_slots.get(i).and_then(|s| *s) {
+                    Some((k, idx)) => Some((k, slice_of(idx)?)),
+                    None => None,
+                };
+                let still_missing = match sb {
+                    Some((SiteBlockKind::Wsyl, ref w_bytes)) => {
+                        !wsyl_block_contains_allele(w_bytes, allele_idx)?
+                    }
+                    _ => true,
+                };
+                if still_missing {
+                    sb = match rare_backup_slots.get(i).and_then(|s| *s) {
+                        Some((k, idx)) => Some((k, slice_of(idx)?)),
+                        None => None,
+                    };
+                }
+            } else if let Some((SiteBlockKind::Wsyl, ref bytes)) = sb
+                && !wsyl_block_contains_allele(bytes, allele_idx)?
             {
                 sb = match rare_backup_slots.get(i).and_then(|s| *s) {
                     Some((k, idx)) => Some((k, slice_of(idx)?)),

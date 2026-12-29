@@ -22,6 +22,9 @@ use warptile_catalog::ordered::map_in_order;
 use warptile_catalog::query::QueryContext;
 use warptile_catalog::query_window::RegionRequest;
 
+#[path = "analytics_matmul_wsyl.rs"]
+mod wsyl_prs;
+
 /// Named per-trait allele effect-size specification for [`crate::AnalyticsEngine::score_prs_batch`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchPrsTraitSpec {
@@ -77,15 +80,15 @@ pub(crate) fn group_by_window<'u>(uids: impl IntoIterator<Item = &'u AlleleUid>)
 }
 
 /// An allele with its weights, sorted by trait.
-struct WeightedAllele {
-    uid: AlleleUid,
-    window: WindowId,
+pub(crate) struct WeightedAllele {
+    pub(crate) uid: AlleleUid,
+    pub(crate) window: WindowId,
     /// Part of [`AlleleWeights::weights`].
     weights: Range<usize>,
 }
 
 /// Weights by allele.
-struct AlleleWeights {
+pub(crate) struct AlleleWeights {
     /// Ascending by window and identifier.
     alleles: Vec<WeightedAllele>,
     /// Number of the trait and weight.
@@ -137,7 +140,11 @@ impl AlleleWeights {
     }
 
     /// The weights of an allele among `alleles`, which are those of a window.
-    fn of(&self, alleles: &[WeightedAllele], uid: &AlleleUid) -> Option<&[(usize, f64)]> {
+    pub(crate) fn of(
+        &self,
+        alleles: &[WeightedAllele],
+        uid: &AlleleUid,
+    ) -> Option<&[(usize, f64)]> {
         let at = alleles.binary_search_by_key(&uid, |allele| &allele.uid);
         let allele = alleles.get(at.ok()?)?;
         self.weights.get(allele.weights.clone())
@@ -145,14 +152,14 @@ impl AlleleWeights {
 }
 
 /// Scores of one window: a dense `subjects * traits` matrix.
-struct WindowScores {
-    scores: Vec<f64>,
-    missing: Vec<u64>,
-    matched: Vec<u64>,
+pub(crate) struct WindowScores {
+    pub(crate) scores: Vec<f64>,
+    pub(crate) missing: Vec<u64>,
+    pub(crate) matched: Vec<u64>,
 }
 
 impl WindowScores {
-    fn new(n_subjects: usize, n_traits: usize) -> Self {
+    pub(crate) fn new(n_subjects: usize, n_traits: usize) -> Self {
         Self {
             scores: vec![0.0; n_subjects.saturating_mul(n_traits)],
             missing: vec![0; n_subjects],
@@ -160,7 +167,13 @@ impl WindowScores {
         }
     }
 
-    fn add(&mut self, n_traits: usize, subject: u32, dosage: f64, weights: &[(usize, f64)]) {
+    pub(crate) fn add(
+        &mut self,
+        n_traits: usize,
+        subject: u32,
+        dosage: f64,
+        weights: &[(usize, f64)],
+    ) {
         let Ok(subject) = usize::try_from(subject) else {
             return;
         };
@@ -239,12 +252,24 @@ pub(crate) fn score_prs_batch_dosages(
         index.use_dosages(dosages)?;
     }
     let ctx = engine.query_context();
+    let call_filter_none = engine.call_filter().is_none();
     let mut total = WindowScores::new(index.subjects.len(), n_traits);
     let windows = weights.alleles.chunk_by(|a, b| a.window == b.window);
     let windows: Vec<&[WeightedAllele]> = windows.collect();
     map_in_order(
         &windows,
-        |alleles| score_window(ctx, &index, alleles, &weights, n_traits, modality, options),
+        |alleles| {
+            score_window(
+                ctx,
+                &index,
+                alleles,
+                &weights,
+                n_traits,
+                modality,
+                options,
+                call_filter_none,
+            )
+        },
         |part| {
             total.merge(&part);
             Ok(())
@@ -264,6 +289,7 @@ pub(crate) fn score_prs_batch_dosages(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_window(
     ctx: QueryContext<'_>,
     index: &SubjectIndex,
@@ -272,11 +298,19 @@ fn score_window(
     n_traits: usize,
     modality: Option<ModalitySlot>,
     options: PrsOptions,
+    call_filter_none: bool,
 ) -> Result<WindowScores, CoreError> {
     let mut out = WindowScores::new(index.subjects.len(), n_traits);
     let Some(window) = alleles.first().map(|allele| allele.window) else {
         return Ok(out);
     };
+    if call_filter_none
+        && let Some(fast) = wsyl_prs::try_score_window_wsyl(
+            ctx, index, alleles, weights, n_traits, modality, window,
+        )?
+    {
+        return Ok(fast);
+    }
     let wanted: BTreeSet<AlleleUid> = alleles.iter().map(|allele| allele.uid).collect();
     let request = RegionRequest {
         contig: window.contig,

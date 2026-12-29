@@ -24,20 +24,20 @@ const SUBJECTS_PER_CARRIER: u64 = 16;
 /// Subjects of an analysis in ascending order, with constant-time lookup by stripe.
 pub(crate) struct SubjectIndex {
     pub(crate) subjects: Vec<GlobalSubjectId>,
-    by_stripe: BTreeMap<SubjectStripeId, StripeMembers>,
-    depth: Option<IndexedDepth>,
+    pub(crate) by_stripe: BTreeMap<SubjectStripeId, StripeMembers>,
+    pub(crate) depth: Option<IndexedDepth>,
     pub(crate) dosages: Option<IndexedDosages>,
     /// Whether [`SiteGenotypes::planes`] may replace long lists of carriers.
     planes: bool,
 }
 
 #[derive(Default)]
-struct StripeMembers {
+pub(crate) struct StripeMembers {
     /// Membership bits by stripe-local subject.
-    words: Vec<u64>,
+    pub(crate) words: Vec<u64>,
     /// Subject index by stripe-local subject (`u32::MAX` for non-members).
-    index: Vec<u32>,
-    count: u64,
+    pub(crate) index: Vec<u32>,
+    pub(crate) count: u64,
     /// Members with consecutive numbers here and in the index. Empty if there are too many such runs to
     /// copy bits instead of listing subjects.
     runs: Vec<Run>,
@@ -125,6 +125,23 @@ impl SubjectIndex {
 }
 
 impl StripeMembers {
+    /// Returns ascending `(local_u16, global_subject_index)` pairs for all indexed members of this
+    /// stripe (touching only `--samples` members).
+    pub(crate) fn local_and_global(&self) -> (Vec<u16>, Vec<usize>) {
+        let cap = usize::try_from(self.count).unwrap_or(0);
+        let mut locals = Vec::with_capacity(cap);
+        let mut globals = Vec::with_capacity(cap);
+        for (local, &idx) in self.index.iter().enumerate() {
+            if idx != u32::MAX
+                && let (Ok(l16), Ok(g)) = (u16::try_from(local), usize::try_from(idx))
+            {
+                locals.push(l16);
+                globals.push(g);
+            }
+        }
+        (locals, globals)
+    }
+
     fn find_runs(&self) -> Vec<Run> {
         let mut runs: Vec<Run> = Vec::new();
         for (local, &index) in self.index.iter().enumerate() {

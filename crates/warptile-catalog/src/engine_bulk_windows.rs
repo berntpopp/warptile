@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use croaring::Bitmap;
 use rayon::prelude::*;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use super::parts::{CompactedTile, RawSpooledPart, rebuild_from_spooled_parts};

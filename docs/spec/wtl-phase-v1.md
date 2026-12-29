@@ -117,3 +117,17 @@ All sites of such a block have the encoding `3`. The payload is that of `PbwtRle
 
 The `WPHS` block has neither order bits nor `unphased_first` entries for these sites. The subset planes
 `PHASE` and `PASS` follow as usual, and no `HOM_ALT` plane.
+
+## 7. Production `WSYL` 64-Site Haplotype Syllables (`FLAG_WSYL`)
+
+Current writers encode majority-phased GQ-less site blocks (`k_stripe >= 16`, up to 64 sites per
+block, adaptively split to 32 sites if syllable cardinality exceeds 1,024) as `WSYL` v1 blocks inside
+`WSTP` (`FLAG_WSYL = 0x08` in `WSTP`, `FLAG_WSYL = 0x0100` and `FLAG_HAPLOTYPES = 0x0040` in
+`SuperTileHeader`). Each diploid subject stores two syllable dictionary indices `(hap0[s], hap1[s])`
+(10-bit packed when `dict_len <= 1024`, else `u16`), plus sparse `(site_bit, local)` lists for
+unphased carriers and optional non-PASS carriers (`WSYL_FLAG_PASS_FAIL = 0x01`, omitted at zero
+bytes when all carriers PASS).
+
+Like Section 6, `WPHS` omits order bits and `unphased_first` entries for sites stored in `WSYL`.
+Readers support both `WSYL` and legacy `WCMP` encoding 3 / `WPHS` tiles transparently (including
+mixed-part `United` views).

@@ -16,8 +16,8 @@ mod wire_v4;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use croaring::Bitmap;
 use serde::Deserialize;
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{AlleleUid, CoreError, FieldId, ModalitySlot, SubjectStripeId, WindowId};
 use warptile_stripe::{ColumnValue, DetachedColumn, DetachedColumnKind};
 

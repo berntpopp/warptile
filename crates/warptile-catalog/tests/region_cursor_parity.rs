@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use croaring::Bitmap;
 use tempfile::TempDir;
 use warptile_catalog::query_region::RegionSiteSummary;
 use warptile_catalog::{
     CallsetSubmission, CompactionOptions, EngineConfig, LocusQuery, PloidyInterval, QueryPolicy,
     StoreUri, WarptileEngine,
 };
+use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, AssayScope, CallabilityBand, CallsetId,
     CapsuleVariantRecord, ContigId, ContigPloidyKind, CoordSystemDigest, CoreError, GenotypeCall,
