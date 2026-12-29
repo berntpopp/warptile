@@ -51,6 +51,8 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 - Alleles with a genotype in less than 90% of the cases or of the controls are left out
   (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
 - `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
-  corrected for few cases. Under the null, with 85 cases among 3,202 people, `P < 0.001` was 0.85 times
-  as frequent as it should be.
+  corrected for few cases. Under the null with legacy `--collapse-copies 10` (85 cases among 3,202 people),
+  `P < 0.001` was 0.85 times as frequent as nominal; at the default `--collapse-copies 1`, null calibration
+  across Burden, SKAT, SKAT-O, ACAT-V, and combined `P` on skewed quantitative and unbalanced 5% case-control
+  cohorts (Firth and `--spa`) is verified directly in the analytics calibration suite.
 

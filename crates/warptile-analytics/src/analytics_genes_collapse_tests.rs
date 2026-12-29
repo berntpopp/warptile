@@ -1,6 +1,8 @@
 //! Null-calibration regression tests at the new default `collapse_copies = 1` (`#76` M3),
-//! covering skewed quantitative traits and unbalanced binary traits (Firth and `--spa`) with
-//! uncollapsed `MAC 2..8` rare variants plus singletons.
+//! verifying ALL five tests (`P_BURDEN`, `P_SKAT`, `P_SKATO`, `P_ACATV`, `P`) at
+//! `alpha = 0.05`, `0.01`, and `0.001` (with both tight upper bounds and non-trivial lower bounds)
+//! on skewed quantitative and unbalanced binary (Firth and `--spa`) cohorts with uncollapsed
+//! `MAC 2..8` rare variants plus singletons.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -74,16 +76,14 @@ fn random_rare_gene(rng: &mut Lcg, n: usize, gene_idx: usize) -> Vec<GeneAllele>
     alleles
 }
 
+const STAT_NAMES: [&str; 5] = ["P_BURDEN", "P_SKAT", "P_SKATO", "P_ACATV", "P"];
+
 #[derive(Default)]
 struct Tally {
     draws: usize,
-    bur_01: usize,
-    skat_01: usize,
-    skato_01: usize,
-    acatv_01: usize,
-    p_01: usize,
-    skato_001: usize,
-    p_001: usize,
+    hits_05: [usize; 5],
+    hits_01: [usize; 5],
+    hits_001: [usize; 5],
 }
 
 impl Tally {
@@ -93,45 +93,69 @@ impl Tally {
             r.collapsed, 1,
             "default collapse_copies=1 collapses only MAC=1: {r:?}"
         );
-        for p in [r.p_burden, r.p_skat, r.p_acatv, r.p_skato, r.p] {
-            let val = p.unwrap();
+        let ps = [
+            r.p_burden.unwrap(),
+            r.p_skat.unwrap(),
+            r.p_skato.unwrap(),
+            r.p_acatv.unwrap(),
+            r.p.unwrap(),
+        ];
+        self.draws += 1;
+        for (idx, val) in ps.into_iter().enumerate() {
             assert!(
                 val.is_finite() && (0.0..=1.0).contains(&val),
-                "bad p={val} in {r:?}"
+                "bad {}={val} in {r:?}",
+                STAT_NAMES[idx]
             );
+            self.hits_05[idx] += usize::from(val < 0.05);
+            self.hits_01[idx] += usize::from(val < 0.01);
+            self.hits_001[idx] += usize::from(val < 0.001);
         }
-        self.draws += 1;
-        self.bur_01 += usize::from(r.p_burden.unwrap() < 0.01);
-        self.skat_01 += usize::from(r.p_skat.unwrap() < 0.01);
-        self.skato_01 += usize::from(r.p_skato.unwrap() < 0.01);
-        self.acatv_01 += usize::from(r.p_acatv.unwrap() < 0.01);
-        self.p_01 += usize::from(r.p.unwrap() < 0.01);
-        self.skato_001 += usize::from(r.p_skato.unwrap() < 0.001);
-        self.p_001 += usize::from(r.p.unwrap() < 0.001);
     }
 
-    fn assert_calibrated(&self, label: &str, cap_pct: usize, cap_tail: usize) {
-        assert!(
-            self.bur_01 <= cap_pct
-                && self.skat_01 <= cap_pct
-                && self.skato_01 <= cap_pct
-                && self.acatv_01 <= cap_pct
-                && self.p_01 <= cap_pct,
-            "{label}: alpha=0.01 inflated (cap {cap_pct}/{}): bur={} skat={} skato={} acatv={} p={}",
-            self.draws,
-            self.bur_01,
-            self.skat_01,
-            self.skato_01,
-            self.acatv_01,
-            self.p_01
-        );
-        assert!(
-            self.skato_001 <= cap_tail && self.p_001 <= cap_tail,
-            "{label}: alpha=0.001 inflated (cap {cap_tail}/{}): skato={} p={}",
-            self.draws,
-            self.skato_001,
-            self.p_001
-        );
+    /// Enforces tight upper bounds at `0.01` and `0.001` across all 5 stats, plus non-trivial
+    /// lower bounds (`min_05` for every stat so degenerate `p = 1` always fails, and `min_01` for
+    /// all stats or non-SKAT stats where extreme 5%-prevalence discrete kurtosis makes SKAT
+    /// conservative).
+    fn assert_calibrated(
+        &self,
+        label: &str,
+        min_05: usize,
+        min_01: [usize; 5],
+        cap_pct: usize,
+        cap_tail: usize,
+    ) {
+        for (idx, name) in STAT_NAMES.iter().enumerate() {
+            let (h5, h1, h01) = (self.hits_05[idx], self.hits_01[idx], self.hits_001[idx]);
+            assert!(
+                h5 >= min_05,
+                "{label} {name}: alpha=0.05 too degenerate ({h5} < {min_05} / {}): \
+                 all_05={:?}, all_01={:?}, all_001={:?}",
+                self.draws,
+                self.hits_05,
+                self.hits_01,
+                self.hits_001
+            );
+            assert!(
+                h1 >= min_01[idx] && h1 <= cap_pct,
+                "{label} {name}: alpha=0.01 out of [{}, {cap_pct}] / {}: got {h1} \
+                 (all_05={:?}, all_01={:?}, all_001={:?})",
+                min_01[idx],
+                self.draws,
+                self.hits_05,
+                self.hits_01,
+                self.hits_001
+            );
+            assert!(
+                h01 <= cap_tail,
+                "{label} {name}: alpha=0.001 exceeded cap {cap_tail} / {}: got {h01} \
+                 (all_05={:?}, all_01={:?}, all_001={:?})",
+                self.draws,
+                self.hits_05,
+                self.hits_01,
+                self.hits_001
+            );
+        }
     }
 }
 
@@ -143,8 +167,10 @@ fn default_collapse_copies_1_calibrates_skewed_quantitative_null() {
     };
     assert_eq!(opts.collapse_copies, 1);
 
+    // 2,000 null genes (n=600, MAC 2..8 + singleton) on a right-skewed quantitative trait
+    // (`Z + 0.2*(Z^2 - 1)` + covariate): expected 100 at 0.05, 20 at 0.01, and 2 at 0.001.
     let n = 600_usize;
-    let n_genes = 500_usize;
+    let n_genes = 2_000_usize;
     let subjects: Vec<GlobalSubjectId> = (0..n as u64).map(GlobalSubjectId).collect();
     let mut rng = Lcg(0x76_0001);
     let x_col: Vec<Option<f64>> = (0..n).map(|_| Some(rng.next_gauss())).collect();
@@ -152,11 +178,10 @@ fn default_collapse_copies_1_calibrates_skewed_quantitative_null() {
         names: vec!["x1".to_owned()],
         columns: vec![x_col.clone()],
     };
-    // Right-skewed quantitative trait (`Z + 0.25*(Z^2 - 1)` + covariate effect, excess kurtosis > 0).
     let y_skewed: Vec<Option<f64>> = (0..n)
         .map(|i| {
             let z = rng.next_gauss();
-            Some(0.4 * x_col[i].unwrap() + z + 0.25 * (z * z - 1.0))
+            Some(0.4 * x_col[i].unwrap() + z + 0.2 * (z * z - 1.0))
         })
         .collect();
     let (traits, _) =
@@ -172,16 +197,17 @@ fn default_collapse_copies_1_calibrates_skewed_quantitative_null() {
             .0[0];
         tally.record(out);
     }
-    // Expected ~5/500 at 0.01 (cap 16) and ~0.5/500 at 0.001 (cap 5).
-    tally.assert_calibrated("skewed_quantitative_collapse1", 16, 5);
+    // Expected 100 at 0.05 (>= 50), 20 at 0.01 ([5, 40] = 0.25x..2.0x), and 2 at 0.001 (<= 9).
+    tally.assert_calibrated("skewed_quantitative_collapse1", 50, [5; 5], 40, 9);
 }
 
 #[test]
 fn default_collapse_copies_1_calibrates_unbalanced_binary_null_firth_and_spa() {
-    // 5% case-control prevalence (50 cases / 950 controls) with MAC 2..8 + singleton at default
-    // `collapse_copies = 1`, verifying BOTH Firth default and `--spa` calibration.
+    // 1,000 null genes on both 10% clinical-WES prevalence (100/900) and 5% unbalanced prevalence
+    // (50/950) with MAC 2..8 + singleton at default `collapse_copies = 1`, verifying BOTH Firth
+    // default and `--spa` across all 5 stats at 0.05 (exp 50), 0.01 (exp 10), and 0.001 (exp 1).
     let n = 1_000_usize;
-    let n_genes = 250_usize;
+    let n_genes = 1_000_usize;
     let subjects: Vec<GlobalSubjectId> = (0..n as u64).map(GlobalSubjectId).collect();
     let mut rng = Lcg(0x76_0002);
     let x_col: Vec<Option<f64>> = (0..n).map(|_| Some(rng.next_gauss())).collect();
@@ -189,35 +215,39 @@ fn default_collapse_copies_1_calibrates_unbalanced_binary_null_firth_and_spa() {
         names: vec!["x1".to_owned()],
         columns: vec![x_col],
     };
-    let y_cc: Vec<Option<f64>> = (0..n)
-        .map(|i| Some(if i < 50 { 1.0 } else { 0.0 }))
-        .collect();
-    let (traits, _) = fit_traits(TraitKind::CaseControl, &[y_cc], Some(&covs), &[], n).unwrap();
-    let plan = GenePlan::for_test(SubjectIndex::new(subjects).unwrap(), traits);
-    let set: Vec<usize> = (0..6).collect();
     let genes: Vec<Vec<GeneAllele>> = (0..n_genes)
         .map(|g| random_rare_gene(&mut rng, n, g))
         .collect();
+    let set: Vec<usize> = (0..6).collect();
 
-    for (label, use_spa) in [
-        ("unbalanced_binary_firth_collapse1", false),
-        ("unbalanced_binary_spa_collapse1", true),
+    for (tag, n_cases, min_05, min_01) in [
+        ("binary_10pct", 100_usize, 20_usize, [3, 3, 3, 3, 3]),
+        // At 5% prevalence on MAC 1..8, discrete Lee et al. kurtosis correction makes SKAT
+        // conservative at 0.01 while remaining non-degenerate at 0.05 and tightly bounded above.
+        ("binary_5pct", 50_usize, 10_usize, [3, 0, 3, 3, 3]),
     ] {
-        let opts = GeneTestOptions {
-            skat_o: true,
-            spa: use_spa,
-            ..GeneTestOptions::default()
-        };
-        assert_eq!(opts.collapse_copies, 1);
-        let mut tally = Tally::default();
-        for alleles in &genes {
-            let allele_refs: Vec<&GeneAllele> = alleles.iter().collect();
-            let out = plan
-                .test_sets(0, &allele_refs, std::slice::from_ref(&set), &opts)
-                .0[0];
-            tally.record(out);
+        let y_cc: Vec<Option<f64>> = (0..n)
+            .map(|i| Some(if i < n_cases { 1.0 } else { 0.0 }))
+            .collect();
+        let (traits, _) = fit_traits(TraitKind::CaseControl, &[y_cc], Some(&covs), &[], n).unwrap();
+        let plan = GenePlan::for_test(SubjectIndex::new(subjects.clone()).unwrap(), traits);
+        for (mode, use_spa) in [("firth", false), ("spa", true)] {
+            let opts = GeneTestOptions {
+                skat_o: true,
+                spa: use_spa,
+                ..GeneTestOptions::default()
+            };
+            assert_eq!(opts.collapse_copies, 1);
+            let mut tally = Tally::default();
+            for alleles in &genes {
+                let allele_refs: Vec<&GeneAllele> = alleles.iter().collect();
+                let out = plan
+                    .test_sets(0, &allele_refs, std::slice::from_ref(&set), &opts)
+                    .0[0];
+                tally.record(out);
+            }
+            let label = format!("{tag}_{mode}_collapse1");
+            tally.assert_calibrated(&label, min_05, min_01, 20, 6);
         }
-        // Expected ~2.5/250 at 0.01 (cap 10) and ~0.25/250 at 0.001 (cap 3).
-        tally.assert_calibrated(label, 10, 3);
     }
 }
