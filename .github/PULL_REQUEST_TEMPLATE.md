@@ -14,4 +14,4 @@
 - [ ] Synthetic tests cover new features or bug fixes.
 - [ ] Open binary specs under `docs/spec/` and `CHANGELOG.md` are updated where applicable.
 - [ ] Zero real patient data, sample identifiers, or clinical phenotypes are included anywhere in this PR.
-- [ ] Contributions are submitted under the repository's [MIT License](LICENSE).
+- [ ] Contributions are submitted under the repository's [MIT License](https://github.com/berntpopp/warptile/blob/main/LICENSE).

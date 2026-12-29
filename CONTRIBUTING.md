@@ -50,8 +50,9 @@ running `make ci-check`.
 
 ## Engineering Contract
 
-Every code, script, config, and documentation change must uphold the repository
-invariants enforced by CI:
+Every code, script, config, and documentation change must uphold these
+repository invariants (CI enforces items 1–3 automatically; items 4–6 are
+enforced in code review):
 
 1. **Zero `unsafe` code**: `#![forbid(unsafe_code)]` is enabled workspace-wide.
    Do not introduce `unsafe` blocks, FFI shortcuts, or crates that require

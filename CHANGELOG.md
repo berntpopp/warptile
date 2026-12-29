@@ -32,9 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gene-test priors & ergonomics (#75, #76)**:
   - Added gene-level annotation tables, additive score merge, weighted
     Benjamini-Hochberg (`wBH`) gene priors, and `--genes @FILE`.
-  - Added `gene-test` `--collapse-copies`, `--control-mask`,
-    `--include-bed`/`--exclude-bed`, and Blom `--rank-normalize` for skewed
-    quantitative traits.
+  - Added `gene-test` `--collapse-copies`, `--control-mask`, and
+    `--include-bed`/`--exclude-bed`.
 - **Reproducibility & community standards**:
   - Added `scripts/export_bundle.py` (`results-bundle/v1` exporter).
   - Standardized community, governance, citation, and GitHub issue/PR template
