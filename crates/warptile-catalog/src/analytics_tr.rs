@@ -17,7 +17,8 @@ pub use clinical::{
     known_pathogenic_units, match_clinical_threshold,
 };
 use clinical::{
-    robust_scale_loo, sorted_median, sorted_median_f64, sorted_quantile, u32_to_f64_len,
+    classify_with_threshold, remap_incoming_motifs, robust_scale_loo_sums, sorted_median,
+    sorted_median_f64, sorted_quantile, u32_to_f64_len,
 };
 pub use vcf::{parse_trgt_vcf, parse_trgt_vcf_reader};
 
@@ -53,14 +54,10 @@ pub struct TrAlleleCall {
 }
 
 impl TrAlleleCall {
-    /// Repeat unit count for `motif_idx` (falls back to first motif or `0`).
+    /// Repeat unit count for `motif_idx` (`None` if that motif was not measured on this allele).
     #[must_use]
-    pub fn units_for(&self, motif_idx: usize) -> u32 {
-        self.motif_counts
-            .get(motif_idx)
-            .copied()
-            .or_else(|| self.motif_counts.first().copied())
-            .unwrap_or(0)
+    pub fn units_for(&self, motif_idx: usize) -> Option<u32> {
+        self.motif_counts.get(motif_idx).copied()
     }
 }
 
@@ -104,11 +101,11 @@ impl TrSampleCall {
             .unwrap_or(0)
     }
 
-    /// Longest called repeat-unit count for `motif_idx`.
+    /// Longest called repeat-unit count for `motif_idx` (`0` if unmeasured).
     #[must_use]
     pub fn max_units_for(&self, motif_idx: usize) -> u32 {
         self.called_alleles()
-            .map(|a| a.units_for(motif_idx))
+            .filter_map(|a| a.units_for(motif_idx))
             .max()
             .unwrap_or(0)
     }
@@ -135,7 +132,7 @@ impl TrSampleCall {
     pub fn as_repeat_diplotype(&self, trid: &str, motif_idx: usize) -> AllelePayload {
         let counts = self
             .called_alleles()
-            .map(|a| u16::try_from(a.units_for(motif_idx)).unwrap_or(u16::MAX))
+            .map(|a| u16::try_from(a.units_for(motif_idx).unwrap_or(0)).unwrap_or(u16::MAX))
             .collect();
         AllelePayload::RepeatDiplotype {
             repeat_unit_counts: counts,
@@ -197,55 +194,22 @@ impl TrLocusRecord {
         }
     }
 
-    /// Classifies `call` against this locus's motif-specific threshold and inheritance mode.
+    /// Classifies `call` against this locus's motif-specific threshold, inheritance mode, and
+    /// optional subject X-chromosome ploidy (`is_one_x == Some(true)` for XY/XYY/XO).
     #[must_use]
-    pub fn classify_call(&self, call: &TrSampleCall) -> TrClinicalClass {
+    pub fn classify_call(&self, call: &TrSampleCall, is_one_x: Option<bool>) -> TrClinicalClass {
         let Some((thresh, motif_idx)) = self.clinical_threshold() else {
-            return if self
-                .pathogenic_units
-                .is_some_and(|t| call.max_units_for(0) >= t)
-            {
-                TrClinicalClass::Pathogenic
-            } else {
-                TrClinicalClass::Benign
+            return match self.pathogenic_units {
+                Some(t) if call.max_units_for(0) >= t => TrClinicalClass::Pathogenic,
+                Some(_) => TrClinicalClass::Benign,
+                None => TrClinicalClass::Unknown,
             };
         };
         let counts: Vec<u32> = call
             .called_alleles()
-            .map(|a| a.units_for(motif_idx))
+            .filter_map(|a| a.units_for(motif_idx))
             .collect();
-        if counts.is_empty() {
-            return TrClinicalClass::Benign;
-        }
-        let expanded = counts
-            .iter()
-            .filter(|&&c| c >= thresh.pathogenic_units)
-            .count();
-        let has_pre = thresh
-            .premutation_units
-            .is_some_and(|p| counts.iter().any(|&c| c >= p));
-        match thresh.inheritance {
-            RepeatInheritance::Recessive => {
-                if expanded >= 2 {
-                    TrClinicalClass::Pathogenic
-                } else if expanded == 1 {
-                    TrClinicalClass::Carrier
-                } else if has_pre {
-                    TrClinicalClass::Premutation
-                } else {
-                    TrClinicalClass::Benign
-                }
-            }
-            RepeatInheritance::Dominant | RepeatInheritance::XLinked => {
-                if expanded >= 1 {
-                    TrClinicalClass::Pathogenic
-                } else if has_pre {
-                    TrClinicalClass::Premutation
-                } else {
-                    TrClinicalClass::Benign
-                }
-            }
-        }
+        classify_with_threshold(thresh, &counts, is_one_x)
     }
 
     /// Computes cohort-wide allele length & repeat-unit summary statistics at this locus.
@@ -351,6 +315,8 @@ pub struct TrLocusStats {
 #[derive(Debug, Clone, Default)]
 pub struct TrOutlierQuery {
     pub trid: Option<String>,
+    /// Preferred canonical contig ID filter (immune to `X` vs `chrX` aliases).
+    pub contig_id: Option<ContigId>,
     pub contig: Option<String>,
     pub start_0based: Option<u32>,
     pub end_0based_excl: Option<u32>,
@@ -363,6 +329,9 @@ pub struct TrOutlierQuery {
     pub samples: Option<BTreeSet<String>>,
     /// If set, excludes erased/inactive subjects from both background stats and hits.
     pub live_subjects: Option<BTreeSet<GlobalSubjectId>>,
+    /// Optional subject X-chromosome hemizygosity map (`true` for XY/XYY/XO, `false` for XX/XXY)
+    /// used to distinguish X-linked recessive (`AR`) female carriers from hemizygous males.
+    pub subject_is_one_x: Option<BTreeMap<GlobalSubjectId, bool>>,
 }
 
 /// One tandem-repeat outlier or query hit.
@@ -443,12 +412,12 @@ impl TrCatalog {
         }
     }
 
-    /// Retains only calls belonging to subjects in `keep`, dropping empty loci.
-    pub fn retain_subjects(&mut self, keep: &BTreeSet<GlobalSubjectId>) -> bool {
+    /// Retains only calls belonging to subjects where `keep(subject_id)` returns `true`, dropping empty loci.
+    pub fn retain_subjects_where(&mut self, keep: impl Fn(GlobalSubjectId) -> bool) -> bool {
         let mut changed = false;
         self.loci.retain(|_, locus| {
             let before = locus.calls.len();
-            locus.calls.retain(|c| keep.contains(&c.subject_id));
+            locus.calls.retain(|c| keep(c.subject_id));
             if locus.calls.len() != before {
                 changed = true;
             }
@@ -457,10 +426,18 @@ impl TrCatalog {
         changed
     }
 
-    /// Merges `other` into `self`, replacing calls with matching `subject_id` at existing loci.
+    /// Retains only calls belonging to subjects in `keep`, dropping empty loci.
+    pub fn retain_subjects(&mut self, keep: &BTreeSet<GlobalSubjectId>) -> bool {
+        self.retain_subjects_where(|sid| keep.contains(&sid))
+    }
+
+    /// Merges `other` into `self`, remapping incoming per-motif counts by canonical motif onto
+    /// the union motif list so cross-caller merges (e.g. `ExpansionHunter` `GAA` + TRGT `A,GAA`)
+    /// never misalign motif indices.
     pub fn merge(&mut self, other: Self) {
-        for (trid, incoming) in other.loci {
+        for (trid, mut incoming) in other.loci {
             if let Some(existing) = self.loci.get_mut(&trid) {
+                remap_incoming_motifs(&mut existing.motifs, &incoming.motifs, &mut incoming.calls);
                 let mut by_sub: BTreeMap<GlobalSubjectId, TrSampleCall> = existing
                     .calls
                     .drain(..)
@@ -470,9 +447,10 @@ impl TrCatalog {
                     by_sub.insert(call.subject_id, call);
                 }
                 existing.calls = by_sub.into_values().collect();
-                if existing.pathogenic_units.is_none() {
-                    existing.pathogenic_units = incoming.pathogenic_units;
-                }
+                existing.pathogenic_units =
+                    known_pathogenic_units(&existing.trid, &existing.motifs)
+                        .or(existing.pathogenic_units)
+                        .or(incoming.pathogenic_units);
             } else {
                 self.loci.insert(trid, incoming);
             }
@@ -483,13 +461,15 @@ impl TrCatalog {
     #[must_use]
     #[expect(
         clippy::too_many_lines,
-        reason = "locus filtering + leave-one-out Z-score + motif/inheritance classification"
+        reason = "locus filtering + O(N) LOO Z-score + motif/inheritance classification"
     )]
     pub fn query_outliers(&self, query: &TrOutlierQuery) -> Vec<TrOutlierHit> {
         let mut hits = Vec::new();
         for locus in self.loci.values() {
             if query.trid.as_deref().is_some_and(|t| t != locus.trid)
-                || query.contig.as_deref().is_some_and(|c| c != locus.contig)
+                || query.contig_id.is_some_and(|cid| cid != locus.contig_id)
+                || (query.contig_id.is_none()
+                    && query.contig.as_deref().is_some_and(|c| c != locus.contig))
                 || query
                     .start_0based
                     .is_some_and(|s| locus.end_0based_excl <= s)
@@ -501,8 +481,9 @@ impl TrCatalog {
             }
             let stats = locus.stats(query.min_span_reads, query.live_subjects.as_ref());
             let motif_idx = locus.target_motif_idx();
-            let mut all_alleles: Vec<(GlobalSubjectId, u32)> =
-                Vec::with_capacity(locus.calls.len().saturating_mul(2));
+            let mut sorted_bps: Vec<u32> = Vec::with_capacity(locus.calls.len().saturating_mul(2));
+            let mut total_sums = (0_usize, 0.0_f64, 0.0_f64);
+            let mut per_sub_sums: BTreeMap<GlobalSubjectId, (usize, f64, f64)> = BTreeMap::new();
             for c in &locus.calls {
                 if query
                     .live_subjects
@@ -515,11 +496,18 @@ impl TrCatalog {
                     if query.min_span_reads == 0
                         || a.span_reads.is_some_and(|sd| sd >= query.min_span_reads)
                     {
-                        all_alleles.push((c.subject_id, a.length_bp));
+                        sorted_bps.push(a.length_bp);
+                        let d = f64::from(a.length_bp) - stats.median_bp;
+                        total_sums.0 = total_sums.0.saturating_add(1);
+                        total_sums.1 += d;
+                        total_sums.2 += d * d;
+                        let entry = per_sub_sums.entry(c.subject_id).or_insert((0, 0.0, 0.0));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 += d;
+                        entry.2 += d * d;
                     }
                 }
             }
-            let mut sorted_bps: Vec<u32> = all_alleles.iter().map(|&(_, bp)| bp).collect();
             sorted_bps.sort_unstable();
             let motif_floor = f64::from(locus.primary_motif_bp()).max(1.0);
             for call in &locus.calls {
@@ -536,8 +524,11 @@ impl TrCatalog {
                 {
                     continue;
                 }
-                let scale =
-                    robust_scale_loo(stats.mad_bp, &all_alleles, call.subject_id, motif_floor);
+                let sub_sum = per_sub_sums
+                    .get(&call.subject_id)
+                    .copied()
+                    .unwrap_or((0, 0.0, 0.0));
+                let scale = robust_scale_loo_sums(stats.mad_bp, total_sums, sub_sum, motif_floor);
                 let max_bp = call.max_bp();
                 let max_units = call.max_units_for(motif_idx);
                 let z_score = (f64::from(max_bp) - stats.median_bp) / scale;
@@ -547,7 +538,11 @@ impl TrCatalog {
                 } else {
                     u32_to_f64_len(rank) / u32_to_f64_len(sorted_bps.len())
                 };
-                let clinical_class = locus.classify_call(call);
+                let is_one_x = query
+                    .subject_is_one_x
+                    .as_ref()
+                    .and_then(|m| m.get(&call.subject_id).copied());
+                let clinical_class = locus.classify_call(call, is_one_x);
                 let pathogenic_flag = clinical_class == TrClinicalClass::Pathogenic;
                 if query.min_repeat_units.is_some_and(|m| max_units < m)
                     || query.min_repeat_bp.is_some_and(|m| max_bp < m)
@@ -569,8 +564,8 @@ impl TrCatalog {
                     subject_id: call.subject_id,
                     hap1_bp: call.hap1().map(|a| a.length_bp),
                     hap2_bp: call.hap2().map(|a| a.length_bp),
-                    hap1_units: call.hap1().map(|a| a.units_for(motif_idx)),
-                    hap2_units: call.hap2().map(|a| a.units_for(motif_idx)),
+                    hap1_units: call.hap1().and_then(|a| a.units_for(motif_idx)),
+                    hap2_units: call.hap2().and_then(|a| a.units_for(motif_idx)),
                     max_bp,
                     max_units,
                     min_span_reads: call.min_span_reads(),

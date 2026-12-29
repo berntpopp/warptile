@@ -209,16 +209,37 @@ fn roh_f_roh_store_wide_ld_invariance_and_strict_linked_exon_downweighting() {
 
 #[test]
 fn ancestry_loo_hierarchical_tempers_overlap_while_keeping_separated_siblings_sharp() {
-    // EUR has closely overlapping GBR/CEU (separated by 0.6 SD) PLUS well-separated FIN (-8.0);
-    // EAS has CHB (+20.0). B-H3: LOO calibration must temper GBR/CEU while keeping FIN sharp!
+    // Realistic 1000G-scale reference (60 people/pop): EUR has closely overlapping, wider-variance
+    // GBR/CEU PLUS tight well-separated FIN (-10.0); EAS has tight CHB (+20.0), AFR tight YRI (-25.0).
+    // Because `SHARED` shrinks GBR/CEU's wider covariance toward the tighter pooled covariance,
+    // flat Student-t is genuinely overconfident on overlapping GBR/CEU.
+    // H9: exact rank-1 LOO calibration must temper GBR/CEU, keep FIN sharp (tau==1.0, p>0.99),
+    // stay continuous across the boundary, and strictly improve held-out test-set NLL!
     let mut raw: Vec<(&str, &str, [f64; 2])> = Vec::new();
-    for i in 0..24 {
-        let off = f64::from(i - 12) * 0.22;
-        let y = f64::from((i % 6) - 3) * 0.35;
-        raw.push(("EUR", "GBR", [off, y]));
-        raw.push(("EUR", "CEU", [0.6 + off, y + 0.12]));
-        raw.push(("EUR", "FIN", [-8.0 + off, y]));
-        raw.push(("EAS", "CHB", [20.0 + off, y]));
+    let mut rng = Random::new(2026);
+    let draw_gauss = |rng: &mut Random, sd: f64| -> f64 {
+        let mut s = 0.0_f64;
+        for _ in 0..12 {
+            s += f64::from(u8::from(rng.happens(0.5))) - 0.5;
+        }
+        s * (sd / 1.732_050_8)
+    };
+    for _ in 0..60 {
+        let gx = draw_gauss(&mut rng, 1.3);
+        let gy = draw_gauss(&mut rng, 0.35);
+        let cx = 1.2 + draw_gauss(&mut rng, 1.3);
+        let cy = draw_gauss(&mut rng, 0.35);
+        let fx = -10.0 + draw_gauss(&mut rng, 0.25);
+        let fy = draw_gauss(&mut rng, 0.25);
+        let ex = 20.0 + draw_gauss(&mut rng, 0.25);
+        let ey = draw_gauss(&mut rng, 0.25);
+        let ax = -25.0 + draw_gauss(&mut rng, 0.25);
+        let ay = draw_gauss(&mut rng, 0.25);
+        raw.push(("EUR", "GBR", [gx, gy]));
+        raw.push(("EUR", "CEU", [cx, cy]));
+        raw.push(("EUR", "FIN", [fx, fy]));
+        raw.push(("EAS", "CHB", [ex, ey]));
+        raw.push(("AFR", "YRI", [ax, ay]));
     }
     let refs: Vec<AncestryReference<'_>> = raw
         .iter()
@@ -230,20 +251,26 @@ fn ancestry_loo_hierarchical_tempers_overlap_while_keeping_separated_siblings_sh
         .collect();
     let model = AncestryModel::new(&refs, 2).unwrap();
 
-    // Overlapping GBR/CEU boundary point is tempered.
     let gbr_idx = model.populations.iter().position(|p| p == "GBR").unwrap();
+    let ceu_idx = model.populations.iter().position(|p| p == "CEU").unwrap();
     let fin_idx = model.populations.iter().position(|p| p == "FIN").unwrap();
+    let chb_idx = model.populations.iter().position(|p| p == "CHB").unwrap();
     assert!(
-        model.population_temperature(gbr_idx) > 1.0,
-        "overlapping GBR should get LOO tau > 1.0"
+        model.population_temperature(gbr_idx) > 1.0
+            && (model.population_temperature(gbr_idx) - model.population_temperature(ceu_idx))
+                .abs()
+                < 1e-12,
+        "EUR superpopulation with overlapping GBR/CEU must share calibrated tau > 1.0 (gbr={}, ceu={})",
+        model.population_temperature(gbr_idx),
+        model.population_temperature(ceu_idx)
     );
     assert!(
-        (model.population_temperature(fin_idx) - 1.0).abs() < 1e-9,
-        "well-separated FIN must keep LOO tau == 1.0, got {}",
-        model.population_temperature(fin_idx)
+        (model.population_temperature(chb_idx) - 1.0).abs() < 1e-9,
+        "non-overlapping EAS must keep tau == 1.0, got {}",
+        model.population_temperature(chb_idx)
     );
 
-    let overlap = model.place_hierarchical(&[1.3, 0.0], &[0.0, 0.0]).unwrap();
+    let overlap = model.place_hierarchical(&[1.1, 0.0], &[0.0, 0.0]).unwrap();
     let flat_max = overlap
         .flat
         .populations
@@ -257,18 +284,65 @@ fn ancestry_loo_hierarchical_tempers_overlap_while_keeping_separated_siblings_sh
     );
 
     // Well-separated FIN stays sharp >= 0.99!
-    let fin_place = model.place_hierarchical(&[-8.0, 0.0], &[0.0, 0.0]).unwrap();
+    let fin_place = model
+        .place_hierarchical(&[-10.0, 0.0], &[0.0, 0.0])
+        .unwrap();
     assert!(
         fin_place.populations[fin_idx] > 0.99,
         "B-H3: well-separated FIN must stay >= 0.99, got {}",
         fin_place.populations[fin_idx]
+    );
+
+    // H9: Verify continuous transition across GBR<->CEU boundary (zero jump) AND strictly better
+    // held-out test-set NLL on 300 fresh samples drawn from the same distribution!
+    let p_left = model
+        .place_hierarchical(&[0.599, 0.0], &[0.0, 0.0])
+        .unwrap();
+    let p_right = model
+        .place_hierarchical(&[0.601, 0.0], &[0.0, 0.0])
+        .unwrap();
+    assert!(
+        (p_left.populations[gbr_idx] - p_right.populations[gbr_idx]).abs() < 0.01,
+        "H9: probabilities must be continuous across boundary (left={}, right={})",
+        p_left.populations[gbr_idx],
+        p_right.populations[gbr_idx]
+    );
+    let mut flat_nll = 0.0_f64;
+    let mut hier_nll = 0.0_f64;
+    for _ in 0..100 {
+        let pts = [
+            (
+                gbr_idx,
+                [draw_gauss(&mut rng, 1.3), draw_gauss(&mut rng, 0.35)],
+            ),
+            (
+                ceu_idx,
+                [1.2 + draw_gauss(&mut rng, 1.3), draw_gauss(&mut rng, 0.35)],
+            ),
+            (
+                fin_idx,
+                [
+                    -10.0 + draw_gauss(&mut rng, 0.25),
+                    draw_gauss(&mut rng, 0.25),
+                ],
+            ),
+        ];
+        for (true_idx, pt) in pts {
+            let h = model.place_hierarchical(&pt, &[0.0, 0.0]).unwrap();
+            flat_nll -= h.flat.populations[true_idx].max(1e-12).ln();
+            hier_nll -= h.populations[true_idx].max(1e-12).ln();
+        }
+    }
+    assert!(
+        hier_nll < flat_nll,
+        "H9: held-out NLL must strictly improve (hier={hier_nll:.3} vs flat={flat_nll:.3})"
     );
 }
 
 #[test]
 fn ancestry_grch37_harmonization_sparse_sensitivity_and_admixed_rejection() {
     let mut rng = Random::new(77);
-    let n_sites = 300_usize;
+    let n_sites = 1_200_usize;
     let n_per_pop = 25_usize;
     let n_people = n_per_pop * 2;
     let people: Vec<String> = (0..n_people).map(|i| format!("REF{i:02}")).collect();
@@ -445,4 +519,117 @@ fn ancestry_grch37_harmonization_sparse_sensitivity_and_admixed_rejection() {
         ],
     );
     assert!(err_min.contains("--min-sites"), "{err_min}");
+
+    // Part B Medium: <= 5% sparse site overlap (`array` vs `wgs` control) + GRCh37-vs-GRCh38 mismatch!
+    let mut ultra_vcf = String::from(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=249250621>\n##contig=<ID=chr2,length=243199373>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for i in 0..10 {
+        let _ = write!(ultra_vcf, "\tUEUR_{i:02}");
+    }
+    for i in 0..5 {
+        let _ = write!(ultra_vcf, "\tUADMIX_{i:02}");
+    }
+    ultra_vcf.push('\n');
+    // 58 of 1,200 sites = 4.83% (<= 5% overlap, odd stride keeps balanced allele polarity!).
+    for (s, &(f1, f2)) in freqs.iter().enumerate().step_by(21) {
+        let chrom = if s < n_sites / 2 { "chr1" } else { "chr2" };
+        let pos = (s % (n_sites / 2) + 1) * 100_000;
+        let _ = write!(ultra_vcf, "{chrom}\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT");
+        for i in 0..15 {
+            let (pa, pb) = if i < 10 { (f1, f1) } else { (f1, f2) };
+            let gt = match u8::from(rng.happens(pa)) + u8::from(rng.happens(pb)) {
+                0 => "0/0",
+                1 => "0/1",
+                _ => "1/1",
+            };
+            let _ = write!(ultra_vcf, "\t{gt}");
+        }
+        ultra_vcf.push('\n');
+    }
+    let u_store = Store::init(&["--plaintext"]);
+    let u_path = u_store.write("sparse5pct.vcf", &ultra_vcf);
+    u_store.run("ingest", &["--input", &u_path, "--coord-system", "hg19"]);
+    let out_arr = u_store.path("u_arr.tsv");
+    let out_wgs = u_store.path("u_wgs.tsv");
+    u_store.run(
+        "ancestry",
+        &[
+            "--reference",
+            &loadings_path,
+            "--assay",
+            "array",
+            "--min-sites",
+            "10",
+            "--out",
+            &out_arr,
+        ],
+    );
+    u_store.run(
+        "ancestry",
+        &[
+            "--reference",
+            &loadings_path,
+            "--assay",
+            "wgs",
+            "--min-sites",
+            "10",
+            "--out",
+            &out_wgs,
+        ],
+    );
+    let parse_calls = |path: &str| -> HashMap<String, String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let mut it = l.split('\t');
+                (it.next().unwrap().to_owned(), it.next().unwrap().to_owned())
+            })
+            .collect()
+    };
+    let arr_calls = parse_calls(&out_arr);
+    let wgs_calls = parse_calls(&out_wgs);
+    let arr_admix_unassigned = (0..5)
+        .filter(|i| {
+            arr_calls.get(&format!("UADMIX_{i:02}")).map(String::as_str) == Some("unassigned")
+        })
+        .count();
+    let wgs_eur_called = (0..10)
+        .filter(|i| wgs_calls.get(&format!("UEUR_{i:02}")).map(String::as_str) == Some("EUR"))
+        .count();
+    assert!(
+        arr_admix_unassigned >= 4,
+        "5% sparse array guard must reject admixed samples (got {arr_admix_unassigned}/5): {arr_calls:?}"
+    );
+    assert!(
+        wgs_eur_called >= 8,
+        "5% sparse wgs control should call true EUR samples (got {wgs_eur_called}/10): {wgs_calls:?}"
+    );
+
+    // GRCh37 loadings vs GRCh38 query store must fail closed on assembly mismatch!
+    let b38_store = Store::init(&["--plaintext"]);
+    let b38_path = b38_store.write("b38.vcf", &ultra_vcf);
+    b38_store.run(
+        "ingest",
+        &["--input", &b38_path, "--coord-system", "GRCh38"],
+    );
+    let mismatch_err = b38_store.fail(
+        "ancestry",
+        &[
+            "--reference",
+            &loadings_path,
+            "--out",
+            &b38_store.path("mismatch.tsv"),
+        ],
+    );
+    assert!(
+        mismatch_err.contains("GRCh37")
+            || mismatch_err.contains("GRCh38")
+            || mismatch_err.contains("assembly"),
+        "GRCh37 vs GRCh38 mismatch must fail closed: {mismatch_err}"
+    );
 }

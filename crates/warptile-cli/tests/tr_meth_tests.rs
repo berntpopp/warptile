@@ -198,7 +198,7 @@ fn trgt_per_motif_recessive_premutation_gangstr_and_region_contract() {
     ]);
     assert_eq!(qr["hits"], 1);
 
-    // A-M8: unknown sample must fail closed.
+    // A-M8: unknown sample must fail closed on ingest AND query.
     let bad_vcf = store.write(
         "bad.vcf",
         "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tUNKNOWN_PERSON\n\
@@ -216,6 +216,54 @@ fn trgt_per_motif_recessive_premutation_gangstr_and_region_contract() {
     assert!(!bad_out.status.success());
     let err = String::from_utf8_lossy(&bad_out.stderr);
     assert!(err.contains("UNKNOWN_PERSON"), "{err}");
+
+    let bad_q = warptile(&[
+        "tr",
+        "query",
+        "--store",
+        &store_path,
+        "--plaintext",
+        "--samples",
+        "GHOST_SAMPLE",
+        "--out",
+        &store.path("ghost.tsv"),
+    ]);
+    assert!(!bad_q.status.success());
+
+    // Contig alias ingest (`X` instead of `chrX`) queried via `--region chrX:...`.
+    let alias_vcf = store.write(
+        "alias.vcf",
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPROBAND\n\
+         X\t67545317\t.\tCAG\t<STR45>\t.\tPASS\tTRID=AR;END=67545385;MOTIFS=CAG\tGT:AL:MC\t1|2:66,135:22,45\n",
+    );
+    run_json(&[
+        "tr",
+        "ingest",
+        "--store",
+        &store_path,
+        "--plaintext",
+        "--input",
+        &alias_vcf,
+    ]);
+    let ar_tsv = store.path("ar_alias.tsv");
+    let qr_ar = run_json(&[
+        "tr",
+        "query",
+        "--store",
+        &store_path,
+        "--plaintext",
+        "--region",
+        "chrX:67545300-67545400",
+        "--out",
+        &ar_tsv,
+    ]);
+    assert_eq!(qr_ar["hits"], 1);
+    let ar_text = fs::read_to_string(&ar_tsv).unwrap();
+    // PROBAND is female (XX), heterozygous for AR (22/45) -> X-linked recessive `carrier`, NOT pathogenic!
+    assert!(
+        ar_text.contains("AR\tchrX\t") && ar_text.contains("\tcarrier\tno"),
+        "{ar_text}"
+    );
 }
 
 #[test]
@@ -311,7 +359,8 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
         ]);
     }
 
-    // A-B6: verify encrypted `0600` shard files on disk contain NO plaintext `PROBAND` string.
+    // A-B6 + H8: verify encrypted `0600` shard files (with per-(contig,subject) `c*_s*.wmeth`
+    // naming) contain NO plaintext `PROBAND` string.
     for sub in ["tr", "meth"] {
         let dir = std::path::PathBuf::from(&store_path)
             .join("warptile_meta")
@@ -321,6 +370,14 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
             .map(|e| e.unwrap().path())
             .collect();
         assert!(!files.is_empty(), "expected shards in {}", dir.display());
+        if sub == "meth" {
+            assert!(
+                files
+                    .iter()
+                    .all(|f| f.file_name().unwrap().to_str().unwrap().contains("_s")),
+                "meth shards must be per-(contig, subject): {files:?}"
+            );
+        }
         for f in files {
             let bytes = fs::read(&f).unwrap();
             assert!(
@@ -384,6 +441,107 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
         .split('\t')
         .collect();
     assert!(fmr1_p[15].parse::<f64>().unwrap() > 10.0, "{fmr1_p:?}");
+
+    // Contig alias methylation ingest (`15` instead of `chr15`) replaces/matches `chr15` BED query,
+    // and unknown `--samples` fails closed.
+    let alias_bed = store.write(
+        "ctrl1_alias.bed",
+        "15\t25200100\t25200101\t80.0\tcombined\t20\t16\t4\t0.1\n",
+    );
+    run_json(&[
+        "meth",
+        "ingest",
+        "--store",
+        &store_path,
+        "--input",
+        &alias_bed,
+        "--sample",
+        "CTRL1",
+        "--haplotype",
+        "unphased",
+    ]);
+    let alias_q = store.path("meth_alias.tsv");
+    run_json(&[
+        "meth",
+        "query",
+        "--store",
+        &store_path,
+        "--region",
+        "chr15:25200050-25200150",
+        "--samples",
+        "CTRL1",
+        "--out",
+        &alias_q,
+    ]);
+    assert!(
+        fs::read_to_string(&alias_q)
+            .unwrap()
+            .contains("\tchr15\t25200049\t25200150\t5mC\tCTRL1\t1\t")
+    );
+    let bad_meth_q = warptile(&[
+        "meth",
+        "query",
+        "--store",
+        &store_path,
+        "--region",
+        "chr15:25200050-25200150",
+        "--samples",
+        "NO_SUCH_SAMPLE",
+        "--out",
+        &store.path("bad_meth.tsv"),
+    ]);
+    assert!(!bad_meth_q.status.success());
+
+    // B1 (set-aside retention): give CTRL1 (subject 2) a set-aside callset 99 (`--keep-current`),
+    // then delete its active callset 2. CTRL1 is now set-aside only (hidden from queries, NOT in
+    // `live_subjects`), yet its TR/meth rows MUST be retained and reappear once CTRL1 is active again!
+    let ctrl1_v2_vcf = store.write(
+        "ctrl1_v2.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tCTRL1\nchr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+    );
+    store.run(
+        "ingest",
+        &[
+            "--input",
+            &ctrl1_v2_vcf,
+            "--subject-id",
+            "2",
+            "--callset-id",
+            "99",
+            "--keep-current",
+        ],
+    );
+    store.run("delete", &["--callset-id", "2"]);
+    let hidden_tr = store.path("hidden_tr.tsv");
+    run_json(&["tr", "query", "--store", &store_path, "--out", &hidden_tr]);
+    assert!(!fs::read_to_string(&hidden_tr).unwrap().contains("CTRL1"));
+    store.run("callsets", &["--use", "99"]);
+    let restored_tr = store.path("restored_tr.tsv");
+    run_json(&["tr", "query", "--store", &store_path, "--out", &restored_tr]);
+    assert!(
+        fs::read_to_string(&restored_tr)
+            .unwrap()
+            .contains("\tCTRL1\t"),
+        "set-aside subject CTRL1 must retain TR data after restore"
+    );
+    let restored_meth = store.path("restored_meth.tsv");
+    run_json(&[
+        "meth",
+        "query",
+        "--store",
+        &store_path,
+        "--region",
+        "chr15:25200050-25200150",
+        "--out",
+        &restored_meth,
+    ]);
+    assert!(
+        fs::read_to_string(&restored_meth)
+            .unwrap()
+            .contains("\tCTRL1\t"),
+        "set-aside subject CTRL1 must retain meth data after restore"
+    );
 
     // A-B6 GDPR erasure: crypto-shred PROBAND (subject_id 1) and confirm PROBAND disappears from both `tr` and `meth`.
     store.run("delete", &["--shred-subject", "1"]);

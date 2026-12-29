@@ -5,10 +5,10 @@ mod scan;
 #[path = "analytics_diagnose_types.rs"]
 mod types;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{
-    ContigPloidyKind, CoreError, GlobalSubjectId, PrecedenceOrder, VariantClass, WindowId,
+    ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, PrecedenceOrder, VariantClass, WindowId,
 };
 use warptile_stripe::annotation::ClinVarSignificance;
 
@@ -125,14 +125,14 @@ impl WarptileEngine {
         let mut scanned = 0_u64;
         let mut filtered_internal = 0_u64;
         let mut raw_hits: Vec<RawHit> = Vec::new();
-        let mut mendelian = MendelianTally::default();
+        let mut mendelian_by_contig: BTreeMap<ContigId, MendelianTally> = BTreeMap::new();
         let max_af = params.max_internal_af.max(params.max_dominant_af);
 
         map_in_order(
             &windows,
             |&window| {
                 self.leaving_tile_cache(window, || {
-                    scan_diagnose_window(
+                    let res = scan_diagnose_window(
                         ctx,
                         &index,
                         window,
@@ -149,18 +149,26 @@ impl WarptileEngine {
                         max_af,
                         params.min_bg_ac_to_filter,
                         params.min_internal_an,
-                    )
+                    )?;
+                    Ok((window.contig, res))
                 })
             },
-            |(w_scanned, w_filtered, w_mend, hits)| {
+            |(contig, (w_scanned, w_filtered, w_mend, hits))| {
                 scanned = scanned.saturating_add(w_scanned);
                 filtered_internal = filtered_internal.saturating_add(w_filtered);
-                mendelian.sites = mendelian.sites.saturating_add(w_mend.sites);
-                mendelian.errors = mendelian.errors.saturating_add(w_mend.errors);
+                let entry = mendelian_by_contig.entry(contig).or_default();
+                entry.sites = entry.sites.saturating_add(w_mend.sites);
+                entry.errors = entry.errors.saturating_add(w_mend.errors);
                 raw_hits.extend(hits);
                 Ok::<(), CoreError>(())
             },
         )?;
+        let mendelian = mendelian_by_contig
+            .values()
+            .fold(MendelianTally::default(), |acc, t| MendelianTally {
+                sites: acc.sites.saturating_add(t.sites),
+                errors: acc.errors.saturating_add(t.errors),
+            });
 
         let (roh_segments, f_roh) = if params.evaluate_roh {
             let roh_req = RohRequest {
@@ -183,7 +191,7 @@ impl WarptileEngine {
             (Vec::new(), None)
         };
 
-        let (upd_segments, pedigree_sanity) =
+        let (mut upd_segments, pedigree_sanity) =
             if let (Some(father), Some(mother)) = (request.father, request.mother) {
                 if params.evaluate_upd {
                     let trio = Trio {
@@ -198,24 +206,40 @@ impl WarptileEngine {
                         request.region,
                         &params.upd_params,
                     )?;
+                    let upd_contigs: BTreeSet<ContigId> =
+                        upd.segments.iter().map(|s| s.contig).collect();
                     let sanity = upd.trios.first().map(|t| {
-                        let sites = t.sites.max(mendelian.sites);
-                        let errors = if t.sites > 0 {
-                            t.impossible
+                        let real_focal_upd = !upd_contigs.is_empty() && t.contigs <= 2;
+                        let (chk_sites, chk_errors) = if real_focal_upd {
+                            // Exclude true focal (1-2 contig) UPD chromosomes from non-paternity check.
+                            mendelian_by_contig
+                                .iter()
+                                .filter(|(c, _)| !upd_contigs.contains(c))
+                                .fold((0_u64, 0_u64), |(s, e), (_, m)| {
+                                    (s.saturating_add(m.sites), e.saturating_add(m.errors))
+                                })
                         } else {
-                            mendelian.errors
+                            let sites = t.sites.max(mendelian.sites);
+                            let errors = if t.sites > 0 {
+                                t.impossible
+                            } else {
+                                mendelian.errors
+                            };
+                            (sites, errors)
                         };
-                        let rate = if sites > 0 {
-                            u64_to_f64(errors) / u64_to_f64(sites)
+                        let rate = if chk_sites > 0 {
+                            u64_to_f64(chk_errors) / u64_to_f64(chk_sites)
                         } else {
                             0.0
                         };
                         PedigreeSanity {
-                            sites_checked: sites,
-                            mendelian_errors: errors,
+                            sites_checked: chk_sites,
+                            mendelian_errors: chk_errors,
                             mendelian_error_rate: rate,
                             doubtful_parents: t.contigs > 2
-                                || (sites >= 10 && errors.saturating_mul(20) > sites),
+                                || (chk_errors >= 3
+                                    && chk_sites >= 10
+                                    && chk_errors.saturating_mul(20) > chk_sites),
                         }
                     });
                     (upd.segments, sanity)
@@ -231,7 +255,8 @@ impl WarptileEngine {
                             sites_checked: mendelian.sites,
                             mendelian_errors: mendelian.errors,
                             mendelian_error_rate: rate,
-                            doubtful_parents: mendelian.sites >= 10
+                            doubtful_parents: mendelian.errors >= 3
+                                && mendelian.sites >= 10
                                 && mendelian.errors.saturating_mul(20) > mendelian.sites,
                         }),
                     )
@@ -241,6 +266,9 @@ impl WarptileEngine {
             };
 
         let trust_parents = !pedigree_sanity.is_some_and(|s| s.doubtful_parents);
+        if !trust_parents {
+            upd_segments.clear();
+        }
 
         let qualifying: Vec<usize> = raw_hits
             .iter()
@@ -315,13 +343,9 @@ impl WarptileEngine {
                     && hit.proband_expected_ploidy >= 2);
             let mut clinvar_rescued = rescue && exceeds_gnomad;
 
-            let (inheritance, partner_pos) = if is_de_novo {
-                let fail = exceeds_bg_af(params.max_dominant_af) || hit.bg_hom > 0;
-                if fail && !rescue {
-                    filtered_internal = filtered_internal.saturating_add(1);
-                    continue;
-                }
-                clinvar_rescued |= fail;
+            let dom_fail = exceeds_bg_af(params.max_dominant_af) || hit.bg_hom > 0;
+            let (inheritance, partner_pos) = if is_de_novo && (!dom_fail || rescue) {
+                clinvar_rescued |= dom_fail;
                 (InheritanceClass::DeNovo, None)
             } else if hit.contig_kind == ContigPloidyKind::Mitochondrial {
                 let fail = exceeds_bg_af(params.max_internal_af);

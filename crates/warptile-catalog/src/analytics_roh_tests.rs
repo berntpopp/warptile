@@ -93,8 +93,11 @@ fn f_roh_handles_zero_denominator_and_overflow_bounds() {
 fn pairwise_r2_bias_correction_keeps_linked_at_one_and_unlinked_low() {
     let a = vec![0, 0, 1, 1, 2, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 2];
     let linked = a.clone();
-    assert!((pairwise_r2_adjusted(&a, &linked, 20) - 1.0).abs() < 1e-9);
+    assert!((pairwise_r2_adjusted(&a, &linked, 20).unwrap() - 1.0).abs() < 1e-9);
     // Orthogonal pattern across 20 subjects.
     let unlinked = vec![0, 2, 0, 2, 0, 2, 1, 1, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 1, 1];
-    assert!(pairwise_r2_adjusted(&a, &unlinked, 20) < 0.05);
+    assert!(pairwise_r2_adjusted(&a, &unlinked, 20).unwrap() < 0.05);
+    // Fewer than min_cohort usable diploid genotypes returns None (skipped).
+    let short = vec![0, 1, 2, 0, 1];
+    assert!(pairwise_r2_adjusted(&short, &short, 20).is_none());
 }

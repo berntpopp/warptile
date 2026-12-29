@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::bits::numbers;
 use warptile_core::{
-    AlleleUid, AlleleUidHashMap, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId,
-    PrecedenceOrder, SexKaryotype, VariantClass, WindowId, expected_ploidy,
+    AlleleUid, AlleleUidHashMap, ConsequenceClass, ContigId, ContigPloidyKind, CoreError,
+    GlobalSubjectId, PrecedenceOrder, SexKaryotype, VariantClass, WindowId, expected_ploidy,
 };
 
 use super::{DiagnoseAlleleAnnotation, DiagnoseParams, DiagnoseRequest, InheritanceClass};
@@ -319,6 +319,9 @@ pub(super) fn resolve_compound_hets(
             continue;
         }
         if let Some(ann) = ann {
+            if is_low_impact_only(ann) {
+                continue;
+            }
             for gene in ann.all_genes() {
                 by_gene.entry(gene).or_default().push(idx);
             }
@@ -354,6 +357,18 @@ pub(super) fn resolve_compound_hets(
     info
 }
 
+fn is_low_impact_only(ann: &DiagnoseAlleleAnnotation) -> bool {
+    if ann.is_clinvar_plp_rescue()
+        || ann.scores.spliceai_ds_max.is_some_and(|s| s >= 0.2)
+        || ann.consequences.is_empty()
+    {
+        return false;
+    }
+    ann.consequences
+        .iter()
+        .all(|c| matches!(c, ConsequenceClass::Synonymous | ConsequenceClass::Intronic))
+}
+
 fn classify_compound_pair(
     a: &RawHit,
     b: &RawHit,
@@ -361,6 +376,10 @@ fn classify_compound_pair(
     phase_b: Option<((u8, Option<u32>), bool)>,
     trust_parents: bool,
 ) -> InheritanceClass {
+    // Two distinct heterozygous ALT alleles at the same diploid locus (`1/2`) are inherently in trans.
+    if a.contig == b.contig && a.pos == b.pos && a.uid != b.uid {
+        return InheritanceClass::CompoundHetTrans;
+    }
     if trust_parents {
         let origin = |h: &RawHit| -> Option<bool> {
             match (h.father_copies, h.mother_copies) {

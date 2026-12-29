@@ -28,24 +28,36 @@ fn sample_gamete(rng: &mut Random, h: [u8; 2]) -> u8 {
     h[usize::from(rng.happens(0.5))]
 }
 
-/// Runs `warptile` as a child process via Python `os.wait4` to measure the child's exact Linux
-/// kernel peak RSS (`ru_maxrss` in KiB) without any `unsafe` Rust code.
+/// Runs `warptile` as a child process via Python `os.wait4` while draining stdout and stderr
+/// concurrently with `selectors` (no pipe deadlock) to measure exact Linux kernel `ru_maxrss` (KiB).
 fn run_warptile_with_peak_rss(args: &[&str]) -> (serde_json::Value, u64) {
     let bin = env!("CARGO_BIN_EXE_warptile");
     let script = r#"
-import json, os, subprocess, sys
+import json, os, selectors, subprocess, sys
 r_out, w_out = os.pipe()
 r_err, w_err = os.pipe()
 p = subprocess.Popen(sys.argv[1:], stdout=w_out, stderr=w_err)
 os.close(w_out)
 os.close(w_err)
-out = os.fdopen(r_out, "rb").read()
-err = os.fdopen(r_err, "rb").read()
+os.set_blocking(r_out, False)
+os.set_blocking(r_err, False)
+sel = selectors.DefaultSelector()
+sel.register(r_out, selectors.EVENT_READ, "out")
+sel.register(r_err, selectors.EVENT_READ, "err")
+bufs = {"out": bytearray(), "err": bytearray()}
+while sel.get_map():
+    for key, _ in sel.select():
+        chunk = os.read(key.fd, 65536)
+        if not chunk:
+            sel.unregister(key.fd)
+            os.close(key.fd)
+        else:
+            bufs[key.data].extend(chunk)
 _, status, ru = os.wait4(p.pid, 0)
 if status != 0:
-    sys.stderr.buffer.write(err)
+    sys.stderr.buffer.write(bufs["err"])
     sys.exit(os.waitstatus_to_exitcode(status))
-print(json.dumps({"ru_maxrss_kb": int(ru.ru_maxrss), "stdout": out.decode("utf-8")}))
+print(json.dumps({"ru_maxrss_kb": int(ru.ru_maxrss), "stdout": bufs["out"].decode("utf-8")}))
 "#;
     let out = Command::new("python3")
         .arg("-c")
@@ -68,13 +80,14 @@ print(json.dumps({"ru_maxrss_kb": int(ru.ru_maxrss), "stdout": out.decode("utf-8
 
 #[test]
 fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() {
-    // 15 three-generation families x 5 members (GP_M, GP_F, DAD, MOM, KID) = 75 subjects:
-    //  * parent-child (GP_M-DAD, GP_F-DAD, DAD-KID, MOM-KID) = 60 pairs
-    //  * 2nd-degree grandparent-grandchild (GP_M-KID, GP_F-KID) = 30 pairs
+    // 15 three-generation families x 6 members (GP_M, GP_F, DAD, MOM, KID1, KID2) = 90 subjects:
+    //  * parent-child (GP_M-DAD, GP_F-DAD, DAD-KID1/2, MOM-KID1/2) = 90 pairs
+    //  * full siblings (KID1-KID2) = 15 pairs
+    //  * 2nd-degree grandparent-grandchild (GP_M/GP_F - KID1/KID2) = 60 pairs
     //  * all cross-family pairs unrelated (0 false first-degree pairs)
     let mut rng = Random::new(1000);
     let n_fam = 15_usize;
-    let n_people = n_fam * 5;
+    let n_people = n_fam * 6;
     let n_auto_sites = 800_usize;
     let n_chrx_sites = 160_usize;
     let n_chry_sites = 25_usize;
@@ -87,9 +100,10 @@ fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() 
             format!("F{f:02}_GPF"),
             format!("F{f:02}_DAD"),
             format!("F{f:02}_MOM"),
-            format!("F{f:02}_KID"),
+            format!("F{f:02}_KID1"),
+            format!("F{f:02}_KID2"),
         ]);
-        is_male.extend([true, false, true, false, f % 2 == 0]);
+        is_male.extend([true, false, true, false, f % 2 == 0, f % 2 == 1]);
     }
 
     let mut vcf = String::from(
@@ -112,10 +126,11 @@ fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() 
             let gpf = [u8::from(rng.happens(af)), u8::from(rng.happens(af))];
             let dad = [sample_gamete(&mut rng, gpm), sample_gamete(&mut rng, gpf)];
             let mom = [u8::from(rng.happens(af)), u8::from(rng.happens(af))];
-            let kid = [sample_gamete(&mut rng, dad), sample_gamete(&mut rng, mom)];
-            for (k, h) in [gpm, gpf, dad, mom, kid].into_iter().enumerate() {
+            let kid1 = [sample_gamete(&mut rng, dad), sample_gamete(&mut rng, mom)];
+            let kid2 = [sample_gamete(&mut rng, dad), sample_gamete(&mut rng, mom)];
+            for (k, h) in [gpm, gpf, dad, mom, kid1, kid2].into_iter().enumerate() {
                 if s == 0 {
-                    site0_dosage[f * 5 + k] = f64::from(h[0] + h[1]);
+                    site0_dosage[f * 6 + k] = f64::from(h[0] + h[1]);
                 }
                 let _ = write!(vcf, "\t{}|{}", h[0], h[1]);
             }
@@ -181,17 +196,18 @@ fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() 
         }
     }
     assert!(
-        sex_correct >= 73,
-        "sex-check must accurately classify XX/XY (got {sex_correct}/75)"
+        sex_correct >= 88,
+        "sex-check must accurately classify XX/XY (got {sex_correct}/90)"
     );
 
-    // 2. KING relatedness: recover parent-child, 2nd-degree (GP-KID), and 0 false first-degree pairs.
+    // 2. KING relatedness: recover parent-child, full siblings, 2nd-degree (GP-KID), and 0 false first-degree pairs.
     let rel_tsv = store.path("rel.tsv");
     store.run(
         "relatedness",
         &["--out", &rel_tsv, "--min-kinship", "0.0884"],
     );
     let mut pc_found = 0_usize;
+    let mut sib_found = 0_usize;
     let mut second_found = 0_usize;
     let mut false_first = 0_usize;
     for line in fs::read_to_string(&rel_tsv).unwrap().lines().skip(1) {
@@ -208,36 +224,43 @@ fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() 
             }
         } else if rel == "parent_child" {
             pc_found += 1;
+        } else if rel == "siblings" {
+            sib_found += 1;
         } else if rel == "second_degree" {
             second_found += 1;
         }
     }
     assert!(
-        pc_found >= 58,
-        "expected >=58/60 parent-child, got {pc_found}"
+        pc_found >= 86,
+        "expected >=86/90 parent-child, got {pc_found}"
     );
     assert!(
-        second_found >= 24,
-        "expected >=24/30 2nd-degree GP-KID pairs, got {second_found}"
+        sib_found >= 13,
+        "expected >=13/15 full-sibling pairs, got {sib_found}"
+    );
+    assert!(
+        second_found >= 48,
+        "expected >=48/60 2nd-degree GP-KID pairs, got {second_found}"
     );
     assert_eq!(
         false_first, 0,
         "expected 0 cross-family false first-degree pairs"
     );
 
-    // 3. `gwas --related`: BOTH power on causal trait AND null calibration (`lambda_GC`) on pure
-    //    family-correlated null trait (B-H5).
+    // 3. `gwas --related` vs unrelated baseline: BOTH power on causal trait AND null `lambda_GC`
+    //    deflation relative to naive unrelated OLS on a strongly family-clustered null trait!
     let mut pheno = String::from("sample\ty_causal\ty_null\n");
     for (idx, name) in names.iter().enumerate() {
-        let fam_eff = f64::from(u8::try_from(idx / 5).unwrap()) * 0.5;
+        let fam_idx = f64::from(u8::try_from(idx / 6).unwrap());
         let eps1 = if rng.happens(0.5) { 0.25 } else { -0.25 };
         let eps2 = (f64::from(u8::try_from((idx * 17) % 11).unwrap()) - 5.0) * 0.15;
-        let y_causal = 3.0 * site0_dosage[idx] + fam_eff + eps1;
-        let y_null = fam_eff + eps2;
+        let y_causal = 3.0 * site0_dosage[idx] + 0.5 * fam_idx + eps1;
+        let y_null = 2.0 * fam_idx + eps2;
         let _ = writeln!(pheno, "{name}\t{y_causal:.4}\t{y_null:.4}");
     }
     let pheno_path = store.write("pheno.tsv", &pheno);
-    let gwas_out = store.path("gwas_related.tsv");
+    let gwas_rel_out = store.path("gwas_related.tsv");
+    let gwas_base_out = store.path("gwas_baseline.tsv");
     store.run(
         "gwas",
         &[
@@ -246,35 +269,43 @@ fn pedigree_family_calibration_king_2nd_degree_sex_check_and_gwas_null_lambda() 
             "--related",
             &rel_tsv,
             "--out",
-            &gwas_out,
+            &gwas_rel_out,
         ],
     );
-    let mut site0_causal_p = 1.0_f64;
-    let mut null_chi2 = Vec::new();
-    for line in fs::read_to_string(&gwas_out).unwrap().lines().skip(1) {
-        let cols: Vec<&str> = line.split('\t').collect();
-        let trait_name = cols[5];
-        if trait_name == "y_causal" && cols[0] == "chr1" && cols[1] == "50000" {
-            site0_causal_p = cols[12].parse().unwrap();
-        } else if trait_name == "y_null"
-            && cols[0] == "chr1"
-            && let Ok(stat) = cols[11].parse::<f64>()
-            && stat.is_finite()
-        {
-            null_chi2.push(stat * stat);
+    store.run(
+        "gwas",
+        &["--phenotypes", &pheno_path, "--out", &gwas_base_out],
+    );
+    let parse_lambda = |path: &str| -> (f64, f64) {
+        let mut causal_p = 1.0_f64;
+        let mut null_chi2 = Vec::new();
+        for line in fs::read_to_string(path).unwrap().lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let trait_name = cols[5];
+            if trait_name == "y_causal" && cols[0] == "chr1" && cols[1] == "50000" {
+                causal_p = cols[12].parse().unwrap();
+            } else if trait_name == "y_null"
+                && cols[0] == "chr1"
+                && let Ok(stat) = cols[11].parse::<f64>()
+                && stat.is_finite()
+            {
+                null_chi2.push(stat * stat);
+            }
         }
-    }
+        assert!(null_chi2.len() >= 300);
+        null_chi2.sort_by(f64::total_cmp);
+        let lambda = null_chi2[null_chi2.len() / 2] / 0.454_936_423_119_572;
+        (causal_p, lambda)
+    };
+    let (site0_causal_p, lambda_rel) = parse_lambda(&gwas_rel_out);
+    let (_, lambda_base) = parse_lambda(&gwas_base_out);
     assert!(
         site0_causal_p < 1e-6,
         "gwas --related power check failed (p={site0_causal_p:e})"
     );
-    assert!(null_chi2.len() >= 300);
-    null_chi2.sort_by(f64::total_cmp);
-    let median_chi2 = null_chi2[null_chi2.len() / 2];
-    let lambda_gc = median_chi2 / 0.454_936_423_119_572;
     assert!(
-        (0.60..=1.45).contains(&lambda_gc),
-        "gwas --related null lambda_GC out of calibrated range: {lambda_gc:.3}"
+        (0.60..=1.45).contains(&lambda_rel) && lambda_rel < lambda_base,
+        "gwas --related must reduce family inflation vs unrelated baseline (related={lambda_rel:.3}, baseline={lambda_base:.3})"
     );
 }
 
@@ -340,7 +371,7 @@ fn panel_3202_bulk_load_child_peak_rss_recall_and_zero_false_pairs() {
     ]);
     assert_eq!(ingest["callset_count"], 3202);
     assert!(
-        child_peak_rss_kb > 1_000 && child_peak_rss_kb < 1_000_000,
+        child_peak_rss_kb > 1_000 && child_peak_rss_kb < 350_000,
         "child warptile peak RSS out of expected range: {child_peak_rss_kb} KiB"
     );
 
@@ -407,23 +438,27 @@ fn panel_3202_bulk_load_child_peak_rss_recall_and_zero_false_pairs() {
 
 #[test]
 fn real_multi_tile_ingest_at_32_rayon_threads_stack_safety_regression() {
-    // B-B3: Run REAL multi-contig, multi-window `warptile ingest` with `RAYON_NUM_THREADS=32`!
+    // B3: Run REAL multi-contig, multi-tile `warptile ingest --bulk-load` with 192 distinct 64 kb
+    // windows across 6 contigs under `RAYON_NUM_THREADS=32` to saturate nested Rayon work-stealing.
     let mut rng = Random::new(32);
     let n_samples = 64_usize;
-    let mut vcf = String::from(
-        "##fileformat=VCFv4.2\n\
-         ##contig=<ID=chr1,length=248956422>\n\
-         ##contig=<ID=chr2,length=242193529>\n\
-         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+    let contigs = ["chr1", "chr2", "chr3", "chr4", "chr5", "chr6"];
+    let mut vcf = String::with_capacity(256 * 1024);
+    vcf.push_str("##fileformat=VCFv4.2\n");
+    for c in contigs {
+        let _ = writeln!(vcf, "##contig=<ID={c},length=248956422>");
+    }
+    vcf.push_str(
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
     );
     for s in 0..n_samples {
         let _ = write!(vcf, "\tT{s:02}");
     }
     vcf.push('\n');
-    // 32 distinct 64 kb windows across chr1 and chr2.
-    for chrom in ["chr1", "chr2"] {
-        for win in 0..16_u32 {
+    // 6 contigs x 32 windows = 192 distinct 64 kb Super-Tile windows (6x oversubscription on 32 threads).
+    for chrom in contigs {
+        for win in 0..32_u32 {
             let pos = win * 100_000 + 1_000;
             let _ = write!(vcf, "{chrom}\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT");
             for _ in 0..n_samples {
@@ -435,7 +470,7 @@ fn real_multi_tile_ingest_at_32_rayon_threads_stack_safety_regression() {
     }
     let store = Store::init(&["--plaintext"]);
     let store_path = store.path("store");
-    let vcf_path = store.write("mt32.vcf", &vcf);
+    let vcf_path = store.write("mt192.vcf", &vcf);
     let out = Command::new(env!("CARGO_BIN_EXE_warptile"))
         .env("RAYON_NUM_THREADS", "32")
         .args([

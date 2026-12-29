@@ -2,13 +2,11 @@
 //! resolution (`PhaseSource`), and TSV formatting for `warptile diagnose`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::io::BufRead as _;
 use std::path::Path;
 
 use warptile_catalog::{
-    CarriedCopies, CarrierRequest, DiagnoseAlleleAnnotation, DiagnoseCandidate, ProbandPhaseMap,
-    WarptileEngine,
+    CarriedCopies, CarrierRequest, DiagnoseAlleleAnnotation, ProbandPhaseMap, WarptileEngine,
 };
 use warptile_core::{
     AlleleUid, AlleleUidHashMap, ConsequenceClass, ConsequenceSet, ContigId, CoreError,
@@ -18,10 +16,8 @@ use warptile_stripe::annotation::{ClinVarSignificance, ClinicalScores};
 
 use crate::analytics_input::find_named;
 use crate::annotation_layer::{AnnotationLayer, Impact, LayerHeader, LayerWindow};
-use crate::cmd_ld::for_each_name;
 use crate::cmd_tr::open_buf_reader;
 use crate::compound_phase::PhaseSource;
-use crate::pca_loadings::by_window;
 use crate::store_meta::StoreMeta;
 
 pub(super) fn read_all_stream(path: &Path) -> Result<String, CoreError> {
@@ -93,18 +89,31 @@ pub(super) fn merge_wann_annotations(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "merges genes, impacts, numeric scores, and ClinVar stars from one .wann window"
+)]
 fn merge_wann_window(
     header: &LayerHeader,
     win: &LayerWindow,
     out: &mut AlleleUidHashMap<DiagnoseAlleleAnnotation>,
 ) -> Result<(), CoreError> {
     let alleles = win.sites.alleles()?;
-    let am_idx = find_field_idx(&header.fields, &["alphamissense", "am_pathogenicity"]);
-    let sai_idx = find_field_idx(&header.fields, &["spliceai", "spliceai_ds_max"]);
-    let cadd_idx = find_field_idx(&header.fields, &["cadd", "cadd_phred"]);
-    let gnomad_idx = find_field_idx(&header.fields, &["gnomad", "gnomad_af", "gnomade_af"]);
+    let am_idx = find_alphamissense_idx(&header.fields);
+    let sai_indices = find_spliceai_ds_indices(&header.fields);
+    let cadd_idx = find_cadd_idx(&header.fields);
+    let gnomad_idx = find_gnomad_af_idx(&header.fields);
     let clnsig_idx = header.text_fields.iter().position(|f| {
-        f.name.to_ascii_lowercase().contains("clnsig") || f.name.eq_ignore_ascii_case("clinvar")
+        let low = f.name.to_ascii_lowercase();
+        low.contains("clnsig") || low == "clinvar" || low == "clinvar_clnsig"
+    });
+    let revstat_text_idx = header.text_fields.iter().position(|f| {
+        let low = f.name.to_ascii_lowercase();
+        low.contains("clnrevstat") || low.contains("clinvar_review") || low == "clinvar_stars"
+    });
+    let revstat_num_idx = header.fields.iter().position(|f| {
+        let low = f.to_ascii_lowercase();
+        low == "clinvar_stars" || low == "clinvar_review_stars"
     });
 
     for (row_idx, &allele_uid) in alleles.iter().enumerate() {
@@ -142,6 +151,10 @@ fn merge_wann_window(
             let v = win.numbers.get(ci)?.get(row_idx, None);
             v.is_finite().then_some(v)
         };
+        let spliceai_ds_max = sai_indices
+            .iter()
+            .filter_map(|&ci| num(Some(ci)))
+            .reduce(f32::max);
         let clnsig = clnsig_idx.and_then(|ci| {
             let cell = win
                 .text
@@ -150,13 +163,34 @@ fn merge_wann_window(
                 .then_some(cell)
                 .and_then(|s| ClinVarSignificance::from_clnsig_str(&s))
         });
+        let clinvar_review_stars = revstat_num_idx
+            .and_then(|ci| num(Some(ci)))
+            .and_then(|v| {
+                let r = v.round();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped within 0..=4"
+                )]
+                (0.0..=4.0).contains(&r).then_some(r as u8)
+            })
+            .or_else(|| {
+                revstat_text_idx.and_then(|ci| {
+                    let cell = win
+                        .text
+                        .cell(&header.text_fields, ci, row_idx, std::iter::empty());
+                    (cell != "NA")
+                        .then_some(cell)
+                        .and_then(|s| parse_clnrevstat_stars(&s))
+                })
+            });
         let scores = ClinicalScores {
             gene_symbol: (!genes.is_empty()).then(|| genes.join(",")),
             alpha_missense: num(am_idx),
-            spliceai_ds_max: num(sai_idx),
+            spliceai_ds_max,
             cadd_v17_phred: num(cadd_idx),
             clinvar_clnsig: clnsig,
-            clinvar_review_stars: clnsig.map(|_| 1),
+            clinvar_review_stars,
             gnomad_af: num(gnomad_idx).map(f64::from),
         };
         let ann = DiagnoseAlleleAnnotation {
@@ -169,11 +203,91 @@ fn merge_wann_window(
     Ok(())
 }
 
-fn find_field_idx(fields: &[String], needles: &[&str]) -> Option<usize> {
+fn find_alphamissense_idx(fields: &[String]) -> Option<usize> {
     fields.iter().position(|f| {
         let low = f.to_ascii_lowercase();
-        needles.iter().any(|n| low == *n || low.contains(n))
+        (low == "alphamissense"
+            || low == "am_pathogenicity"
+            || low.ends_with("_am_pathogenicity")
+            || (low.contains("alphamissense")
+                && !low.contains("class")
+                && !low.contains("rank")
+                && !low.contains("pred")))
+            && !low.ends_with("_class")
     })
+}
+
+/// Matches `SpliceAI` delta-score (`DS`) columns across AG/AL/DG/DL, excluding delta-position (`DP`).
+fn find_spliceai_ds_indices(fields: &[String]) -> Vec<usize> {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let low = f.to_ascii_lowercase();
+            let is_ds = low == "spliceai"
+                || low == "spliceai_ds_max"
+                || low == "spliceai_max_ds"
+                || (low.contains("spliceai")
+                    && !low.contains("_dp_")
+                    && !low.ends_with("_dp")
+                    && (low.contains("_ds_") || low.ends_with("_ds") || low.contains("ds_max")));
+            is_ds.then_some(i)
+        })
+        .collect()
+}
+
+fn find_cadd_idx(fields: &[String]) -> Option<usize> {
+    fields.iter().position(|f| {
+        let low = f.to_ascii_lowercase();
+        low == "cadd"
+            || low == "cadd_phred"
+            || low == "cadd_v17"
+            || low == "cadd_v17_phred"
+            || low.ends_with("_cadd_phred")
+    })
+}
+
+/// Matches gnomAD allele-frequency (`*_AF`) columns, excluding allele counts (`_AC`), `AN`, `nhomalt`.
+fn find_gnomad_af_idx(fields: &[String]) -> Option<usize> {
+    let is_af = |low: &str| {
+        low.contains("gnomad")
+            && !low.contains("_ac")
+            && !low.contains("_an")
+            && !low.contains("nhomalt")
+            && !low.contains("_hom")
+            && (low.ends_with("_af") || low.contains("_af_popmax") || low.ends_with("_af_joint"))
+    };
+    fields
+        .iter()
+        .position(|f| {
+            let low = f.to_ascii_lowercase();
+            low == "gnomad_af" || low == "gnomade_af" || low == "gnomadg_af"
+        })
+        .or_else(|| fields.iter().position(|f| is_af(&f.to_ascii_lowercase())))
+}
+
+fn parse_clnrevstat_stars(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u8>() {
+        return Some(n.min(4));
+    }
+    let low = trimmed.to_ascii_lowercase().replace('_', " ");
+    if low.contains("no assertion") || low.contains("no classification") {
+        Some(0)
+    } else if low.contains("practice guideline") {
+        Some(4)
+    } else if low.contains("reviewed by expert panel") {
+        Some(3)
+    } else if low.contains("multiple submitters") && low.contains("no conflicts") {
+        Some(2)
+    } else if low.contains("criteria provided") {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 pub(super) fn merge_annotation_entry(
@@ -227,21 +341,30 @@ pub(super) fn resolve_proband_phase_sets(
     windows: &[WindowId],
     annotations: &AlleleUidHashMap<DiagnoseAlleleAnnotation>,
 ) -> Result<ProbandPhaseMap, CoreError> {
-    let mut by_contig: BTreeMap<ContigId, Vec<(WindowId, BTreeSet<AlleleUid>)>> = BTreeMap::new();
-    for &win in windows {
-        let alleles: BTreeSet<AlleleUid> = annotations
-            .iter()
-            .filter(|(uid, ann)| {
-                !ann.all_genes().is_empty() && warptile_catalog::allele_window(uid) == Some(win)
-            })
-            .map(|(uid, _)| *uid)
-            .collect();
-        if !alleles.is_empty() {
-            by_contig
-                .entry(win.contig)
-                .or_default()
-                .push((win, alleles));
+    let wanted_windows: BTreeSet<WindowId> = windows.iter().copied().collect();
+    let mut by_window: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
+    for (uid, ann) in annotations {
+        let has_gene = !ann.gene_symbols.is_empty()
+            || ann
+                .scores
+                .gene_symbol
+                .as_deref()
+                .is_some_and(|g| !g.trim().is_empty() && g.trim() != ".");
+        if !has_gene {
+            continue;
         }
+        if let Some(win) = warptile_catalog::allele_window(uid)
+            && wanted_windows.contains(&win)
+        {
+            by_window.entry(win).or_default().insert(*uid);
+        }
+    }
+    let mut by_contig: BTreeMap<ContigId, Vec<(WindowId, BTreeSet<AlleleUid>)>> = BTreeMap::new();
+    for (win, alleles) in by_window {
+        by_contig
+            .entry(win.contig)
+            .or_default()
+            .push((win, alleles));
     }
     let mut phase_map = ProbandPhaseMap::default();
     if by_contig.is_empty() {
@@ -314,6 +437,10 @@ pub(super) fn resolve_proband_phase_sets(
     Ok(phase_map)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "parses TSV scores, resolves allele UIDs, and optionally persists .wtl.ann tables"
+)]
 pub(super) fn load_scores_tsv(
     path: &Path,
     meta: &mut StoreMeta,
@@ -412,7 +539,9 @@ pub(super) fn load_scores_tsv(
             for (uid, ann) in entries {
                 let classes: Vec<ConsequenceClass> = ann.consequences.iter().collect();
                 let row = table.insert_allele(uid, &classes)?;
-                table.replace_consequences(row, &classes)?;
+                if !classes.is_empty() {
+                    table.replace_consequences(row, &classes)?;
+                }
                 table.set_clinical_scores(row, &ann.scores)?;
             }
             meta.save_annotation_table(&table)?;
@@ -449,76 +578,4 @@ fn parse_consequence_list(raw: &str) -> ConsequenceSet {
         }
     }
     ConsequenceSet::of(&classes)
-}
-
-pub(super) fn resolve_candidate_names(
-    candidates: &[DiagnoseCandidate],
-    meta: &mut StoreMeta,
-) -> Result<AlleleUidHashMap<(String, String)>, CoreError> {
-    let uids: Vec<AlleleUid> = candidates.iter().map(|c| c.allele_uid).collect();
-    let grouped = by_window(&uids);
-    let mut out = AlleleUidHashMap::default();
-    for_each_name(&grouped, meta, |uid, line| {
-        let cols: Vec<&str> = line.split('\t').collect();
-        let ref_b = cols.get(2).copied().unwrap_or(".").to_owned();
-        let alt_b = cols.get(3).copied().unwrap_or(".").to_owned();
-        out.insert(*uid, (ref_b, alt_b));
-    })?;
-    Ok(out)
-}
-
-pub(super) fn format_candidates_tsv(
-    candidates: &[DiagnoseCandidate],
-    names: &AlleleUidHashMap<(String, String)>,
-    meta: &StoreMeta,
-) -> String {
-    let mut out = String::from(
-        "RANK\tGENE\tCHROM\tPOS\tREF\tALT\tINHERITANCE\tPROBAND_COPIES\tFATHER_COPIES\t\
-         MOTHER_COPIES\tINTERNAL_AC\tINTERNAL_AN\tINTERNAL_AF\tCLINVAR\tCLINVAR_RESCUED\t\
-         ALPHAMISSENSE\tSPLICEAI\tCADD\tIN_ROH\tIN_UPD\tHPO_SCORE\tMATCHED_HPO\tPARTNER_POS\t\
-         DIAGNOSTIC_SCORE\n",
-    );
-    for c in candidates {
-        let (ref_b, alt_b) = names
-            .get(&c.allele_uid)
-            .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-        let fmt_u8 = |v: Option<u8>| v.map_or_else(|| ".".to_owned(), |x| x.to_string());
-        let fmt_f32 = |v: Option<f32>| v.map_or_else(|| ".".to_owned(), |x| format!("{x:.3}"));
-        let clinvar = c
-            .scores
-            .clinvar_clnsig
-            .map_or(".", ClinVarSignificance::as_str);
-        let hpo_list = if c.matched_hpo.is_empty() {
-            ".".to_owned()
-        } else {
-            c.matched_hpo.join(",")
-        };
-        let partner = c
-            .partner_pos_0based
-            .map_or_else(|| ".".to_owned(), |p| p.saturating_add(1).to_string());
-        let _ = writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
-            c.rank,
-            c.gene_symbol,
-            meta.contigs.name_or_fallback(c.contig),
-            c.pos_0based.saturating_add(1),
-            c.inheritance.as_str(),
-            c.proband_copies,
-            fmt_u8(c.father_copies),
-            fmt_u8(c.mother_copies),
-            c.internal_ac,
-            c.internal_an,
-            c.internal_af,
-            if c.clinvar_rescued { "yes" } else { "no" },
-            fmt_f32(c.scores.alpha_missense),
-            fmt_f32(c.scores.spliceai_ds_max),
-            fmt_f32(c.scores.cadd_v17_phred),
-            if c.in_roh { "yes" } else { "no" },
-            c.in_upd.as_deref().unwrap_or("."),
-            c.hpo_score,
-            c.diagnostic_score,
-        );
-    }
-    out
 }

@@ -11,8 +11,10 @@ pub enum RepeatInheritance {
     Dominant = 0,
     /// Autosomal recessive (both alleles must meet threshold; single expanded allele is carrier).
     Recessive = 1,
-    /// X-linked (single expanded allele in hemizygous or heterozygous state meets threshold).
+    /// X-linked (dominant / variable penetrance: single expanded allele meets threshold, e.g. `FMR1`).
     XLinked = 2,
+    /// X-linked recessive (hemizygous male or homozygous female is pathogenic; het female is carrier, e.g. `AR`).
+    XLinkedRecessive = 3,
 }
 
 impl RepeatInheritance {
@@ -23,6 +25,7 @@ impl RepeatInheritance {
             Self::Dominant => "AD",
             Self::Recessive => "AR",
             Self::XLinked => "XL",
+            Self::XLinkedRecessive => "XLR",
         }
     }
 }
@@ -31,14 +34,16 @@ impl RepeatInheritance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TrClinicalClass {
-    /// Below premutation/pathogenic threshold (or locus has no clinical threshold).
-    Benign = 0,
-    /// Single expanded allele at an autosomal recessive locus (`RFC1`, `FXN`, `CSTB`, `PRDM12`).
-    Carrier = 1,
+    /// Locus has no built-in or configured clinical threshold.
+    Unknown = 0,
+    /// Below premutation/pathogenic threshold at a recognized clinical locus.
+    Benign = 1,
+    /// Single expanded allele at an autosomal or X-linked recessive locus (`RFC1`, `FXN`, `AR`).
+    Carrier = 2,
     /// Premutation / intermediate expansion range (e.g., `FMR1` `55..=200` `CGG` repeats).
-    Premutation = 2,
+    Premutation = 3,
     /// Full pathogenic repeat expansion matching locus inheritance and pathogenic motif.
-    Pathogenic = 3,
+    Pathogenic = 4,
 }
 
 impl TrClinicalClass {
@@ -46,6 +51,7 @@ impl TrClinicalClass {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Unknown => "unknown",
             Self::Benign => "benign",
             Self::Carrier => "carrier",
             Self::Premutation => "premutation",
@@ -82,7 +88,7 @@ const fn entry(
     }
 }
 
-use RepeatInheritance::{Dominant as AD, Recessive as AR, XLinked as XL};
+use RepeatInheritance::{Dominant as AD, Recessive as AR, XLinked as XL, XLinkedRecessive as XLR};
 
 const CLINICAL_TR_THRESHOLDS: &[ClinicalRepeatThreshold] = &[
     entry("FMR1", "CGG", XL, 201, Some(55)),
@@ -103,7 +109,7 @@ const CLINICAL_TR_THRESHOLDS: &[ClinicalRepeatThreshold] = &[
     entry("DMPK", "CTG", AD, 50, None),
     entry("CNBP", "CCTG", AD, 75, None),
     entry("PABPN1", "GCG", AD, 11, None),
-    entry("AR", "CAG", XL, 38, None),
+    entry("AR", "CAG", XLR, 38, None),
     entry("ATN1", "CAG", AD, 48, None),
     entry("NOTCH2NLC", "GGC", AD, 60, None),
     entry("FGF14", "GAA", AD, 250, None),
@@ -198,27 +204,121 @@ pub fn known_pathogenic_units(trid: &str, motifs: &[String]) -> Option<u32> {
     match_clinical_threshold(trid, motifs).map(|(t, _)| t.pathogenic_units)
 }
 
+/// Remaps `incoming` per-motif counts by canonical motif onto `existing_motifs` (extending
+/// `existing_motifs` with any new motifs) so cross-caller merges never misalign motif counts.
+pub(super) fn remap_incoming_motifs(
+    existing_motifs: &mut Vec<String>,
+    incoming_motifs: &[String],
+    incoming_calls: &mut [super::TrSampleCall],
+) {
+    let mut map_idx = Vec::with_capacity(incoming_motifs.len());
+    for m in incoming_motifs {
+        let canon = canonical_motif(m);
+        let dst = if let Some(pos) = existing_motifs
+            .iter()
+            .position(|em| canonical_motif(em) == canon)
+        {
+            pos
+        } else {
+            existing_motifs.push(m.clone());
+            existing_motifs.len().saturating_sub(1)
+        };
+        map_idx.push(dst);
+    }
+    if !map_idx.iter().enumerate().any(|(i, &d)| i != d) {
+        return;
+    }
+    let max_motifs = existing_motifs.len();
+    for call in incoming_calls {
+        for slot in &mut call.alleles {
+            if let Some(a) = slot.as_mut() {
+                let mut remapped = vec![0_u32; max_motifs];
+                let mut any = false;
+                for (src_i, &dst_i) in map_idx.iter().enumerate() {
+                    if let Some(&cnt) = a.motif_counts.get(src_i)
+                        && let Some(slot_mc) = remapped.get_mut(dst_i)
+                    {
+                        *slot_mc = cnt;
+                        any = true;
+                    }
+                }
+                a.motif_counts = if any { remapped } else { Vec::new() };
+            }
+        }
+    }
+}
+
+pub(super) fn classify_with_threshold(
+    thresh: ClinicalRepeatThreshold,
+    counts: &[u32],
+    is_one_x: Option<bool>,
+) -> TrClinicalClass {
+    if counts.is_empty() {
+        return TrClinicalClass::Unknown;
+    }
+    let expanded = counts
+        .iter()
+        .filter(|&&c| c >= thresh.pathogenic_units)
+        .count();
+    let has_pre = thresh
+        .premutation_units
+        .is_some_and(|p| counts.iter().any(|&c| c >= p));
+    match thresh.inheritance {
+        RepeatInheritance::Recessive => {
+            if expanded >= 2 {
+                TrClinicalClass::Pathogenic
+            } else if expanded == 1 {
+                TrClinicalClass::Carrier
+            } else if has_pre {
+                TrClinicalClass::Premutation
+            } else {
+                TrClinicalClass::Benign
+            }
+        }
+        RepeatInheritance::XLinkedRecessive => {
+            let hemizygous = is_one_x == Some(true) || counts.len() == 1;
+            if (hemizygous && expanded >= 1) || expanded >= 2 {
+                TrClinicalClass::Pathogenic
+            } else if expanded == 1 {
+                TrClinicalClass::Carrier
+            } else if has_pre {
+                TrClinicalClass::Premutation
+            } else {
+                TrClinicalClass::Benign
+            }
+        }
+        RepeatInheritance::Dominant | RepeatInheritance::XLinked => {
+            if expanded >= 1 {
+                TrClinicalClass::Pathogenic
+            } else if has_pre {
+                TrClinicalClass::Premutation
+            } else {
+                TrClinicalClass::Benign
+            }
+        }
+    }
+}
+
 const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602;
 
-pub(super) fn robust_scale_loo(
+/// `O(1)` leave-one-out scale using precomputed shifted sums `(n, sum_d, sum_d2)` where `d = bp - median`.
+pub(super) fn robust_scale_loo_sums(
     mad_bp: f64,
-    all_alleles: &[(warptile_core::GlobalSubjectId, u32)],
-    exclude_subject: warptile_core::GlobalSubjectId,
+    total: (usize, f64, f64),
+    excluded: (usize, f64, f64),
     motif_floor: f64,
 ) -> f64 {
     let mad_sigma = MAD_TO_SIGMA * mad_bp;
     if mad_sigma > 1e-6 {
         return mad_sigma.max(motif_floor);
     }
-    let others: Vec<f64> = all_alleles
-        .iter()
-        .filter(|&&(sid, _)| sid != exclude_subject)
-        .map(|&(_, bp)| f64::from(bp))
-        .collect();
-    if others.len() >= 2 {
-        let n = u32_to_f64_len(others.len());
-        let mean = others.iter().sum::<f64>() / n;
-        let var = others.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    let rem_n = total.0.saturating_sub(excluded.0);
+    if rem_n >= 2 {
+        let n = u32_to_f64_len(rem_n);
+        let rem_sum = total.1 - excluded.1;
+        let rem_sq = total.2 - excluded.2;
+        let mean = rem_sum / n;
+        let var = (rem_sq / n - mean * mean).max(0.0);
         let sd = var.sqrt();
         if sd > 1e-6 {
             return sd.max(motif_floor);
@@ -340,5 +440,119 @@ chr4\t39350045\t.\tAAAAG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;MOTIFS=AAAAG
         flipped[last] ^= 0xFF;
         assert!(TrCatalog::decode(&flipped).is_err());
         assert!(TrCatalog::decode(&bytes[..4]).is_err());
+
+        // Multi-chunk roundtrip (small target bytes -> >= 2 chunks).
+        let multi = cat.encode_with_target_chunk_bytes(64).unwrap();
+        assert!(u32::from_le_bytes(multi[8..12].try_into().unwrap()) >= 2);
+        assert_eq!(TrCatalog::decode(&multi).unwrap(), cat);
+    }
+
+    #[test]
+    fn tr_cross_caller_merge_x_linked_recessive_ar_and_unknown_locus() {
+        let mut eh = parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+             chr9\t69037287\t.\tGAA\t<STR80>\t.\tPASS\tTRID=FXN;END=69037304;RU=GAA\tGT:REPCN\t1/1:80/80\n\
+             chr4\t39350045\t.\tAAAAG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;RU=AAAAG\tGT:REPCN\t1/1:500/500\n\
+             chr1\t1000\t.\tAT\t<STR20>\t.\tPASS\tTRID=NOVEL_LOCUS;END=1040;RU=AT\tGT:REPCN\t1/1:20/20\n",
+            &|_| Ok(GlobalSubjectId(1)),
+            &|_| Ok(ContigId(1)),
+        )
+        .unwrap();
+        let trgt = parse_trgt_vcf(
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\tS3\n\
+             chr9\t69037287\t.\tA\t<STR80>\t.\tPASS\tTRID=FXN;END=69037304;MOTIFS=A,GAA\tGT:AL:MC\t1|1:260,260:20_80,20_80\t1|1:100,100:80_6,80_6\n\
+             chr4\t39350045\t.\tAAAAG\t<STR500>\t.\tPASS\tTRID=RFC1;END=39350100;MOTIFS=AAAAG,AAGGG\tGT:AL:MC\t1|1:2500,2500:0_500,0_500\t1|1:2500,2500:500_0,500_0\n\
+             chrX\t67545317\t.\tCAG\t<STR45>\t.\tPASS\tTRID=AR;END=67545385;MOTIFS=CAG\tGT:AL:MC\t1|2:66,135:22,45\t1|1:135,135:45,45\n",
+            &|name| Ok(GlobalSubjectId(if name == "S2" { 2 } else { 3 })),
+            &|_| Ok(ContigId(1)),
+        )
+        .unwrap();
+        eh.merge(trgt);
+
+        // FXN: S1 (EH GAA=80/80) & S2 (TRGT A=20,GAA=80) pathogenic; S3 (TRGT A=80,GAA=6) benign!
+        let fxn = eh.query_outliers(&TrOutlierQuery {
+            trid: Some("FXN".to_owned()),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(
+            fxn.iter()
+                .find(|h| h.sample_name == "S1")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Pathogenic
+        );
+        assert_eq!(
+            fxn.iter()
+                .find(|h| h.sample_name == "S2")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Pathogenic
+        );
+        assert_eq!(
+            fxn.iter()
+                .find(|h| h.sample_name == "S3")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Benign
+        );
+
+        // RFC1: S1 (EH AAAAG=500 only, no AAGGG measured) -> Unknown (NOT Pathogenic!);
+        // S2 (AAGGG=500/500) -> Pathogenic; S3 (AAAAG=500/500, AAGGG=0/0) -> Benign.
+        let rfc = eh.query_outliers(&TrOutlierQuery {
+            trid: Some("RFC1".to_owned()),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(
+            rfc.iter()
+                .find(|h| h.sample_name == "S1")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Unknown
+        );
+        assert_eq!(
+            rfc.iter()
+                .find(|h| h.sample_name == "S2")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Pathogenic
+        );
+        assert_eq!(
+            rfc.iter()
+                .find(|h| h.sample_name == "S3")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Benign
+        );
+
+        // Unmatched locus reports Unknown (not Benign).
+        let novel = eh.query_outliers(&TrOutlierQuery {
+            trid: Some("NOVEL_LOCUS".to_owned()),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(novel[0].clinical_class, TrClinicalClass::Unknown);
+
+        // X-linked recessive AR: female het S2 (22/45) -> Carrier; male S3 (is_one_x=true) -> Pathogenic.
+        let mut one_x = std::collections::BTreeMap::new();
+        one_x.insert(GlobalSubjectId(2), false);
+        one_x.insert(GlobalSubjectId(3), true);
+        let ar = eh.query_outliers(&TrOutlierQuery {
+            trid: Some("AR".to_owned()),
+            subject_is_one_x: Some(one_x),
+            ..TrOutlierQuery::default()
+        });
+        assert_eq!(
+            ar.iter()
+                .find(|h| h.sample_name == "S2")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Carrier
+        );
+        assert_eq!(
+            ar.iter()
+                .find(|h| h.sample_name == "S3")
+                .unwrap()
+                .clinical_class,
+            TrClinicalClass::Pathogenic
+        );
     }
 }

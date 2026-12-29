@@ -108,6 +108,10 @@ impl AncestryModel {
     /// # Errors
     /// Returns [`CoreError::Codec`] if there are fewer than two populations, one with fewer than five
     /// people or in two groups, or people with too few scores or without variation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates references, builds shrunk Student-t populations, and calibrates LOO temperatures"
+    )]
     pub fn new(people: &[AncestryReference<'_>], components: usize) -> Result<Self, CoreError> {
         let bad = |what: &str| CoreError::Codec(format!("reference people: {what}"));
         if components == 0 || people.iter().any(|p| p.scores.len() < components) {
@@ -166,40 +170,52 @@ impl AncestryModel {
                 *slot = slot.saturating_add(1);
             }
         }
-        let classes = scatters.into_iter().map(|(group, count, mean, mut sums)| {
+        let mut raw_scatters: Vec<Vec<Vec<f64>>> = Vec::with_capacity(scatters.len());
+        let mut classes = Vec::with_capacity(scatters.len());
+        for (group, count, mean, sums) in scatters {
+            raw_scatters.push(sums.clone());
             let freedom = count - 1.0 + SHARED;
-            for (sum, all) in sums.iter_mut().flatten().zip(shared.iter().flatten()) {
+            let mut cov = sums;
+            for (sum, all) in cov.iter_mut().flatten().zip(shared.iter().flatten()) {
                 *sum = SHARED.mul_add(*all, *sum) / freedom * (1.0 + 1.0 / count);
             }
-            let lower = cholesky(&sums, f64::MIN_POSITIVE)?;
+            let Some(lower) = cholesky(&cov, f64::MIN_POSITIVE) else {
+                return Err(bad("a component does not vary within populations"));
+            };
             let log_det: f64 = lower
                 .iter()
                 .filter_map(|row| row.last())
                 .map(|v| v.ln())
                 .sum();
-            let group_idx = groups.iter().position(|name| *name == group)?;
+            let Some(group_idx) = groups.iter().position(|name| *name == group) else {
+                return Err(bad("unknown group"));
+            };
             let siblings = group_counts.get(group_idx).copied().unwrap_or(1);
             let half = f64::midpoint(freedom, dimensions);
             let log_const = ln_gamma(half)
                 - ln_gamma(0.5 * freedom)
                 - 0.5 * dimensions * (freedom * PI).ln()
                 - usize_to_f64(siblings).ln();
-            Some(Population {
+            classes.push(Population {
                 group: group_idx,
                 mean,
-                covariance: sums,
+                covariance: cov,
                 lower,
                 log_det,
                 log_const,
                 freedom,
                 hier_tau: 1.0,
-            })
-        });
-        let mut classes: Vec<Population> = classes
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| bad("a component does not vary within populations"))?;
+            });
+        }
 
-        calibrate_loo_temperatures(&mut classes, &member_rows, components);
+        calibrate_loo_temperatures(
+            &mut classes,
+            &member_rows,
+            &raw_scatters,
+            &shared,
+            &group_counts,
+            components,
+        );
 
         Ok(Self {
             classes,
@@ -326,20 +342,13 @@ impl AncestryModel {
                 .enumerate()
                 .filter_map(|(idx, c)| (c.group == g_idx).then_some(idx))
                 .collect();
-            let top_in_group = member_indices
-                .iter()
-                .copied()
-                .max_by(|a, b| {
-                    let pa = flat.populations.get(*a).copied().unwrap_or(0.0);
-                    let pb = flat.populations.get(*b).copied().unwrap_or(0.0);
-                    pa.total_cmp(&pb)
-                })
-                .unwrap_or(0);
-            // B-H3: use the top population's own LOO-calibrated temperature so well-separated
-            // siblings (e.g. FIN with tau=1.0) are never blurred by another overlapping pair.
-            let tau = self
-                .classes
-                .get(top_in_group)
+            // Superpopulation-level LOO-calibrated temperature `tau_g >= 1.0`:
+            // continuous everywhere within group `g_idx` (zero boundary discontinuity and
+            // identical calibration regardless of predicted neighbour), while keeping
+            // well-separated siblings (large log-density margin, e.g. FIN) sharp > 0.99.
+            let tau = member_indices
+                .first()
+                .and_then(|&idx| self.classes.get(idx))
                 .map_or(1.0, |c| c.hier_tau)
                 .max(1.0);
             let inv_tau = tau.recip();
@@ -422,90 +431,147 @@ impl AncestryModel {
     }
 }
 
-/// Calibrates per-population within-group temperature `hier_tau >= 1.0` by minimizing
-/// leave-one-out negative log-likelihood on reference members of each population.
-/// Well-separated populations achieve `hier_tau == 1.0`; overlapping sibling pairs (GBR/CEU,
-/// ITU/STU) receive calibrated tempering matching their empirical LOO accuracy.
+/// Computes the exact rank-1 leave-one-out Student-t log-density for `row` against its own
+/// population (downdating mean, scatter matrix, degrees of freedom, and Cholesky factor).
+fn loo_own_log_density(
+    row: &[f64],
+    class: &Population,
+    raw_scatter: &[Vec<f64>],
+    shared: &[Vec<f64>],
+    n_members: usize,
+    siblings: usize,
+    components: usize,
+) -> Option<f64> {
+    let n = usize_to_f64(n_members);
+    let n_minus_1 = n - 1.0;
+    let rank1_scale = n / n_minus_1;
+    let apart: Vec<f64> = row.iter().zip(&class.mean).map(|(x, m)| x - m).collect();
+    let freedom = (n_minus_1 - 1.0) + SHARED;
+    let mut cov: Vec<Vec<f64>> = (1..=components).map(|k| vec![0.0; k]).collect();
+    for (r, ((dst_row, s_row), sh_row)) in cov.iter_mut().zip(raw_scatter).zip(shared).enumerate() {
+        let a_r = apart.get(r).copied().unwrap_or(0.0);
+        for (c, ((dst, &s_val), &sh_val)) in dst_row.iter_mut().zip(s_row).zip(sh_row).enumerate() {
+            let a_c = apart.get(c).copied().unwrap_or(0.0);
+            let s_downdated = rank1_scale.mul_add(-(a_r * a_c), s_val);
+            *dst = SHARED.mul_add(sh_val, s_downdated) / freedom * (1.0 + 1.0 / n_minus_1);
+        }
+    }
+    let lower = cholesky(&cov, f64::MIN_POSITIVE)?;
+    let log_det: f64 = lower.iter().filter_map(|r| r.last()).map(|v| v.ln()).sum();
+    let loo_apart: Vec<f64> = apart.iter().map(|d| d * rank1_scale).collect();
+    let dist_sq: f64 = solve_lower(&lower, &loo_apart).iter().map(|z| z * z).sum();
+    let dimensions = usize_to_f64(components);
+    let half = f64::midpoint(freedom, dimensions);
+    let log_const = ln_gamma(half)
+        - ln_gamma(0.5 * freedom)
+        - 0.5 * dimensions * (freedom * PI).ln()
+        - usize_to_f64(siblings).ln();
+    Some(log_const - log_det - half * (dist_sq / freedom).ln_1p())
+}
+
+/// Calibrates a continuous superpopulation-level temperature `hier_tau >= 1.0` for each wide
+/// group by minimizing exact rank-1 leave-one-out negative log-likelihood across all members of
+/// that group.
 fn calibrate_loo_temperatures(
     classes: &mut [Population],
     member_rows: &[Vec<&[f64]>],
+    raw_scatters: &[Vec<Vec<f64>>],
+    shared: &[Vec<f64>],
+    group_counts: &[usize],
     components: usize,
 ) {
     let dimensions = usize_to_f64(components);
     let mut apart = vec![0.0_f64; components];
     let mut taus = vec![1.0_f64; classes.len()];
 
-    for (pop_idx, rows) in member_rows.iter().enumerate() {
-        let Some(own_group) = classes.get(pop_idx).map(|c| c.group) else {
+    for (g_idx, &n_sibs) in group_counts.iter().enumerate() {
+        if n_sibs < 2 {
             continue;
-        };
+        }
         let siblings: Vec<usize> = classes
             .iter()
             .enumerate()
-            .filter_map(|(idx, c)| (c.group == own_group).then_some(idx))
+            .filter_map(|(idx, c)| (c.group == g_idx).then_some(idx))
             .collect();
-        if siblings.len() < 2 || rows.len() < 2 {
-            continue;
-        }
-        let Some(own_pos) = siblings.iter().position(|&idx| idx == pop_idx) else {
-            continue;
-        };
-        let n_own = usize_to_f64(rows.len());
-        let loo_scale = (n_own / (n_own - 1.0)).powi(2);
-
-        // Precompute LOO within-group log-densities for every reference member of `pop_idx`.
-        let mut sample_logs: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
-        for &row in rows {
-            let mut logs = Vec::with_capacity(siblings.len());
-            for &sib_idx in &siblings {
-                let Some(class) = classes.get(sib_idx) else {
-                    continue;
-                };
-                for ((dst, x), m) in apart.iter_mut().zip(row).zip(&class.mean) {
-                    *dst = x - m;
-                }
-                let mut dist_sq: f64 = solve_lower(&class.lower, &apart)
-                    .iter()
-                    .map(|z| z * z)
-                    .sum();
-                if sib_idx == pop_idx {
-                    dist_sq *= loo_scale;
-                }
-                let half = f64::midpoint(class.freedom, dimensions);
-                logs.push(
-                    class.log_const - class.log_det - half * (dist_sq / class.freedom).ln_1p(),
-                );
+        let mut samples: Vec<(usize, Vec<f64>)> = Vec::new();
+        for (sib_pos, &pop_idx) in siblings.iter().enumerate() {
+            let Some(rows) = member_rows.get(pop_idx) else {
+                continue;
+            };
+            let Some(raw_s) = raw_scatters.get(pop_idx) else {
+                continue;
+            };
+            if rows.len() < 3 {
+                continue;
             }
-            sample_logs.push(logs);
+            for &row in rows {
+                let mut logs = Vec::with_capacity(siblings.len());
+                for &other_idx in &siblings {
+                    let Some(class) = classes.get(other_idx) else {
+                        continue;
+                    };
+                    if other_idx == pop_idx {
+                        let own_l = loo_own_log_density(
+                            row,
+                            class,
+                            raw_s,
+                            shared,
+                            rows.len(),
+                            n_sibs,
+                            components,
+                        )
+                        .unwrap_or(f64::NEG_INFINITY);
+                        logs.push(own_l);
+                    } else {
+                        for ((dst, x), m) in apart.iter_mut().zip(row).zip(&class.mean) {
+                            *dst = x - m;
+                        }
+                        let dist_sq: f64 = solve_lower(&class.lower, &apart)
+                            .iter()
+                            .map(|z| z * z)
+                            .sum();
+                        let half = f64::midpoint(class.freedom, dimensions);
+                        logs.push(
+                            class.log_const
+                                - class.log_det
+                                - half * (dist_sq / class.freedom).ln_1p(),
+                        );
+                    }
+                }
+                samples.push((sib_pos, logs));
+            }
         }
-
-        // Minimize LOO NLL over tau in [1.0, 6.0] (51-point grid).
-        let nll = |tau: f64| -> f64 {
+        if samples.is_empty() {
+            continue;
+        }
+        let group_nll = |tau: f64| -> f64 {
             let inv = tau.recip();
             let mut loss = 0.0_f64;
-            for logs in &sample_logs {
+            for (own_pos, logs) in &samples {
                 let max_l = logs
                     .iter()
                     .map(|l| l * inv)
                     .fold(f64::NEG_INFINITY, f64::max);
-                let sum_exp: f64 = logs.iter().map(|l| (l * inv - max_l).exp()).sum();
-                let own_l = logs.get(own_pos).copied().unwrap_or(0.0) * inv;
-                loss -= own_l - max_l - sum_exp.ln();
+                let sum_e: f64 = logs.iter().map(|l| (l * inv - max_l).exp()).sum();
+                let own_l = logs.get(*own_pos).copied().unwrap_or(0.0) * inv;
+                loss -= own_l - max_l - sum_e.ln();
             }
             loss
         };
         let mut best_tau = 1.0_f64;
-        let mut best_loss = nll(1.0);
-        for step in 1..=50_u32 {
-            let cand = 1.0 + f64::from(step) * 0.1;
-            let loss = nll(cand);
+        let mut best_loss = group_nll(1.0);
+        for step in 1..=100_u32 {
+            let cand = 1.0 + f64::from(step) * 0.05;
+            let loss = group_nll(cand);
             if loss + 1e-9 < best_loss {
                 best_loss = loss;
                 best_tau = cand;
             }
         }
-        if let Some(slot) = taus.get_mut(pop_idx) {
-            *slot = best_tau;
+        for &pop_idx in &siblings {
+            if let Some(slot) = taus.get_mut(pop_idx) {
+                *slot = best_tau;
+            }
         }
     }
     for (class, tau) in classes.iter_mut().zip(taus) {

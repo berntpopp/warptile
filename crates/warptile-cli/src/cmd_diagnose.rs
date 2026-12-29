@@ -6,6 +6,7 @@
 #[path = "cmd_diagnose_ann.rs"]
 mod ann;
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -13,27 +14,30 @@ use clap::Args;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_catalog::{
-    DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer, PhenopacketQuery, RohParams,
-    RohPreset, UpdParams,
+    DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer,
+    PhenopacketQuery, RohParams, RohPreset, UpdParams,
 };
-use warptile_core::{CoreError, GlobalSubjectId};
+use warptile_core::{AlleleUid, AlleleUidHashMap, CoreError, GlobalSubjectId};
+use warptile_stripe::annotation::ClinVarSignificance;
 
 use crate::annotation_layer::AnnotationLayer;
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
+use crate::cmd_ld::for_each_name;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::cmd_roh::RohPresetArg;
 use crate::cmd_tr::parse_region_1based;
 use crate::families::Families;
+use crate::pca_loadings::by_window;
 use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write};
 
 use ann::{
-    format_candidates_tsv, load_scores_tsv, load_wtl_annotations, merge_annotation_entry,
-    merge_wann_annotations, read_all_stream, resolve_candidate_names, resolve_proband_phase_sets,
+    load_scores_tsv, load_wtl_annotations, merge_annotation_entry, merge_wann_annotations,
+    read_all_stream, resolve_proband_phase_sets,
 };
 
 /// Arguments for `warptile diagnose` (clinical proband variant prioritization).
@@ -106,6 +110,9 @@ pub struct DiagnoseArgs {
     /// ROH parameter preset (`wgs`, `exome`, `short-run`).
     #[arg(long, value_enum, default_value_t = RohPresetArg::Wgs)]
     pub roh_preset: RohPresetArg,
+    /// Optional ROH LD weighting window in bp (`0` disables LD weighting; overrides `--roh-preset`).
+    #[arg(long)]
+    pub ld_window_bp: Option<u32>,
     /// Minimum `GQ` (`0`, `20`, or `30`) for hom-ref calls.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
@@ -220,7 +227,22 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
         resolve_proband_phase_sets(&engine, &meta, proband, &active_windows, &annotations)?;
 
     let diag_started = Instant::now();
-    let roh_params = RohParams::for_preset(RohPreset::from(args.roh_preset));
+    let mut roh_params = RohParams::for_preset(RohPreset::from(args.roh_preset));
+    if let Some(win) = args.ld_window_bp {
+        roh_params.ld_window_bp = (win > 0).then_some(win);
+    } else if !args.no_roh
+        && roh_params.ld_window_bp.is_some_and(|w| w > 0)
+        && live.len() < roh_params.ld_min_cohort
+    {
+        warn!(
+            "warptile diagnose: store has {} live subjects (< {}); falling back to unweighted ROH \
+             for --roh-preset {:?}",
+            live.len(),
+            roh_params.ld_min_cohort,
+            args.roh_preset
+        );
+        roh_params.ld_window_bp = None;
+    }
     let params = DiagnoseParams {
         max_internal_af: args.max_internal_af,
         max_dominant_af: args.max_dominant_af,
@@ -316,4 +338,76 @@ fn parse_gwas_region(spec: Option<&str>, meta: &StoreMeta) -> Result<GwasRegion,
         start_0based: (start > 0 || end < u32::MAX).then_some(start),
         end_0based_excl: (end < u32::MAX).then_some(end),
     })
+}
+
+fn resolve_candidate_names(
+    candidates: &[DiagnoseCandidate],
+    meta: &mut StoreMeta,
+) -> Result<AlleleUidHashMap<(String, String)>, CoreError> {
+    let uids: Vec<AlleleUid> = candidates.iter().map(|c| c.allele_uid).collect();
+    let grouped = by_window(&uids);
+    let mut out = AlleleUidHashMap::default();
+    for_each_name(&grouped, meta, |uid, line| {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let ref_b = cols.get(2).copied().unwrap_or(".").to_owned();
+        let alt_b = cols.get(3).copied().unwrap_or(".").to_owned();
+        out.insert(*uid, (ref_b, alt_b));
+    })?;
+    Ok(out)
+}
+
+fn format_candidates_tsv(
+    candidates: &[DiagnoseCandidate],
+    names: &AlleleUidHashMap<(String, String)>,
+    meta: &StoreMeta,
+) -> String {
+    let mut out = String::from(
+        "RANK\tGENE\tCHROM\tPOS\tREF\tALT\tINHERITANCE\tPROBAND_COPIES\tFATHER_COPIES\t\
+         MOTHER_COPIES\tINTERNAL_AC\tINTERNAL_AN\tINTERNAL_AF\tCLINVAR\tCLINVAR_RESCUED\t\
+         ALPHAMISSENSE\tSPLICEAI\tCADD\tIN_ROH\tIN_UPD\tHPO_SCORE\tMATCHED_HPO\tPARTNER_POS\t\
+         DIAGNOSTIC_SCORE\n",
+    );
+    for c in candidates {
+        let (ref_b, alt_b) = names
+            .get(&c.allele_uid)
+            .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
+        let fmt_u8 = |v: Option<u8>| v.map_or_else(|| ".".to_owned(), |x| x.to_string());
+        let fmt_f32 = |v: Option<f32>| v.map_or_else(|| ".".to_owned(), |x| format!("{x:.3}"));
+        let clinvar = c
+            .scores
+            .clinvar_clnsig
+            .map_or(".", ClinVarSignificance::as_str);
+        let hpo_list = if c.matched_hpo.is_empty() {
+            ".".to_owned()
+        } else {
+            c.matched_hpo.join(",")
+        };
+        let partner = c
+            .partner_pos_0based
+            .map_or_else(|| ".".to_owned(), |p| p.saturating_add(1).to_string());
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
+            c.rank,
+            c.gene_symbol,
+            meta.contigs.name_or_fallback(c.contig),
+            c.pos_0based.saturating_add(1),
+            c.inheritance.as_str(),
+            c.proband_copies,
+            fmt_u8(c.father_copies),
+            fmt_u8(c.mother_copies),
+            c.internal_ac,
+            c.internal_an,
+            c.internal_af,
+            if c.clinvar_rescued { "yes" } else { "no" },
+            fmt_f32(c.scores.alpha_missense),
+            fmt_f32(c.scores.spliceai_ds_max),
+            fmt_f32(c.scores.cadd_v17_phred),
+            if c.in_roh { "yes" } else { "no" },
+            c.in_upd.as_deref().unwrap_or("."),
+            c.hpo_score,
+            c.diagnostic_score,
+        );
+    }
+    out
 }

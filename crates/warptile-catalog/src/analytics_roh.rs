@@ -128,6 +128,8 @@ pub struct RohReport {
     pub autosomal_covered_bp: u64,
     pub sites_used: u64,
     pub mean_ld_weight: f64,
+    /// Number of site pairs skipped during LD weighting due to `< ld_min_cohort` usable genotypes.
+    pub ld_pairs_skipped_low_n: u64,
 }
 
 impl RohReport {
@@ -480,10 +482,26 @@ impl WarptileEngine {
                 all_live.len()
             )));
         }
-        let ld_panel: Vec<GlobalSubjectId> = if use_ld {
-            all_live.iter().copied().take(LD_PANEL_MAX).collect()
-        } else {
+        let ld_panel: Vec<GlobalSubjectId> = if !use_ld {
             Vec::new()
+        } else if all_live.len() <= LD_PANEL_MAX {
+            all_live.clone()
+        } else {
+            // Deterministically stride-sample across all live subjects so LD estimates reflect
+            // the whole cohort rather than only the lowest 4,096 subject IDs.
+            let total = all_live.len();
+            (0..LD_PANEL_MAX)
+                .filter_map(|i| {
+                    let idx = usize::try_from(
+                        u128::try_from(i)
+                            .unwrap_or(0)
+                            .saturating_mul(u128::try_from(total).unwrap_or(0))
+                            / u128::try_from(LD_PANEL_MAX).unwrap_or(1),
+                    )
+                    .ok()?;
+                    all_live.get(idx).copied()
+                })
+                .collect()
         };
         let copies_in_store = u64::try_from(all_live.len())
             .unwrap_or(u64::MAX)
@@ -492,12 +510,13 @@ impl WarptileEngine {
         let mut subjects = request.subjects.clone();
         subjects.sort_unstable();
         subjects.dedup();
-        let (mut calls, mut covered, mut sites, mut w_sum) = (Vec::new(), 0_u64, 0_u64, 0.0_f64);
+        let (mut calls, mut covered, mut sites, mut w_sum, mut skipped_ld) =
+            (Vec::new(), 0_u64, 0_u64, 0.0_f64, 0_u64);
         for (chunk_idx, chunk) in subjects.chunks(PERSONS_AT_ONCE).enumerate() {
-            let (segs, span, n_sites, ws) =
+            let (segs, span, n_sites, ws, sk) =
                 self.roh_of(chunk, &ld_panel, copies_in_store, request, params)?;
             if chunk_idx == 0 {
-                (covered, sites, w_sum) = (span, n_sites, ws);
+                (covered, sites, w_sum, skipped_ld) = (span, n_sites, ws, sk);
             }
             calls.extend(chunk.iter().copied().zip(segs));
         }
@@ -511,6 +530,7 @@ impl WarptileEngine {
             autosomal_covered_bp: covered,
             sites_used: sites,
             mean_ld_weight,
+            ld_pairs_skipped_low_n: skipped_ld,
         })
     }
 
@@ -547,8 +567,13 @@ impl WarptileEngine {
             }
         }
         let ctx = self.query_context();
-        let (mut out, mut covered, mut sites, mut w_sum) =
-            (vec![Vec::new(); subjects.len()], 0_u64, 0_u64, 0.0_f64);
+        let (mut out, mut covered, mut sites, mut w_sum, mut skipped_ld) = (
+            vec![Vec::new(); subjects.len()],
+            0_u64,
+            0_u64,
+            0.0_f64,
+            0_u64,
+        );
         let windows = self.gwas_windows(request.region);
         for windows in windows.chunk_by(|a, b| a.contig == b.contig) {
             let Some(contig) = windows.first().map(|w| w.contig) else {
@@ -596,7 +621,9 @@ impl WarptileEngine {
                         }
                     }
                     sites = sites.saturating_add(u64::try_from(positions.len()).unwrap_or(0));
-                    w_sum += apply_ld_weights(&mut positions, &mut ld_hist, params);
+                    let (ws, sk) = apply_ld_weights(&mut positions, &mut ld_hist, params);
+                    w_sum += ws;
+                    skipped_ld = skipped_ld.saturating_add(sk);
                     extend(&mut chains, &mut out, &positions, contig, params);
                     Ok::<(), CoreError>(())
                 },
@@ -605,11 +632,11 @@ impl WarptileEngine {
                 chain.finish(|_, run| out.extend(segment(contig, run, params)));
             }
         }
-        Ok((out, covered, sites, w_sum))
+        Ok((out, covered, sites, w_sum, skipped_ld))
     }
 }
 
-type RohChunkResult = (Vec<Vec<RohSegment>>, u64, u64, f64);
+type RohChunkResult = (Vec<Vec<RohSegment>>, u64, u64, f64, u64);
 
 #[cfg(test)]
 #[path = "analytics_roh_tests.rs"]

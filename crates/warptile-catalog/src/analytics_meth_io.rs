@@ -25,6 +25,14 @@ impl MethCatalog {
     /// # Errors
     /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] on oversized or invalid inputs.
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        self.encode_with_max_sites(MAX_SITES_PER_CHUNK)
+    }
+
+    pub(crate) fn encode_with_max_sites(
+        &self,
+        max_sites_per_chunk: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        let limit = max_sites_per_chunk.max(1);
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         let mut current: Vec<ChunkSlice<'_>> = Vec::new();
         let mut current_sites = 0_usize;
@@ -34,10 +42,8 @@ impl MethCatalog {
                 if sites.is_empty() {
                     continue;
                 }
-                for part in sites.chunks(MAX_SITES_PER_CHUNK) {
-                    if !current.is_empty()
-                        && current_sites.saturating_add(part.len()) > MAX_SITES_PER_CHUNK
-                    {
+                for part in sites.chunks(limit) {
+                    if !current.is_empty() && current_sites.saturating_add(part.len()) > limit {
                         chunks.push(encode_meth_chunk(&current)?);
                         current.clear();
                         current_sites = 0;
@@ -507,6 +513,10 @@ chr15\t25200140\t25200141\tm\t18\t+\t25200140\t25200141\t255,0,0\t18\t5.56\t1\t1
         let bytes = cat.encode().unwrap();
         let dec = MethCatalog::decode(&bytes).unwrap();
         assert_eq!(cat, dec);
+        // Multi-chunk roundtrip (1 site per chunk -> >= 3 chunks).
+        let multi_bytes = cat.encode_with_max_sites(1).unwrap();
+        assert!(u32::from_le_bytes(multi_bytes[8..12].try_into().unwrap()) >= 3);
+        assert_eq!(MethCatalog::decode(&multi_bytes).unwrap(), cat);
 
         let region = MethRegion {
             name: "SNRPN_IC".to_owned(),

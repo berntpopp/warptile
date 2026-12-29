@@ -320,11 +320,16 @@ impl MethCatalog {
         }
     }
 
+    /// Retains only tracks belonging to subjects where `keep(subject_id)` returns `true`.
+    pub fn retain_subjects_where(&mut self, keep: impl Fn(GlobalSubjectId) -> bool) -> bool {
+        let before = self.tracks.len();
+        self.tracks.retain(|(sid, _, _), _| keep(*sid));
+        self.tracks.len() != before
+    }
+
     /// Retains only tracks belonging to subjects in `keep`. Returns `true` if any were removed.
     pub fn retain_subjects(&mut self, keep: &BTreeSet<GlobalSubjectId>) -> bool {
-        let before = self.tracks.len();
-        self.tracks.retain(|(sid, _, _), _| keep.contains(sid));
-        self.tracks.len() != before
+        self.retain_subjects_where(|sid| keep.contains(&sid))
     }
 
     /// Inserts or replaces per-contig sites for a track (A-M9: re-ingesting a contig replaces

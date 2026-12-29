@@ -87,22 +87,28 @@ pub(super) const LD_PANEL_MAX: usize = 4_096;
 
 /// Applies pairwise LD weights `w_i = (1 - max r^2_adj).clamp(0.05, 1.0)` to `positions`,
 /// evaluating `r^2` across the fixed store-wide cohort panel (`ld_classes`).
-/// Returns the sum of weights across `positions`.
+/// Returns `(weight_sum, pairs_skipped_low_n)`.
 pub(super) fn apply_ld_weights(
     positions: &mut [Position],
     history: &mut VecDeque<(u32, Vec<Class>)>,
     params: &RohParams,
-) -> f64 {
+) -> (f64, u64) {
     let Some(win_bp) = params.ld_window_bp.filter(|&w| w > 0) else {
-        return u64_to_f64(u64::try_from(positions.len()).unwrap_or(0));
+        return (u64_to_f64(u64::try_from(positions.len()).unwrap_or(0)), 0);
     };
     let mut sum = 0.0_f64;
+    let mut skipped_low_n = 0_u64;
     for pos in positions {
-        let max_r2 = history
+        let mut max_r2 = 0.0_f64;
+        for (_, prev) in history
             .iter()
             .filter(|(p, _)| pos.pos.saturating_sub(*p) <= win_bp)
-            .map(|(_, prev)| pairwise_r2_adjusted(&pos.ld_classes, prev, params.ld_min_cohort))
-            .fold(0.0_f64, f64::max);
+        {
+            match pairwise_r2_adjusted(&pos.ld_classes, prev, params.ld_min_cohort) {
+                Some(r2) => max_r2 = max_r2.max(r2),
+                None => skipped_low_n = skipped_low_n.saturating_add(1),
+            }
+        }
         let weight = (1.0 - max_r2).clamp(0.05, 1.0);
         sum += weight;
         if weight < 1.0 {
@@ -116,15 +122,19 @@ pub(super) fn apply_ld_weights(
         }
         history.push_back((pos.pos, std::mem::take(&mut pos.ld_classes)));
     }
-    sum
+    (sum, skipped_low_n)
 }
 
 /// Finite-sample bias-corrected diploid squared correlation `r^2_adj` between two sites.
 ///
-/// For `n` complete diploid genotypes, unlinked sites have expected raw `E[r^2] = 1 / (n - 1)`.
-/// Subtracting `b = 1 / (n - 1)` and rescaling `(r^2 - b) / (1 - b)` keeps unlinked sites near
-/// `0.0` even for `n = 20..30` while preserving `r^2_adj = 1.0` for perfectly linked markers.
-pub(super) fn pairwise_r2_adjusted(left: &[Class], right: &[Class], min_cohort: usize) -> f64 {
+/// Returns `None` when fewer than `min_cohort` subjects have usable diploid genotypes at both
+/// sites (treated as unlinked weight `1.0`). For `n >= min_cohort`, subtracts the finite-sample
+/// expectation `b = 1 / (n - 1)` and rescales `(r^2 - b) / (1 - b)`.
+pub(super) fn pairwise_r2_adjusted(
+    left: &[Class],
+    right: &[Class],
+    min_cohort: usize,
+) -> Option<f64> {
     let [mut sx, mut sy, mut sxx, mut syy, mut sxy] = [0.0_f64; 5];
     let mut count = 0_u32;
     for (&ca, &cb) in left
@@ -142,18 +152,18 @@ pub(super) fn pairwise_r2_adjusted(left: &[Class], right: &[Class], min_cohort: 
         sxy += dx * dy;
     }
     if usize::try_from(count).unwrap_or(0) < min_cohort.max(2) {
-        return 0.0;
+        return None;
     }
     let nf = f64::from(count);
     let cov = nf.mul_add(sxy, -(sx * sy));
     let denom = nf.mul_add(sxx, -(sx * sx)) * nf.mul_add(syy, -(sy * sy));
     if denom <= 1e-12 {
-        return 0.0;
+        return Some(0.0);
     }
     let raw_r2 = ((cov * cov) / denom).clamp(0.0, 1.0);
     let bias = 1.0 / (nf - 1.0);
     if bias >= 1.0 {
-        return 0.0;
+        return Some(0.0);
     }
-    ((raw_r2 - bias) / (1.0 - bias)).clamp(0.0, 1.0)
+    Some(((raw_r2 - bias) / (1.0 - bias)).clamp(0.0, 1.0))
 }

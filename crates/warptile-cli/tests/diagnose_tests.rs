@@ -430,3 +430,133 @@ fn diagnose_trio_upd_and_doubtful_parents_suppression() {
         "A-M14: doubtful parents must suppress false de_novo calls: {btext}"
     );
 }
+
+#[test]
+fn diagnose_wann_annotation_column_matching_small_panel_de_novo_samesite_trans_and_exome_fallback()
+{
+    let store = Store::init(&["--plaintext"]);
+    // 12-site small panel with 1 true de novo (must NOT trigger doubtful_parents!),
+    // 1 same-site multiallelic 1/2 (must be compound_het_trans!),
+    // 1 missense + synonymous pair with AF 0.005 (synonymous excluded from comp-het!),
+    // and 0-star vs 3-star ClinVar Pathogenic via a real `.wann` layer (`warptile annotate`)!
+    let mut lines = Vec::new();
+    let names = "C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 DAD MOM KID";
+    // 11 Mendelian-consistent background sites on chr1.
+    for i in 1..=11_u32 {
+        lines.push(format!(
+            "chr1 {} A G GT 0/1 0/1 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1",
+            i * 1000
+        ));
+    }
+    // Site 12: 1 true de novo in SMALL_DN (1/12 = 8.3% > 5%, but only 1 error < 3 -> NOT doubtful!).
+    lines.push("chr1 20000 A G GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1".to_owned());
+    // Same-site multiallelic `1/2` in MULTIALT -> inherently `compound_het_trans`!
+    lines
+        .push("chr1 30000 C A,T GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/2 1/2".to_owned());
+    // Missense (AF=0.005 via gnomAD_AF? No, internal: 1/10 ctrls -> wait, 2/20 = 0.1 > 0.01;
+    // let's put 0 ctrls here and test synonymous exclusion: SYN_GENE has a missense + synonymous;
+    // missense must NOT become compound_het_possible with the synonymous variant!).
+    lines.push("chr1 40000 G A GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
+    lines.push("chr1 40500 T C GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/1".to_owned());
+    // 0-star Pathogenic with high gnomAD_AF=0.05 (must NOT rescue!) vs 3-star Pathogenic (DOES rescue!).
+    lines.push("chr1 50000 A T GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
+    lines.push("chr1 55000 G C GT 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/0 0/1 0/0 0/1".to_owned());
+
+    let vcf_path = store.write("small.vcf", &cohort(names, &lines));
+    let sex_path = store.write(
+        "small.sex",
+        &sexes("C1:F C2:F C3:F C4:F C5:F C6:F C7:F C8:F C9:F C10:F DAD:M MOM:F KID:F"),
+    );
+    store.run("ingest", &["--input", &vcf_path, "--samples", &sex_path]);
+
+    // Build a real `.wann` annotation layer with misleading `SpliceAI_pred_DP_AG=42` (position!)
+    // + real `SpliceAI_pred_DS_AG=0.85`, misleading `gnomAD_AC=500` + real `gnomAD_AF=0.0001`,
+    // and `CLNSIG` + `CLNREVSTAT` (0-star vs 3-star)!
+    let vep_vcf = store.write(
+        "vep_wann.vcf",
+        "\
+##fileformat=VCFv4.2
+##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene\">
+##INFO=<ID=SpliceAI_pred_DP_AG,Number=A,Type=Float,Description=\"SpliceAI delta position\">
+##INFO=<ID=SpliceAI_pred_DS_AG,Number=A,Type=Float,Description=\"SpliceAI delta score AG\">
+##INFO=<ID=SpliceAI_pred_DS_DL,Number=A,Type=Float,Description=\"SpliceAI delta score DL\">
+##INFO=<ID=gnomAD_AC,Number=A,Type=Float,Description=\"gnomAD allele count\">
+##INFO=<ID=gnomAD_AF,Number=A,Type=Float,Description=\"gnomAD allele frequency\">
+##INFO=<ID=CLNSIG,Number=A,Type=String,Description=\"ClinVar sig\">
+##INFO=<ID=CLNREVSTAT,Number=A,Type=String,Description=\"ClinVar review status\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr1\t20000\t.\tA\tG\t.\t.\tSpliceAI_pred_DP_AG=42;SpliceAI_pred_DS_AG=0.12;SpliceAI_pred_DS_DL=0.88;gnomAD_AC=500;gnomAD_AF=0.0001;CSQ=G|missense_variant|MODERATE|SMALL_DN|E1
+chr1\t30000\t.\tC\tA,T\t.\t.\tgnomAD_AF=0.0001,0.0001;CSQ=A|missense_variant|MODERATE|MULTIALT|E2,T|missense_variant|MODERATE|MULTIALT|E2
+chr1\t40000\t.\tG\tA\t.\t.\tgnomAD_AF=0.0001;CSQ=A|missense_variant|MODERATE|SYN_GENE|E3
+chr1\t40500\t.\tT\tC\t.\t.\tgnomAD_AF=0.0001;CSQ=C|synonymous_variant|LOW|SYN_GENE|E3
+chr1\t50000\t.\tA\tT\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=no_assertion_criteria_provided;CSQ=T|missense_variant|MODERATE|ZERO_STAR|E4
+chr1\t55000\t.\tG\tC\t.\t.\tgnomAD_AF=0.05;CLNSIG=Pathogenic;CLNREVSTAT=reviewed_by_expert_panel;CSQ=C|missense_variant|MODERATE|THREE_STAR|E5
+",
+    );
+    store.run(
+        "annotate",
+        &[
+            "--input",
+            &vep_vcf,
+            "--name",
+            "vep_clin",
+            "--fields",
+            "SpliceAI_pred_DP_AG,SpliceAI_pred_DS_AG,SpliceAI_pred_DS_DL,gnomAD_AC,gnomAD_AF",
+            "--text-fields",
+            "CLNSIG,CLNREVSTAT",
+        ],
+    );
+
+    // Run `diagnose --annotation vep_clin --roh-preset exome` on this 13-sample (<20) store:
+    // must gracefully fall back to unweighted ROH instead of failing!
+    let out = store.path("wann_diag.tsv");
+    let st = store.run(
+        "diagnose",
+        &[
+            "--proband",
+            "KID",
+            "--father",
+            "DAD",
+            "--mother",
+            "MOM",
+            "--annotation",
+            "vep_clin",
+            "--roh-preset",
+            "exome",
+            "--out",
+            &out,
+        ],
+    );
+    assert_eq!(st["pedigree_sanity"]["doubtful_parents"], false, "{st}");
+    let text = fs::read_to_string(&out).unwrap();
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    // H2 + H4: SMALL_DN kept as de_novo with SpliceAI=0.880 (NOT DP=42!), gnomAD_AF=0.0001 (NOT AC=500!).
+    let dn = rows.iter().find(|r| r[1] == "SMALL_DN").unwrap();
+    assert_eq!(dn[6], "de_novo", "{text}");
+    assert_eq!(dn[16], "0.880", "must take max SpliceAI DS, not DP: {text}");
+    // Same-site 1/2 multiallelic -> compound_het_trans!
+    assert!(
+        rows.iter()
+            .any(|r| r[1] == "MULTIALT" && r[6] == "compound_het_trans"),
+        "same-site 1/2 must be compound_het_trans: {text}"
+    );
+    // H5: SYN_GENE missense must NOT pair with synonymous variant into compound-het!
+    let syn_mis = rows
+        .iter()
+        .find(|r| r[1] == "SYN_GENE" && r[3] == "40000")
+        .unwrap();
+    assert_eq!(syn_mis[6], "autosomal_dominant", "{text}");
+    // H3: 0-star Pathogenic must NOT rescue high gnomAD_AF, while 3-star Pathogenic DOES rescue!
+    assert!(
+        !rows.iter().any(|r| r[1] == "ZERO_STAR"),
+        "0-star Pathogenic must not bypass gnomAD AF filter: {text}"
+    );
+    assert!(
+        rows.iter().any(|r| r[1] == "THREE_STAR" && r[14] == "yes"),
+        "3-star expert-panel Pathogenic must rescue: {text}"
+    );
+}

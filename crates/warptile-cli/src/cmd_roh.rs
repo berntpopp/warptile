@@ -97,8 +97,15 @@ pub async fn run_roh(args: &RohArgs) -> Result<Value, CoreError> {
         "autosomal_covered_bp": report.autosomal_covered_bp,
         "sites_used": report.sites_used,
         "mean_ld_weight": (report.mean_ld_weight * 10_000.0).round() / 10_000.0,
+        "ld_pairs_skipped_low_n": report.ld_pairs_skipped_low_n,
         "out": args.out.display().to_string(),
     });
+    if report.ld_pairs_skipped_low_n > 0 {
+        warn!(
+            "ROH LD weighting skipped {} site pairs with fewer than {} usable diploid genotypes",
+            report.ld_pairs_skipped_low_n, params.ld_min_cohort
+        );
+    }
     let unknown = unknown_sex(&engine, calls)?;
     if unknown > 0 {
         set(&mut status, "persons_of_unknown_sex", json!(unknown));

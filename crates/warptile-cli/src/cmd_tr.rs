@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tempfile::Builder;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{TrCatalog, TrOutlierQuery, parse_trgt_vcf_reader};
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor as _, GlobalSubjectId};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor as _, GlobalSubjectId, SexKaryotype};
 use warptile_io::ContigRegistry;
 
 use crate::args::StoreAccessArgs;
@@ -153,8 +153,8 @@ pub(crate) fn atomic_write_private_bytes(target: &Path, bytes: &[u8]) -> Result<
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| CoreError::Storage(format!("create {}: {e}", parent.display())))?;
+    // Default tempfile prefix `.tmp` + 6 random chars = 10 chars, matching `erasure::is_partial_file`.
     let mut tmp = Builder::new()
-        .prefix(".tmp.")
         .tempfile_in(parent)
         .map_err(|e| CoreError::Storage(format!("create temp in {}: {e}", parent.display())))?;
     #[cfg(unix)]
@@ -273,13 +273,14 @@ fn load_tr_catalog(
     Ok(combined)
 }
 
-/// Removes all erased/non-live subjects from every `.wtr` shard (GDPR erasure hook).
+/// Removes erased subjects (`!keep(subject_id)`) from every `.wtr` shard while retaining
+/// set-aside subjects (GDPR erasure hook).
 ///
 /// # Errors
 /// Returns storage, decryption, or codec errors.
 pub(crate) fn erase_subjects(
     meta: &StoreMeta,
-    live: &BTreeSet<GlobalSubjectId>,
+    keep: &dyn Fn(GlobalSubjectId) -> bool,
     keyring: Option<&FileEnvelopeKeyring>,
 ) -> Result<(), CoreError> {
     let dir = tr_dir(meta);
@@ -296,7 +297,7 @@ pub(crate) fn erase_subjects(
             continue;
         }
         let mut shard = load_tr_shard(&path, keyring)?;
-        if shard.retain_subjects(live) {
+        if shard.retain_subjects_where(keep) {
             if shard.is_empty() {
                 fs::remove_file(&path)
                     .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
@@ -357,7 +358,10 @@ async fn run_ingest(args: &TrIngestArgs) -> Result<Value, CoreError> {
         let ingested_calls = incoming.total_calls();
 
         let mut by_contig: BTreeMap<ContigId, TrCatalog> = BTreeMap::new();
-        for (trid, locus) in incoming.loci {
+        for (trid, mut locus) in incoming.loci {
+            if let Some(canon) = meta.contigs.name_of(locus.contig_id) {
+                canon.clone_into(&mut locus.contig);
+            }
             by_contig
                 .entry(locus.contig_id)
                 .or_default()
@@ -388,11 +392,33 @@ async fn run_ingest(args: &TrIngestArgs) -> Result<Value, CoreError> {
     .await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates samples/region, hydrates X-ploidy, runs TR outlier query, formats TSV"
+)]
 async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
-    let live: BTreeSet<GlobalSubjectId> = engine.live_subjects(None)?.into_iter().collect();
+    let live_vec = engine.live_subjects(None)?;
+    let lookup = SampleLookup::new(&meta, &live_vec);
+    let live: BTreeSet<GlobalSubjectId> = live_vec.iter().copied().collect();
+    let samples = if args.samples.is_empty() {
+        None
+    } else {
+        let mut set = BTreeSet::new();
+        for name in &args.samples {
+            let sid = lookup
+                .resolve(name)
+                .map_err(CoreError::Codec)?
+                .filter(|s| live.contains(s))
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("--samples: sample {name:?} is not in the store"))
+                })?;
+            set.insert(name_of(&meta, sid));
+        }
+        Some(set)
+    };
     let (contig_id, contig_name, start_0based, end_0based_excl) = match &args.region {
         Some(spec) => {
             let (cid, name, s, e) = parse_region_1based(spec, &meta.contigs)?;
@@ -403,10 +429,22 @@ async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
     let mut catalog = load_tr_catalog(&meta, contig_id, keyring.as_deref())?;
     catalog.hydrate_sample_names(|sid| Some(name_of(&meta, sid)));
 
-    let samples = (!args.samples.is_empty())
-        .then(|| args.samples.iter().cloned().collect::<BTreeSet<String>>());
+    let mut subject_is_one_x = BTreeMap::new();
+    for &sid in &live {
+        if let Ok(karyo) = engine.subject_karyotype(sid) {
+            let one_x = matches!(
+                karyo,
+                SexKaryotype::XY | SexKaryotype::XYY | SexKaryotype::XO
+            );
+            let two_x = matches!(karyo, SexKaryotype::XX | SexKaryotype::XXY);
+            if one_x || two_x {
+                subject_is_one_x.insert(sid, one_x);
+            }
+        }
+    }
     let query = TrOutlierQuery {
         trid: args.trid.clone(),
+        contig_id,
         contig: contig_name,
         start_0based,
         end_0based_excl,
@@ -418,6 +456,7 @@ async fn run_query(args: &TrQueryArgs) -> Result<Value, CoreError> {
         min_span_reads: args.min_sd,
         samples,
         live_subjects: Some(live),
+        subject_is_one_x: Some(subject_is_one_x),
     };
     let hits = catalog.query_outliers(&query);
     let mut tsv = String::from(

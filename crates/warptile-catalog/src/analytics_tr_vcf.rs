@@ -27,13 +27,20 @@ impl TrCatalog {
     /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] if a single locus exceeds
     /// the chunk limit or compression fails.
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
+        self.encode_with_target_chunk_bytes(TARGET_CHUNK_RAW_BYTES)
+    }
+
+    pub(crate) fn encode_with_target_chunk_bytes(
+        &self,
+        target_chunk_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         let mut batch: Vec<&TrLocusRecord> = Vec::new();
         let mut est_bytes = 4_usize;
 
         for locus in self.loci.values() {
             let locus_est = estimate_locus_bytes(locus);
-            if !batch.is_empty() && est_bytes.saturating_add(locus_est) > TARGET_CHUNK_RAW_BYTES {
+            if !batch.is_empty() && est_bytes.saturating_add(locus_est) > target_chunk_bytes {
                 chunks.push(encode_tr_chunk(&batch)?);
                 batch.clear();
                 est_bytes = 4;
@@ -112,9 +119,18 @@ fn estimate_locus_bytes(locus: &TrLocusRecord) -> usize {
         .calls
         .iter()
         .map(|c| {
-            16_usize
+            let allele_bytes: usize = c
+                .alleles
+                .iter()
+                .map(|slot| {
+                    slot.as_ref().map_or(1, |a| {
+                        11_usize.saturating_add(a.motif_counts.len().saturating_mul(4))
+                    })
+                })
+                .sum();
+            14_usize
                 .saturating_add(c.sample_name.len())
-                .saturating_add(c.alleles.len().saturating_mul(20))
+                .saturating_add(allele_bytes)
         })
         .sum();
     base.saturating_add(calls)
@@ -459,8 +475,13 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                 let repcn_opt = repcn_vals.get(h).copied().flatten();
                 let gt_bp_opt = gt_lens.get(h).copied().flatten();
                 let (length_bp, motif_counts) = if let Some(bp) = bp_opt {
-                    let counts =
-                        mc_opt.unwrap_or_else(|| vec![repcn_opt.unwrap_or_else(|| bp / motif_bp)]);
+                    let counts = mc_opt.unwrap_or_else(|| {
+                        if locus.motifs.len() == 1 {
+                            vec![repcn_opt.unwrap_or_else(|| bp / motif_bp)]
+                        } else {
+                            Vec::new()
+                        }
+                    });
                     (bp, counts)
                 } else if let Some(counts) = mc_opt {
                     let bp = counts
@@ -479,9 +500,19 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                     };
                     (bp, counts)
                 } else if let Some(u) = repcn_opt {
-                    (u.saturating_mul(motif_bp), vec![u])
+                    let counts = if locus.motifs.len() == 1 {
+                        vec![u]
+                    } else {
+                        Vec::new()
+                    };
+                    (u.saturating_mul(motif_bp), counts)
                 } else if let Some(bp) = gt_bp_opt {
-                    (bp, vec![bp / motif_bp])
+                    let counts = if locus.motifs.len() == 1 {
+                        vec![bp / motif_bp]
+                    } else {
+                        Vec::new()
+                    };
+                    (bp, counts)
                 } else {
                     alleles.push(None);
                     continue;

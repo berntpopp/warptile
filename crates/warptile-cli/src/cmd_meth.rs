@@ -1,8 +1,9 @@
 //! `warptile meth`: haplotype-resolved `bedMethyl` `5mC` / `5hmC` ingestion & region queries.
 //!
-//! Sharded per contig under `warptile_meta/meth/<contig_id>.wmeth`, written under the store write
-//! lock with `0600` permissions, zero persisted patient names, store-keyring AEAD encryption when
-//! enabled, and full GDPR subject erasure support.
+//! Sharded per `(contig, subject)` under `warptile_meta/meth/c<cid>_s<sid>.wmeth` for `O(1)`
+//! per-sample ingest and targeted contig/subject queries, written under the store write lock with
+//! `0600` permissions, zero persisted patient names, store-keyring AEAD encryption when enabled,
+//! and full GDPR subject erasure support (retaining set-aside callsets).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -165,8 +166,55 @@ fn meth_dir(meta: &StoreMeta) -> PathBuf {
     meta_root(meta).join(METH_DIR)
 }
 
-fn meth_shard_path(meta: &StoreMeta, contig_id: ContigId) -> PathBuf {
-    meth_dir(meta).join(format!("c{}.wmeth", contig_id.0))
+fn meth_shard_path(meta: &StoreMeta, contig_id: ContigId, subject_id: GlobalSubjectId) -> PathBuf {
+    meth_dir(meta).join(format!("c{}_s{}.wmeth", contig_id.0, subject_id.0))
+}
+
+fn parse_meth_shard_name(name: &str) -> Option<(ContigId, Option<GlobalSubjectId>)> {
+    let stem = name.strip_suffix(".wmeth")?.strip_prefix('c')?;
+    if let Some((cid_s, sid_s)) = stem.split_once("_s") {
+        let cid = cid_s.parse::<u16>().ok()?;
+        let sid = sid_s.parse::<u64>().ok()?;
+        Some((ContigId(cid), Some(GlobalSubjectId(sid))))
+    } else {
+        let cid = stem.parse::<u16>().ok()?;
+        Some((ContigId(cid), None))
+    }
+}
+
+fn load_contig_meth_shards(
+    meta: &StoreMeta,
+    cid: ContigId,
+    live: &BTreeSet<GlobalSubjectId>,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<MethCatalog, CoreError> {
+    let dir = meth_dir(meta);
+    let mut combined = MethCatalog::new();
+    if !dir.exists() {
+        return Ok(combined);
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&dir)
+        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+    {
+        let path = entry
+            .map_err(|e| CoreError::Storage(format!("meth dir entry: {e}")))?
+            .path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((file_cid, file_sid)) = parse_meth_shard_name(name)
+            && file_cid == cid
+            && file_sid.is_none_or(|sid| live.contains(&sid))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        combined.merge(load_meth_shard(&path, keyring)?);
+    }
+    Ok(combined)
 }
 
 fn shard_aad(file_name: &str) -> Vec<u8> {
@@ -206,38 +254,54 @@ fn save_meth_shard(
     atomic_write_private_bytes(path, &sealed)
 }
 
-/// Removes all erased/non-live subjects from every `.wmeth` shard (GDPR erasure hook).
+/// Removes erased subjects (`!keep(subject_id)`) from every `.wmeth` shard while retaining
+/// set-aside subjects (GDPR erasure hook).
 ///
 /// # Errors
 /// Returns storage, decryption, or codec errors.
 pub(crate) fn erase_subjects(
     meta: &StoreMeta,
-    live: &BTreeSet<GlobalSubjectId>,
+    keep: &dyn Fn(GlobalSubjectId) -> bool,
     keyring: Option<&FileEnvelopeKeyring>,
 ) -> Result<(), CoreError> {
     let dir = meth_dir(meta);
     if !dir.exists() {
         return Ok(());
     }
+    let mut removed_any = false;
     for entry in fs::read_dir(&dir)
         .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
     {
         let path = entry
             .map_err(|e| CoreError::Storage(format!("meth dir entry: {e}")))?
             .path();
-        if path.extension().and_then(|e| e.to_str()) != Some("wmeth") {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((_, file_sid)) = parse_meth_shard_name(name) else {
+            continue;
+        };
+        if let Some(sid) = file_sid {
+            if !keep(sid) {
+                fs::remove_file(&path)
+                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
+                removed_any = true;
+            }
             continue;
         }
         let mut shard = load_meth_shard(&path, keyring)?;
-        if shard.retain_subjects(live) {
+        if shard.retain_subjects_where(keep) {
             if shard.is_empty() {
                 fs::remove_file(&path)
                     .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
-                sync_dir(&dir)?;
+                removed_any = true;
             } else {
                 save_meth_shard(&path, &shard, keyring)?;
             }
         }
+    }
+    if removed_any {
+        sync_dir(&dir)?;
     }
     Ok(())
 }
@@ -289,8 +353,9 @@ async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
                         "methylation contig {contig:?} is not in the store"
                     ))
                 })?;
+                let canon = meta.contigs.name_of(cid).unwrap_or(&contig).to_owned();
                 let mut single = BTreeMap::new();
-                single.insert(contig, sites);
+                single.insert(canon, sites);
                 by_contig.entry(cid).or_default().push(MethSampleTrack {
                     subject_id: track.subject_id,
                     sample_name: String::new(),
@@ -302,7 +367,7 @@ async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
         }
 
         for (cid, part_tracks) in by_contig {
-            let path = meth_shard_path(&meta, cid);
+            let path = meth_shard_path(&meta, cid, subject_id);
             let mut shard = load_meth_shard(&path, keyring.as_deref())?;
             for t in part_tracks {
                 shard.upsert_track(t);
@@ -334,7 +399,25 @@ async fn run_query(args: &MethQueryArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
     let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     meta.ensure_samples_loaded()?;
-    let live: BTreeSet<GlobalSubjectId> = engine.live_subjects(None)?.into_iter().collect();
+    let live_vec = engine.live_subjects(None)?;
+    let lookup = SampleLookup::new(&meta, &live_vec);
+    let live: BTreeSet<GlobalSubjectId> = live_vec.iter().copied().collect();
+    let samples = if args.samples.is_empty() {
+        None
+    } else {
+        let mut set = BTreeSet::new();
+        for name in &args.samples {
+            let sid = lookup
+                .resolve(name)
+                .map_err(CoreError::Codec)?
+                .filter(|s| live.contains(s))
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("--samples: sample {name:?} is not in the store"))
+                })?;
+            set.insert(name_of(&meta, sid));
+        }
+        Some(set)
+    };
     let mut regions: Vec<(ContigId, MethRegion)> = Vec::new();
     if let Some(spec) = &args.region {
         let (cid, contig, start_0based, end_0based_excl) =
@@ -388,15 +471,16 @@ async fn run_query(args: &MethQueryArgs) -> Result<Value, CoreError> {
                 .get(2)
                 .and_then(|s| s.parse::<u32>().ok())
                 .ok_or_else(|| CoreError::Codec(format!("BED line {line_no}: invalid end")))?;
+            let canon = meta.contigs.name_of(cid).unwrap_or(contig).to_owned();
             let name = cols.get(3).copied().filter(|s| !s.is_empty()).map_or_else(
-                || format!("{contig}:{start_0based}-{end_0based_excl}"),
+                || format!("{canon}:{start_0based}-{end_0based_excl}"),
                 ToOwned::to_owned,
             );
             regions.push((
                 cid,
                 MethRegion {
                     name,
-                    contig: contig.to_owned(),
+                    contig: canon,
                     start_0based,
                     end_0based_excl,
                 },
@@ -420,9 +504,8 @@ async fn run_query(args: &MethQueryArgs) -> Result<Value, CoreError> {
         asm_threshold: args.asm_threshold,
         min_asm_cpg: args.min_asm_cpg,
         asm_max_p: args.asm_max_p,
-        samples: (!args.samples.is_empty())
-            .then(|| args.samples.iter().cloned().collect::<BTreeSet<String>>()),
-        live_subjects: Some(live),
+        samples,
+        live_subjects: Some(live.clone()),
         subject_sex_bucket: Some(sex_bucket),
         ..MethQueryOptions::default()
     };
@@ -431,7 +514,7 @@ async fn run_query(args: &MethQueryArgs) -> Result<Value, CoreError> {
     let mut rows = Vec::new();
     for (cid, region) in &regions {
         if !shard_cache.contains_key(cid) {
-            let mut shard = load_meth_shard(&meth_shard_path(&meta, *cid), keyring.as_deref())?;
+            let mut shard = load_contig_meth_shards(&meta, *cid, &live, keyring.as_deref())?;
             shard.hydrate_sample_names(|sid| Some(name_of(&meta, sid)));
             shard_cache.insert(*cid, shard);
         }
