@@ -164,7 +164,13 @@ fn result((store, names): (&Store, &[String]), command: &str, args: &[&str]) -> 
     args.extend(["--out", &out]);
     let mut status = store.run(command, &args);
     if let Some(status) = status.as_object_mut() {
-        for key in ["elapsed_ms", "out", "range_requests", "range_bytes_fetched"] {
+        for key in [
+            "elapsed_ms",
+            "out",
+            "peak_rss_mib",
+            "range_requests",
+            "range_bytes_fetched",
+        ] {
             status.remove(key);
         }
         match command {
