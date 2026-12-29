@@ -460,8 +460,9 @@ pub struct MetaGeneArgs {
     #[arg(long, default_value_t = 0.01)]
     pub max_af: f64,
     /// Variants with pooled `AC <= collapse_copies` are collapsed into one super-marker for SKAT,
-    /// SKAT-O, and ACAT-V (`0` disables collapsing).
-    #[arg(long, default_value_t = 10)]
+    /// SKAT-O, and ACAT-V (`0` disables collapsing; default `1` collapses singletons only, matching
+    /// `gene-test`; pass `10` for legacy biobank collapsing).
+    #[arg(long, default_value_t = 1)]
     pub collapse_copies: u64,
     /// Compute multi-annotation `STAAR-O` when `ANNO_*` columns are present in summary inputs.
     #[arg(long)]

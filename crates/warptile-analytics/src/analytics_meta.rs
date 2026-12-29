@@ -193,7 +193,7 @@ pub struct MetaGeneOptions {
 impl Default for MetaGeneOptions {
     fn default() -> Self {
         Self {
-            collapse_copies: 10,
+            collapse_copies: 1,
             max_af: 0.01,
             weights: [1.0, 25.0],
             skat_o: true,

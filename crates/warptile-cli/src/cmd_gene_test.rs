@@ -25,6 +25,7 @@ use crate::dosage_use::warn_if_unused;
 use crate::gene_alleles::TestedAlleles;
 use crate::gene_ergonomics::{
     CollapseDiagnostics, ExcludedTableConfig, prepare_gene_test_args, run_table_excluding_masks,
+    warn_excluded_summary_export,
 };
 use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
@@ -76,6 +77,9 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
     let excluded = prepared.resolve_excluded(&alleles.masks)?;
+    if args.export_summary.is_some() {
+        warn_excluded_summary_export(&excluded);
+    }
     // Auto-enable STAAR-O when scored BED enhancer masks are provided (`#35 Part B M5`).
     if alleles.extra.has_bed_scores && !options.recessive_compound_het {
         options.staar_o = true;
@@ -170,6 +174,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         options,
         tested_sets,
         diagnostics,
+        &excluded,
         region,
         exported_summary,
         loco_desc,
@@ -276,6 +281,7 @@ fn finalize_gene_test_result(
     options: GeneTestOptions,
     tested_sets: usize,
     diagnostics: CollapseDiagnostics,
+    excluded: &BTreeSet<String>,
     region: GwasRegion,
     exported_summary: Option<(String, String, usize)>,
     loco_desc: Option<serde_json::Value>,
@@ -293,20 +299,21 @@ fn finalize_gene_test_result(
         "options": options,
         "out": args.out.display().to_string(),
     });
-    diagnostics.finish(&mut result, options);
+    diagnostics.finish(&mut result, options, excluded);
     if let Some(rss_mib) = peak_rss_mib() {
         set(&mut result, "peak_rss_mib", json!(rss_mib));
     }
     if let Some((sum_path, cov_path, blocks)) = exported_summary {
-        set(
-            &mut result,
-            "export_summary",
-            json!({
-                "sumstats": sum_path,
-                "covariance": cov_path,
-                "blocks": blocks,
-            }),
-        );
+        let mut exp = json!({
+            "sumstats": sum_path,
+            "covariance": cov_path,
+            "blocks": blocks,
+        });
+        if !excluded.is_empty() {
+            let omitted: Vec<&str> = excluded.iter().map(String::as_str).collect();
+            set(&mut exp, "omitted_excluded_masks", json!(omitted));
+        }
+        set(&mut result, "export_summary", exp);
     }
     if let Some(loco) = loco_desc {
         set(&mut result, "loco", loco);

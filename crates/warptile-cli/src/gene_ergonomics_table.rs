@@ -180,7 +180,10 @@ fn export_gene_sets(
         })
         .collect();
     let tracks = tracks_for(config.extra, gene, &genotypes);
-    for (bit, mask) in (0_u32..64).zip(config.masks) {
+    for (bit, &mask) in (0_u32..64).zip(config.masks) {
+        if config.excluded_masks.contains(mask) {
+            continue;
+        }
         let members: Vec<usize> = alleles
             .iter()
             .enumerate()

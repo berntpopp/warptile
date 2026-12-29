@@ -20,7 +20,9 @@ use crate::args_analytics::GeneTestArgs;
 use crate::args_filter::FilterArgs;
 use crate::args_gene_ergonomics::BedFilterArgs;
 use crate::cmd_analytics::set;
+use crate::filter::validate_expression_syntax;
 use crate::gene_masks::{check_mask_name, split_mask_spec};
+use crate::selection::ORIGIN;
 
 const DEFAULT_EFFECT_MASKS: [&str; 2] = ["high=HIGH", "high_moderate=HIGH,MODERATE"];
 
@@ -55,12 +57,41 @@ impl PreparedGeneErgonomics {
 
 /// Validates and desugars `--control-mask`, `--include-bed`, and `--exclude-bed` on `GeneTestArgs`.
 ///
+/// Functional defaults (`high`, `high_moderate`, or `where` when `--where` was supplied) are
+/// resolved BEFORE appending `--control-mask` specs or desugaring BED filters into `--where`, so
+/// adding a negative-control mask or BED filter never silently drops the default functional masks.
+///
 /// # Errors
-/// Returns [`CoreError::Codec`] on malformed or duplicate mask names or unquotable BED paths,
-/// and [`CoreError::Storage`] on missing or unreadable BED files.
+/// Returns [`CoreError::Codec`] on malformed/duplicate mask names, malformed `--where`, or
+/// unquotable BED paths, and [`CoreError::Storage`] on missing or unreadable BED files.
 pub fn prepare_gene_test_args(
     args: &mut GeneTestArgs,
 ) -> Result<PreparedGeneErgonomics, CoreError> {
+    let user_has_where = args.filter.expression.is_some();
+    let no_explicit_functional_masks = args.masks.is_empty()
+        && args.masks_where.is_empty()
+        && args.mask_bed.is_empty()
+        && args.set_list.is_none();
+
+    // Preserve functional defaults BEFORE appending `--control-mask` or desugaring BED filters.
+    if no_explicit_functional_masks {
+        if !args.ergonomics.control_masks.is_empty() {
+            if user_has_where {
+                args.masks_where.push("where=pos >= 0".to_owned());
+            } else {
+                args.masks
+                    .extend(DEFAULT_EFFECT_MASKS.iter().map(|s| (*s).to_owned()));
+            }
+        } else if !args.ergonomics.beds.is_empty() && !user_has_where {
+            if args.regions.is_some() {
+                args.masks_where.push("all=pos >= 0".to_owned());
+            } else {
+                args.masks
+                    .extend(DEFAULT_EFFECT_MASKS.iter().map(|s| (*s).to_owned()));
+            }
+        }
+    }
+
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
     for spec in &args.masks {
         let (name, _) = split_mask_spec(spec)?;
@@ -85,22 +116,6 @@ pub fn prepare_gene_test_args(
         args.masks
             .extend(args.ergonomics.control_masks.iter().cloned());
     }
-    // Preserve default masks when `--include-bed`/`--exclude-bed` populates `filter.expression`
-    // without explicit masks or `--where`.
-    if !args.ergonomics.beds.is_empty() && args.filter.expression.is_none() {
-        let no_explicit_masks = args.masks.is_empty()
-            && args.masks_where.is_empty()
-            && args.mask_bed.is_empty()
-            && args.set_list.is_none();
-        if no_explicit_masks {
-            if args.regions.is_some() {
-                args.masks_where.push("all=pos >= 0".to_owned());
-            } else {
-                args.masks
-                    .extend(DEFAULT_EFFECT_MASKS.iter().map(|s| (*s).to_owned()));
-            }
-        }
-    }
     args.filter.expression =
         compose_bed_where(args.filter.expression.as_deref(), &args.ergonomics.beds)?;
     Ok(PreparedGeneErgonomics {
@@ -109,12 +124,27 @@ pub fn prepare_gene_test_args(
     })
 }
 
+/// Logs a warning when `--export-summary` is combined with excluded/control masks, which are
+/// omitted from exported summary files so they cannot leak into `warptile meta-gene` `MASK = ALL`.
+pub fn warn_excluded_summary_export(excluded: &BTreeSet<String>) {
+    if excluded.is_empty() {
+        return;
+    }
+    let list: Vec<&str> = excluded.iter().map(String::as_str).collect();
+    tracing::warn!(
+        excluded_masks = ?list,
+        "omitting excluded/control mask(s) [{}] from `--export-summary` so they cannot leak into \
+         `warptile meta-gene` `MASK = ALL` omnibus combinations",
+        list.join(", "),
+    );
+}
+
 /// Returns a [`FilterArgs`] clone whose `expression` composes any `--include-bed` / `--exclude-bed`
 /// filters via `and` with the user's `--where` expression.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] on missing/unreadable BED files or [`CoreError::Codec`] on
-/// unquotable paths.
+/// malformed `--where` syntax or unquotable paths.
 pub fn filter_with_beds(
     filter: &FilterArgs,
     beds: &BedFilterArgs,
@@ -128,11 +158,12 @@ pub fn filter_with_beds(
 }
 
 /// Composes optional `--where` text with repeatable `--include-bed` (OR) and `--exclude-bed`
-/// (AND NOT) clauses, safely quoting BED file paths to prevent filter syntax injection.
+/// (AND NOT) clauses, pre-validating `--where` syntax and safely quoting BED paths to prevent
+/// filter syntax injection or parenthesis-bypass attacks.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] if a BED path does not exist or cannot be opened as a file, or
-/// [`CoreError::Codec`] if a path is non-UTF-8 or contains both single and double quotes.
+/// [`CoreError::Codec`] if `--where` is syntactically invalid or a path is non-UTF-8 / unquotable.
 pub fn compose_bed_where(
     existing: Option<&str>,
     beds: &BedFilterArgs,
@@ -142,7 +173,9 @@ pub fn compose_bed_where(
     }
     let mut clauses: Vec<String> = Vec::new();
     if let Some(expr) = existing {
-        // Terminate any trailing `#` comment inside `expr` before closing the grouping paren.
+        // Pre-validate user `--where` standalone so malformed `a) or (b` cannot escape grouping
+        // parentheses and bypass the composed BED filter.
+        validate_expression_syntax(ORIGIN, expr)?;
         if expr.contains('#') {
             clauses.push(format!("({expr}\n)"));
         } else {
@@ -228,17 +261,22 @@ pub struct CollapseDiagnostics {
     pub multi_allele_rows: u64,
     /// Tested gene-mask rows with `ALLELES >= 2 && ALLELES == COLLAPSED`.
     pub fully_collapsed_rows: u64,
+    saw_header: bool,
 }
 
 impl CollapseDiagnostics {
-    /// Tallies emitted TSV rows from a written chunk (skipping headers and `MASK = ALL` rows).
+    /// Tallies emitted TSV rows from a written chunk (skipping only the TSV header and `MASK = ALL`).
     pub fn observe_tsv_chunk(&mut self, chunk: &str) {
         for line in chunk.lines() {
+            if !self.saw_header && line.starts_with("CHROM\t") {
+                self.saw_header = true;
+                continue;
+            }
             let mut cols = line.split('\t');
             let Some(mask) = cols.nth(5) else {
                 continue;
             };
-            if mask == "MASK" || mask == "ALL" {
+            if mask == "ALL" {
                 continue;
             }
             let (Some(a_str), Some(c_str)) = (cols.nth(2), cols.next()) else {
@@ -258,7 +296,12 @@ impl CollapseDiagnostics {
     /// Writes `collapse_copies`, `multi_allele_rows`, and `fully_collapsed_rows` to the closing
     /// JSON status and logs an actionable warning when SKAT/SKAT-O/ACAT-V is active and at least
     /// half of all multi-allele rows collapsed into a single super-marker.
-    pub fn finish(&self, status: &mut serde_json::Value, options: GeneTestOptions) {
+    pub fn finish(
+        &self,
+        status: &mut serde_json::Value,
+        options: GeneTestOptions,
+        excluded: &BTreeSet<String>,
+    ) {
         set(status, "collapse_copies", json!(options.collapse_copies));
         set(status, "multi_allele_rows", json!(self.multi_allele_rows));
         set(
@@ -266,19 +309,27 @@ impl CollapseDiagnostics {
             "fully_collapsed_rows",
             json!(self.fully_collapsed_rows),
         );
+        if !excluded.is_empty() {
+            let names: Vec<&str> = excluded.iter().map(String::as_str).collect();
+            set(status, "excluded_from_gene_p", json!(names));
+        }
         if !options.recessive_compound_het
             && self.multi_allele_rows > 0
             && self.fully_collapsed_rows.saturating_mul(2) >= self.multi_allele_rows
         {
             let pct = self.fully_collapsed_rows.saturating_mul(100) / self.multi_allele_rows;
+            let suggestion = if options.collapse_copies <= 1 {
+                "`--collapse-copies 0` (disable collapsing)"
+            } else {
+                "`--collapse-copies 1` (singletons only) or `--collapse-copies 0` (disable collapsing)"
+            };
             tracing::warn!(
                 collapse_copies = options.collapse_copies,
                 multi_allele_rows = self.multi_allele_rows,
                 fully_collapsed_rows = self.fully_collapsed_rows,
                 "{}/{} ({pct}%) multi-allele gene-mask rows had all alleles collapsed into one \
                  super-marker (collapse_copies={}); SKAT/SKAT-O/ACAT-V degenerate to Burden on \
-                 those rows. Consider lowering `--collapse-copies 1` (singletons only) or \
-                 `--collapse-copies 0` (disable collapsing).",
+                 those rows. Consider lowering to {suggestion}.",
                 self.fully_collapsed_rows,
                 self.multi_allele_rows,
                 options.collapse_copies,
@@ -294,7 +345,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn compose_bed_where_handles_quotes_spaces_comments_and_precedence() {
+    fn compose_bed_where_handles_quotes_spaces_comments_and_rejects_paren_bypass() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("target (1) #a, 'ok'.bed");
         let b = dir.path().join("target \"quoted\".bed");
@@ -322,6 +373,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(with_comment.starts_with("(af < 0.01 # keep rare\n) and "));
+        // Unbalanced-paren injection `af < 0.01) or (af >= 0` MUST be rejected before wrapping!
+        let bypass = compose_bed_where(Some("af < 0.01) or (af >= 0"), &beds);
+        assert!(bypass.is_err(), "paren bypass must fail syntax pre-check");
     }
 
     #[test]
@@ -331,12 +385,12 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_counts_multi_allele_and_fully_collapsed_rows() {
+    fn diagnostics_counts_rows_including_mask_named_mask() {
         let mut diag = CollapseDiagnostics::default();
         diag.observe_tsv_chunk(
             "CHROM\tSTART\tEND\tGENE\tGENE_ID\tMASK\tMAX_AF\tTRAIT\tALLELES\tCOLLAPSED\tLOW_CALL_RATE\n\
              chr1\t10\t20\tG1\t.\tM1\t0.01\tY\t1\t1\t0\n\
-             chr1\t10\t20\tG2\t.\tM1\t0.01\tY\t5\t5\t0\n\
+             chr1\t10\t20\tG2\t.\tMASK\t0.01\tY\t5\t5\t0\n\
              chr1\t10\t20\tG3\t.\tM1\t0.01\tY\t5\t2\t0\n\
              chr1\t10\t20\tG2\t.\tALL\tNA\tY\tNA\tNA\tNA\n",
         );

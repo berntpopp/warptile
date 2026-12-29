@@ -635,3 +635,7 @@ pub fn cauchy_combination(pairs: impl IntoIterator<Item = (f64, f64)>) -> Option
 )]
 #[path = "analytics_genes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "analytics_genes_collapse_tests.rs"]
+mod collapse_tests;
