@@ -92,6 +92,42 @@ impl MultiWaveTotals {
             .sort_by_key(|s| (s.contig, s.pos_0based, s.allele_uid));
         self.sites.dedup_by_key(|s| s.allele_uid);
     }
+
+    fn extend_wave_notes(
+        &mut self,
+        file_notes: &[(PathBuf, usize, std::sync::Arc<warptile_io::IngestNotes>)],
+        partition: PartitionKind,
+        allow_empty: bool,
+    ) -> Result<(), CoreError> {
+        for (path, n, notes) in file_notes {
+            self.all_missing |= check_empty_genotypes(path, *n, partition, notes, allow_empty)?;
+            self.capped_gq = self.capped_gq.saturating_add(notes.capped_gq());
+            self.conflicting = self.conflicting.saturating_add(notes.conflicting_calls());
+            self.aligned = self.aligned.saturating_add(notes.aligned_lines());
+            self.unaligned = self.unaligned.saturating_add(notes.unaligned_lines());
+        }
+        Ok(())
+    }
+
+    fn record_wave_imports(
+        &mut self,
+        wave: &[PlannedFile],
+        file_sha256: Vec<Option<String>>,
+        reference: Option<&str>,
+        label: Option<&str>,
+    ) {
+        let imported_at = timestamp(SystemTime::now());
+        for (pf, sha256) in wave.iter().zip(file_sha256) {
+            let rec = ImportRecord {
+                file: name_of(&pf.path),
+                sha256,
+                reference: reference.map(str::to_owned),
+                imported: imported_at.clone(),
+                label: label.map(str::to_owned),
+            };
+            self.imports.push((rec, pf.callset_ids.clone()));
+        }
+    }
 }
 
 /// Executes `warptile ingest --input-list <FILE>` or multi-`--input` in FD-bounded streaming
@@ -317,6 +353,9 @@ async fn run_waves(
     let mut totals = MultiWaveTotals::default();
     let wave_limit = wave_file_limit().max(1);
     let total_waves = planned_files.len().div_ceil(wave_limit);
+    if total_waves > 1 {
+        session.enable_wave_spool(Some(spool_dir.clone()));
+    }
 
     for wave in planned_files.chunks(wave_limit) {
         let t_wave = Instant::now();
@@ -351,37 +390,24 @@ async fn run_waves(
             .saturating_add(wave_out.chunks_emitted);
         sync_contig_ploidy_kinds(engine, meta);
 
-        for (path, n, notes) in &wave_out.file_notes {
-            totals.all_missing |= check_empty_genotypes(
-                path,
-                *n,
-                params.partition,
-                notes,
-                args.allow_empty_genotypes,
-            )?;
-            totals.capped_gq = totals.capped_gq.saturating_add(notes.capped_gq());
-            totals.conflicting = totals.conflicting.saturating_add(notes.conflicting_calls());
-            totals.aligned = totals.aligned.saturating_add(notes.aligned_lines());
-            totals.unaligned = totals.unaligned.saturating_add(notes.unaligned_lines());
-        }
+        totals.extend_wave_notes(
+            &wave_out.file_notes,
+            params.partition,
+            args.allow_empty_genotypes,
+        )?;
         // #65.1: Use on-the-fly raw-file SHA-256 computed during single-pass wave streaming
         // (zero second cohort read!).
         if !params.storage_profile.is_locus_only() {
             upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await?;
         }
         drop(held);
-        let imported_at = timestamp(SystemTime::now());
         let reference = genome.map(|g| g.index_digest().to_owned());
-        for (pf, sha256) in wave.iter().zip(wave_out.file_sha256) {
-            let rec = ImportRecord {
-                file: name_of(&pf.path),
-                sha256,
-                reference: reference.clone(),
-                imported: imported_at.clone(),
-                label: args.label.clone(),
-            };
-            totals.imports.push((rec, pf.callset_ids.clone()));
-        }
+        totals.record_wave_imports(
+            wave,
+            wave_out.file_sha256,
+            reference.as_deref(),
+            args.label.as_deref(),
+        );
         totals.extend_sites(wave_out.unique_sites);
         let elapsed_s = t_wave.elapsed().as_secs_f64();
         info!(
