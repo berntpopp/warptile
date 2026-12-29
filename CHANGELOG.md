@@ -5,6 +5,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Changed
+
+- Pure-Rust Roaring bitmaps perform `and`, `or`, `andnot`, and `xor` in place with `(Bitmap, Array)`
+  fast paths and `65_536`-aligned key-shift offsets; tile cover extraction coalesces sub-block
+  ranges directly (#79).
+- `gene-test` hoists Householder scratch buffers, reuses `share == 0.0` SKAT-O kernels when
+  unscaled, shares identical mask member sets across masks/`--max-af`, parallelizes `(gene, trait)`
+  scoring in deterministic order, and skips contig-wide phase decodes for empty subject sets (#79).
+- `pca --alleles` filters the requested allele list before scanning the store; `qc --bed` and
+  `stats` stream windows with length-aware 64 kb boundary admission, unified allele-span matching
+  (including symbolic `<DEL>` and `relatedness --bed`), `O(log n)` window lookup, and chunked
+  running `WindowAcc` folds (#81).
+- `clinical-dual` read-depth filters (`dp`/`ad`/`ab`) decouple settled rows from open rows so
+  already-decided alleles do not trigger redundant capsule flushes and decrypts (#80).
+- CI rotates cache keys (`v2-*`, `cache-on-failure: false`), splits `warptile-sql` into a dedicated
+  shard, builds lean CLI/parity shards (`--no-default-features --features mimalloc`), and adds a
+  `warptile-py` wheel and PyArrow round-trip check; documented the lean build in
+  `docs/getting-started.md` (#77, #78).
+
+### Fixed
+
+- `locus-gt` import normalizes missing quality fields consistently across both fast-path and
+  fallback record parsers (including `dp`, `alt_depth`, witnesses, and no-call blocks), and catalog
+  manifest loading retries cleanly on strictly newer snapshots (#77).
+- `.bed.gz` inputs now work uniformly across `relatedness --bed`, `sex-check --bed`,
+  `--assume-hom-ref-bed`, `gene-test --mask-bed`, and `--regions` (#78).
+- `gene-test --prior-power 0` assigns uniform weights (`Q_WBH == Q_BH`), temporary spool files
+  handle bare filenames and `-`/`/dev`/`/proc` outputs safely, and `--exclude-from-gene-p`
+  validates mask names upfront when `--set-list`/`--mask-def` are absent (#78).
+- `homref_issue70_tests` gates its `warptile sql` assertion behind `#[cfg(feature = "sql")]`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
@@ -124,7 +157,8 @@ These fixes address #20, #53, #54, #55, and #58.
   `*` and `Beta(<1)` `NaN` handling, and SBAT collinear exclusion.
 - Cgroup page-cache accounting and all-`./.` `CombineGVCFs` guard with `--allow-empty-genotypes`.
 
-[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/berntpopp/warptile/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/berntpopp/warptile/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/berntpopp/warptile/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/berntpopp/warptile/compare/v0.2.0...v0.3.0

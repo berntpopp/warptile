@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "warptile"
-version = "0.5.0"
+version = "0.5.1"
 description = "Zero-copy Arrow C Stream (__arrow_c_stream__) Python bindings for Warptile genomic stores."
 requires-python = ">=3.9"
 license = { text = "MIT" }

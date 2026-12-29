@@ -3,7 +3,7 @@
 [![CI](https://github.com/berntpopp/warptile/actions/workflows/ci.yml/badge.svg)](https://github.com/berntpopp/warptile/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MSRV 1.95](https://img.shields.io/badge/MSRV-1.95-orange.svg)](docs/getting-started.md#build-from-source)
-[![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-informational)](https://github.com/berntpopp/warptile/releases/tag/v0.5.0)
+[![Version v0.5.1](https://img.shields.io/badge/version-v0.5.1-informational)](https://github.com/berntpopp/warptile/releases/tag/v0.5.1)
 ![Research use only](https://img.shields.io/badge/use-research%20only-lightgrey.svg)
 
 Warptile stores genotypes from VCF, gVCF, BCF, PGEN, BGEN, and pangenome files in a compact cohort
