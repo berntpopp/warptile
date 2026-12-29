@@ -11,10 +11,11 @@ use crate::{
     CoxNullModel, DepthFilter, DiagnoseParams, DiagnoseReport, DiagnoseRequest, DosageSource,
     GeneAllele, GenePlan, GroupPlan, GroupTest, GwasCovariates, GwasInteractionSite, GwasPlan,
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
-    KinshipOptions, KinshipPlan, KnownReadsByAllele, LocoOptions, LocoPrediction, NewAlleles,
-    PairFractions, Pca, PcaLoadings, PcaOptions, Projection, PrsCohortReport, PrsOptions,
-    PrsWeightEntry, Pruned, Pruning, RohParams, RohReport, RohRequest, RohSegment, SexEvidence,
-    SitePlan, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
+    LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcAlleleBases, QcOptions,
+    QcReport, RohParams, RohReport, RohRequest, RohSegment, SexEvidence, SitePlan,
+    StatsCountConfig, StatsCountReport, StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 /// Native biobank analytics methods implemented for [`warptile_catalog::WarptileEngine`].
@@ -378,6 +379,47 @@ pub trait AnalyticsEngine {
         loadings: &PcaLoadings,
         correct: bool,
     ) -> Result<Projection, CoreError>;
+
+    /// Places the people of `plan` among the reference components of `loadings` using Online
+    /// Augmentation, Decomposition, and Procrustes (OADP) to remove high-dimensional shrinkage bias.
+    ///
+    /// # Errors
+    /// Returns storage and decoding errors, and [`CoreError::Codec`] if there is too little memory.
+    fn project_pca_oadp(
+        &self,
+        plan: &SitePlan,
+        loadings: &PcaLoadings,
+    ) -> Result<Projection, CoreError>;
+
+    /// Computes a sparse upper-triangle autosomal diploid LD correlation matrix (`r`, `r^2`, `n_obs`)
+    /// using bit-sliced Harley-Seal CSA dot products.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on invalid thresholds or `.wtl` storage/decoding errors.
+    fn ld_matrix(&self, plan: &SitePlan, options: &LdMatrixOptions) -> Result<LdMatrix, CoreError>;
+
+    /// Executes a single streaming pass over `.wtl` Super-Tiles computing per-sample QC (call rate,
+    /// missingness, `Ti/Tv`, `Het/Hom`, singletons, `F_het`, sex-check, inline `F_ROH`, optional
+    /// kinship), per-site QC (`GENO`, HWE mid-p), and optional per-trio Mendelian error rates.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on storage, decoding, or subject-index errors.
+    fn single_pass_qc(
+        &self,
+        options: &QcOptions,
+        allele_bases: &BTreeMap<AlleleUid, QcAlleleBases>,
+    ) -> Result<QcReport, CoreError>;
+
+    /// Evaluates filtered Axis-2/Axis-3 and `.wsum` variant counts per cohort, contig, group,
+    /// consequence, and sample (`warptile stats`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on storage, decoding, or subject-index errors.
+    fn stats_counts(
+        &self,
+        config: &StatsCountConfig,
+        windows: &[StatsWindowInput],
+    ) -> Result<StatsCountReport, CoreError>;
 
     /// Chooses alleles of `plan` on autosomes of which no two that are close are correlated.
     ///

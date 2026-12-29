@@ -145,12 +145,21 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     meta.site_lists().remove_interrupted(&engine)?;
     let format = resolve_ingest_format(args.format, input_path);
     if args.keep_current || args.make_current {
+        if format == IngestFormatArg::Paf {
+            return Err(CoreError::Codec(
+                "--keep-current and --make-current are not supported for PAF assembly ingest"
+                    .to_owned(),
+            ));
+        }
         ingest_versions::check_possible(format)?;
     }
     let only_adds = args.bulk_load
         && !args.keep_current
         && !args.make_current
-        && !matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
+        && !matches!(
+            format,
+            IngestFormatArg::Rgfa | IngestFormatArg::Gaf | IngestFormatArg::Paf
+        )
         && engine.coord_system().is_some();
     if args.make_current && storage_profile.is_locus_only() {
         meta.ensure_alleles_loaded()?;
@@ -194,6 +203,9 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         }
         IngestFormatArg::Gaf => {
             ingest_gaf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
+        }
+        IngestFormatArg::Paf => {
+            crate::cmd_paf::ingest_paf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
         }
         IngestFormatArg::Bgen | IngestFormatArg::Pgen => {
             crate::cmd_ingest_dosage::ingest_imputed_file(

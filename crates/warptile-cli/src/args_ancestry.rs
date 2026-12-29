@@ -68,4 +68,8 @@ pub struct AncestryArgs {
     /// Minimum number of genotyped reference sites required per sample (`0` uses the 1% default).
     #[arg(long, default_value_t = 0)]
     pub min_sites: usize,
+    /// Use Online Augmentation, Decomposition, and Procrustes (OADP) reference projection to
+    /// eliminate high-dimensional PCA shrinkage bias.
+    #[arg(long, default_value_t = false)]
+    pub oadp: bool,
 }

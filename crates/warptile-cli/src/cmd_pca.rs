@@ -16,6 +16,9 @@ use crate::cmd_analytics::{finish, set};
 use crate::cmd_ld::{describe, people, pruning, rule, those};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
+use crate::cmd_stats_io::{
+    RegionFilter, build_filtered_alleles_by_window, primary_autosome_contigs,
+};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
@@ -23,6 +26,7 @@ use crate::pca_loadings::{
     Fitted, Reference, ReferencePerson, by_window, choice_of, read_alleles, read_loadings, write,
 };
 use crate::sample_lookup::SampleLookup;
+use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
 use crate::subject_table::{SubjectTable, TableKind, read_text};
 
@@ -41,6 +45,10 @@ type Lines = Vec<(GlobalSubjectId, Vec<f64>)>;
 /// # Errors
 /// Returns [`CoreError::Codec`] on wrong options, if there are too few people or alleles, if components
 /// are not found, or if there is too little memory, or propagates query and write errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "PCA fit, filter/region restriction, projection, and loadings export driver"
+)]
 pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     if args.tolerance.is_nan() || args.tolerance < 1e-6 || args.tolerance > 0.1 {
@@ -52,7 +60,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
     warn_about_basis(&engine, args.sites.min_gq.is_some());
     warn_if_unused(&meta, "pca compares")?;
-    let (subjects, kept) = people(&args.sites, &args.group, &engine, &mut meta)?;
+    let (subjects, kept) = people(&args.sites, &args.filter.group, &engine, &mut meta)?;
     let kept_people = those(&subjects, &kept, true);
     let mut result = json!({});
     let mut lines: Lines;
@@ -64,13 +72,46 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     } else {
         let modality = args.sites.modality.map(ModalitySlot::from);
         let mut plan = SitePlan::new(kept_people, modality)?;
+        let region_filter = RegionFilter::parse(&args.regions, args.bed.as_deref(), &meta)?;
+        let selected = SelectedAlleles::find(
+            &args.filter,
+            None,
+            warptile_analytics::GwasRegion::default(),
+            None,
+            &engine,
+            &mut meta,
+        )?;
+        let primary_auto = (!args.all_contigs && !region_filter.active)
+            .then(|| primary_autosome_contigs(&meta.contigs));
+        let prefilter = build_filtered_alleles_by_window(
+            selected.as_ref().map(SelectedAlleles::by_window),
+            &region_filter,
+            primary_auto.as_ref(),
+            &mut meta,
+        )?;
         let (alleles, choice) = if let Some(path) = &args.alleles {
-            (read_alleles(path, &mut meta)?, choice_of(path)?)
+            let mut from_file = read_alleles(path, &mut meta)?;
+            if let Some(allowed) = &prefilter {
+                from_file.retain(|w, uids| {
+                    let Some(keep) = allowed.get(w) else {
+                        return false;
+                    };
+                    uids.retain(|u| keep.contains(u));
+                    !uids.is_empty()
+                });
+            }
+            (from_file, choice_of(path)?)
         } else {
+            if let Some(allowed) = prefilter {
+                plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
+            }
             let found = engine.prune(&plan, &pruning(&args.sites)?)?;
             describe(&mut result, &args.sites, &found);
             (found.kept, rule(&args.sites))
         };
+        if let Some(selected) = &selected {
+            selected.describe(&mut result, selected.alleles());
+        }
         plan.restrict(warptile_analytics::GwasRegion::default(), Some(alleles));
         width = args.components;
         let options = PcaOptions {
@@ -192,7 +233,15 @@ fn project(
     result: &mut serde_json::Value,
 ) -> Result<Lines, CoreError> {
     let plan = SitePlan::new(people, args.sites.modality.map(ModalitySlot::from))?;
-    let (subjects, found) = place(plan, fitted, !args.uncorrected, engine, meta, result)?;
+    let (subjects, found) = place_with_oadp(
+        plan,
+        fitted,
+        !args.uncorrected,
+        args.oadp,
+        engine,
+        meta,
+        result,
+    )?;
     let rows = found.scores.chunks_exact(found.factors.len());
     Ok(subjects
         .into_iter()
@@ -200,14 +249,17 @@ fn project(
         .collect())
 }
 
-/// Places the people of `plan` among the components of `fitted`, and adds to `result` how well that worked.
+/// Places the people of `plan` among the components of `fitted`, optionally using Online
+/// Augmentation, Decomposition, and Procrustes (`oadp`) to eliminate high-dimensional PCA
+/// reference projection shrinkage bias.
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] if there are too few genotypes, or propagates query errors.
-pub fn place(
+pub fn place_with_oadp(
     mut plan: SitePlan,
     fitted: &Fitted,
     correct: bool,
+    oadp: bool,
     engine: &WarptileEngine,
     meta: &StoreMeta,
     result: &mut serde_json::Value,
@@ -215,7 +267,11 @@ pub fn place(
     let loadings = &fitted.loadings;
     let alleles = by_window(&loadings.alleles);
     plan.restrict(warptile_analytics::GwasRegion::default(), Some(alleles));
-    let found = engine.project_pca(&plan, loadings, correct)?;
+    let found = if oadp {
+        engine.project_pca_oadp(&plan, loadings)?
+    } else {
+        engine.project_pca(&plan, loadings, correct)?
+    };
     if found.alleles == 0
         || found
             .errors
@@ -261,7 +317,8 @@ pub fn place(
             "alleles_swapped": fitted.swapped,
             "alleles_with_genotypes": found.alleles,
             "samples_with_few_genotypes": few.len(),
-            "corrected": correct,
+            "corrected": correct || oadp,
+            "method": if oadp { "oadp" } else if correct { "analytic" } else { "uncorrected" },
             "mean_correction": found.factors,
             "expected_error": found.errors,
             "corrections_limited": found.limited,

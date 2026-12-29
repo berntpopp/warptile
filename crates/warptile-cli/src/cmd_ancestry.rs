@@ -14,7 +14,7 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 use crate::args_ancestry::{AncestryArgs, AncestryAssayArg};
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_ld::those;
-use crate::cmd_pca::place;
+use crate::cmd_pca::place_with_oadp;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_samples::{check_column, save_column};
@@ -142,7 +142,8 @@ pub async fn run_ancestry(args: &AncestryArgs) -> Result<serde_json::Value, Core
     }
     let mut result = json!({});
     let plan = SitePlan::new(subjects, modality)?;
-    let (subjects, found) = place(plan, &fitted, true, &engine, &meta, &mut result)?;
+    let (subjects, found) =
+        place_with_oadp(plan, &fitted, true, args.oadp, &engine, &meta, &mut result)?;
 
     let rows = compare(
         &model,
