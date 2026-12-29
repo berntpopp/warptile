@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use warptile_capsule::{CapsuleMode, WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter};
+use warptile_capsule::{
+    CapsuleMode, WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter, Zeroize as _,
+};
 use warptile_catalog::{CallsetSubmission, Fact, derive_partial_facts};
 use warptile_core::{
     CapsuleVariantRecord, ContigId, CoreError, EnvelopeCryptor, SubjectStripeId, WindowId,
@@ -99,20 +101,41 @@ pub(super) fn drain_sample_chunk(
     let derived = derive_partial_facts(&sub, min_dp)?;
 
     if !skip_capsule_sealing {
+        if raw_sections && cryptor.is_some() {
+            return Err(CoreError::Codec(
+                "raw_sections cannot be combined with encryption".to_owned(),
+            ));
+        }
         let mut temp = without_rows(cap);
         temp.records = sub.records;
         temp.ref_blocks = sub.ref_blocks;
         temp.spanning_deletions = sub.spanning_deletions;
         temp.witnesses = sub.witnesses;
-        let sealed = WarpCapsuleWriter::seal_chunks_from_data(
+        // For encrypted stores, keep intermediate per-window parts as unencrypted raw sections
+        // so spills compress structured data instead of ciphertext and final assembly compresses
+        // and encrypts each joined contig chunk once (spills are protected by an ephemeral AEAD
+        // key inside `HeldCapsules`).
+        let defer_seal = cryptor.is_some();
+        let mut sealed = WarpCapsuleWriter::seal_chunks_from_data(
             &temp,
-            cryptor,
-            raw_sections,
+            None,
+            raw_sections || defer_seal,
             &mut buf.next_chunk_ord,
         )?;
-        for part in &sealed {
-            held.add(part)?;
+        let mut add_res = Ok(());
+        for part in &mut sealed {
+            if add_res.is_ok() {
+                add_res = if defer_seal {
+                    held.add_raw_for_encrypted(part)
+                } else {
+                    held.add(part)
+                };
+            }
+            if defer_seal {
+                part.stored.zeroize();
+            }
         }
+        add_res?;
     }
     Ok((stripe, record_count, block_count, derived))
 }

@@ -6,12 +6,15 @@
 //! together they take many times the memory of the file.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use rayon::prelude::*;
-use warptile_capsule::{SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter};
-use warptile_core::{ContigId, CoreError, EnvelopeCryptor};
+use warptile_capsule::{
+    ChaCha20EnvelopeCryptor, SealedContigChunk, WarpCapsuleData, WarpCapsuleWriter, Zeroize as _,
+    Zeroizing,
+};
+use warptile_core::{ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId};
 
 use super::bulk_stream_types::StreamedCapsule;
 
@@ -22,6 +25,11 @@ const GROUP: usize = 64;
 /// Groups completed at once if they are small.
 const MAX_GROUPS: u64 = 32;
 const LEVEL: i32 = 1;
+/// Subject slot used inside the separate ephemeral spill keyring (isolated from any store
+/// keyring; real patient subject IDs are never written to spill envelope headers).
+const SPILL_SUBJECT: GlobalSubjectId = GlobalSubjectId(0);
+/// Domain separator bound into every encrypted spill frame's AEAD AAD.
+const SPILL_AAD_DOMAIN: &[u8; 16] = b"WARPTILE_SPILL_1";
 
 /// Parts of one sample in memory.
 #[derive(Debug, Default)]
@@ -29,6 +37,17 @@ pub(super) struct HeldParts {
     bytes: Vec<u8>,
     /// Size of the capsule so far.
     capsule_len: u64,
+    /// `true` when parts were kept as raw unencrypted sections for a store-encrypted ingest
+    /// (spills are AEAD-encrypted and plaintext buffers are zeroized on drain/drop).
+    raw_for_encrypted: bool,
+}
+
+impl Drop for HeldParts {
+    fn drop(&mut self) {
+        if self.raw_for_encrypted {
+            self.bytes.zeroize();
+        }
+    }
 }
 
 /// Parts that were moved to the file, compressed for [`GROUP`] samples at a time.
@@ -37,6 +56,7 @@ struct Frame {
     at: u64,
     len: usize,
     raw_len: usize,
+    encrypted: bool,
 }
 
 /// Capsules of a bulk load, completed on demand in the order of the samples.
@@ -49,13 +69,40 @@ pub struct HeldCapsules {
     file: Option<File>,
     /// For each move to the file, one frame for every [`GROUP`] samples.
     moves: Vec<Vec<Frame>>,
+    /// Ephemeral per-session AEAD cryptor for spill frames when store encryption is active.
+    /// Lazily provisioned on the first encrypted spill and zeroized on drop.
+    spill_cryptor: Option<ChaCha20EnvelopeCryptor>,
     max_held: usize,
     raw_sections: bool,
     next: usize,
 }
 
+/// Ensures `dst` can hold `additional` more bytes without leaving an unwiped old heap
+/// allocation behind on reallocation when `wipe` is `true`.
+fn reserve_zeroizing(dst: &mut Vec<u8>, additional: usize, wipe: bool) {
+    let need = dst.len().saturating_add(additional);
+    if wipe && need > dst.capacity() {
+        let mut next = Vec::with_capacity(need.max(dst.capacity().saturating_mul(2)));
+        next.extend_from_slice(dst);
+        dst.zeroize();
+        *dst = next;
+    }
+}
+
+/// Appends `src` to `dst`, zeroizing any replaced backing allocation when `wipe` is `true`.
+fn append_zeroizing(dst: &mut Vec<u8>, src: &[u8], wipe: bool) {
+    reserve_zeroizing(dst, src.len(), wipe);
+    dst.extend_from_slice(src);
+}
+
 impl HeldParts {
     pub(super) fn add(&mut self, part: &SealedContigChunk) -> Result<(), CoreError> {
+        let stored_len = length(part.stored.len())?;
+        reserve_zeroizing(
+            &mut self.bytes,
+            HEADER.saturating_add(part.stored.len()),
+            self.raw_for_encrypted,
+        );
         self.bytes.extend(part.contig.0.to_le_bytes());
         self.bytes.extend(part.chunk_ord.to_le_bytes());
         for n in [
@@ -65,18 +112,35 @@ impl HeldParts {
             part.witness_count,
             part.raw_len,
             part.crc32,
-            length(part.stored.len())?,
+            stored_len,
         ] {
             self.bytes.extend(n.to_le_bytes());
         }
-        self.bytes.extend(&part.stored);
+        self.bytes.extend_from_slice(&part.stored);
         let len = u64::try_from(part.stored.len()).unwrap_or(u64::MAX);
         self.capsule_len = self.capsule_len.saturating_add(len);
         Ok(())
     }
 
+    pub(super) fn add_raw_for_encrypted(
+        &mut self,
+        part: &SealedContigChunk,
+    ) -> Result<(), CoreError> {
+        self.raw_for_encrypted = true;
+        self.add(part)
+    }
+
     pub(super) fn take(&mut self) -> Result<Vec<SealedContigChunk>, CoreError> {
-        read_parts(&std::mem::take(self).bytes)
+        let taken = std::mem::take(self);
+        read_parts(&taken.bytes)
+    }
+
+    fn drain_into(&mut self, dst: &mut Vec<u8>) {
+        append_zeroizing(dst, &self.bytes, self.raw_for_encrypted);
+        if self.raw_for_encrypted {
+            self.bytes.zeroize();
+        }
+        self.bytes = Vec::new();
     }
 }
 
@@ -132,6 +196,7 @@ impl HeldCapsules {
             directory,
             file: None,
             moves: Vec::new(),
+            spill_cryptor: None,
             max_held,
             raw_sections,
             next: 0,
@@ -142,35 +207,74 @@ impl HeldCapsules {
         &mut self.parts
     }
 
+    /// Total bytes written to the temporary spill file across all moves so far.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn spill_bytes(&self) -> u64 {
+        self.moves.iter().flatten().fold(0_u64, |acc, f| {
+            acc.saturating_add(u64::try_from(f.len).unwrap_or(u64::MAX))
+        })
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.spill_cryptor.is_some() || self.parts.iter().any(|p| p.raw_for_encrypted)
+    }
+
     /// Moves the parts to the file if they take too much memory.
+    ///
+    /// When store encryption is active, each spilled group frame is Zstd-compressed first and
+    /// then AEAD-encrypted once under an ephemeral per-session ChaCha20-Poly1305 key so
+    /// plaintext genotypes are never written to the spill file and ciphertext is never compressed.
     pub(super) fn bound_memory(&mut self) -> Result<(), CoreError> {
         let held: usize = self.parts.iter().map(|p| p.bytes.capacity()).sum();
         let Some(directory) = self.directory.as_ref().filter(|_| held > self.max_held) else {
             return Ok(());
         };
+        let encrypt_spill = self.is_encrypted();
+        if encrypt_spill && self.spill_cryptor.is_none() {
+            let cryptor = ChaCha20EnvelopeCryptor::new();
+            cryptor.keyring().provision_subject(SPILL_SUBJECT)?;
+            self.spill_cryptor = Some(cryptor);
+        }
         let failed = |e: std::io::Error| {
             CoreError::Storage(format!("temporary file in {}: {e}", directory.display()))
         };
+        let spill_cryptor = self.spill_cryptor.as_ref();
         let file = match &mut self.file {
             Some(file) => file,
             none => none.insert(tempfile::tempfile_in(directory).map_err(failed)?),
         };
         let mut at = file.stream_position().map_err(failed)?;
+        let move_idx = self.moves.len();
         let mut frames = Vec::with_capacity(self.parts.len().div_ceil(GROUP));
+        let mut group_base = 0_usize;
         // A few at a time, so that the compressed ones take little memory.
         for parts in self
             .parts
-            .chunks_mut(GROUP * rayon::current_num_threads().max(1))
+            .chunks_mut(GROUP.saturating_mul(rayon::current_num_threads().max(1)))
         {
             let packed: Vec<_> = parts
                 .par_chunks_mut(GROUP)
-                .map(pack_group)
-                .collect::<std::io::Result<_>>()
-                .map_err(failed)?;
+                .enumerate()
+                .map(|(offset, group)| {
+                    pack_group(
+                        group,
+                        spill_cryptor,
+                        move_idx,
+                        group_base.saturating_add(offset),
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            group_base = group_base.saturating_add(packed.len());
             for (raw_len, packed) in packed {
                 file.write_all(&packed).map_err(failed)?;
                 let len = packed.len();
-                frames.push(Frame { at, len, raw_len });
+                frames.push(Frame {
+                    at,
+                    len,
+                    raw_len,
+                    encrypted: encrypt_spill,
+                });
                 at = at.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
             }
         }
@@ -186,8 +290,9 @@ impl HeldCapsules {
     /// Completes the next capsules; none if there are no more.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] if the temporary file cannot be read, and errors of
-    /// `cryptor`, which must be the one of the bulk load.
+    /// Returns [`CoreError::Storage`] if the temporary file cannot be read,
+    /// [`CoreError::DecryptionFailed`] if spill authentication fails or `cryptor` mismatches the
+    /// bulk load's encryption mode, and any errors of `cryptor`.
     pub fn next_capsules(
         &mut self,
         cryptor: Option<&dyn EnvelopeCryptor>,
@@ -198,19 +303,54 @@ impl HeldCapsules {
         let groups = (MAX_COMPLETED / group_len).clamp(1, MAX_GROUPS);
         let count = usize::try_from(groups).unwrap_or(1).saturating_mul(GROUP);
         let count = count.min(left);
-        let mut bytes = vec![Vec::new(); count];
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        // Fail closed BEFORE reading spills, draining `part.bytes`, or advancing `self.next` so
+        // a mismatched `cryptor` leaves `HeldCapsules` intact for retry.
+        let session_encrypted = self.is_encrypted();
+        if session_encrypted && cryptor.is_none() {
+            return Err(CoreError::DecryptionFailed(
+                "encrypted bulk ingest requires a cryptor when completing capsules".to_owned(),
+            ));
+        }
+        let batch_parts = self
+            .parts
+            .get(self.next..self.next.saturating_add(count))
+            .unwrap_or_default();
+        if cryptor.is_some()
+            && (self.raw_sections
+                || batch_parts
+                    .iter()
+                    .any(|p| p.capsule_len > 0 && !p.raw_for_encrypted))
+        {
+            return Err(CoreError::DecryptionFailed(
+                "cannot complete unencrypted held capsule parts with an encryption cryptor"
+                    .to_owned(),
+            ));
+        }
+        let mut bytes: Vec<Zeroizing<Vec<u8>>> =
+            (0..count).map(|_| Zeroizing::new(Vec::new())).collect();
         if let Some(file) = &mut self.file {
             // Groups start at multiples of their size.
             let first = self.next / GROUP;
-            for frames in &self.moves {
-                read_move(file, frames.get(first..), &mut bytes)
-                    .map_err(|e| CoreError::Storage(format!("read temporary file: {e}")))?;
+            let spill_cryptor = self.spill_cryptor.as_ref();
+            for (move_idx, frames) in self.moves.iter().enumerate() {
+                read_move(
+                    file,
+                    frames.get(first..),
+                    move_idx,
+                    first,
+                    spill_cryptor,
+                    &mut bytes,
+                )?;
             }
         }
         let parts = self.parts.iter_mut().skip(self.next);
-        for (bytes, part) in bytes.iter_mut().zip(parts) {
-            bytes.append(&mut part.bytes);
-            part.bytes = Vec::new();
+        let mut deferred_raw = Vec::with_capacity(count);
+        for (dst, part) in bytes.iter_mut().zip(parts) {
+            part.drain_into(dst);
+            deferred_raw.push(part.raw_for_encrypted);
         }
         let samples: Vec<_> = self
             .samples
@@ -223,17 +363,20 @@ impl HeldCapsules {
         samples
             .into_par_iter()
             .zip(bytes)
-            .map(|((name, data), bytes)| {
+            .zip(deferred_raw)
+            .map(|(((name, data), bytes), is_deferred_raw)| {
                 let parts = read_parts(&bytes)?;
                 drop(bytes);
-                // An envelope takes more space than the calls of a window. Without one, joining
-                // saves too little for the time it takes.
-                let write = if cryptor.is_some() {
-                    WarpCapsuleWriter::join_chunks
+                // Deferred encrypted parts are raw unencrypted sections: join and compress +
+                // encrypt once here under the capsule's real DEK. Empty encrypted samples go
+                // through `join_chunks`; unencrypted parts stitch verbatim.
+                let capsule_bytes = if is_deferred_raw {
+                    WarpCapsuleWriter::join_raw_chunks(data, parts, cryptor, raw)?
+                } else if cryptor.is_some() {
+                    WarpCapsuleWriter::join_chunks(data, parts, cryptor, raw)?
                 } else {
-                    WarpCapsuleWriter::stitch_chunks
+                    WarpCapsuleWriter::stitch_chunks(data, parts, None, raw)?
                 };
-                let capsule_bytes = write(data, parts, cryptor, raw)?;
                 data.site_calls = None;
                 Ok(StreamedCapsule {
                     sample_name: std::mem::take(name),
@@ -248,20 +391,62 @@ impl HeldCapsules {
     }
 }
 
-/// Takes the parts of up to [`GROUP`] samples. Returns their compressed form, in which the lengths
-/// come first, and its size before.
-fn pack_group(parts: &mut [HeldParts]) -> std::io::Result<(usize, Vec<u8>)> {
-    let len: usize = parts.iter().map(|p| p.bytes.len() + LENGTH).sum();
-    let mut raw = Vec::with_capacity(len);
+/// Builds domain-separated 40-byte AAD binding `(move_idx, group_idx, raw_len)` into an
+/// encrypted spill frame's AEAD tags.
+fn spill_frame_aad(move_idx: usize, group_idx: usize, raw_len: usize) -> [u8; 40] {
+    let mut aad = [0_u8; 40];
+    let m = u64::try_from(move_idx).unwrap_or(u64::MAX);
+    let g = u64::try_from(group_idx).unwrap_or(u64::MAX);
+    let r = u64::try_from(raw_len).unwrap_or(u64::MAX);
+    if let Some(dst) = aad.get_mut(0..16) {
+        dst.copy_from_slice(SPILL_AAD_DOMAIN);
+    }
+    if let Some(dst) = aad.get_mut(16..24) {
+        dst.copy_from_slice(&m.to_le_bytes());
+    }
+    if let Some(dst) = aad.get_mut(24..32) {
+        dst.copy_from_slice(&g.to_le_bytes());
+    }
+    if let Some(dst) = aad.get_mut(32..40) {
+        dst.copy_from_slice(&r.to_le_bytes());
+    }
+    aad
+}
+
+/// Takes the parts of up to [`GROUP`] samples. Returns their compressed (and optionally
+/// ephemerally AEAD-encrypted) form, in which the lengths come first, and its size before.
+fn pack_group(
+    parts: &mut [HeldParts],
+    cryptor: Option<&ChaCha20EnvelopeCryptor>,
+    move_idx: usize,
+    group_idx: usize,
+) -> Result<(usize, Vec<u8>), CoreError> {
+    let len: usize = parts
+        .iter()
+        .map(|p| p.bytes.len().saturating_add(LENGTH))
+        .sum();
+    let mut raw = Zeroizing::new(Vec::with_capacity(len));
     for part in &*parts {
         let len = u64::try_from(part.bytes.len()).unwrap_or(u64::MAX);
         raw.extend(len.to_le_bytes());
     }
     for part in parts {
-        raw.append(&mut part.bytes);
-        part.bytes = Vec::new();
+        part.drain_into(&mut raw);
     }
-    Ok((raw.len(), zstd::bulk::compress(&raw, LEVEL)?))
+    let raw_len = raw.len();
+    let mut compressed = Zeroizing::new(
+        zstd::bulk::compress(&raw, LEVEL)
+            .map_err(|e| CoreError::Codec(format!("compress temporary spill frame: {e}")))?,
+    );
+    drop(raw);
+    let stored = match cryptor {
+        Some(cryptor) => {
+            let aad = spill_frame_aad(move_idx, group_idx, raw_len);
+            cryptor.encrypt_with_aad(SPILL_SUBJECT, &compressed, &aad)?
+        }
+        None => std::mem::take(&mut *compressed),
+    };
+    Ok((raw_len, stored))
 }
 
 /// Bytes of a length in a frame.
@@ -271,96 +456,55 @@ const LENGTH: usize = 8;
 fn read_move(
     file: &mut File,
     frames: Option<&[Frame]>,
-    bytes: &mut [Vec<u8>],
-) -> std::io::Result<()> {
+    move_idx: usize,
+    first_group: usize,
+    cryptor: Option<&ChaCha20EnvelopeCryptor>,
+    bytes: &mut [Zeroizing<Vec<u8>>],
+) -> Result<(), CoreError> {
     let groups = bytes.chunks_mut(GROUP).zip(frames.unwrap_or_default());
     let mut read = Vec::new();
-    for (group, frame) in groups {
+    for (offset, (group, frame)) in groups.enumerate() {
         let mut packed = vec![0; frame.len];
-        file.seek(SeekFrom::Start(frame.at))?;
-        file.read_exact(&mut packed)?;
-        read.push((group, packed, frame.raw_len));
+        file.seek(SeekFrom::Start(frame.at))
+            .map_err(|e| CoreError::Storage(format!("read temporary file: {e}")))?;
+        file.read_exact(&mut packed)
+            .map_err(|e| CoreError::Storage(format!("read temporary file: {e}")))?;
+        read.push((first_group.saturating_add(offset), group, packed, *frame));
     }
     read.into_par_iter()
-        .try_for_each(|(group, packed, raw_len)| {
-            let raw = zstd::bulk::decompress(&packed, raw_len)?;
-            unpack_group(&raw, group).ok_or_else(|| ErrorKind::InvalidData.into())
+        .try_for_each(|(group_idx, group, packed, frame)| {
+            let compressed = if frame.encrypted {
+                let cryptor = cryptor.ok_or_else(|| {
+                    CoreError::DecryptionFailed(
+                        "temporary spill frame is encrypted without an ephemeral key".to_owned(),
+                    )
+                })?;
+                let aad = spill_frame_aad(move_idx, group_idx, frame.raw_len);
+                Zeroizing::new(cryptor.decrypt_with_aad(SPILL_SUBJECT, &packed, &aad)?)
+            } else {
+                Zeroizing::new(packed)
+            };
+            let raw = Zeroizing::new(zstd::bulk::decompress(&compressed, frame.raw_len).map_err(
+                |e| CoreError::Storage(format!("read temporary file: decompress failed: {e}")),
+            )?);
+            unpack_group(&raw, group, frame.encrypted).ok_or_else(|| {
+                CoreError::Storage("read temporary file: invalid spill frame".to_owned())
+            })
         })
 }
 
 /// Appends the parts in the frame `raw` to those of its samples. `None` if it is damaged.
-fn unpack_group(raw: &[u8], group: &mut [Vec<u8>]) -> Option<()> {
+fn unpack_group(raw: &[u8], group: &mut [Zeroizing<Vec<u8>>], wipe: bool) -> Option<()> {
     let (lengths, mut raw) = raw.split_at_checked(group.len().checked_mul(LENGTH)?)?;
     for (bytes, len) in group.iter_mut().zip(lengths.as_chunks().0) {
         let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
         let (parts, rest) = raw.split_at_checked(len)?;
-        bytes.extend(parts);
+        append_zeroizing(bytes, parts, wipe);
         raw = rest;
     }
     raw.is_empty().then_some(())
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-
-    fn part(n: u8, ord: u16) -> SealedContigChunk {
-        SealedContigChunk {
-            contig: ContigId(3),
-            chunk_ord: ord,
-            record_count: 1,
-            ref_block_count: 2,
-            spanning_count: 3,
-            witness_count: 4,
-            raw_len: 5,
-            crc32: 0xdead_beef,
-            stored: vec![n; 1_000 + usize::from(n)],
-        }
-    }
-
-    #[test]
-    fn parts_come_back_from_memory_and_file_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        // The samples from `first` on are read, which start a group.
-        for (samples, first) in [(5_usize, 0_usize), (150, 64), (150, 128)] {
-            let mut held = HeldCapsules::new(samples, Some(dir.path().to_owned()), 1, true);
-            let has = |n: usize, ord: u16| n + 1 < samples || ord == 1;
-            let number = |n: usize| u8::try_from(n).unwrap();
-            for ord in 0..3_u16 {
-                for (n, parts) in held.parts_mut().iter_mut().enumerate() {
-                    // The last sample has fewer parts.
-                    if has(n, ord) {
-                        parts.add(&part(number(n), ord)).unwrap();
-                    }
-                }
-                if ord < 2 {
-                    held.bound_memory().unwrap();
-                }
-            }
-            assert_eq!(held.moves.len(), 2);
-            let mut bytes = vec![Vec::new(); samples - first];
-            let file = held.file.as_mut().unwrap();
-            for frames in &held.moves {
-                read_move(file, frames.get(first / GROUP..), &mut bytes).unwrap();
-            }
-            for (n, bytes) in (first..).zip(&mut bytes) {
-                bytes.append(&mut held.parts[n].bytes);
-                let ords = (0..3).filter(|ord| has(n, *ord));
-                let expected: Vec<_> = ords.map(|ord| part(number(n), ord)).collect();
-                assert_eq!(read_parts(bytes).unwrap(), expected);
-                assert!(read_parts(&bytes[..bytes.len() - 1]).is_err());
-            }
-            // Frames of another number of samples, or cut ones.
-            let raw = pack_group(&mut held.parts[..3]).unwrap();
-            let raw = zstd::bulk::decompress(&raw.1, raw.0).unwrap();
-            assert_eq!(unpack_group(&raw, &mut vec![Vec::new(); 3]), Some(()));
-            assert_eq!(
-                unpack_group(&raw[..raw.len() - 1], &mut vec![Vec::new(); 3]),
-                None
-            );
-            assert_eq!(unpack_group(&raw, &mut vec![Vec::new(); 2]), None);
-        }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-}
+#[path = "held_capsules_tests.rs"]
+mod tests;
