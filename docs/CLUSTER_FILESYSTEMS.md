@@ -25,7 +25,7 @@ lock:
 | **Lustre** | `-o flock` | `noflock` and `localflock` are refused unless `WARPTILE_ALLOW_LEASE_LOCK=1`. |
 | **NFSv4** | `vers=4.1` / `vers=4.2` | Native server-side locking and atomic rename supported. |
 | **NFSv3** | NLM `lockd` enabled | `nolock`, `local_lock=flock`, and `local_lock=all` are refused unless `WARPTILE_ALLOW_LEASE_LOCK=1`. |
-| **BeeGFS** | `tuneUseGlobalFileLocks=true` | Required in `beegfs-client.conf` for cross-node `flock`; `tuneUseGlobalFileLocks=false` is refused. |
+| **BeeGFS** | `tuneUseGlobalFileLocks=true` | Required in `beegfs-client.conf` for cross-node `flock`. Because BeeGFS does not expose this option in `mountinfo`, Warptile checks `cfgFile=` / `/proc/fs/beegfs/*/config` and **refuses writes fail-closed** unless `tuneUseGlobalFileLocks=true` is verified or `WARPTILE_ALLOW_LEASE_LOCK=1` is set. |
 | **CephFS** | default kernel or `ceph-fuse` | Supports POSIX `flock` and atomic rename. |
 | **GPFS / Spectrum Scale** | default | Supports cluster-wide `flock`. |
 

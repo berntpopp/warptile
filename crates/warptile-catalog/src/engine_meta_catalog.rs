@@ -23,6 +23,7 @@ use crate::meta_catalog::{
 use crate::packed::read_stored;
 use crate::query_region::SiteCounts;
 use crate::tile_pages::WindowPageId;
+use crate::window_summary::allele_list_digest;
 
 impl WarptileEngine {
     /// Stages a contig entry in the unified catalog metadata (committed atomically by [`Self::flush`]).
@@ -342,6 +343,7 @@ impl WarptileEngine {
         &mut self,
         delta: &WindowSummaryDelta,
     ) -> Result<SummaryDeltaRef, CoreError> {
+        self.ensure_writable()?;
         if self
             .partitions
             .tiles_of_window(delta.window)
@@ -351,6 +353,17 @@ impl WarptileEngine {
             return Err(CoreError::NotFound(format!(
                 "cannot attach summary delta: window {:?} has no compacted tile",
                 delta.window
+            )));
+        }
+        if let Some(existing) = self.partitions.window_summary(delta.window)
+            && existing
+                .deltas
+                .iter()
+                .any(|d| d.snapshot_seq == delta.snapshot_seq.0)
+        {
+            return Err(CoreError::Codec(format!(
+                "duplicate window summary delta snapshot_seq {} for {:?}",
+                delta.snapshot_seq.0, delta.window
             )));
         }
         let encoded = delta.encode()?;
@@ -417,19 +430,29 @@ impl WarptileEngine {
         let mut lsm = if summary_ref.object_key.is_empty() {
             LsmWindowSummary::new(window)
         } else {
+            if listed_alleles.is_empty() {
+                return Err(CoreError::Codec(format!(
+                    "window {window:?} has a base .wsum summary; pass exact listed_alleles via \
+                     load_lsm_window_summary_with_alleles"
+                )));
+            }
             let base_wsum = self.fetch_summary(summary_ref)?;
+            let digest = allele_list_digest(listed_alleles);
+            if !base_wsum.covers(&digest) || base_wsum.rows().len() != listed_alleles.len() {
+                return Err(CoreError::Codec(format!(
+                    "base .wsum allele list digest mismatch for {window:?}; rebuild base summary \
+                     before folding LSM deltas"
+                )));
+            }
             let mut base_counts: BTreeMap<AlleleUid, SiteCounts> = BTreeMap::new();
-            if !listed_alleles.is_empty() {
-                let distinct = base_wsum.distinct();
-                for (uid, &row_idx) in listed_alleles.iter().zip(base_wsum.rows().iter()) {
-                    let idx = usize::try_from(row_idx).map_err(|_| {
-                        CoreError::Codec("base .wsum row index overflow".to_owned())
-                    })?;
-                    let counts = distinct.get(idx).copied().ok_or_else(|| {
-                        CoreError::Codec(format!("base .wsum row index {idx} out of bounds"))
-                    })?;
-                    base_counts.insert(*uid, counts);
-                }
+            let distinct = base_wsum.distinct();
+            for (uid, &row_idx) in listed_alleles.iter().zip(base_wsum.rows().iter()) {
+                let idx = usize::try_from(row_idx)
+                    .map_err(|_| CoreError::Codec("base .wsum row index overflow".to_owned()))?;
+                let counts = distinct.get(idx).copied().ok_or_else(|| {
+                    CoreError::Codec(format!("base .wsum row index {idx} out of bounds"))
+                })?;
+                base_counts.insert(*uid, counts);
             }
             let watermarks: BTreeMap<SubjectStripeId, (u64, u64)> = self
                 .partitions
@@ -474,6 +497,7 @@ impl WarptileEngine {
         listed_alleles: &[AlleleUid],
         min_deltas: usize,
     ) -> Result<bool, CoreError> {
+        self.ensure_writable()?;
         if self.partitions.tiles_of_window(window).next().is_none() {
             return Err(CoreError::NotFound(format!(
                 "cannot compact summary deltas: window {window:?} has no compacted tile"
@@ -536,6 +560,7 @@ impl WarptileEngine {
     /// # Errors
     /// Returns KV or encoding errors.
     pub async fn enable_two_level_directory(&mut self) -> Result<ManifestDirectoryRoot, CoreError> {
+        self.ensure_writable()?;
         let dir =
             PagedCatalogDirectory::from_flat_pointers(&self.manifests, &self.staged.partitions)
                 .await?;

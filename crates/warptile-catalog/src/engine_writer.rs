@@ -104,7 +104,8 @@ impl WarptileEngine {
         if self.writer.claimed {
             return Ok(());
         }
-        let latest = self
+        self.ensure_writable()?;
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
@@ -112,6 +113,8 @@ impl WarptileEngine {
         if latest.seq != self.committed.seq {
             return Err(self.lost_store_err());
         }
+        latest.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
         let epoch = latest
             .writer_epoch
             .checked_add(1)

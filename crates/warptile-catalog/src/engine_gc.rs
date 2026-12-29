@@ -64,14 +64,14 @@ impl WarptileEngine {
         let mut live = BTreeSet::new();
         collect_referenced_keys(&self.committed, &self.committed_partitions, &mut live);
         collect_referenced_keys(&self.staged, &self.partitions, &mut live);
-        let latest = self
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
-        let latest_ptrs =
+        latest.partitions =
             crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
-        let pages = latest_ptrs.without_people();
+        let pages = latest.partitions.without_people();
         let latest_parts = CatalogPartitions::load(&self.manifests, &pages).await?;
         collect_referenced_keys(&latest, &latest_parts, &mut live);
         let tail = ShardedMemWal::discover_tail(
@@ -94,16 +94,22 @@ impl WarptileEngine {
             let mut seq = latest.seq;
             while replaced_ms >= cutoff && seq.0 > 0 {
                 seq = SnapshotSeq(seq.0.saturating_sub(1));
-                let older = match self.manifests.load(seq).await {
+                let mut older = match self.manifests.load(seq).await {
                     Ok(older) => older,
                     Err(CoreError::NotFound(_)) => break,
                     Err(e) => return Err(e),
                 };
                 replaced_ms = older.created_at_epoch_ms;
-                let older_ptrs =
-                    crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
-                        .await?;
-                let mut older_pages = older_ptrs.without_people();
+                older.partitions =
+                    match crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
+                        .await
+                    {
+                        Ok(ptrs) => ptrs,
+                        // An erasure purged this snapshot's L1 directory shards; nobody can open it.
+                        Err(CoreError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                let mut older_pages = older.partitions.without_people();
                 older_pages.tile.retain(|_, key| !read_pages.contains(key));
                 older_pages.vec.retain(|_, key| !read_pages.contains(key));
                 older_pages

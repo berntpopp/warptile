@@ -564,12 +564,8 @@ impl PagedCatalogDirectory {
             .await
         {
             Ok(_) => base_key,
+            // Never resurrect an unreferenced dir shard key that concurrent cleanup may delete.
             Err(CoreError::CasConflict { .. }) => {
-                if let Some(existing) = manifests.kv().get(&base_key).await?
-                    && existing.value == payload
-                {
-                    return Ok(base_key);
-                }
                 let uid = fresh_object_uid()?;
                 let unique =
                     manifests.prefixed_key(&format!("{prefix}/s{shard_id:08}/{hash}-{uid}.dir"));

@@ -240,11 +240,12 @@ pub fn validate_mount_locking(
                 mount.mount_point.display()
             )));
         }
-        ClusterFsKind::BeeGfs if mount.has_option("tuneUseGlobalFileLocks=false") => {
+        ClusterFsKind::BeeGfs if !beegfs_global_locks_verified(mount) => {
             return Err(CoreError::Storage(format!(
-                "refusing to write to {}: BeeGFS mount {} has tuneUseGlobalFileLocks=false. \
-                 Enable `tuneUseGlobalFileLocks=true` in beegfs-client.conf, or set \
-                 WARPTILE_ALLOW_LEASE_LOCK=1",
+                "refusing to write to {}: BeeGFS mount {} cannot be verified to have \
+                 `tuneUseGlobalFileLocks=true` (BeeGFS defaults to node-local flock and does not \
+                 expose this setting in mountinfo). Set `tuneUseGlobalFileLocks = true` in \
+                 beegfs-client.conf or pass WARPTILE_ALLOW_LEASE_LOCK=1",
                 store_dir.display(),
                 mount.mount_point.display()
             )));
@@ -252,6 +253,54 @@ pub fn validate_mount_locking(
         _ => {}
     }
     Ok(())
+}
+
+/// Verifies whether a `BeeGFS` mount explicitly enables global file locks, inspecting either an
+/// explicit mount option, the `cfgFile=<path>` config file named in mount options, or
+/// `/proc/fs/beegfs/*/config`. Fails closed (`false`) when global locks cannot be verified.
+fn beegfs_global_locks_verified(mount: &MountInfo) -> bool {
+    if mount.has_option("tuneUseGlobalFileLocks=true") {
+        return true;
+    }
+    if mount.has_option("tuneUseGlobalFileLocks=false") {
+        return false;
+    }
+    for opt in &mount.options {
+        if let Some(cfg_path) = opt.strip_prefix("cfgFile=")
+            && let Ok(text) = fs::read_to_string(cfg_path)
+        {
+            return config_enables_beegfs_global_locks(&text);
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/proc/fs/beegfs") {
+        let mut saw_any = false;
+        let mut all_enabled = true;
+        for entry in entries.flatten() {
+            let cfg = entry.path().join("config");
+            if let Ok(text) = fs::read_to_string(cfg) {
+                saw_any = true;
+                if !config_enables_beegfs_global_locks(&text) {
+                    all_enabled = false;
+                }
+            }
+        }
+        if saw_any {
+            return all_enabled;
+        }
+    }
+    false
+}
+
+fn config_enables_beegfs_global_locks(text: &str) -> bool {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "tuneUseGlobalFileLocks"
+        {
+            return v.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    false
 }
 
 /// Validates the cluster filesystem backing `store_dir` before acquiring the write lock.
@@ -366,6 +415,20 @@ mod tests {
             find_mount_in_mountinfo(SAMPLE_MOUNTINFO, Path::new("/mnt/beegfs_bad/store")).unwrap();
         assert!(
             validate_mount_locking(Path::new("/mnt/beegfs_bad/store"), &beegfs_bad, false).is_err()
+        );
+        // Default BeeGFS mountinfo without cfgFile/procfs proof must fail closed unless opted in.
+        let beegfs_default = find_mount_in_mountinfo(
+            "50 22 0:49 / /mnt/beegfs_def rw - beegfs beegfs_nodev rw\n",
+            Path::new("/mnt/beegfs_def/store"),
+        )
+        .unwrap();
+        assert!(
+            validate_mount_locking(Path::new("/mnt/beegfs_def/store"), &beegfs_default, false)
+                .is_err()
+        );
+        assert!(
+            validate_mount_locking(Path::new("/mnt/beegfs_def/store"), &beegfs_default, true)
+                .is_ok()
         );
 
         for p in ["/mnt/nfs4_ok/s", "/mnt/ceph_ok/s", "/mnt/beegfs_ok/s"] {

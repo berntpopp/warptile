@@ -29,6 +29,10 @@ pub struct AnnotateArgs {
     /// Options for the program of `--vep`.
     #[arg(last = true, requires = "vep", value_name = "VEP OPTIONS")]
     pub vep_arguments: Vec<String>,
+    /// Force `--vep` to re-annotate every allele from scratch instead of reusing existing rows
+    /// (use after upgrading VEP, its cache, or plugins in place).
+    #[arg(long, requires = "vep")]
+    pub full_refresh: bool,
     /// Import the annotation `--name` again, with the options of the last import and from the same
     /// files. Do so after alleles were added to the store, and if a command says that an older version
     /// wrote the annotation. `--input` names the files if they are not where they were.

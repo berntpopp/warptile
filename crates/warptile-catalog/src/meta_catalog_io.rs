@@ -52,11 +52,16 @@ pub async fn persist_staged_meta<K: CatalogKvStore>(
         return Ok(base.cloned());
     }
     let mut next = base.cloned().unwrap_or_default();
-    let samples_encrypted = next.samples_encrypted || cryptor.is_some();
+    let was_encrypted = next.samples_encrypted;
+    let samples_encrypted = was_encrypted || cryptor.is_some();
     if samples_encrypted && cryptor.is_none() {
         return Err(CoreError::DecryptionFailed(
             "encrypted catalog metadata requires an active EnvelopeCryptor".to_owned(),
         ));
+    }
+    if samples_encrypted && !was_encrypted && !next.sample_l1_shards.is_empty() {
+        migrate_plaintext_samples_to_encrypted(manifests, &mut next, shredded_subjects, cryptor)
+            .await?;
     }
     next.samples_encrypted = samples_encrypted;
 
@@ -238,6 +243,57 @@ async fn persist_staged_samples<K: CatalogKvStore>(
             let l1_ns = format!("meta/sample_dir/g{l1_id:08}");
             let l1_key = put_immutable_dedup(manifests, &l1_ns, l1.encode()?).await?;
             next.sample_l1_shards.insert(l1_id, l1_key);
+        }
+    }
+    Ok(())
+}
+
+async fn migrate_plaintext_samples_to_encrypted<K: CatalogKvStore>(
+    manifests: &ManifestManager<K>,
+    next: &mut CatalogMetaRef,
+    shredded_subjects: &BTreeSet<GlobalSubjectId>,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+) -> Result<(), CoreError> {
+    let shard_ids: Vec<u32> = next.sample_l1_shards.keys().copied().collect();
+    for l1_id in shard_ids {
+        let Some(l1_key) = next.sample_l1_shards.get(&l1_id).cloned() else {
+            continue;
+        };
+        let mut l1 = load_u64_dir_shard(manifests, &l1_key).await?;
+        let stripe_keys: Vec<(u64, String)> =
+            l1.entries.iter().map(|(&k, v)| (k, v.clone())).collect();
+        for (stripe_u64, page_key) in stripe_keys {
+            let stripe = SubjectStripeId(
+                u32::try_from(stripe_u64)
+                    .map_err(|_| CoreError::Codec("sample stripe overflow".to_owned()))?,
+            );
+            let mut page = load_sample_page_by_key(manifests, stripe, &page_key, false, None)
+                .await?
+                .1;
+            let stale: Vec<LocalSubjectId> = page
+                .entries
+                .iter()
+                .filter(|(_, rec)| shredded_subjects.contains(&rec.subject))
+                .map(|(&local, _)| local)
+                .collect();
+            for local in stale {
+                if page.remove(local) {
+                    next.total_samples = next.total_samples.saturating_sub(1);
+                }
+            }
+            if page.entries.is_empty() {
+                l1.entries.remove(&stripe_u64);
+            } else {
+                let enc_key = write_sample_page(manifests, stripe, &page, true, cryptor).await?;
+                l1.entries.insert(stripe_u64, enc_key);
+            }
+        }
+        if l1.entries.is_empty() {
+            next.sample_l1_shards.remove(&l1_id);
+        } else {
+            let l1_ns = format!("meta/sample_dir/g{l1_id:08}");
+            let new_l1_key = put_immutable_dedup(manifests, &l1_ns, l1.encode()?).await?;
+            next.sample_l1_shards.insert(l1_id, new_l1_key);
         }
     }
     Ok(())
@@ -533,12 +589,8 @@ async fn put_immutable_dedup<K: CatalogKvStore>(
         .await
     {
         Ok(_) => Ok(key),
+        // Never resurrect an unreferenced content-addressed key that concurrent cleanup may delete.
         Err(CoreError::CasConflict { .. }) => {
-            if let Some(existing) = manifests.kv().get(&key).await?
-                && existing.value == payload
-            {
-                return Ok(key);
-            }
             let uid = fresh_object_uid()?;
             let unique = manifests.prefixed_key(&format!("{namespace}/{hash}-{uid}.meta"));
             manifests.kv().put_if_not_exists(&unique, payload).await?;

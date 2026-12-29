@@ -105,6 +105,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         &contigs,
         &mut input,
         &mut already_annotated,
+        args.full_refresh,
     )?;
     let mut join = Join::new(
         meta.region_sites()?,

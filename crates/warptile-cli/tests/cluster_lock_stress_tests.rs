@@ -152,28 +152,54 @@ fn concurrent_multiprocess_writers_and_concurrent_readers_during_compact_and_gdp
 #[test]
 fn real_sigkill_of_lock_holder_allows_clean_reclaim_and_commit() {
     let store = Store::init(&["--plaintext"]);
-    let meta_dir = Path::new(&store.path("store")).join("warptile_meta");
-    let lease_path = meta_dir.join(".write.lease");
+    let store_path = store.path("store");
+    let lease_path = Path::new(&store_path)
+        .join("warptile_meta")
+        .join(".write.lease");
+    let bin = env!("CARGO_BIN_EXE_warptile");
 
-    // Spawn a real subprocess, record its live PID in `.write.lease` on this host, then SIGKILL it.
-    let mut victim = std::process::Command::new("sleep")
-        .arg("60")
+    // Spawn a REAL `warptile ingest --input -` writer blocked on piped stdin so it genuinely
+    // acquires the store's flock + `.write.lease` heartbeat, then kill it with SIGKILL (B-M8).
+    let mut victim = std::process::Command::new(bin)
+        .args([
+            "ingest",
+            "--store",
+            &store_path,
+            "--plaintext",
+            "--input",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn victim process");
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .map_or_else(|_| "unknown".to_owned(), |s| s.trim().to_owned());
-    let live_lease = serde_json::json!({
-        "host": host,
-        "pid": victim.id(),
-        "token": "sigkill-victim-token",
-        "renewal": 0,
-    });
-    fs::write(&lease_path, serde_json::to_vec(&live_lease).unwrap()).unwrap();
-    victim.kill().expect("send SIGKILL to victim");
+        .expect("spawn real warptile writer");
+    let victim_pid = victim.id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut observed_real_lease = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&lease_path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && v["pid"].as_u64() == Some(u64::from(victim_pid))
+        {
+            observed_real_lease = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_real_lease,
+        "real warptile writer did not acquire `.write.lease` within timeout"
+    );
+    victim.kill().expect("send SIGKILL to real warptile writer");
     let _ = victim.wait();
+    assert!(
+        lease_path.exists(),
+        "SIGKILL must leave the dead writer's `.write.lease` behind on disk"
+    );
 
     // Immediately after SIGKILL, a new writer must detect the dead local PID, reclaim `.write.lease`,
-    // and commit cleanly without waiting for the full lease TTL (B-M7).
+    // and commit cleanly without waiting for the full lease TTL.
     let vcf = store.write("after_sigkill.vcf", &one_site_vcf("SURVIVOR_SIGKILL", 2500));
     store.run("ingest", &["--input", &vcf, "--wait-for-writer", "10"]);
     let inspect = store.run("inspect", &[]);
@@ -221,25 +247,33 @@ fn ensembl_vep_parity_vcf_tab_json_and_incremental_refresh() {
     let vcf = concat!(
         "##fileformat=VCFv4.2\n",
         "##contig=<ID=chr1,length=248956422>\n",
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type\">\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">\n",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
         "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
         "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
         "chr1\t1000\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
         "chr1\t2000\t.\tCT\tC\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+        "chr1\t10000\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=15000\tGT:GQ:DP\t0/1:50:30\n",
     );
     let in_path = store.write("s1.vcf", vcf);
     store.run("ingest", &["--input", &in_path]);
 
-    // 1. Ensembl VEP --vcf CSQ format + REAL incremental `--vep` refresh (B-H4):
-    //    - Run 1 sends 2 alleles to VEP.
+    // 1. Ensembl VEP --vcf CSQ format + REAL incremental `--vep` refresh (B-B1, B-H2, B-M9):
+    //    - Run 1 sends 3 alleles (multi-gene SNV with distinct per-gene scores + indel + <DEL> SV
+    //      carrying END=15000) to VEP.
     //    - Run 2 with 0 new alleles SKIPS spawning VEP entirely.
-    //    - Ingest 1 new allele -> Run 3 sends ONLY the 1 new allele and merges all 3!
+    //    - Ingest 1 new allele -> Run 3 sends ONLY the 1 new allele, preserves exact per-gene
+    //      CADD_PHRED scores (GENE_A=0.02, GENE_B=0.91, GENE_C=NA) without smearing max across
+    //      genes, and retains <DEL> SV.
+    //    - Run 4 with `--full-refresh` re-annotates all 4 alleles from scratch.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mock_vep = store.path("mock_ensembl_vep.sh");
         let vep_log = store.path("vep_invocations.log");
+        let sv_seen_log = store.path("vep_sv_info.log");
         let script = format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -260,11 +294,14 @@ cat <<'EOF'
 ##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|Feature_type|Feature|BIOTYPE|CANONICAL|CADD_PHRED|LoF">
 #CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
 EOF
-grep -v '^#' "$INPUT" | while IFS=$'\t' read -r chrom pos id ref alt rest; do
+grep -v '^#' "$INPUT" | while IFS=$'\t' read -r chrom pos id ref alt qual filt info rest; do
   if [ "$pos" = "1000" ]; then
-    printf "chr1\t1000\t.\tA\tG\t.\t.\tCSQ=G|missense_variant|MODERATE|BRCA1|ENSG00000012048|Transcript|ENST00000357654|protein_coding|YES|24.5|\n"
+    printf "chr1\t1000\t.\tA\tG\t.\t.\tCSQ=G|missense_variant|MODERATE|GENE_A|ENSG00000000001|Transcript|ENST00000000001|protein_coding|YES|0.02|,G|missense_variant|MODERATE|GENE_B|ENSG00000000002|Transcript|ENST00000000002|protein_coding|YES|0.91|,G|synonymous_variant|LOW|GENE_C|ENSG00000000003|Transcript|ENST00000000003|protein_coding|YES||\n"
   elif [ "$pos" = "2000" ]; then
     printf "chr1\t2000\t.\tCT\tC\t.\t.\tCSQ=-|frameshift_variant|HIGH|BRCA1|ENSG00000012048|Transcript|ENST00000357654|protein_coding|YES|35.2|HC\n"
+  elif [ "$pos" = "10000" ]; then
+    echo "SV pos=$pos alt=$alt info=$info" >> "{sv_seen_log}"
+    printf "chr1\t10000\t.\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=15000;CSQ=deletion|transcript_ablation|HIGH|BRCA1|ENSG00000012048|Transcript|ENST00000357654|protein_coding|YES|42.0|HC\n"
   elif [ "$pos" = "3000" ]; then
     printf "chr1\t3000\t.\tG\tT\t.\t.\tCSQ=T|stop_gained|HIGH|BRCA1|ENSG00000012048|Transcript|ENST00000357654|protein_coding|YES|40.0|HC\n"
   fi
@@ -276,7 +313,7 @@ done
         perms.set_mode(0o755);
         fs::set_permissions(&mock_vep, perms).unwrap();
 
-        // Run 1: annotates both initial alleles.
+        // Run 1: annotates all 3 initial alleles (SNV + indel + symbolic <DEL> with END=15000).
         let ann1 = store.run(
             "annotate",
             &[
@@ -288,10 +325,15 @@ done
                 &mock_vep,
             ],
         );
-        assert_eq!(ann1["alleles_annotated"].as_u64(), Some(2));
-        assert_eq!(ann1["vep_alleles_sent"].as_u64(), Some(2));
+        assert_eq!(ann1["alleles_annotated"].as_u64(), Some(3));
+        assert_eq!(ann1["vep_alleles_sent"].as_u64(), Some(3));
         assert_eq!(ann1["vep_retained_alleles"].as_u64(), Some(0));
-        assert_eq!(ann1["genes"].as_u64(), Some(1));
+        assert_eq!(ann1["genes"].as_u64(), Some(4));
+        let sv_seen = fs::read_to_string(&sv_seen_log).unwrap();
+        assert!(
+            sv_seen.contains("END=15000"),
+            "symbolic SV passed to VEP must carry true END=15000 span (B-H2): {sv_seen}"
+        );
 
         // Run 2: 0 new alleles -> VEP process MUST NOT be spawned!
         let ann2 = store.run(
@@ -305,9 +347,9 @@ done
                 &mock_vep,
             ],
         );
-        assert_eq!(ann2["alleles_annotated"].as_u64(), Some(2));
+        assert_eq!(ann2["alleles_annotated"].as_u64(), Some(3));
         assert_eq!(ann2["vep_alleles_sent"].as_u64(), Some(0));
-        assert_eq!(ann2["vep_retained_alleles"].as_u64(), Some(2));
+        assert_eq!(ann2["vep_retained_alleles"].as_u64(), Some(3));
         let log_after_2 = fs::read_to_string(&vep_log).unwrap();
         assert_eq!(
             log_after_2.lines().count(),
@@ -343,12 +385,111 @@ done
                 &mock_vep,
             ],
         );
-        assert_eq!(ann3["alleles_annotated"].as_u64(), Some(3));
+        assert_eq!(ann3["alleles_annotated"].as_u64(), Some(4));
         assert_eq!(ann3["vep_alleles_sent"].as_u64(), Some(1));
-        assert_eq!(ann3["vep_retained_alleles"].as_u64(), Some(2));
+        assert_eq!(ann3["vep_retained_alleles"].as_u64(), Some(3));
         let log_after_3 = fs::read_to_string(&vep_log).unwrap();
         let calls: Vec<&str> = log_after_3.lines().collect();
-        assert_eq!(calls, vec!["CALL alleles=2", "CALL alleles=1"]);
+        assert_eq!(calls, vec!["CALL alleles=3", "CALL alleles=1"]);
+
+        // Verify per-gene CADD_PHRED fidelity survived incremental refresh (B-B1):
+        // GENE_A has 0.02 (MUST match <= 0.1, MUST NOT match >= 0.5),
+        // GENE_B has 0.91 (MUST match >= 0.8), GENE_C has NA (MUST NOT match >= 0.5).
+        let gene_alpha_low = store.run(
+            "query",
+            &[
+                "--mode",
+                "summary",
+                "--contig",
+                "chr1",
+                "--annotation",
+                "ensembl_vcf",
+                "--where",
+                "gene == \"GENE_A\" and CADD_PHRED <= 0.1",
+            ],
+        );
+        assert_eq!(
+            gene_alpha_low["selected"].as_u64(),
+            Some(1),
+            "GENE_A must retain CADD_PHRED=0.02 after incremental refresh: {gene_alpha_low}"
+        );
+        let gene_alpha_high = store.run(
+            "query",
+            &[
+                "--mode",
+                "summary",
+                "--contig",
+                "chr1",
+                "--annotation",
+                "ensembl_vcf",
+                "--where",
+                "gene == \"GENE_A\" and CADD_PHRED >= 0.5",
+            ],
+        );
+        assert_eq!(
+            gene_alpha_high["selected"].as_u64(),
+            Some(0),
+            "GENE_A must NOT inherit GENE_B's 0.91 score after incremental refresh: {gene_alpha_high}"
+        );
+        let gene_beta_high = store.run(
+            "query",
+            &[
+                "--mode",
+                "summary",
+                "--contig",
+                "chr1",
+                "--annotation",
+                "ensembl_vcf",
+                "--where",
+                "gene == \"GENE_B\" and CADD_PHRED >= 0.8",
+            ],
+        );
+        assert_eq!(
+            gene_beta_high["selected"].as_u64(),
+            Some(1),
+            "GENE_B must retain CADD_PHRED=0.91 after incremental refresh: {gene_beta_high}"
+        );
+        let gene_gamma_high = store.run(
+            "query",
+            &[
+                "--mode",
+                "summary",
+                "--contig",
+                "chr1",
+                "--annotation",
+                "ensembl_vcf",
+                "--where",
+                "gene == \"GENE_C\" and CADD_PHRED >= 0.5",
+            ],
+        );
+        assert_eq!(
+            gene_gamma_high["selected"].as_u64(),
+            Some(0),
+            "GENE_C (NA) must NOT inherit GENE_B's 0.91 score after incremental refresh: {gene_gamma_high}"
+        );
+
+        // Run 4: `--full-refresh` forces VEP to re-annotate ALL 4 alleles from scratch (B-M9).
+        let ann4 = store.run(
+            "annotate",
+            &[
+                "--name",
+                "ensembl_vcf",
+                "--fields",
+                "CADD_PHRED",
+                "--vep",
+                &mock_vep,
+                "--full-refresh",
+            ],
+        );
+        assert_eq!(ann4["alleles_annotated"].as_u64(), Some(4));
+        assert_eq!(ann4["vep_alleles_sent"].as_u64(), Some(4));
+        assert_eq!(ann4["vep_retained_alleles"].as_u64(), Some(0));
+        let log_after_4 = fs::read_to_string(&vep_log).unwrap();
+        let calls4: Vec<&str> = log_after_4.lines().collect();
+        assert_eq!(
+            calls4,
+            vec!["CALL alleles=3", "CALL alleles=1", "CALL alleles=4"]
+        );
     }
 
     // 2. Ensembl VEP --tab with UPLOADED_ALLELE (including indel `-` spelling).

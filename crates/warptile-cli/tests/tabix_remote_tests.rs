@@ -332,6 +332,7 @@ impl Drop for ChildGuard {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn gs_remote_indexed_ingest_uses_single_key_prefix_against_fake_gcs() {
     let dir = tempfile::tempdir().unwrap();
     let (gz_path, tbi_path) = build_indexed_vcf_gz(dir.path());
@@ -435,4 +436,51 @@ fn gs_remote_indexed_ingest_uses_single_key_prefix_against_fake_gcs() {
         "missing chr22 site: {tsv}"
     );
     assert!(!tsv.contains("chr1\t"), "chr1 must not be ingested: {tsv}");
+
+    // Also test `--input-list` with `gs://` URIs exercising Rayon `par_iter()` header inspection
+    // without a thread-local Tokio handle (B-H4).
+    let list_store = dir.path().join("dst_list_store");
+    let list_store_s = list_store.to_str().unwrap();
+    run_warptile(&["init", "--store", list_store_s, "--plaintext"], &envs);
+    let input_list = dir.path().join("gs_inputs.txt");
+    fs::write(&input_list, format!("{gs_uri}\n")).unwrap();
+    let list_res = run_warptile(
+        &[
+            "ingest",
+            "--store",
+            list_store_s,
+            "--plaintext",
+            "--input-list",
+            input_list.to_str().unwrap(),
+            "--region",
+            "chr22:20000000-20000500",
+        ],
+        &envs,
+    );
+    assert_eq!(list_res["status"].as_str(), Some("ingested"));
+    let list_tsv = dir.path().join("summary_list.tsv");
+    run_warptile(
+        &[
+            "query",
+            "--store",
+            list_store_s,
+            "--plaintext",
+            "--mode",
+            "summary",
+            "--contig",
+            "chr22",
+            "--out",
+            list_tsv.to_str().unwrap(),
+        ],
+        &envs,
+    );
+    let ltsv = fs::read_to_string(&list_tsv).unwrap();
+    assert!(
+        ltsv.contains("chr22\t20000100\t"),
+        "missing chr22 site via --input-list gs://: {ltsv}"
+    );
+    assert!(
+        !ltsv.contains("chr1\t"),
+        "chr1 must not be ingested via --input-list gs://: {ltsv}"
+    );
 }

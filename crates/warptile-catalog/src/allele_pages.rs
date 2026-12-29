@@ -110,7 +110,8 @@ impl AlleleMetadataPage {
     }
 
     /// Splits this page into one or more sub-pages whose uncompressed wire size each fits within
-    /// `max_raw_bytes`, preventing dense WGS buckets from exceeding [`MAX_PAGE_BYTES`].
+    /// `max_raw_bytes` in `O(n)` time (tracking conservative per-record wire size incrementally and
+    /// verifying `encode_raw()` once per finished chunk).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if a single allele record alone exceeds `max_raw_bytes`.
@@ -124,52 +125,74 @@ impl AlleleMetadataPage {
         }
         let mut chunks = Vec::new();
         let mut current = Self::default();
-        let mut approx_bytes = 16_usize;
+        // Upper bound on outer header: window-count varint (<= 10 bytes).
+        let mut running_bytes = 10_usize;
         for (&win, recs) in &self.by_window {
             if recs.is_empty() {
                 continue;
             }
-            approx_bytes = approx_bytes.saturating_add(32);
+            let mut win_started = false;
             for rec in recs {
-                let rec_est = 64_usize
+                // Conservative upper bound on one record's wire bytes:
+                // pos zigzag varint (<=10) + ref len (4) + ref + alt len (4) + alt + uid (64)
+                // + class (1) + record_id flag (1) + optional record_id len (4) + record_id.
+                let rec_wire_bound = 10_usize
+                    .saturating_add(4)
                     .saturating_add(rec.ref_bases.len())
+                    .saturating_add(4)
                     .saturating_add(rec.alt_bases.len())
-                    .saturating_add(rec.record_id.as_ref().map_or(0, String::len));
-                if !current.is_empty() && approx_bytes.saturating_add(rec_est) > limit {
-                    // Verify exact wire size before emitting.
-                    if current.encode_raw()?.len() > limit {
+                    .saturating_add(AlleleUid::WIRE_LEN)
+                    .saturating_add(2)
+                    .saturating_add(
+                        rec.record_id
+                            .as_ref()
+                            .map_or(0, |s| 4_usize.saturating_add(s.len())),
+                    );
+                // Window header bound: contig zigzag (<=10) + win_idx zigzag (<=10) + rec count (<=10).
+                let header_extra: usize = if win_started { 0 } else { 30 };
+                let needed = header_extra.saturating_add(rec_wire_bound);
+                if !current.is_empty() && running_bytes.saturating_add(needed) > limit {
+                    let exact = current.encode_raw()?.len();
+                    if exact > limit {
                         return Err(CoreError::Codec(format!(
-                            "allele sub-page exceeded budget {limit}"
+                            "allele sub-page ({exact} bytes) exceeded budget {limit}"
                         )));
                     }
                     chunks.push(std::mem::take(&mut current));
-                    approx_bytes = 48;
+                    running_bytes = 10;
+                    win_started = false;
                 }
-                current.by_window.entry(win).or_default().push(rec.clone());
-                approx_bytes = approx_bytes.saturating_add(rec_est);
-                if current.encode_raw()?.len() > limit {
-                    // Pop last record into a fresh chunk (or fail if single record > limit).
-                    if let Some(list) = current.by_window.get_mut(&win) {
-                        list.pop();
-                        if list.is_empty() {
-                            current.by_window.remove(&win);
-                        }
-                    }
-                    if !current.is_empty() {
-                        chunks.push(std::mem::take(&mut current));
-                    }
-                    current.by_window.entry(win).or_default().push(rec.clone());
-                    let single_len = current.encode_raw()?.len();
+                let add = if win_started {
+                    rec_wire_bound
+                } else {
+                    win_started = true;
+                    30_usize.saturating_add(rec_wire_bound)
+                };
+                if current.is_empty() && 10_usize.saturating_add(add) > limit {
+                    let mut single = Self::default();
+                    single.by_window.entry(win).or_default().push(rec.clone());
+                    let single_len = single.encode_raw()?.len();
                     if single_len > limit {
                         return Err(CoreError::Codec(format!(
                             "single allele record ({single_len} bytes) exceeds page budget {limit}"
                         )));
                     }
-                    approx_bytes = single_len;
+                    chunks.push(single);
+                    running_bytes = 10;
+                    win_started = false;
+                    continue;
                 }
+                current.by_window.entry(win).or_default().push(rec.clone());
+                running_bytes = running_bytes.saturating_add(add);
             }
         }
         if !current.is_empty() {
+            let exact = current.encode_raw()?.len();
+            if exact > limit {
+                return Err(CoreError::Codec(format!(
+                    "allele sub-page ({exact} bytes) exceeded budget {limit}"
+                )));
+            }
             chunks.push(current);
         }
         Ok(chunks)

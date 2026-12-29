@@ -159,6 +159,9 @@ pub struct WarptileEngine {
     pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
     pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// `true` when opened via `EngineConfig::lazy_directory` without hydrating full partitions;
+    /// mutations and flushes are refused fail-closed to prevent overwriting unloaded pages.
+    pub(crate) lazy_readonly: bool,
 }
 
 impl std::fmt::Debug for WarptileEngine {
@@ -274,6 +277,26 @@ impl WarptileEngine {
     /// Replaces or clears the attached [`EnvelopeCryptor`].
     pub fn set_cryptor(&mut self, cryptor: Option<Arc<dyn EnvelopeCryptor>>) {
         self.cryptor = cryptor;
+    }
+
+    /// Returns `true` when this engine was opened in `lazy_directory` read-only mode (zero L1/L2
+    /// shard hydration on open).
+    #[must_use]
+    pub const fn is_lazy_readonly(&self) -> bool {
+        self.lazy_readonly
+    }
+
+    /// Refuses mutations/commits on a `lazy_directory` engine whose full partition tables were
+    /// intentionally not hydrated on open.
+    pub(crate) fn ensure_writable(&self) -> Result<(), CoreError> {
+        if self.lazy_readonly {
+            return Err(CoreError::Storage(
+                "engine opened with lazy_directory is read-only; reopen with \
+                 lazy_directory: false before mutating or flushing"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Borrows the attached [`EnvelopeCryptor`], if any.

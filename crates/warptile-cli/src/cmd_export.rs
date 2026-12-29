@@ -185,12 +185,23 @@ fn requested_index(
     ))
 }
 
-fn state_index(status: &mut serde_json::Map<String, serde_json::Value>, index: Option<&Path>) {
+fn state_index(
+    status: &mut serde_json::Map<String, serde_json::Value>,
+    index: Option<&Path>,
+    explicit_requested: bool,
+) -> Result<(), CoreError> {
     if index.is_none() {
+        if explicit_requested {
+            return Err(CoreError::Codec(
+                "explicit --write-index failed because exported records are not sorted by position"
+                    .to_owned(),
+            ));
+        }
         warn!("no index was written, because the records are not sorted by position");
     }
     let index = index.map(|path| path.display().to_string());
     status.insert("index".to_owned(), json!(index));
+    Ok(())
 }
 
 async fn export_callset(
@@ -256,7 +267,12 @@ async fn export_callset(
             map.insert("sites".to_owned(), json!(sites.lines()));
         }
         if index_fmt.is_some() {
-            state_index(map, index.as_deref());
+            state_index(
+                map,
+                index.as_deref(),
+                args.write_index.is_some()
+                    && !matches!(args.write_index, Some(WriteIndexArg::None)),
+            )?;
         }
         if lacks_sites {
             map.insert("warning".to_owned(), json!(RUNS_NOTE));
@@ -365,7 +381,12 @@ fn write_cohort(
     });
     if let Some(map) = status.as_object_mut() {
         if index_fmt.is_some() {
-            state_index(map, index.as_deref());
+            state_index(
+                map,
+                index.as_deref(),
+                args.write_index.is_some()
+                    && !matches!(args.write_index, Some(WriteIndexArg::None)),
+            )?;
         }
         if options.genotypes {
             map.insert("phase".to_owned(), json!(PHASE_NOTE));

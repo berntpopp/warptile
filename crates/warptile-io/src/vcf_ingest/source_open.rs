@@ -90,6 +90,27 @@ fn header_contig_names(header: &noodles::vcf::Header) -> Vec<String> {
     header.contigs().keys().cloned().collect()
 }
 
+fn remote_tokio_handle() -> Result<tokio::runtime::Handle, CoreError> {
+    static FALLBACK_RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Ok(handle);
+    }
+    let rt = FALLBACK_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    match rt {
+        Ok(rt) => Ok(rt.handle().clone()),
+        Err(e) => Err(CoreError::Storage(format!(
+            "create fallback Tokio runtime for remote gs:// I/O: {e}"
+        ))),
+    }
+}
+
 fn build_remote_range_source(
     uri: &str,
 ) -> Result<std::sync::Arc<dyn crate::tabix_remote::RemoteByteRangeSource>, CoreError> {
@@ -112,9 +133,7 @@ fn build_remote_range_source(
         // Build a bucket-level store (empty prefix) and pass `key` ONCE to avoid double-prefixing.
         let bucket_uri = warptile_catalog::StoreUri::parse(&format!("gs://{bucket}"))?;
         let (store, _) = bucket_uri.build_existing()?;
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            CoreError::Storage("remote gs:// slicing requires an active Tokio runtime".to_owned())
-        })?;
+        let handle = remote_tokio_handle()?;
         return Ok(std::sync::Arc::new(
             crate::tabix_remote::ObjectStoreRangeSource::new(store, key, uri, handle),
         ));

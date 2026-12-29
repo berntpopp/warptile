@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use warptile_catalog::allele_linear_locus;
 use warptile_core::{AlleleUid, CoreError};
 use warptile_io::ContigRegistry;
 
@@ -117,11 +118,13 @@ pub fn start_incremental_vep(
     contigs: &ContigRegistry,
     input: &mut AnnotationInput,
     already_annotated: &mut BTreeSet<AlleleUid>,
+    full_refresh: bool,
 ) -> Result<(Option<RunningVep>, Option<usize>), CoreError> {
     let Some(vep_cmd) = vep else {
         return Ok((None, None));
     };
-    if let Some(mut existing) = AnnotationLayer::open(dir, name)?
+    if !full_refresh
+        && let Some(mut existing) = AnnotationLayer::open(dir, name)?
         && is_incremental_vep_compatible(&existing.header, plan, vep_cmd)
     {
         retain_existing_vep_layer(&mut existing, input, already_annotated)?;
@@ -206,12 +209,18 @@ fn retain_existing_vep_layer(
                 });
             }
             let mut numbers = Vec::with_capacity(n_fields.saturating_mul(effects.len() + 1));
-            for col in &lw.numbers {
-                numbers.push(col.get(site_idx, None));
-            }
-            for gene_pos in 0..effects.len() {
+            if effects.is_empty() {
                 for col in &lw.numbers {
-                    numbers.push(col.get(site_idx, Some(gene_pos)));
+                    numbers.push(col.get(site_idx, None));
+                }
+            } else {
+                // When gene rows exist, leave allele-level numbers as NaN so `NumberDraft::add`
+                // preserves each gene's distinct score instead of overwriting all genes with max.
+                numbers.extend(std::iter::repeat_n(f32::NAN, n_fields));
+                for gene_pos in 0..effects.len() {
+                    for col in &lw.numbers {
+                        numbers.push(col.get(site_idx, Some(gene_pos)));
+                    }
                 }
             }
             let mut texts = Vec::new();
@@ -240,9 +249,9 @@ fn retain_existing_vep_layer(
             }
             let span = site
                 .alt_bases
-                .first()
-                .is_some_and(|&b| b == b'<')
-                .then(|| u32::try_from(site.ref_bases.len()).unwrap_or(u32::MAX));
+                .starts_with(b"<")
+                .then(|| allele_linear_locus(&site.allele_uid).map(|(_, _, span)| span))
+                .flatten();
             input
                 .windows
                 .entry(win_id)

@@ -11,7 +11,7 @@
 //!   strict byte caps, and falls back from `.tbi` to `.csi` on HTTP `404` or `403`.
 
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs as _};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,8 @@ use warptile_core::CoreError;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum HTTP response header block (`64 KiB`).
 pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum HTTP chunk-size or trailer line (`4 KiB`).
+const MAX_HTTP_LINE_BYTES: usize = 4 * 1024;
 /// Maximum companion `.tbi`/`.csi` index size (`128 MiB`).
 pub const MAX_REMOTE_INDEX_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum single byte-range fetch (`64 MiB`).
@@ -255,7 +257,18 @@ impl HttpRangeSource {
     ) -> Result<HttpHeaderResponse, CoreError> {
         use std::fmt::Write as _;
         use std::io::Write as _;
-        let mut stream = TcpStream::connect(&self.host_port)
+        let addr = self
+            .host_port
+            .to_socket_addrs()
+            .map_err(|e| CoreError::Storage(format!("resolve {}: {e}", self.host_port)))?
+            .next()
+            .ok_or_else(|| {
+                CoreError::Storage(format!(
+                    "no socket addresses resolved for {}",
+                    self.host_port
+                ))
+            })?;
+        let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
             .map_err(|e| CoreError::Storage(format!("connect {}: {e}", self.host_port)))?;
         let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
         let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
@@ -447,6 +460,27 @@ fn parse_content_range(value: &str, label: &str) -> Result<(u64, u64), CoreError
     Ok((start, end))
 }
 
+fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+    out: &mut Vec<u8>,
+    label: &str,
+) -> Result<usize, CoreError> {
+    out.clear();
+    let cap = u64::try_from(max_len.saturating_add(1)).unwrap_or(u64::MAX);
+    let n = reader
+        .by_ref()
+        .take(cap)
+        .read_until(b'\n', out)
+        .map_err(|e| CoreError::Storage(format!("read HTTP line from {label}: {e}")))?;
+    if n > max_len {
+        return Err(CoreError::Storage(format!(
+            "HTTP line from {label} exceeds limit {max_len} bytes"
+        )));
+    }
+    Ok(n)
+}
+
 fn read_http_headers(
     reader: &mut BufReader<TcpStream>,
     label: &str,
@@ -454,18 +488,11 @@ fn read_http_headers(
     let mut header_bytes = Vec::new();
     let mut line = Vec::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| CoreError::Storage(format!("read HTTP headers from {label}: {e}")))?;
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes.len());
+        let n = read_line_bounded(reader, remaining, &mut line, label)?;
         if n == 0 {
             return Err(CoreError::Storage(format!(
                 "unexpected EOF while reading HTTP headers from {label}"
-            )));
-        }
-        if header_bytes.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES {
-            return Err(CoreError::Storage(format!(
-                "HTTP response headers from {label} exceed limit {MAX_HTTP_HEADER_BYTES}"
             )));
         }
         if line == b"\r\n" || line == b"\n" {
@@ -544,29 +571,38 @@ fn read_chunked_body(
     label: &str,
 ) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CoreError::Storage(format!("read HTTP chunk size from {label}: {e}")))?;
-        if n == 0 {
+        let n = read_line_bounded(reader, MAX_HTTP_LINE_BYTES, &mut raw_line, label)?;
+        if n == 0 || !raw_line.ends_with(b"\n") {
             return Err(CoreError::Storage(format!(
                 "truncated chunked HTTP body from {label}"
             )));
         }
+        let line = std::str::from_utf8(&raw_line).map_err(|e| {
+            CoreError::Storage(format!("non-UTF8 HTTP chunk header from {label}: {e}"))
+        })?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
             CoreError::Storage(format!("invalid HTTP chunk size {size_hex:?} from {label}"))
         })?;
         if chunk_len == 0 {
-            // Drain trailing CRLF / trailer headers up to empty line.
+            // Drain trailer lines up to the mandatory terminating empty CRLF line.
+            let mut trailer_bytes = 0_usize;
             loop {
-                line.clear();
-                let m = reader.read_line(&mut line).map_err(|e| {
-                    CoreError::Storage(format!("read HTTP chunk trailer from {label}: {e}"))
-                })?;
-                if m == 0 || line == "\r\n" || line == "\n" {
+                let m = read_line_bounded(reader, MAX_HTTP_LINE_BYTES, &mut raw_line, label)?;
+                if m == 0 {
+                    return Err(CoreError::Storage(format!(
+                        "unexpected EOF inside HTTP chunked trailer from {label}"
+                    )));
+                }
+                trailer_bytes = trailer_bytes.saturating_add(m);
+                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                    return Err(CoreError::Storage(format!(
+                        "HTTP chunked trailers from {label} exceed limit {MAX_HTTP_HEADER_BYTES}"
+                    )));
+                }
+                if raw_line == b"\r\n" || raw_line == b"\n" {
                     break;
                 }
             }

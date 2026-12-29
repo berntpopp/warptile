@@ -314,6 +314,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     let (newly_shredded, gc_deleted_objects) = removed?;
     let erases = erasure.shred.is_some() || erasure.purge.is_some();
     let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
+    crate::store_meta_catalog::reconcile_after_erasure_if_unified(&mut engine, &mut meta).await?;
     if !erases {
         refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched_stripes)).await;
     }
@@ -428,10 +429,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
-    if engine.has_catalog_metadata() {
-        crate::store_meta_catalog::sync_store_meta_into_catalog(&mut engine, &mut meta)?;
-        engine.flush().await?;
-    }
+    crate::store_meta_catalog::reconcile_after_erasure_if_unified(&mut engine, &mut meta).await?;
     refresh_summaries(&mut engine, &meta).await;
     let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results

@@ -368,6 +368,18 @@ impl LsmWindowSummary {
             }
         }
         if self.last_snapshot_seq > 0 && delta.snapshot_seq.0 <= self.last_snapshot_seq {
+            if delta.watermarks.is_empty() {
+                if delta.snapshot_seq.0 == self.last_snapshot_seq
+                    && delta.allele_deltas.is_empty()
+                    && delta.background_ref_delta.iter().all(|&d| d == 0)
+                {
+                    return Ok(());
+                }
+                return Err(CoreError::Codec(format!(
+                    "non-monotonic empty-watermark delta snapshot_seq {} <= {}",
+                    delta.snapshot_seq.0, self.last_snapshot_seq
+                )));
+            }
             let all_covered = delta.watermarks.iter().all(|wm| {
                 self.watermarks
                     .get(&wm.stripe)

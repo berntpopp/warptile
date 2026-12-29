@@ -1,22 +1,32 @@
-//! Remote `.tbi`/`.csi` index resolution, header-only remote probing, and bounded streaming BGZF
-//! chunk extraction for [`crate::tabix_remote`] (#34).
+//! Remote `.tbi`/`.csi` index resolution, header-only remote probing, and truly bounded streaming
+//! BGZF chunk extraction for [`crate::tabix_remote`] (#34).
+//!
+//! Every compressed range fetch is strictly capped at `MAX_STREAM_FETCH_BYTES` (`4 MiB`), even
+//! when a single indexed virtual chunk spans tens or hundreds of megabytes (`--region chr1`).
 
-use std::io::{self, BufRead as _, Cursor, Read as _};
+use std::io::{self, BufRead as _, Read as _};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use noodles::{bgzf, csi, tabix};
+use noodles::bgzf;
 use warptile_core::CoreError;
 
+#[path = "tabix_remote_index.rs"]
+mod index;
+
+use self::index::{
+    build_coalesced_groups, fetch_and_query_remote_index, merge_virtual_chunks, read_remote_header,
+};
 use super::{RemoteByteRangeSource, RemoteSliceStats};
 use crate::vcf_ingest::IngestRegion;
 use crate::vcf_ingest::source::BGZF_EOF;
 
-/// Maximum compressed gap between adjacent BGZF chunks that will be coalesced into one Range GET.
+/// Maximum compressed gap between adjacent BGZF chunks that will be coalesced into one stream.
 const COALESCE_GAP_BYTES: u64 = 32 * 1024;
-/// Maximum size of a single coalesced compressed range read (`4 MiB`), bounding streaming RAM.
-const MAX_COALESCED_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bytes fetched in a single remote Range GET (`4 MiB`), bounding streaming RAM even for
+/// single chunks spanning whole chromosomes.
+const MAX_STREAM_FETCH_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound of a single BGZF compressed block (`64 KiB`).
 const MAX_BGZF_BLOCK_BYTES: u64 = 65_536;
 /// Initial header probe size (`64 KiB`), growing up to `MAX_REMOTE_HEADER_BYTES`.
@@ -80,22 +90,87 @@ impl CountingSource {
     }
 }
 
+/// Bounded streaming byte-range reader feeding compressed BGZF bytes into `noodles::bgzf::io::Reader`
+/// in `<= MAX_STREAM_FETCH_BYTES` (`4 MiB`) increments, seamlessly carrying partial BGZF blocks
+/// across HTTP/object-store Range GET boundaries.
+struct RemoteRangeReader {
+    counter: Arc<CountingSource>,
+    next_off: u64,
+    end_off: u64,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl RemoteRangeReader {
+    fn new(counter: Arc<CountingSource>, range: Range<u64>) -> Self {
+        Self {
+            counter,
+            next_off: range.start,
+            end_off: range.end,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl io::Read for RemoteRangeReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.buf.len() {
+            if self.next_off >= self.end_off {
+                return Ok(0);
+            }
+            let fetch_end = self
+                .next_off
+                .saturating_add(MAX_STREAM_FETCH_BYTES)
+                .min(self.end_off);
+            let data = self
+                .counter
+                .fetch_range(self.next_off..fetch_end, true)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let expected = usize::try_from(fetch_end.saturating_sub(self.next_off)).unwrap_or(0);
+            if data.len() != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "short remote BGZF range read: expected {expected} bytes, got {}",
+                        data.len()
+                    ),
+                ));
+            }
+            self.next_off = fetch_end;
+            self.buf = data;
+            self.pos = 0;
+        }
+        let avail = self.buf.get(self.pos..).unwrap_or_default();
+        let take = avail.len().min(dst.len());
+        if let (Some(src), Some(out)) = (avail.get(..take), dst.get_mut(..take)) {
+            out.copy_from_slice(src);
+        }
+        self.pos = self.pos.saturating_add(take);
+        Ok(take)
+    }
+}
+
 /// Bounded streaming BGZF body reader over coalesced remote byte ranges.
 ///
-/// Fetches **one** bounded compressed group (`<= 4 MiB` compressed) at a time on demand inside
-/// [`std::io::Read::read`] and streams decompressed bytes directly without buffering the whole
-/// region in RAM. Fails closed if any BGZF stream ends before its chunk's `end` virtual position.
+/// Streams every indexed virtual chunk in `<= 4 MiB` compressed range reads without ever buffering
+/// a full chromosome or large chunk in RAM. Fails closed if any BGZF stream ends before its
+/// chunk's `end` virtual position.
 pub struct RemoteBgzfBodyStream {
     counter: Arc<CountingSource>,
     total_file_bytes: u64,
     groups: std::vec::IntoIter<CoalescedChunkGroup>,
-    active: Option<ActiveGroup>,
+    active: Option<ActiveStream>,
 }
 
-struct ActiveGroup {
+struct ActiveStream {
     base_off: u64,
     chunks: std::vec::IntoIter<VirtualChunk>,
-    reader: bgzf::io::Reader<Cursor<Vec<u8>>>,
+    reader: bgzf::io::Reader<RemoteRangeReader>,
+    current_start: Option<bgzf::VirtualPosition>,
     current_end: Option<bgzf::VirtualPosition>,
 }
 
@@ -120,14 +195,12 @@ impl RemoteBgzfBodyStream {
             self.active = None;
             return Ok(false);
         };
-        let compressed = self
-            .counter
-            .fetch_range(byte_range.clone(), true)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut active = ActiveGroup {
+        let range_reader = RemoteRangeReader::new(Arc::clone(&self.counter), byte_range.clone());
+        let mut active = ActiveStream {
             base_off: byte_range.start,
             chunks: group_chunks.into_iter(),
-            reader: bgzf::io::Reader::new(Cursor::new(compressed)),
+            reader: bgzf::io::Reader::new(range_reader),
+            current_start: None,
             current_end: None,
         };
         if !advance_active_chunk(&mut active)? {
@@ -139,9 +212,9 @@ impl RemoteBgzfBodyStream {
     }
 }
 
-fn advance_active_chunk(active: &mut ActiveGroup) -> io::Result<bool> {
-    use noodles::bgzf::io::Seek as _;
+fn advance_active_chunk(active: &mut ActiveStream) -> io::Result<bool> {
     let Some((start, end)) = active.chunks.next() else {
+        active.current_start = None;
         active.current_end = None;
         return Ok(false);
     };
@@ -167,10 +240,7 @@ fn advance_active_chunk(active: &mut ActiveGroup) -> io::Result<bool> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("start vpos: {e}")))?;
     let rel_end_vpos = bgzf::VirtualPosition::try_from((rel_end, end.uncompressed()))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("end vpos: {e}")))?;
-    active
-        .reader
-        .seek_to_virtual_position(rel_start_vpos)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("seek BGZF chunk: {e}")))?;
+    active.current_start = Some(rel_start_vpos);
     active.current_end = Some(rel_end_vpos);
     Ok(true)
 }
@@ -187,7 +257,9 @@ impl io::Read for RemoteBgzfBodyStream {
             let Some(active) = self.active.as_mut() else {
                 return Ok(0);
             };
-            let Some(rel_end_vpos) = active.current_end else {
+            let (Some(rel_start_vpos), Some(rel_end_vpos)) =
+                (active.current_start, active.current_end)
+            else {
                 if !advance_active_chunk(active)? {
                     self.active = None;
                 }
@@ -213,6 +285,21 @@ impl io::Read for RemoteBgzfBodyStream {
                 continue;
             }
             let after_fill = active.reader.virtual_position();
+            // Skip any leading bytes inside a coalesced gap or before chunk's uncompressed start.
+            if after_fill < rel_start_vpos {
+                let skip = if after_fill.compressed() == rel_start_vpos.compressed() {
+                    usize::from(
+                        rel_start_vpos
+                            .uncompressed()
+                            .saturating_sub(after_fill.uncompressed()),
+                    )
+                    .min(avail_len)
+                } else {
+                    avail_len
+                };
+                active.reader.consume(skip.max(1));
+                continue;
+            }
             if after_fill >= rel_end_vpos {
                 if !advance_active_chunk(active)? {
                     self.active = None;
@@ -316,7 +403,6 @@ pub fn open_remote_indexed_bgzf(
     }
     let counter = Arc::new(CountingSource::new(source));
 
-    // 1. Fail closed on truncated remote BGZF files by verifying trailing 28-byte BGZF_EOF block.
     let eof_probe = counter.fetch_range((total_len - 28)..total_len, false)?;
     if eof_probe.as_slice() != BGZF_EOF {
         return Err(CoreError::Codec(format!(
@@ -325,7 +411,6 @@ pub fn open_remote_indexed_bgzf(
         )));
     }
 
-    // 2. Fetch leading BGZF blocks incrementally until the complete VCF/BCF header is decoded.
     let mut header_compressed = Vec::new();
     let (is_bcf, header_bytes, parsed_contigs) =
         read_remote_header(&counter, total_len, &mut header_compressed)?;
@@ -335,7 +420,6 @@ pub fn open_remote_indexed_bgzf(
         header_contigs.to_vec()
     };
 
-    // 3. Fetch sibling .tbi (or fallback .csi) and compute overlapping BGZF virtual chunks.
     let chunks = fetch_and_query_remote_index(&counter, regions, &contigs)?;
     if chunks.is_empty() {
         return Ok(RemoteBgzfStream {
@@ -345,7 +429,6 @@ pub fn open_remote_indexed_bgzf(
         });
     }
 
-    // 4. Plan bounded coalesced compressed BGZF byte spans (streamed lazily on Read).
     let merged = merge_virtual_chunks(chunks);
     let groups = build_coalesced_groups(total_len, &merged);
     Ok(RemoteBgzfStream {
@@ -385,238 +468,99 @@ pub fn slice_remote_indexed_bgzf(
     })
 }
 
-fn read_remote_header(
-    counter: &CountingSource,
-    total_len: u64,
-    compressed: &mut Vec<u8>,
-) -> Result<ParsedRemoteHeader, CoreError> {
-    let mut fetched_end = u64::try_from(compressed.len()).unwrap_or(u64::MAX);
-    loop {
-        if let Some(parsed) = try_parse_header_from_bgzf_prefix(compressed)? {
-            return Ok(parsed);
-        }
-        if fetched_end >= total_len || fetched_end >= MAX_REMOTE_HEADER_BYTES {
-            return Err(CoreError::Codec(format!(
-                "remote VCF/BCF header in {} exceeds limit or is incomplete",
-                counter.inner.label()
-            )));
-        }
-        let next_end = fetched_end
-            .saturating_add(HEADER_STEP_BYTES)
-            .min(total_len)
-            .min(MAX_REMOTE_HEADER_BYTES);
-        let more = counter.fetch_range(fetched_end..next_end, false)?;
-        let expected = next_end.saturating_sub(fetched_end);
-        let got = u64::try_from(more.len()).unwrap_or(u64::MAX);
-        if got != expected || more.is_empty() {
-            return Err(CoreError::Codec(format!(
-                "short range read while reading header of {}: expected {expected}, got {got}",
-                counter.inner.label()
-            )));
-        }
-        compressed.extend_from_slice(&more);
-        fetched_end = fetched_end.saturating_add(got);
-    }
-}
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use std::io::Write as _;
 
-fn try_parse_header_from_bgzf_prefix(
-    compressed: &[u8],
-) -> Result<Option<ParsedRemoteHeader>, CoreError> {
-    let complete_end = complete_bgzf_prefix_len(compressed);
-    if complete_end == 0 {
-        return Ok(None);
-    }
-    let slice = compressed.get(..complete_end).unwrap_or_default();
-    let mut reader = bgzf::io::Reader::new(Cursor::new(slice));
-    let mut decompressed = Vec::new();
-    let _ = reader.read_to_end(&mut decompressed);
-    if decompressed.len() < 9 {
-        return Ok(None);
-    }
-    if decompressed.starts_with(b"BCF") {
-        let len_bytes: [u8; 4] = decompressed
-            .get(5..9)
-            .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| CoreError::Codec("truncated BCF header length".to_owned()))?;
-        let text_len = usize::try_from(u32::from_le_bytes(len_bytes)).unwrap_or(usize::MAX);
-        let need = 9_usize.saturating_add(text_len);
-        if decompressed.len() < need {
-            return Ok(None);
-        }
-        let header_bytes = decompressed.get(..need).unwrap_or_default().to_vec();
-        let raw_hdr = decompressed.get(9..need).unwrap_or_default();
-        let trimmed_hdr = raw_hdr
-            .iter()
-            .rposition(|&b| b != 0)
-            .map_or(&[][..], |last| raw_hdr.get(..=last).unwrap_or_default());
-        let text = std::str::from_utf8(trimmed_hdr)
-            .map_err(|e| CoreError::Codec(format!("invalid BCF header UTF-8: {e}")))?;
-        let contigs = extract_header_contigs(text);
-        return Ok(Some((true, header_bytes, contigs)));
-    }
-    if let Some(chrom_pos) = find_subslice(&decompressed, b"#CHROM\t")
-        && let Some(rel_nl) = decompressed
-            .get(chrom_pos..)
-            .and_then(|s| s.iter().position(|&b| b == b'\n'))
-    {
-        let end = chrom_pos + rel_nl + 1;
-        let header_bytes = decompressed.get(..end).unwrap_or_default().to_vec();
-        let text = std::str::from_utf8(&header_bytes)
-            .map_err(|e| CoreError::Codec(format!("invalid VCF header UTF-8: {e}")))?;
-        let contigs = extract_header_contigs(text);
-        return Ok(Some((false, header_bytes, contigs)));
-    }
-    Ok(None)
-}
+    use super::*;
 
-fn extract_header_contigs(header_text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in header_text.lines() {
-        if let Some(rest) = line.strip_prefix("##contig=<") {
-            let inner = rest.trim_end_matches('>');
-            for field in inner.split(',') {
-                if let Some(id) = field.strip_prefix("ID=") {
-                    out.push(id.to_owned());
-                    break;
-                }
+    struct BoundedMemorySource {
+        data: Vec<u8>,
+        max_seen: AtomicU64,
+    }
+
+    impl RemoteByteRangeSource for BoundedMemorySource {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn label(&self) -> &str {
+            "bounded-mem"
+        }
+
+        fn content_len(&self) -> Result<u64, CoreError> {
+            Ok(u64::try_from(self.data.len()).unwrap())
+        }
+
+        fn fetch_range(&self, range: Range<u64>) -> Result<Vec<u8>, CoreError> {
+            let len = range.end.saturating_sub(range.start);
+            assert!(
+                len <= MAX_STREAM_FETCH_BYTES,
+                "single range fetch {len} exceeded MAX_STREAM_FETCH_BYTES ({MAX_STREAM_FETCH_BYTES})"
+            );
+            self.max_seen.fetch_max(len, Ordering::Relaxed);
+            let s = usize::try_from(range.start).unwrap();
+            let e = usize::try_from(range.end).unwrap();
+            Ok(self.data[s..e].to_vec())
+        }
+
+        fn fetch_sibling(&self, _suffix: &str) -> Result<Option<Vec<u8>>, CoreError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn remote_bgzf_body_stream_streams_over_4mib_single_chunk_in_bounded_fetches() {
+        // Build an incompressible BGZF payload > 4.5 MiB compressed so a single chunk spans
+        // multiple `MAX_STREAM_FETCH_BYTES` (4 MiB) fetches and splits a BGZF block across them.
+        let mut raw = vec![0_u8; 4_800_000];
+        let mut prng = 0x9E37_79B9_7F4A_7C15_u64;
+        for chunk in raw.chunks_mut(8) {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            let bytes = prng.to_le_bytes();
+            for (dst, &src) in chunk.iter_mut().zip(bytes.iter()) {
+                *dst = src;
             }
         }
-    }
-    out
-}
-
-fn complete_bgzf_prefix_len(buf: &[u8]) -> usize {
-    let mut off = 0_usize;
-    while let Some(bsize_bytes) = buf
-        .get(off + 16..off + 18)
-        .and_then(|s| <[u8; 2]>::try_from(s).ok())
-    {
-        let block_len = usize::from(u16::from_le_bytes(bsize_bytes)).saturating_add(1);
-        if block_len < 18 || off.saturating_add(block_len) > buf.len() {
-            break;
+        let mut compressed = Vec::new();
+        let start_vpos;
+        let end_vpos;
+        {
+            let mut writer = bgzf::io::Writer::new(&mut compressed);
+            start_vpos = writer.virtual_position();
+            writer.write_all(&raw).unwrap();
+            end_vpos = writer.virtual_position();
+            writer.finish().unwrap();
         }
-        off = off.saturating_add(block_len);
-    }
-    off
-}
+        let total_len = u64::try_from(compressed.len()).unwrap();
+        assert!(
+            total_len > MAX_STREAM_FETCH_BYTES,
+            "compressed payload ({total_len}) must exceed MAX_STREAM_FETCH_BYTES"
+        );
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn fetch_and_query_remote_index(
-    counter: &CountingSource,
-    regions: &[IngestRegion],
-    header_contigs: &[String],
-) -> Result<Vec<VirtualChunk>, CoreError> {
-    if let Some(tbi_bytes) = counter.fetch_sibling(".tbi")? {
-        let mut reader = tabix::io::Reader::new(Cursor::new(tbi_bytes));
-        let index = reader
-            .read_index()
-            .map_err(|e| CoreError::Codec(format!("parse remote .tbi: {e}")))?;
-        return query_binning_index(&index, regions, header_contigs);
-    }
-    if let Some(csi_bytes) = counter.fetch_sibling(".csi")? {
-        let mut reader = csi::io::Reader::new(Cursor::new(csi_bytes));
-        let index = reader
-            .read_index()
-            .map_err(|e| CoreError::Codec(format!("parse remote .csi: {e}")))?;
-        return query_binning_index(&index, regions, header_contigs);
-    }
-    Err(CoreError::NotFound(format!(
-        "no companion .tbi or .csi index found for remote source {}",
-        counter.inner.label()
-    )))
-}
-
-fn query_binning_index<I: csi::BinningIndex>(
-    index: &I,
-    regions: &[IngestRegion],
-    header_contigs: &[String],
-) -> Result<Vec<VirtualChunk>, CoreError> {
-    use noodles::core::Position;
-
-    let names: Vec<String> = if let Some(header) = index.header() {
-        header
-            .reference_sequence_names()
-            .iter()
-            .map(|s| String::from_utf8_lossy(s.as_ref()).into_owned())
-            .collect()
-    } else {
-        header_contigs.to_vec()
-    };
-    let mut out = Vec::new();
-    for r in regions {
-        let Some(ref_id) = names.iter().position(|n| r.matches_contig(n)) else {
-            continue;
+        let src = Arc::new(BoundedMemorySource {
+            data: compressed,
+            max_seen: AtomicU64::new(0),
+        });
+        let counter = Arc::new(CountingSource::new(
+            Arc::clone(&src) as Arc<dyn RemoteByteRangeSource>
+        ));
+        let groups = build_coalesced_groups(total_len, &[(start_vpos, end_vpos)]);
+        let mut stream = RemoteBgzfBodyStream {
+            counter,
+            total_file_bytes: total_len,
+            groups: groups.into_iter(),
+            active: None,
         };
-        let start_1 = usize::try_from(r.start_0based.saturating_add(1)).unwrap_or(1);
-        let Some(start_pos) = Position::new(start_1) else {
-            continue;
-        };
-        let chunks = if r.end_0based_excl == u32::MAX {
-            index
-                .query(ref_id, (start_pos..).into())
-                .map_err(|e| CoreError::Codec(format!("remote index query: {e}")))?
-        } else {
-            let end_1 = usize::try_from(r.end_0based_excl).unwrap_or(usize::MAX);
-            let Some(end_pos) = Position::new(end_1) else {
-                continue;
-            };
-            index
-                .query(ref_id, (start_pos..=end_pos).into())
-                .map_err(|e| CoreError::Codec(format!("remote index query: {e}")))?
-        };
-        for c in chunks {
-            out.push((c.start(), c.end()));
-        }
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        assert_eq!(out, raw);
+        let stats = stream.stats();
+        assert!(
+            stats.chunk_ranges_fetched >= 2,
+            "expected >= 2 bounded fetches, got {}",
+            stats.chunk_ranges_fetched
+        );
+        assert!(src.max_seen.load(Ordering::Relaxed) <= MAX_STREAM_FETCH_BYTES);
     }
-    Ok(out)
-}
-
-fn merge_virtual_chunks(mut chunks: Vec<VirtualChunk>) -> Vec<VirtualChunk> {
-    chunks.sort_unstable_by_key(|&(s, e)| (u64::from(s), u64::from(e)));
-    let mut merged: Vec<VirtualChunk> = Vec::new();
-    for (start, end) in chunks {
-        match merged.last_mut() {
-            Some((_, prev_end)) if start <= *prev_end => {
-                if end > *prev_end {
-                    *prev_end = end;
-                }
-            }
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
-}
-
-fn build_coalesced_groups(total_len: u64, chunks: &[VirtualChunk]) -> Vec<CoalescedChunkGroup> {
-    let mut groups: Vec<CoalescedChunkGroup> = Vec::new();
-    for &(start, end) in chunks {
-        let c_start = start.compressed();
-        let c_end = if end.uncompressed() == 0 {
-            end.compressed().min(total_len)
-        } else {
-            end.compressed()
-                .saturating_add(MAX_BGZF_BLOCK_BYTES)
-                .min(total_len)
-        };
-        match groups.last_mut() {
-            Some((prev_range, prev_chunks))
-                if c_start <= prev_range.end.saturating_add(COALESCE_GAP_BYTES)
-                    && c_end.max(prev_range.end).saturating_sub(prev_range.start)
-                        <= MAX_COALESCED_RANGE_BYTES =>
-            {
-                if c_end > prev_range.end {
-                    prev_range.end = c_end;
-                }
-                prev_chunks.push((start, end));
-            }
-            _ => groups.push((c_start..c_end, vec![(start, end)])),
-        }
-    }
-    groups
 }

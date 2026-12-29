@@ -170,8 +170,8 @@ impl WarptileEngine {
     ) -> Result<OpenedState, CoreError> {
         if lazy_dir
             && snapshot.directory.is_some()
-            && !snapshot.wal_open
             && snapshot.wal_segments.is_empty()
+            && (!snapshot.wal_open || unreferenced_tail(store, &snapshot).await?.is_empty())
         {
             return Ok(OpenedState {
                 wal: wal_after(&snapshot, Vec::new()),
@@ -184,6 +184,8 @@ impl WarptileEngine {
                 dirty_vectors: BTreeSet::new(),
                 staged_annotations: BTreeMap::new(),
                 committed: snapshot,
+                replayed_shredded: BTreeSet::new(),
+                lazy_readonly: true,
             });
         }
         snapshot.partitions = resolve_snapshot_pointers(manifests, &snapshot).await?;
@@ -213,6 +215,8 @@ impl WarptileEngine {
             dirty_vectors: BTreeSet::new(),
             staged_annotations: BTreeMap::new(),
             committed: snapshot,
+            replayed_shredded: BTreeSet::new(),
+            lazy_readonly: false,
         };
 
         // Segments acknowledged since the snapshot. Without an open writer there are none.
@@ -250,6 +254,18 @@ impl WarptileEngine {
         let tile_cache = LruSuperTileCache::new(store.clone(), config.tile_cache_capacity)
             .with_max_bytes(config.tile_cache_max_bytes)
             .with_local_root(manifests.kv().local_root_of(&store));
+        let mut staged_meta = Box::<crate::meta_catalog::StagedCatalogMeta>::default();
+        if state.committed.meta_catalog.is_some() {
+            for subj in state.replayed_shredded {
+                if let Ok(stripe) = subj.stripe_id() {
+                    staged_meta
+                        .sample_changes
+                        .entry(stripe)
+                        .or_default()
+                        .insert(subj, None);
+                }
+            }
+        }
         Self {
             query_override: None,
             call_filter: None,
@@ -266,7 +282,7 @@ impl WarptileEngine {
             vectors: state.vectors,
             dirty_vectors: state.dirty_vectors,
             staged_annotations: state.staged_annotations,
-            staged_meta: Box::default(),
+            staged_meta,
             tile_cache: Arc::new(tile_cache),
             wal,
             config,
@@ -277,6 +293,7 @@ impl WarptileEngine {
             counted_tiles: Box::default(),
             guard: None,
             held: None,
+            lazy_readonly: state.lazy_readonly,
         }
     }
 
@@ -321,8 +338,8 @@ impl WarptileEngine {
     ) -> Result<OpenedState, CoreError> {
         if lazy_dir
             && snapshot.directory.is_some()
-            && !snapshot.wal_open
             && snapshot.wal_segments.is_empty()
+            && (!snapshot.wal_open || unreferenced_tail(store, &snapshot).await?.is_empty())
         {
             return Ok(OpenedState {
                 wal: wal_after(&snapshot, Vec::new()),
@@ -335,6 +352,8 @@ impl WarptileEngine {
                 vectors: BTreeMap::new(),
                 dirty_vectors: BTreeSet::new(),
                 staged_annotations: BTreeMap::new(),
+                replayed_shredded: BTreeSet::new(),
+                lazy_readonly: true,
             });
         }
         if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
@@ -361,6 +380,8 @@ impl WarptileEngine {
             vectors,
             dirty_vectors: BTreeSet::new(),
             staged_annotations: BTreeMap::new(),
+            replayed_shredded: BTreeSet::new(),
+            lazy_readonly: false,
         })
     }
 

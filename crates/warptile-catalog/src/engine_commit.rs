@@ -293,6 +293,7 @@ impl WarptileEngine {
         compactions: &[StagedStripeCompaction],
         bulk: Option<&BulkRegistration>,
     ) -> Result<Arc<ManifestSnapshot>, CoreError> {
+        self.ensure_writable()?;
         if self.writer.lost {
             return Err(self.lost_store_err());
         }

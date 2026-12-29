@@ -96,6 +96,7 @@ impl WarptileEngine {
     /// Returns [`CoreError::IntegerOverflow`] on invalid stripe IDs, cryptor errors, or
     /// [`CoreError::Storage`] while a bulk ingest session is open.
     pub fn shred_subject(&mut self, subject: GlobalSubjectId) -> Result<bool, CoreError> {
+        self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
         let stripe = subject.stripe_id()?;
         let local = subject.local_id();
@@ -103,7 +104,9 @@ impl WarptileEngine {
             cryptor.shred_subject(subject)?;
         }
         let newly_shredded = self.staged.shredded_subjects.insert(subject);
-        self.remove_catalog_sample(subject);
+        if self.has_catalog_metadata() {
+            self.remove_catalog_sample(subject);
+        }
         self.partitions
             .scrub_karyotype(subject, &mut self.dirty_partitions);
 
@@ -226,25 +229,48 @@ impl WarptileEngine {
             .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
             .await?;
 
-        let touched_windows: Vec<WindowId> = self
+        let mut touched_windows: BTreeSet<WindowId> = self
             .stored_windows_of(stripe)
             .into_iter()
             .map(|(w, _)| w)
             .collect();
+        touched_windows.extend(self.wal.view().windows_of_stripe(stripe));
         self.redactions = Some(Box::new(redactions));
         let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;
         self.redactions = None;
         let pruned_alleles = committed?;
+        touched_windows.extend(self.stored_windows_of(stripe).into_iter().map(|(w, _)| w));
 
-        if !pruned_alleles.is_empty() && self.has_catalog_metadata() {
-            let mut removals = Vec::new();
-            for &window in &touched_windows {
-                for &uid in &pruned_alleles {
-                    removals.push((window, uid));
+        if self.has_catalog_metadata() {
+            let pruned_set: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
+            let mut store_wide_gone = Vec::new();
+            for window in touched_windows {
+                let window_alleles = self.query_catalog_alleles_in_window(window).await?;
+                for rec in window_alleles {
+                    if !pruned_set.is_empty() && !pruned_set.contains(&rec.allele_uid) {
+                        continue;
+                    }
+                    // Only remove from store-wide WALP when NO stripe anywhere still carries `rec`.
+                    let mut query =
+                        crate::model::LocusQuery::at(rec.contig, rec.pos_0based, rec.variant_class);
+                    query.allele = Some(rec.allele_uid);
+                    if let Ok(res) = self.query_locus_an(&query)
+                        && res.ac == 0
+                        && res.carrier_subjects == 0
+                        && self
+                            .query_subthreshold_witnesses(
+                                rec.contig,
+                                rec.pos_0based,
+                                Some(rec.allele_uid),
+                            )
+                            .is_ok_and(|w| w.is_empty())
+                    {
+                        store_wide_gone.push((window, rec.allele_uid));
+                    }
                 }
             }
-            if !removals.is_empty() {
-                self.remove_catalog_alleles(removals);
+            if !store_wide_gone.is_empty() {
+                self.remove_catalog_alleles(store_wide_gone);
                 self.flush().await?;
             }
         }

@@ -87,6 +87,34 @@ pub fn remove_erased_alleles_if_unified(
     Ok(())
 }
 
+/// Reconciles unified in-catalog metadata (`contigs`, `WALP`, `WCSP`) with `meta` after a
+/// `delete` or `replace` erasure/rename finishes, removing deleted samples and pruned alleles.
+///
+/// # Errors
+/// Returns KV, storage, or commit errors.
+pub async fn reconcile_after_erasure_if_unified(
+    engine: &mut WarptileEngine,
+    meta: &mut StoreMeta,
+) -> Result<(), CoreError> {
+    if !engine.has_catalog_metadata() {
+        return Ok(());
+    }
+    meta.ensure_samples_loaded()?;
+    let live_subjects: std::collections::BTreeSet<u64> =
+        meta.samples.iter().map(|(id, _)| id).collect();
+    for stripe in engine.known_stripes() {
+        let page = engine.query_catalog_samples_in_stripe(stripe).await?;
+        for rec in page.entries.values() {
+            if !live_subjects.contains(&rec.subject.0) {
+                engine.remove_catalog_sample(rec.subject);
+            }
+        }
+    }
+    sync_store_meta_into_catalog(engine, meta)?;
+    engine.flush().await?;
+    Ok(())
+}
+
 /// Queries alleles in `window` preferring `engine`'s unified in-catalog sharded `WALP` pages when
 /// present (`query_catalog_alleles_in_window_opt` returns `Some`), falling back seamlessly to
 /// `meta`'s v0.2/v0.3 `alleles.wmeta` sidecar when `None`.

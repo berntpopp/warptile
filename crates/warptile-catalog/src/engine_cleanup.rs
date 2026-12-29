@@ -127,11 +127,13 @@ impl WarptileEngine {
         self.ensure_no_bulk_session()?;
         // List before loading the manifest: whatever is committed in between is seen as needed.
         let files = self.list_by_kind().await?;
-        let latest = self
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
+        latest.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
         let grace = u64::try_from(self.config.gc_grace.as_millis()).unwrap_or(u64::MAX);
         let cutoff = if scope.exclusive {
             u64::MAX
@@ -262,7 +264,7 @@ impl WarptileEngine {
         let mut seq = latest.seq;
         while replaced_ms >= cutoff && seq.0 > 0 {
             seq = SnapshotSeq(seq.0.saturating_sub(1));
-            let older = match self.manifests.load(seq).await {
+            let mut older = match self.manifests.load(seq).await {
                 Ok(older) => older,
                 // Whoever removed this one knew that nobody had an older state open.
                 Err(CoreError::NotFound(_)) => break,
@@ -271,6 +273,15 @@ impl WarptileEngine {
             replaced_ms = older.created_at_epoch_ms;
             out.snapshots.insert(seq);
             let mut paths = BTreeSet::new();
+            older.partitions =
+                match crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
+                    .await
+                {
+                    Ok(ptrs) => ptrs,
+                    // An erasure removed its directory shards, so nobody can open it.
+                    Err(CoreError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
             match self.collect_snapshot(&older, &mut read, &mut paths).await {
                 Ok(()) => {
                     out.recent.append(&mut paths);
