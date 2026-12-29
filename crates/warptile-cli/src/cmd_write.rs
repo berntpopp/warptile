@@ -30,6 +30,7 @@ use crate::sample_values;
 use crate::shared_state::{NameOptions, changing, changing_names};
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, open_keyring_for_read, open_keyring_for_write};
+use crate::store_meta_catalog as meta_cat;
 use crate::store_open::{
     WriteMode, existing_manifest, finish_pending_erasure, open_engine, open_store_for_few,
     open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
@@ -314,7 +315,6 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     let (newly_shredded, gc_deleted_objects) = removed?;
     let erases = erasure.shred.is_some() || erasure.purge.is_some();
     let pruned_alleles = erasure.finish(&args.access, &mut engine, &mut meta).await?;
-    crate::store_meta_catalog::reconcile_after_erasure_if_unified(&mut engine, &mut meta).await?;
     if !erases {
         refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched_stripes)).await;
     }
@@ -429,7 +429,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
-    crate::store_meta_catalog::reconcile_after_erasure_if_unified(&mut engine, &mut meta).await?;
+    meta_cat::reconcile_after_erasure_if_unified(&mut engine, &mut meta, &BTreeSet::new()).await?;
     refresh_summaries(&mut engine, &meta).await;
     let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results

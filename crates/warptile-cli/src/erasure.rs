@@ -259,6 +259,7 @@ impl PendingErasure {
         }
         engine.partitions().callsets.ensure_read()?;
         let erased = if let Some(switch) = self.switch.take() {
+            self.alleles.extend(switch.added.iter().copied());
             if tiles_only {
                 switch.settle_planned(engine, meta, &self.alleles)?
             } else {
@@ -314,6 +315,8 @@ impl PendingErasure {
             meta.headers.retain(|sha| kept.contains_key(sha));
         }
         meta.save()?;
+        crate::store_meta_catalog::reconcile_after_erasure_if_unified(engine, meta, &self.alleles)
+            .await?;
         if self.shred.is_some() {
             remove_crash_leftovers(access)?;
         }
@@ -447,6 +450,11 @@ pub async fn complete(
     warn!("an earlier change of callsets was interrupted; finishing it first");
     if let Some(subject) = pending.shred {
         engine.stage_annotation_removal(&pending.alleles)?;
+        crate::store_meta_catalog::remove_erased_alleles_if_unified(
+            engine,
+            meta,
+            &pending.alleles,
+        )?;
         engine.shred_and_scrub_subject_detailed(subject).await?;
     }
     // Opening the store may have replayed a removal from the log that no manifest has yet. Readers do

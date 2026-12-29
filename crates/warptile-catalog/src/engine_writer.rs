@@ -239,6 +239,7 @@ impl WarptileEngine {
     /// Checks everything that must hold before a mutation may start: no open bulk session, this
     /// engine may write, and the `MemWAL` is within its ceilings.
     pub(crate) async fn prepare_mutation(&mut self) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
         if self.config.durable_wal {
             self.ensure_writer().await?;

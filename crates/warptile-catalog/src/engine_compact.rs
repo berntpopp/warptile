@@ -145,6 +145,7 @@ impl WarptileEngine {
     pub async fn compact_eligible_stripes(
         &mut self,
     ) -> Result<Vec<StripeCompactionResult>, CoreError> {
+        self.ensure_writable()?;
         let eligible: Vec<SubjectStripeId> = self
             .vectors
             .iter()
@@ -182,6 +183,7 @@ impl WarptileEngine {
         options: CompactionOptions,
         into_parts: bool,
     ) -> Result<Vec<StripeCompactionResult>, CoreError> {
+        self.ensure_writable()?;
         if stripes.is_empty() {
             return Ok(Vec::new());
         }

@@ -149,6 +149,7 @@ impl WarptileEngine {
         &mut self,
         alleles: &BTreeSet<AlleleUid>,
     ) -> Result<bool, CoreError> {
+        self.ensure_writable()?;
         let mut found = false;
         for uid in alleles {
             let Some((contig, pos, _)) = allele_linear_locus(uid) else {
@@ -157,7 +158,7 @@ impl WarptileEngine {
             let window = WindowId::from_linear_pos(contig, pos).0;
             let table = self.load_window_annotation_table(window)?;
             if table.is_some_and(|table| table.row_id(uid).is_some()) {
-                self.set_allele_consequence_in_window(window, *uid, ConsequenceSet::EMPTY);
+                self.set_allele_consequence_in_window(window, *uid, ConsequenceSet::EMPTY)?;
                 found = true;
             }
         }

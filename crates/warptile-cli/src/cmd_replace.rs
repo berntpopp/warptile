@@ -129,7 +129,6 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let snapshot = engine.flush().await?;
     finish_sites_after_commit(&args.access, &mut meta)?;
     erasure.finish(&args.access, &mut engine, &mut meta).await?;
-    crate::store_meta_catalog::reconcile_after_erasure_if_unified(&mut engine, &mut meta).await?;
     let values = sample_values::settle(&engine, &mut meta)?;
     let touched = stripes_of([old_desc.subject]);
     refresh_summaries_for_stripes(&mut engine, &meta, Some(&touched)).await;

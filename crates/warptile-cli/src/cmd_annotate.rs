@@ -63,7 +63,7 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 
     let mut annotated_uids = Vec::with_capacity(targets.len());
     for (uid, window) in targets {
-        engine.set_allele_consequence_in_window(window, uid, consequence_set);
+        engine.set_allele_consequence_in_window(window, uid, consequence_set)?;
         let _row = meta.annotate_allele_in_window(window, uid, &classes)?;
         annotated_uids.push(encode_uid_hex(&uid));
     }

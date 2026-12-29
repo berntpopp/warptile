@@ -25,11 +25,11 @@ pub fn sync_store_meta_into_catalog(
 ) -> Result<(), CoreError> {
     for (id, name) in meta.contigs.iter() {
         let ploidy = meta.contigs.ploidy_kind(id);
-        engine.register_catalog_contig(id, name, None, ploidy);
+        engine.register_catalog_contig(id, name, None, ploidy)?;
     }
     meta.ensure_alleles_loaded()?;
     let alleles = meta.sorted_sites()?.iter().map(site_to_catalog_record);
-    engine.register_catalog_alleles(alleles);
+    engine.register_catalog_alleles(alleles)?;
 
     meta.ensure_samples_loaded()?;
     for (subject_id, entry) in meta.samples.iter() {
@@ -37,7 +37,7 @@ pub fn sync_store_meta_into_catalog(
             subject: GlobalSubjectId(subject_id),
             sample_name: entry.name().to_owned(),
             karyotype: entry.karyotype(),
-        });
+        })?;
     }
     Ok(())
 }
@@ -82,22 +82,40 @@ pub fn remove_erased_alleles_if_unified(
         }
     }
     if !to_remove.is_empty() {
-        engine.remove_catalog_alleles(to_remove);
+        engine.remove_catalog_alleles(to_remove)?;
     }
     Ok(())
 }
 
 /// Reconciles unified in-catalog metadata (`contigs`, `WALP`, `WCSP`) with `meta` after a
-/// `delete` or `replace` erasure/rename finishes, removing deleted samples and pruned alleles.
+/// `delete`, `replace`, or crash-recovered `erasure::complete` finishes, removing both deleted
+/// samples and pruned/unlisted alleles (`candidate_alleles` no longer present in `meta`).
 ///
 /// # Errors
 /// Returns KV, storage, or commit errors.
 pub async fn reconcile_after_erasure_if_unified(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
+    candidate_alleles: &std::collections::BTreeSet<warptile_core::AlleleUid>,
 ) -> Result<(), CoreError> {
     if !engine.has_catalog_metadata() {
         return Ok(());
+    }
+    meta.ensure_alleles_loaded()?;
+    if !candidate_alleles.is_empty() {
+        let live_alleles: std::collections::BTreeSet<warptile_core::AlleleUid> =
+            meta.sorted_sites()?.iter().map(|s| s.allele_uid).collect();
+        let mut pruned = Vec::new();
+        for &uid in candidate_alleles {
+            if !live_alleles.contains(&uid)
+                && let Some((contig, pos, _)) = warptile_catalog::allele_linear_locus(&uid)
+            {
+                pruned.push((WindowId::from_linear_pos(contig, pos).0, uid));
+            }
+        }
+        if !pruned.is_empty() {
+            engine.remove_catalog_alleles(pruned)?;
+        }
     }
     meta.ensure_samples_loaded()?;
     let live_subjects: std::collections::BTreeSet<u64> =
@@ -106,7 +124,7 @@ pub async fn reconcile_after_erasure_if_unified(
         let page = engine.query_catalog_samples_in_stripe(stripe).await?;
         for rec in page.entries.values() {
             if !live_subjects.contains(&rec.subject.0) {
-                engine.remove_catalog_sample(rec.subject);
+                engine.remove_catalog_sample(rec.subject)?;
             }
         }
     }
@@ -213,12 +231,14 @@ mod tests {
         assert_eq!(legacy_sites[0].allele_uid, uid);
 
         // Pre-register a contig length; sync_store_meta_into_catalog passes None and must keep it.
-        engine.register_catalog_contig(
-            ContigId(1),
-            "chr1",
-            Some(248_956_422),
-            warptile_core::ContigPloidyKind::Autosome,
-        );
+        engine
+            .register_catalog_contig(
+                ContigId(1),
+                "chr1",
+                Some(248_956_422),
+                warptile_core::ContigPloidyKind::Autosome,
+            )
+            .unwrap();
         engine.flush().await.unwrap();
 
         // Sync into unified catalog metadata, flush, and resolve via WALP pages.

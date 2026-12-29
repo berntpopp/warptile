@@ -245,7 +245,7 @@ pub fn validate_mount_locking(
                 "refusing to write to {}: BeeGFS mount {} cannot be verified to have \
                  `tuneUseGlobalFileLocks=true` (BeeGFS defaults to node-local flock and does not \
                  expose this setting in mountinfo). Set `tuneUseGlobalFileLocks = true` in \
-                 beegfs-client.conf or pass WARPTILE_ALLOW_LEASE_LOCK=1",
+                 beegfs-client.conf and remount BeeGFS, or pass WARPTILE_ALLOW_LEASE_LOCK=1",
                 store_dir.display(),
                 mount.mount_point.display()
             )));
@@ -255,24 +255,22 @@ pub fn validate_mount_locking(
     Ok(())
 }
 
-/// Verifies whether a `BeeGFS` mount explicitly enables global file locks, inspecting either an
-/// explicit mount option, the `cfgFile=<path>` config file named in mount options, or
-/// `/proc/fs/beegfs/*/config`. Fails closed (`false`) when global locks cannot be verified.
+/// Verifies whether a `BeeGFS` mount explicitly enables global file locks, inspecting an explicit
+/// mount option, live kernel-client config under `/proc/fs/beegfs/*/config` (preferred over
+/// `cfgFile=<path>` so stale pre-remount config files never override live mount state), or
+/// `cfgFile=<path>` as fallback. Fails closed (`false`) when global locks cannot be verified.
 fn beegfs_global_locks_verified(mount: &MountInfo) -> bool {
+    beegfs_global_locks_verified_with_proc(mount, Path::new("/proc/fs/beegfs"))
+}
+
+fn beegfs_global_locks_verified_with_proc(mount: &MountInfo, proc_root: &Path) -> bool {
     if mount.has_option("tuneUseGlobalFileLocks=true") {
         return true;
     }
     if mount.has_option("tuneUseGlobalFileLocks=false") {
         return false;
     }
-    for opt in &mount.options {
-        if let Some(cfg_path) = opt.strip_prefix("cfgFile=")
-            && let Ok(text) = fs::read_to_string(cfg_path)
-        {
-            return config_enables_beegfs_global_locks(&text);
-        }
-    }
-    if let Ok(entries) = fs::read_dir("/proc/fs/beegfs") {
+    if let Ok(entries) = fs::read_dir(proc_root) {
         let mut saw_any = false;
         let mut all_enabled = true;
         for entry in entries.flatten() {
@@ -288,19 +286,38 @@ fn beegfs_global_locks_verified(mount: &MountInfo) -> bool {
             return all_enabled;
         }
     }
-    false
-}
-
-fn config_enables_beegfs_global_locks(text: &str) -> bool {
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "tuneUseGlobalFileLocks"
+    for opt in &mount.options {
+        if let Some(cfg_path) = opt.strip_prefix("cfgFile=")
+            && let Ok(text) = fs::read_to_string(cfg_path)
         {
-            return v.trim().eq_ignore_ascii_case("true");
+            return config_enables_beegfs_global_locks(&text);
         }
     }
     false
+}
+
+/// Parses a `BeeGFS` config or `/proc/fs/beegfs/*/config` text: ignores whole-line `#` comments,
+/// uses last-key-wins semantics, and recognizes `BeeGFS` boolean truthy spellings
+/// (`true`, `1`, `y`, `yes`, `on`, case-insensitive).
+fn config_enables_beegfs_global_locks(text: &str) -> bool {
+    let mut enabled = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "tuneUseGlobalFileLocks"
+        {
+            let val = v.trim();
+            enabled = val.eq_ignore_ascii_case("true")
+                || val == "1"
+                || val.eq_ignore_ascii_case("y")
+                || val.eq_ignore_ascii_case("yes")
+                || val.eq_ignore_ascii_case("on");
+        }
+    }
+    enabled
 }
 
 /// Validates the cluster filesystem backing `store_dir` before acquiring the write lock.
@@ -450,5 +467,54 @@ mod tests {
             find_mount_in_mountinfo_bytes(&raw, Path::new("/mnt/lustre_bad/store")).unwrap();
         assert_eq!(found.kind, ClusterFsKind::Lustre);
         assert!(validate_mount_locking(Path::new("/mnt/lustre_bad/store"), &found, false).is_err());
+    }
+
+    #[test]
+    fn beegfs_config_parser_and_procfs_precedence_are_strict() {
+        // Accept BeeGFS procfs/config truthy spellings.
+        for truthy in ["true", "TRUE", "1", "y", "yes", "YES", "on", "On"] {
+            assert!(
+                config_enables_beegfs_global_locks(&format!("tuneUseGlobalFileLocks = {truthy}\n")),
+                "expected {truthy} to enable global locks"
+            );
+        }
+        for falsy in ["false", "0", "n", "no", "off", "true # trailing"] {
+            assert!(
+                !config_enables_beegfs_global_locks(&format!("tuneUseGlobalFileLocks = {falsy}\n")),
+                "expected {falsy} to NOT enable global locks"
+            );
+        }
+        // Whole-line `#` comments are ignored; last-key-wins overrides earlier entries.
+        assert!(!config_enables_beegfs_global_locks(
+            "# tuneUseGlobalFileLocks = true\n"
+        ));
+        assert!(!config_enables_beegfs_global_locks(
+            "tuneUseGlobalFileLocks = true\ntuneUseGlobalFileLocks = false\n"
+        ));
+        assert!(config_enables_beegfs_global_locks(
+            "tuneUseGlobalFileLocks = false\ntuneUseGlobalFileLocks = 1\n"
+        ));
+
+        // Live procfs config MUST win over a stale edited cfgFile on disk before remount!
+        let dir = tempfile::tempdir().unwrap();
+        let stale_cfg = dir.path().join("beegfs-client.conf");
+        fs::write(&stale_cfg, "tuneUseGlobalFileLocks = true\n").unwrap();
+        let proc_dir = dir.path().join("proc_beegfs");
+        let client_dir = proc_dir.join("1234-beegfs");
+        fs::create_dir_all(&client_dir).unwrap();
+        fs::write(client_dir.join("config"), "tuneUseGlobalFileLocks = 0\n").unwrap();
+
+        let line = format!(
+            "55 22 0:55 / /mnt/beegfs_stale rw - beegfs beegfs_nodev rw,cfgFile={}\n",
+            stale_cfg.display()
+        );
+        let mount = find_mount_in_mountinfo(&line, Path::new("/mnt/beegfs_stale/store")).unwrap();
+        assert!(
+            !beegfs_global_locks_verified_with_proc(&mount, &proc_dir),
+            "procfs live value (= 0) must override stale cfgFile (= true)"
+        );
+        // Flipping procfs to live `= 1` enables verification.
+        fs::write(client_dir.join("config"), "tuneUseGlobalFileLocks = 1\n").unwrap();
+        assert!(beegfs_global_locks_verified_with_proc(&mount, &proc_dir));
     }
 }

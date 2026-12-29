@@ -9,8 +9,8 @@ use std::sync::Arc;
 use warptile_capsule::ChaCha20EnvelopeCryptor;
 use warptile_catalog::{
     AlleleCountDelta, CallsetSubmission, CatalogAlleleRecord, CatalogSampleRecord, CleanupScope,
-    CompactionOptions, EngineConfig, MAGIC_SAMPLE_PAGE_V1, StripeWatermark, WarptileEngine,
-    WindowSummaryDelta,
+    CompactionOptions, EngineConfig, MAGIC_MANIFEST_V9, MAGIC_SAMPLE_PAGE_V1, ManifestSnapshot,
+    StripeWatermark, WarptileEngine, WindowSummaryDelta,
 };
 use warptile_core::{
     AllelePayload, AlleleUid, CallsetId, ContigId, ContigPloidyKind, CoordSystemDigest, CoreError,
@@ -113,10 +113,59 @@ async fn v9_directory_preserves_live_packs_on_gc_and_lazy_open_does_zero_l1_gets
     .await
     .unwrap();
     assert!(lazy.is_lazy_readonly());
-    // Mutations/flushes on a lazy_directory engine MUST fail closed (A-B2)!
+    // ALL mutations/flushes/compactions on a lazy_directory engine MUST fail closed (A-B2, A-M4)!
     assert!(lazy.flush().await.is_err());
     assert!(lazy.enable_two_level_directory().await.is_err());
     assert!(lazy.shred_subject(s2).is_err());
+    assert!(
+        lazy.register_subject_karyotype(s2, SexKaryotype::XX)
+            .is_err()
+    );
+    assert!(lazy.delete_callset(CallsetId(1)).is_err());
+    assert!(lazy.compact_eligible_stripes().await.is_err());
+    assert!(
+        lazy.compact_stripe(SubjectStripeId(0), CompactionOptions { force: true })
+            .await
+            .is_err()
+    );
+    assert!(
+        lazy.register_catalog_contig(ContigId(1), "chr1", None, ContigPloidyKind::Autosome)
+            .is_err()
+    );
+    assert!(
+        lazy.register_catalog_sample(CatalogSampleRecord {
+            subject: s2,
+            sample_name: "LAZY_BLOCKED".to_owned(),
+            karyotype: SexKaryotype::XX,
+        })
+        .is_err()
+    );
+    assert!(lazy.remove_catalog_sample(s2).is_err());
+    assert!(
+        lazy.ingest_callset(CallsetSubmission::new(
+            CallsetId(99),
+            s2,
+            ModalitySlot::SrsWgs,
+            PartitionKind::GermlineDiploid,
+        ))
+        .await
+        .is_err()
+    );
+    // Genotype / locus queries on a lazy_directory engine MUST fail closed instead of returning
+    // AC=0, AN=0 (A-M5)!
+    let q = warptile_catalog::LocusQuery::at(ContigId(1), 500, VariantClass::Snv);
+    assert!(lazy.query_locus_an(&q).is_err());
+    assert!(lazy.query_carriers(&q).is_err());
+    assert!(
+        lazy.query_subthreshold_witnesses(ContigId(1), 500, None)
+            .is_err()
+    );
+    assert!(lazy.alleles_at_pos(ContigId(1), 500).is_err());
+    assert!(
+        lazy.query_region_summary(ContigId(1), 0, 1000, VariantClass::Snv)
+            .is_err()
+    );
+    assert!(lazy.alleles_with_live_calls(&[], None).is_err());
 }
 
 #[tokio::test]
@@ -151,22 +200,26 @@ async fn legacy_shred_stays_legacy_and_plaintext_wcsp_migrates_to_encrypted() {
         .unwrap();
     let s_st0 = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(0));
     let s_st1 = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(1), LocalSubjectId(0));
-    plain_eng.register_catalog_sample(CatalogSampleRecord {
-        subject: s_st0,
-        sample_name: "EXISTING_PLAIN_STRIPE0".to_owned(),
-        karyotype: SexKaryotype::XY,
-    });
+    plain_eng
+        .register_catalog_sample(CatalogSampleRecord {
+            subject: s_st0,
+            sample_name: "EXISTING_PLAIN_STRIPE0".to_owned(),
+            karyotype: SexKaryotype::XY,
+        })
+        .unwrap();
     plain_eng.flush().await.unwrap();
     assert!(!plain_eng.catalog_meta_ref().unwrap().samples_encrypted);
 
     // Attach cryptor and add stripe 1 -> stripe 0 must be migrated and both readable!
     let cryptor: Arc<dyn EnvelopeCryptor> = Arc::new(ChaCha20EnvelopeCryptor::new());
     plain_eng.set_cryptor(Some(Arc::clone(&cryptor)));
-    plain_eng.register_catalog_sample(CatalogSampleRecord {
-        subject: s_st1,
-        sample_name: "NEW_ENC_STRIPE1".to_owned(),
-        karyotype: SexKaryotype::XX,
-    });
+    plain_eng
+        .register_catalog_sample(CatalogSampleRecord {
+            subject: s_st1,
+            sample_name: "NEW_ENC_STRIPE1".to_owned(),
+            karyotype: SexKaryotype::XX,
+        })
+        .unwrap();
     plain_eng.flush().await.unwrap();
     assert!(plain_eng.catalog_meta_ref().unwrap().samples_encrypted);
 
@@ -257,21 +310,25 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
         let sub = warptile_io::into_callset_submission(ingested.into_iter().next().unwrap());
         engine.ingest_callset(sub).await.unwrap();
     }
-    engine.register_catalog_contig(
-        ContigId(1),
-        "chr1",
-        Some(248_956_422),
-        ContigPloidyKind::Autosome,
-    );
-    engine.register_catalog_alleles([CatalogAlleleRecord {
-        contig: ContigId(1),
-        pos_0based: 500,
-        ref_bases: b"A".to_vec(),
-        alt_bases: b"G".to_vec(),
-        allele_uid: shared_uid,
-        variant_class: VariantClass::Snv,
-        record_id: None,
-    }]);
+    engine
+        .register_catalog_contig(
+            ContigId(1),
+            "chr1",
+            Some(248_956_422),
+            ContigPloidyKind::Autosome,
+        )
+        .unwrap();
+    engine
+        .register_catalog_alleles([CatalogAlleleRecord {
+            contig: ContigId(1),
+            pos_0based: 500,
+            ref_bases: b"A".to_vec(),
+            alt_bases: b"G".to_vec(),
+            allele_uid: shared_uid,
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        }])
+        .unwrap();
     engine.flush().await.unwrap();
     for s in [SubjectStripeId(0), SubjectStripeId(1)] {
         engine
@@ -335,4 +392,138 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
         ),
         "duplicate snapshot_seq delta must be rejected on append"
     );
+    // Out-of-order (lower than existing max) snapshot_seq must ALSO be rejected (A-M6)!
+    let mut d_lower = WindowSummaryDelta::new(win, SnapshotSeq(5));
+    d_lower.watermarks.push(StripeWatermark {
+        stripe: SubjectStripeId(1),
+        generation: 1,
+        folded_lsn: 50,
+    });
+    assert!(
+        matches!(
+            engine.append_window_summary_delta(&d_lower).await,
+            Err(CoreError::Codec(_))
+        ),
+        "out-of-order snapshot_seq delta (5 after 10) must be rejected on append"
+    );
+
+    // WAL-only sole-carrier allele in an uncompacted window MUST be pruned from WALP atomically
+    // by `shred_and_scrub_subject` (A-H1, A-M2)!
+    let wal_only_uid = make_uid(ContigId(1), 200_000, b"C", b"T");
+    let wal_win = WindowId::from_linear_pos(ContigId(1), 200_000).0;
+    let s_wal = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(2), LocalSubjectId(0));
+    let vcf_wal = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##contig=<ID=chr1,length=248956422>\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_WAL\n",
+        "chr1\t200001\t.\tC\tT\t.\tPASS\t.\tGT\t0/1\n",
+    );
+    let mut headers = warptile_capsule::HeaderTemplateStore::new();
+    let mut contigs = warptile_io::ContigRegistry::grch38_default();
+    let opts = warptile_io::VcfIngestOptions {
+        base_callset_id: CallsetId(3),
+        base_subject_id: s_wal,
+        ..warptile_io::VcfIngestOptions::default()
+    };
+    let ingested =
+        warptile_io::ingest_vcf_str(vcf_wal, &opts, &mut headers, &mut contigs, None).unwrap();
+    let sub = warptile_io::into_callset_submission(ingested.into_iter().next().unwrap());
+    engine.ingest_callset(sub).await.unwrap();
+    engine
+        .register_catalog_alleles([CatalogAlleleRecord {
+            contig: ContigId(1),
+            pos_0based: 200_000,
+            ref_bases: b"C".to_vec(),
+            alt_bases: b"T".to_vec(),
+            allele_uid: wal_only_uid,
+            variant_class: VariantClass::Snv,
+            record_id: None,
+        }])
+        .unwrap();
+    engine.flush().await.unwrap();
+    assert_eq!(
+        engine
+            .query_catalog_alleles_in_window(wal_win)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Do NOT compact stripe 2; shred_and_scrub_subject must capture the WAL window BEFORE
+    // wal.scrub_subject() removes it and prune wal_only_uid from WALP atomically!
+    engine.shred_and_scrub_subject(s_wal).await.unwrap();
+    assert!(
+        engine
+            .query_catalog_alleles_in_window(wal_win)
+            .await
+            .unwrap()
+            .is_empty(),
+        "WAL-only sole-carrier allele must be pruned from WALP on shred_and_scrub_subject"
+    );
+}
+
+#[tokio::test]
+async fn v9_two_level_directory_stays_in_sync_omits_flat_maps_and_opens_lazily() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = WarptileEngine::open_local(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+    let s0 = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(0));
+    let mut sub0 = CallsetSubmission::new(
+        CallsetId(1),
+        s0,
+        ModalitySlot::SrsWgs,
+        PartitionKind::GermlineDiploid,
+    );
+    sub0.capsule_bytes = b"cap-0".to_vec();
+    engine.ingest_callset(sub0).await.unwrap();
+    engine.flush().await.unwrap();
+
+    engine.enable_two_level_directory().await.unwrap();
+    engine.flush().await.unwrap();
+    let v9_bytes = engine.current_snapshot().encode().unwrap();
+    assert!(v9_bytes.starts_with(&MAGIC_MANIFEST_V9));
+    let decoded_v9 = ManifestSnapshot::decode(&v9_bytes).unwrap();
+    assert!(decoded_v9.partitions.callsets.is_empty() && decoded_v9.partitions.tiles.is_empty());
+
+    // Subsequent commit on a new stripe must update the 2-level directory atomically (A-B3).
+    let s1 = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(1), LocalSubjectId(0));
+    let mut sub1 = CallsetSubmission::new(
+        CallsetId(2),
+        s1,
+        ModalitySlot::SrsWgs,
+        PartitionKind::GermlineDiploid,
+    );
+    sub1.capsule_bytes = b"cap-1".to_vec();
+    engine.ingest_callset(sub1).await.unwrap();
+    engine.flush().await.unwrap();
+
+    engine
+        .clean_up(CleanupScope {
+            exclusive: true,
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+
+    // Cold lazy open reads root manifest only (0 L1 shard reads) (A-H5).
+    let lazy_opened = WarptileEngine::open_local(
+        dir.path(),
+        EngineConfig {
+            lazy_directory: true,
+            ..EngineConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(lazy_opened.current_snapshot().directory.is_some());
+    assert_eq!(lazy_opened.open_paged_directory().stats().shards_read, 0);
+
+    // Full reopen hydrates both callsets from the authoritative V9 directory!
+    let full_opened = WarptileEngine::open_local(dir.path(), EngineConfig::default())
+        .await
+        .unwrap();
+    assert!(full_opened.callset(CallsetId(1)).is_some());
+    assert!(full_opened.callset(CallsetId(2)).is_some());
 }

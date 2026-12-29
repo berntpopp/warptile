@@ -105,7 +105,7 @@ impl WarptileEngine {
         }
         let newly_shredded = self.staged.shredded_subjects.insert(subject);
         if self.has_catalog_metadata() {
-            self.remove_catalog_sample(subject);
+            self.remove_catalog_sample(subject)?;
         }
         self.partitions
             .scrub_karyotype(subject, &mut self.dirty_partitions);
@@ -211,6 +211,15 @@ impl WarptileEngine {
         self.ensure_writer().await?;
         let columns = self.redact_columns(subject, stripe).await?;
 
+        // Capture compacted AND uncompacted WAL windows BEFORE `shred_subject()` scrubs WAL
+        // entries for `subject` (which drops now-empty windows from `windows_by_stripe`, A-H1).
+        let mut touched_windows: BTreeSet<WindowId> = self
+            .stored_windows_of(stripe)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
+        touched_windows.extend(self.wal.view().windows_of_stripe(stripe));
+
         let newly_shredded = self.shred_subject(subject)?;
         if let Some(listed) = listed.filter(|_| can_scrub_stripe_inplace(self, stripe)) {
             // First the summaries lose the person, then the tiles.
@@ -229,51 +238,45 @@ impl WarptileEngine {
             .redact_segments(stripe, |record| record.is_erased_by_shred(subject))
             .await?;
 
-        let mut touched_windows: BTreeSet<WindowId> = self
-            .stored_windows_of(stripe)
-            .into_iter()
-            .map(|(w, _)| w)
-            .collect();
-        touched_windows.extend(self.wal.view().windows_of_stripe(stripe));
-        self.redactions = Some(Box::new(redactions));
-        let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;
-        self.redactions = None;
-        let pruned_alleles = committed?;
-        touched_windows.extend(self.stored_windows_of(stripe).into_iter().map(|(w, _)| w));
-
+        // Stage store-wide WALP allele removals BEFORE `commit_scrubbed_stripe` so scrubbed tiles,
+        // WCSP, and WALP commit atomically in a single CAS (A-H1, A-H2, A-M1, A-M2).
         if self.has_catalog_metadata() {
-            let pruned_set: BTreeSet<AlleleUid> = pruned_alleles.iter().copied().collect();
             let mut store_wide_gone = Vec::new();
-            for window in touched_windows {
+            for &window in &touched_windows {
                 let window_alleles = self.query_catalog_alleles_in_window(window).await?;
+                if window_alleles.is_empty() {
+                    continue;
+                }
+                let candidates: Vec<AlleleUid> =
+                    window_alleles.iter().map(|r| r.allele_uid).collect();
+                // Checks ALL stripes for germline, somatic, and zero-dosage chrM heteroplasmy
+                // carriers excluding `subject`, propagating tile-read errors strictly.
+                let live = self.alleles_with_live_calls(&candidates, Some(subject))?;
                 for rec in window_alleles {
-                    if !pruned_set.is_empty() && !pruned_set.contains(&rec.allele_uid) {
+                    if crate::facts::allele_linear_locus(&rec.allele_uid).is_none()
+                        || live.contains(&rec.allele_uid)
+                    {
                         continue;
                     }
-                    // Only remove from store-wide WALP when NO stripe anywhere still carries `rec`.
-                    let mut query =
-                        crate::model::LocusQuery::at(rec.contig, rec.pos_0based, rec.variant_class);
-                    query.allele = Some(rec.allele_uid);
-                    if let Ok(res) = self.query_locus_an(&query)
-                        && res.ac == 0
-                        && res.carrier_subjects == 0
-                        && self
-                            .query_subthreshold_witnesses(
-                                rec.contig,
-                                rec.pos_0based,
-                                Some(rec.allele_uid),
-                            )
-                            .is_ok_and(|w| w.is_empty())
-                    {
+                    let witnesses = self.query_subthreshold_witnesses(
+                        rec.contig,
+                        rec.pos_0based,
+                        Some(rec.allele_uid),
+                    )?;
+                    if witnesses.iter().all(|w| w.subject == subject) {
                         store_wide_gone.push((window, rec.allele_uid));
                     }
                 }
             }
             if !store_wide_gone.is_empty() {
-                self.remove_catalog_alleles(store_wide_gone);
-                self.flush().await?;
+                self.remove_catalog_alleles(store_wide_gone)?;
             }
         }
+
+        self.redactions = Some(Box::new(redactions));
+        let committed = self.commit_scrubbed_stripe(subject, stripe, listed).await;
+        self.redactions = None;
+        let pruned_alleles = committed?;
 
         let gc_deleted_objects = self.purge_unreferenced().await?;
         Ok(ShredScrubReport {

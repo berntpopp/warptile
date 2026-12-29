@@ -34,6 +34,7 @@ impl WarptileEngine {
         name: &str,
         payload: &[u8],
     ) -> Result<ColumnVersionRef, CoreError> {
+        self.ensure_writable()?;
         let prev = self
             .staged
             .columns
@@ -181,6 +182,7 @@ impl WarptileEngine {
         allele_uid: AlleleUid,
         consequences: ConsequenceSet,
     ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         let window = if let Some((contig, pos, _)) = allele_linear_locus(&allele_uid) {
             WindowId::from_linear_pos(contig, pos).0
         } else if let Some(start_node_id) = allele_graph_snarl_node(&allele_uid) {
@@ -190,17 +192,20 @@ impl WarptileEngine {
                 "allele does not carry a linear, repeat, or graph-snarl anchor".to_owned(),
             ));
         };
-        self.set_allele_consequence_in_window(window, allele_uid, consequences);
-        Ok(())
+        self.set_allele_consequence_in_window(window, allele_uid, consequences)
     }
 
     /// Sets the functional consequences of `allele_uid` in an explicit `window`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
     pub fn set_allele_consequence_in_window(
         &mut self,
         window: WindowId,
         allele_uid: AlleleUid,
         consequences: ConsequenceSet,
-    ) {
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.staged_annotations
             .entry(window)
             .or_default()
@@ -216,5 +221,6 @@ impl WarptileEngine {
                 consequences,
             },
         );
+        Ok(())
     }
 }

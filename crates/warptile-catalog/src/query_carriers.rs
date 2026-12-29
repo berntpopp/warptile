@@ -113,6 +113,7 @@ impl WarptileEngine {
         };
         let mut out: Vec<CarriedAllele> = located.iter().map(empty).collect();
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut stripes = ctx.stripes_in_window(window);
         stripes.extend(parents.keys());
         self.leaving_tile_cache(window, || {

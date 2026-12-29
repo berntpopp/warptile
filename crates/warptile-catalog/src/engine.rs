@@ -543,6 +543,7 @@ impl WarptileEngine {
             wal: self.wal.view(),
             scanned: ScanSubjects::All,
             call_filter: self.call_filter.as_deref(),
+            lazy_readonly: self.lazy_readonly,
         }
     }
 

@@ -27,13 +27,17 @@ use crate::window_summary::allele_list_digest;
 
 impl WarptileEngine {
     /// Stages a contig entry in the unified catalog metadata (committed atomically by [`Self::flush`]).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
     pub fn register_catalog_contig(
         &mut self,
         id: ContigId,
         name: impl Into<String>,
         length: Option<u64>,
         ploidy: ContigPloidyKind,
-    ) {
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.set_contig_ploidy_kind(id, ploidy);
         self.staged_meta.contigs.insert(
             id,
@@ -44,19 +48,32 @@ impl WarptileEngine {
                 ploidy,
             },
         );
+        Ok(())
     }
 
     /// Configures the maximum uncompressed byte size per `WALP` allele sub-page before splitting.
-    pub fn set_catalog_allele_page_budget(&mut self, max_raw_bytes: usize) {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
+    pub fn set_catalog_allele_page_budget(
+        &mut self,
+        max_raw_bytes: usize,
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.staged_meta.max_allele_page_bytes = Some(max_raw_bytes);
+        Ok(())
     }
 
     /// Stages allele descriptors into their `256`-window `WALP` pages (committed atomically by
     /// [`Self::flush`], touching only dirty window pages).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
     pub fn register_catalog_alleles(
         &mut self,
         records: impl IntoIterator<Item = CatalogAlleleRecord>,
-    ) {
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         for rec in records {
             let win = rec.window();
             let page_id = WindowPageId::of_annotation(win);
@@ -74,14 +91,19 @@ impl WarptileEngine {
                 .or_default()
                 .push(rec);
         }
+        Ok(())
     }
 
     /// Stages removal of pruned/erased alleles from their `256`-window `WALP` pages (committed
     /// atomically by [`Self::flush`]).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
     pub fn remove_catalog_alleles(
         &mut self,
         alleles: impl IntoIterator<Item = (WindowId, AlleleUid)>,
-    ) {
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         for (win, uid) in alleles {
             let page_id = WindowPageId::of_annotation(win);
             if let Some(added) = self.staged_meta.added_alleles.get_mut(&page_id) {
@@ -95,11 +117,19 @@ impl WarptileEngine {
                 .or_default()
                 .insert(uid);
         }
+        Ok(())
     }
 
     /// Stages a sample descriptor into its stripe-sharded `WCSP` page (last-write-wins before
     /// [`Self::flush`]).
-    pub fn register_catalog_sample(&mut self, record: CatalogSampleRecord) {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
+    pub fn register_catalog_sample(
+        &mut self,
+        record: CatalogSampleRecord,
+    ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         if let Ok(stripe) = record.subject.stripe_id() {
             self.staged_meta
                 .sample_changes
@@ -107,11 +137,16 @@ impl WarptileEngine {
                 .or_default()
                 .insert(record.subject, Some(record));
         }
+        Ok(())
     }
 
     /// Stages removal of `subject` from the unified sample table (e.g., GDPR erasure; overrides
     /// any earlier uncommitted registration in the same flush).
-    pub fn remove_catalog_sample(&mut self, subject: GlobalSubjectId) {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] when opened with `lazy_directory: true`.
+    pub fn remove_catalog_sample(&mut self, subject: GlobalSubjectId) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         if let Ok(stripe) = subject.stripe_id() {
             self.staged_meta
                 .sample_changes
@@ -119,6 +154,7 @@ impl WarptileEngine {
                 .or_default()
                 .insert(subject, None);
         }
+        Ok(())
     }
 
     /// Returns the unified catalog metadata root pointer, or `None` for legacy v0.2/v0.3 stores.
@@ -356,13 +392,11 @@ impl WarptileEngine {
             )));
         }
         if let Some(existing) = self.partitions.window_summary(delta.window)
-            && existing
-                .deltas
-                .iter()
-                .any(|d| d.snapshot_seq == delta.snapshot_seq.0)
+            && let Some(max_seq) = existing.deltas.iter().map(|d| d.snapshot_seq).max()
+            && delta.snapshot_seq.0 <= max_seq
         {
             return Err(CoreError::Codec(format!(
-                "duplicate window summary delta snapshot_seq {} for {:?}",
+                "window summary delta snapshot_seq {} must be strictly greater than existing max {max_seq} for {:?}",
                 delta.snapshot_seq.0, delta.window
             )));
         }

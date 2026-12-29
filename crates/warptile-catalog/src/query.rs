@@ -110,6 +110,8 @@ pub struct QueryContext<'a> {
     pub(crate) scanned: ScanSubjects<'a>,
     /// Genotypes that count as missing in them.
     pub(crate) call_filter: Option<&'a CallFilter>,
+    /// True when the engine was opened with `lazy_directory: true` and has not hydrated partitions.
+    pub(crate) lazy_readonly: bool,
 }
 
 /// Subject resolved by the cascade.
@@ -189,11 +191,23 @@ impl QueryContext<'_> {
         Ok(self.resolve_inner(query, true)?.1)
     }
 
+    /// Fails closed when the engine was opened with `lazy_directory: true` so genotype/locus
+    /// queries never silently return empty (`AC=0, AN=0`) results from unhydrated partitions.
+    pub(crate) fn ensure_hydrated(&self) -> Result<(), CoreError> {
+        if self.lazy_readonly {
+            return Err(CoreError::Storage(
+                "genotype/locus queries require a hydrated WarptileEngine (reopen with lazy_directory: false)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve_inner(
         &self,
         query: &LocusQuery,
         materialize: bool,
     ) -> Result<(LocusQueryResult, LocusResolution), CoreError> {
+        self.ensure_hydrated()?;
         if let Some(allele) = &query.allele {
             let anchored = allele_linear_locus(allele)
                 .is_some_and(|(c, p, _)| c == query.contig && p == query.pos_0based);
@@ -295,6 +309,7 @@ impl QueryContext<'_> {
         pos: u32,
         allele: Option<AlleleUid>,
     ) -> Result<Vec<WitnessHit>, CoreError> {
+        self.ensure_hydrated()?;
         let (window, _) = WindowId::from_linear_pos(contig, pos);
         let mod_passes = |m: ModalitySlot| self.locus_in_scope(m, contig, pos);
         let mut hits = Vec::new();
@@ -362,6 +377,7 @@ impl QueryContext<'_> {
         end_0based_excl: u32,
         consequence: ConsequenceClass,
     ) -> Result<Vec<AlleleUid>, CoreError> {
+        self.ensure_hydrated()?;
         if start_0based >= end_0based_excl {
             return Ok(Vec::new());
         }
