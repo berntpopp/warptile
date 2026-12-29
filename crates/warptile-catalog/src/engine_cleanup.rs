@@ -28,8 +28,10 @@ use crate::memwal::ShardedMemWal;
 use crate::pack_files::{PackOwners, PackUse};
 use crate::partitions::CatalogPartitions;
 
-/// Namespaces of the catalog pages.
-const PAGE_KINDS: [&str; 6] = ["cs/", "subj/", "pack/", "tile/", "vec/", "ann/"];
+/// Namespaces of the catalog pages (including V9 `dir/` and `meta/`).
+const PAGE_KINDS: [&str; 8] = [
+    "cs/", "subj/", "pack/", "tile/", "vec/", "ann/", "dir/", "meta/",
+];
 
 /// What a cleanup may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,11 +127,13 @@ impl WarptileEngine {
         self.ensure_no_bulk_session()?;
         // List before loading the manifest: whatever is committed in between is seen as needed.
         let files = self.list_by_kind().await?;
-        let latest = self
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
+        latest.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
         let grace = u64::try_from(self.config.gc_grace.as_millis()).unwrap_or(u64::MAX);
         let cutoff = if scope.exclusive {
             u64::MAX
@@ -194,6 +198,13 @@ impl WarptileEngine {
         self.ensure_no_bulk_session()?;
         let mut needed = BTreeSet::new();
         self.collect_own(&mut needed);
+        for snap in [&*self.committed, &self.staged] {
+            if snap.directory.is_some() || snap.meta_catalog.is_some() {
+                let v9 = self.collect_v9_live_keys(snap).await?;
+                let kv = self.manifests.kv();
+                needed.extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+            }
+        }
         let objects = std::mem::take(&mut self.writer.superseded);
         let pages = std::mem::take(&mut self.writer.superseded_pages);
         let kv = self.manifests.kv();
@@ -230,6 +241,14 @@ impl WarptileEngine {
     async fn needed(&self, latest: &ManifestSnapshot, cutoff: u64) -> Result<Needed, CoreError> {
         let mut out = Needed::default();
         self.collect_own(&mut out.current);
+        for snap in [&*self.committed, &self.staged] {
+            if snap.directory.is_some() || snap.meta_catalog.is_some() {
+                let v9 = self.collect_v9_live_keys(snap).await?;
+                let kv = self.manifests.kv();
+                out.current
+                    .extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+            }
+        }
         let mut read = BTreeSet::new();
         self.collect_snapshot(latest, &mut read, &mut out.current)
             .await?;
@@ -245,7 +264,7 @@ impl WarptileEngine {
         let mut seq = latest.seq;
         while replaced_ms >= cutoff && seq.0 > 0 {
             seq = SnapshotSeq(seq.0.saturating_sub(1));
-            let older = match self.manifests.load(seq).await {
+            let mut older = match self.manifests.load(seq).await {
                 Ok(older) => older,
                 // Whoever removed this one knew that nobody had an older state open.
                 Err(CoreError::NotFound(_)) => break,
@@ -254,6 +273,15 @@ impl WarptileEngine {
             replaced_ms = older.created_at_epoch_ms;
             out.snapshots.insert(seq);
             let mut paths = BTreeSet::new();
+            older.partitions =
+                match crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
+                    .await
+                {
+                    Ok(ptrs) => ptrs,
+                    // An erasure removed its directory shards, so nobody can open it.
+                    Err(CoreError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
             match self.collect_snapshot(&older, &mut read, &mut paths).await {
                 Ok(()) => {
                     out.recent.append(&mut paths);
@@ -277,8 +305,15 @@ impl WarptileEngine {
         read: &mut BTreeSet<String>,
         out: &mut BTreeSet<String>,
     ) -> Result<(), CoreError> {
-        self.collect_pages(&snapshot.partitions, out);
-        let mut pages = snapshot.partitions.without_people();
+        let resolved =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, snapshot).await?;
+        self.collect_pages(&resolved, out);
+        if snapshot.directory.is_some() || snapshot.meta_catalog.is_some() {
+            let v9 = self.collect_v9_live_keys(snapshot).await?;
+            let kv = self.manifests.kv();
+            out.extend(v9.iter().map(|key| kv.first_object(key).to_string()));
+        }
+        let mut pages = resolved.without_people();
         pages.tile.retain(|_, key| !read.contains(key));
         pages.vec.retain(|_, key| !read.contains(key));
         pages.vectors.retain(|_, key| !read.contains(key));

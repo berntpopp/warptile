@@ -30,6 +30,7 @@ use crate::sample_values;
 use crate::shared_state::{NameOptions, changing, changing_names};
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::{StoreMeta, open_keyring_for_read, open_keyring_for_write};
+use crate::store_meta_catalog as meta_cat;
 use crate::store_open::{
     WriteMode, existing_manifest, finish_pending_erasure, open_engine, open_store_for_few,
     open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
@@ -305,7 +306,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         )
     };
     let before = removal_state(&engine);
-    let removed = remove_from_engine(&mut engine, &meta, args, &erasure).await;
+    let removed = remove_from_engine(&mut engine, &mut meta, args, &erasure).await;
     if removed.is_err() && removal_state(&engine) == before {
         // The engine refused before it removed anything. After any later error the removal may be in
         // the log or in a manifest, so the record stays.
@@ -366,7 +367,7 @@ async fn add_deleted_named(
 /// newly shredded, and the number of deleted objects.
 async fn remove_from_engine(
     engine: &mut WarptileEngine,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
     args: &DeleteArgs,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
@@ -382,6 +383,7 @@ async fn remove_from_engine(
     };
     // Alleles of callsets that were set aside may have other carriers, see `PendingErasure::finish`.
     engine.stage_annotation_removal(&erasure.alleles)?;
+    crate::store_meta_catalog::remove_erased_alleles_if_unified(engine, meta, &erasure.alleles)?;
     let alleles = meta.window_alleles()?;
     let listed = |window| alleles.of(window).unwrap_or_default();
     let report = engine
@@ -427,6 +429,7 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
     }
     // Stores of older versions get summaries, and the site format these are matched with.
     meta.save()?;
+    meta_cat::reconcile_after_erasure_if_unified(&mut engine, &mut meta, &BTreeSet::new()).await?;
     refresh_summaries(&mut engine, &meta).await;
     let cleaned = cleanup::everything(&mut engine, &args.access).await?;
     let summary: Vec<serde_json::Value> = results
@@ -457,9 +460,10 @@ async fn compact(args: &CompactArgs) -> Result<serde_json::Value, CoreError> {
 /// Returns storage or encoding errors.
 pub(crate) fn prepare_sites_for_commit(
     access: &StoreAccessArgs,
-    engine: &WarptileEngine,
+    engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
 ) -> Result<(), CoreError> {
+    crate::store_meta_catalog::sync_store_meta_if_unified(engine, meta)?;
     if access.is_remote()? {
         meta.save_sites()
     } else {

@@ -123,7 +123,7 @@ impl WarptileEngine {
     /// Returns storage errors, [`CoreError::CasConflict`] on non-rebaseable write-write conflicts,
     /// or [`CoreError::Storage`] if another writer took over the store.
     pub async fn flush(&mut self) -> Result<Arc<ManifestSnapshot>, CoreError> {
-        self.flush_with_compactions(&[], None).await
+        Box::pin(self.flush_with_compactions(&[], None)).await
     }
 
     /// Uploads the pending `MemWAL` entries that `compactions` do not fold, as a segment that is
@@ -237,6 +237,63 @@ impl WarptileEngine {
         compactions: &[StagedStripeCompaction],
         bulk: Option<&BulkRegistration>,
     ) -> Result<Arc<ManifestSnapshot>, CoreError> {
+        Box::pin(self.flush_with_compactions_inner(compactions, bulk)).await
+    }
+
+    async fn persist_v9_candidate(&self, cand: &mut StagedCommit) -> Result<(), CoreError> {
+        let prev_ptrs = cand.snap.partitions.clone();
+        cand.snap.partitions = Box::pin(cand.parts.write_dirty_to_kv(
+            &self.manifests,
+            &cand.snap.partitions,
+            &cand.dirty,
+        ))
+        .await?;
+        if let Some(dir_root) = cand.snap.directory.take() {
+            let mut dir = crate::manifest_directory::PagedCatalogDirectory::new(*dir_root);
+            Box::pin(dir.sync_from_flat_diff(&self.manifests, &prev_ptrs, &cand.snap.partitions))
+                .await?;
+            cand.snap.directory = Some(Box::new(dir.into_root()));
+        }
+        if !self.staged_meta.is_empty() {
+            cand.snap.meta_catalog = Box::pin(crate::meta_catalog::persist_staged_meta(
+                &self.manifests,
+                cand.snap.meta_catalog.as_deref(),
+                &self.staged_meta,
+                &cand.snap.shredded_subjects,
+                self.cryptor.as_deref(),
+            ))
+            .await?
+            .map(Box::new);
+        }
+        cand.snap.has_summary_deltas = cand
+            .parts
+            .super_tiles
+            .values()
+            .flat_map(|t| t.stripes.values())
+            .any(|s| {
+                s.window_summary
+                    .as_ref()
+                    .is_some_and(|w| !w.deltas.is_empty())
+            });
+        cand.snap.counts = cand.parts.counts();
+        cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
+        Ok(())
+    }
+
+    async fn v9_keys_for(&self, snap: &ManifestSnapshot) -> Result<BTreeSet<String>, CoreError> {
+        if snap.directory.is_some() || snap.meta_catalog.is_some() {
+            self.collect_v9_live_keys(snap).await
+        } else {
+            Ok(BTreeSet::new())
+        }
+    }
+
+    async fn flush_with_compactions_inner(
+        &mut self,
+        compactions: &[StagedStripeCompaction],
+        bulk: Option<&BulkRegistration>,
+    ) -> Result<Arc<ManifestSnapshot>, CoreError> {
+        self.ensure_writable()?;
         if self.writer.lost {
             return Err(self.lost_store_err());
         }
@@ -281,12 +338,7 @@ impl WarptileEngine {
             // Read everything the new state needs now: after the commit nothing may fail.
             let foreign_wal = self.load_foreign_wal(&cand).await?;
 
-            cand.snap.partitions = cand
-                .parts
-                .write_dirty_to_kv(&self.manifests, &cand.snap.partitions, &cand.dirty)
-                .await?;
-            cand.snap.counts = cand.parts.counts();
-            cand.snap.wal_open = self.writer.claimed && self.config.durable_wal;
+            self.persist_v9_candidate(&mut cand).await?;
 
             let mut new_refs = BTreeSet::new();
             let mut old_refs = BTreeSet::new();
@@ -304,6 +356,8 @@ impl WarptileEngine {
             self.verify_objects_exist(new_refs.difference(&old_refs))
                 .await?;
 
+            let old_v9 = self.v9_keys_for(&self.committed).await?;
+            let new_v9 = self.v9_keys_for(&cand.snap).await?;
             self.guard_commit(latest.seq).await?;
             match self.manifests.commit(latest.seq, cand.snap).await {
                 Ok(snap) => {
@@ -318,7 +372,7 @@ impl WarptileEngine {
                     retain_unshared(&mut dropped, &cand.parts, &self.committed_partitions);
                     dropped.extend(dropped_packs);
                     dropped.extend(cand.replaced_segments.iter().cloned());
-                    self.note_superseded(latest.seq, &snap.partitions);
+                    self.note_superseded(latest.seq, &snap.partitions, &old_v9, &new_v9);
                     let next = StagedCommit { snap, ..cand };
                     self.install_commit(next, compactions, annotations, foreign_wal);
                     self.writer.superseded.extend(dropped);
@@ -332,12 +386,21 @@ impl WarptileEngine {
     }
 
     /// Remembers what the catalog no longer needs after a commit upon snapshot `parent`.
-    fn note_superseded(&mut self, parent: SnapshotSeq, pages: &PartitionPointers) {
+    fn note_superseded(
+        &mut self,
+        parent: SnapshotSeq,
+        pages: &PartitionPointers,
+        old_v9: &BTreeSet<String>,
+        new_v9: &BTreeSet<String>,
+    ) {
         self.writer.superseded_snapshots.push(parent);
         let new = page_keys(pages);
         let old = page_keys(&self.committed.partitions);
         let dropped = old.difference(&new).map(|key| (*key).to_owned());
         self.writer.superseded_pages.extend(dropped);
+        self.writer
+            .superseded_pages
+            .extend(old_v9.difference(new_v9).cloned());
     }
 
     /// Loads the entries of WAL segments that another writer committed and this engine never saw.
@@ -401,6 +464,7 @@ impl WarptileEngine {
         self.vectors = next.vectors;
         self.dirty_vectors.clear();
         self.dirty_partitions.clear();
+        self.staged_meta.clear();
         self.committed_partitions = next.parts.clone();
         self.partitions = next.parts;
         self.staged = next.snap.clone();

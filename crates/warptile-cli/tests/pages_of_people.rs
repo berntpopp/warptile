@@ -101,6 +101,10 @@ fn commands_for_one_person_do_not_depend_on_the_pages() {
 
 /// An erasure that stops at any point is finished, however the callsets are divided.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_erasure_of_one_page_is_finished() {
     let mut seed = 4;
     let full = Store::init(&["--plaintext"]);

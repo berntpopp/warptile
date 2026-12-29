@@ -508,6 +508,7 @@ fn try_acquire_write_lock_watched(
     allow_lease_only: bool,
     watch: &mut LeaseWatch,
 ) -> Result<Option<StoreWriteLock>, CoreError> {
+    crate::store_lock_cluster::validate_cluster_fs_locking(store_dir, allow_lease_only)?;
     let meta_dir = store_dir.join(META_DIR);
     fs::create_dir_all(&meta_dir)
         .map_err(|e| CoreError::Storage(format!("create {}: {e}", meta_dir.display())))?;

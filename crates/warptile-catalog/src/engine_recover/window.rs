@@ -26,6 +26,7 @@ impl WarptileEngine {
         loop {
             let mut snapshot = load_existing(&manifests).await?;
             let seq = snapshot.seq;
+            snapshot.partitions = super::resolve_snapshot_pointers(&manifests, &snapshot).await?;
             snapshot
                 .partitions
                 .tile
@@ -40,7 +41,7 @@ impl WarptileEngine {
                 .partitions
                 .annotations
                 .retain(|id, _| has_window(id));
-            match Self::load_query_state(&store, &manifests, snapshot).await {
+            match Self::load_query_state(&store, &manifests, snapshot, false).await {
                 Ok(mut state) => {
                     // The pages have neighbouring windows too.
                     for parts in [&mut state.partitions, &mut state.committed_partitions] {

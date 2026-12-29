@@ -400,6 +400,16 @@ pub(super) struct Bases {
     length: usize,
 }
 
+impl Bases {
+    pub(super) const fn start_pos(&self) -> usize {
+        self.start
+    }
+
+    pub(super) fn bases(&self) -> &[u8] {
+        &self.text
+    }
+}
+
 impl GenomeReader<'_> {
     /// Returns a zero-copy view of `[start, end)` from the shared block cache when inside one
     /// [`BLOCK_BYTES`] block, or stitches adjacent cached blocks across a block boundary.
@@ -450,13 +460,21 @@ impl GenomeReader<'_> {
 }
 
 /// The base that stands for an ambiguity code in `VCF`: the first one that it can be.
-const fn plain(base: u8) -> u8 {
+pub(super) const fn plain(base: u8) -> u8 {
     match base {
         b'M' | b'R' | b'W' | b'D' | b'H' | b'V' => b'A',
         b'S' | b'Y' | b'B' => b'C',
         b'K' => b'G',
         other => other,
     }
+}
+
+/// Shared IUPAC reference base equality rule used by both `Site::check` and `normalize.rs`.
+pub(super) const fn ref_base_agrees(given: u8, genome_base: u8) -> bool {
+    let given = given.to_ascii_uppercase();
+    let genome_upper = genome_base.to_ascii_uppercase();
+    given == genome_upper
+        || (plain(genome_upper) != genome_upper && (given == plain(genome_upper) || given == b'N'))
 }
 
 /// Columns of a line that tell its alleles.
@@ -502,10 +520,7 @@ impl Site<'_> {
         if self.reference == "N" && !self.alts.split(',').any(is_sequence) {
             return Ok(());
         }
-        let agrees = |(given, base): (u8, &u8)| {
-            let given = given.to_ascii_uppercase();
-            given == *base || (plain(*base) != *base && (given == plain(*base) || given == b'N'))
-        };
+        let agrees = |(given, base): (u8, &u8)| ref_base_agrees(given, *base);
         if self.reference.bytes().zip(here).all(agrees) {
             return Ok(());
         }

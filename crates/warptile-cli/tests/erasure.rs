@@ -263,28 +263,48 @@ fn shred_survives_every_crash(profile: &str, bulk: bool, flags: &[&str]) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn interrupted_shred_of_a_bulk_load_is_finished() {
     shred_survives_every_crash("clinical-dual", true, &["--plaintext"]);
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn interrupted_shred_of_a_logged_ingest_is_finished() {
     shred_survives_every_crash("clinical-dual", false, &["--plaintext"]);
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn interrupted_shred_without_capsules_is_finished() {
     shred_survives_every_crash("locus-gt", true, &["--plaintext"]);
     shred_survives_every_crash("locus-bcf", false, &["--plaintext"]);
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn interrupted_shred_of_encrypted_data_is_finished() {
     shred_survives_every_crash("clinical-dual", true, &[]);
 }
 
 /// The list of alleles follows a replacement even if the process dies between the two.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn interrupted_replace_is_finished() {
     let full = store("clinical-dual", true);
     let vcf = full.write(

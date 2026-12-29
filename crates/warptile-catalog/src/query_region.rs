@@ -35,6 +35,7 @@ impl WarptileEngine {
         pos_0based: u32,
     ) -> Result<Vec<AlleleUid>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let (window, _) = WindowId::from_linear_pos(contig, pos_0based);
         let anchored = |uid: &AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(c, p, _)| c == contig && p == pos_0based)
@@ -68,6 +69,7 @@ impl WarptileEngine {
         end_0based_excl: u32,
         class: VariantClass,
     ) -> Result<Vec<RegionSiteSummary>, CoreError> {
+        self.query_context().ensure_hydrated()?;
         let range = start_0based..end_0based_excl;
         let per_window: Vec<Vec<RegionSiteSummary>> = self
             .region_windows(contig, &range)
@@ -108,6 +110,7 @@ impl WarptileEngine {
         listed: &[AlleleUid],
     ) -> Result<Vec<RegionSiteSummary>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut request = RegionRequest {
             contig: window.contig,
             range: range.clone(),

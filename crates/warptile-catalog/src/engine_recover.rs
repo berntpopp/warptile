@@ -16,7 +16,8 @@ use crate::engine::{DATA_PREFIX, EngineConfig, WarptileEngine, fetch};
 use crate::engine_replay::OpenedState;
 use crate::engine_writer::WriterState;
 use crate::kv::ObjectStoreCatalogKv;
-use crate::manifest::{ManifestManager, ManifestSnapshot, VectorRef};
+use crate::manifest::{ManifestManager, ManifestSnapshot, PartitionPointers, VectorRef};
+use crate::manifest_directory::PagedCatalogDirectory;
 use crate::memwal::WalSegmentRef;
 use crate::memwal::{ShardedMemWal, WINDOW_GLOBAL_STRIPE, WalEntry};
 use crate::memwal_segment::fetch_segments;
@@ -136,11 +137,16 @@ impl WarptileEngine {
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
         let on_demand = config.callsets_on_demand;
+        let lazy_dir = config.lazy_directory;
         let mut attempt = 1;
         loop {
             let snapshot = load_existing(&manifests).await?;
             let seq = snapshot.seq;
-            match Box::pin(Self::load_state(&store, &manifests, snapshot, on_demand)).await {
+            match Box::pin(Self::load_state(
+                &store, &manifests, snapshot, on_demand, lazy_dir,
+            ))
+            .await
+            {
                 Ok(state) => {
                     return Ok(Self::from_state(store, manifests, writer, config, state));
                 }
@@ -158,9 +164,31 @@ impl WarptileEngine {
     async fn load_state(
         store: &Arc<dyn ObjectStore>,
         manifests: &ManifestManager<ObjectStoreCatalogKv>,
-        snapshot: ManifestSnapshot,
+        mut snapshot: ManifestSnapshot,
         on_demand: bool,
+        lazy_dir: bool,
     ) -> Result<OpenedState, CoreError> {
+        if lazy_dir
+            && snapshot.directory.is_some()
+            && snapshot.wal_segments.is_empty()
+            && (!snapshot.wal_open || unreferenced_tail(store, &snapshot).await?.is_empty())
+        {
+            return Ok(OpenedState {
+                wal: wal_after(&snapshot, Vec::new()),
+                packs: BlobPackManager::new(store.clone(), DATA_PREFIX),
+                staged: snapshot.clone(),
+                committed_partitions: CatalogPartitions::default(),
+                partitions: CatalogPartitions::default(),
+                dirty_partitions: DirtyPartitions::default(),
+                vectors: BTreeMap::new(),
+                dirty_vectors: BTreeSet::new(),
+                staged_annotations: BTreeMap::new(),
+                committed: snapshot,
+                replayed_shredded: BTreeSet::new(),
+                lazy_readonly: true,
+            });
+        }
+        snapshot.partitions = resolve_snapshot_pointers(manifests, &snapshot).await?;
         let pages = StoredPages::new(store, manifests.kv());
         let partitions = if on_demand {
             let load = CatalogPartitions::load_on_demand(manifests, &snapshot, &pages);
@@ -187,6 +215,8 @@ impl WarptileEngine {
             dirty_vectors: BTreeSet::new(),
             staged_annotations: BTreeMap::new(),
             committed: snapshot,
+            replayed_shredded: BTreeSet::new(),
+            lazy_readonly: false,
         };
 
         // Segments acknowledged since the snapshot. Without an open writer there are none.
@@ -224,6 +254,18 @@ impl WarptileEngine {
         let tile_cache = LruSuperTileCache::new(store.clone(), config.tile_cache_capacity)
             .with_max_bytes(config.tile_cache_max_bytes)
             .with_local_root(manifests.kv().local_root_of(&store));
+        let mut staged_meta = Box::<crate::meta_catalog::StagedCatalogMeta>::default();
+        if state.committed.meta_catalog.is_some() {
+            for subj in state.replayed_shredded {
+                if let Ok(stripe) = subj.stripe_id() {
+                    staged_meta
+                        .sample_changes
+                        .entry(stripe)
+                        .or_default()
+                        .insert(subj, None);
+                }
+            }
+        }
         Self {
             query_override: None,
             call_filter: None,
@@ -240,6 +282,7 @@ impl WarptileEngine {
             vectors: state.vectors,
             dirty_vectors: state.dirty_vectors,
             staged_annotations: state.staged_annotations,
+            staged_meta,
             tile_cache: Arc::new(tile_cache),
             wal,
             config,
@@ -250,6 +293,7 @@ impl WarptileEngine {
             counted_tiles: Box::default(),
             guard: None,
             held: None,
+            lazy_readonly: state.lazy_readonly,
         }
     }
 
@@ -266,12 +310,13 @@ impl WarptileEngine {
         kv: ObjectStoreCatalogKv,
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
+        let lazy_dir = config.lazy_directory;
         let manifests = ManifestManager::new(kv, "");
         let mut attempt = 1;
         loop {
             let snapshot = load_existing(&manifests).await?;
             let seq = snapshot.seq;
-            match Self::load_query_state(&store, &manifests, snapshot).await {
+            match Self::load_query_state(&store, &manifests, snapshot, lazy_dir).await {
                 Ok(state) => {
                     let writer = WriterState::new()?;
                     return Ok(Self::from_state(store, manifests, writer, config, state));
@@ -288,11 +333,33 @@ impl WarptileEngine {
     async fn load_query_state(
         store: &Arc<dyn ObjectStore>,
         manifests: &ManifestManager<ObjectStoreCatalogKv>,
-        snapshot: ManifestSnapshot,
+        mut snapshot: ManifestSnapshot,
+        lazy_dir: bool,
     ) -> Result<OpenedState, CoreError> {
-        if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
-            return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
+        if lazy_dir
+            && snapshot.directory.is_some()
+            && snapshot.wal_segments.is_empty()
+            && (!snapshot.wal_open || unreferenced_tail(store, &snapshot).await?.is_empty())
+        {
+            return Ok(OpenedState {
+                wal: wal_after(&snapshot, Vec::new()),
+                packs: BlobPackManager::new(store.clone(), DATA_PREFIX),
+                staged: snapshot.clone(),
+                committed: snapshot,
+                committed_partitions: CatalogPartitions::default(),
+                partitions: CatalogPartitions::default(),
+                dirty_partitions: DirtyPartitions::default(),
+                vectors: BTreeMap::new(),
+                dirty_vectors: BTreeSet::new(),
+                staged_annotations: BTreeMap::new(),
+                replayed_shredded: BTreeSet::new(),
+                lazy_readonly: true,
+            });
         }
+        if snapshot.wal_open && !unreferenced_tail(store, &snapshot).await?.is_empty() {
+            return Box::pin(Self::load_state(store, manifests, snapshot, false, false)).await;
+        }
+        snapshot.partitions = resolve_snapshot_pointers(manifests, &snapshot).await?;
         let pages = StoredPages::new(store, manifests.kv());
         let pointers = &snapshot.partitions;
         let load = CatalogPartitions::load_for_reading(manifests, pointers, pages, false);
@@ -300,7 +367,7 @@ impl WarptileEngine {
         let vectors = load_vectors(store, &partitions).await?;
         let (live, unapplied) = load_referenced_wal(store, &snapshot, &partitions).await?;
         if !unapplied.is_empty() {
-            return Box::pin(Self::load_state(store, manifests, snapshot, false)).await;
+            return Box::pin(Self::load_state(store, manifests, snapshot, false, false)).await;
         }
         Ok(OpenedState {
             wal: wal_after(&snapshot, live),
@@ -313,6 +380,8 @@ impl WarptileEngine {
             vectors,
             dirty_vectors: BTreeSet::new(),
             staged_annotations: BTreeMap::new(),
+            replayed_shredded: BTreeSet::new(),
+            lazy_readonly: false,
         })
     }
 
@@ -333,6 +402,29 @@ impl WarptileEngine {
     pub fn cold_aux_fetches(&self) -> u64 {
         self.tile_cache.cold_aux_fetches()
     }
+}
+
+pub(crate) async fn resolve_snapshot_pointers(
+    manifests: &ManifestManager<ObjectStoreCatalogKv>,
+    snapshot: &ManifestSnapshot,
+) -> Result<PartitionPointers, CoreError> {
+    if let Some(dir_root) = &snapshot.directory
+        && snapshot.partitions.cs.is_empty()
+        && snapshot.partitions.callsets.is_empty()
+        && snapshot.partitions.subjects.is_empty()
+        && snapshot.partitions.subj.is_empty()
+        && snapshot.partitions.pack.is_empty()
+        && snapshot.partitions.tile.is_empty()
+        && snapshot.partitions.vec.is_empty()
+        && snapshot.partitions.vectors.is_empty()
+        && snapshot.partitions.ann.is_empty()
+        && snapshot.partitions.tiles.is_empty()
+        && snapshot.partitions.annotations.is_empty()
+    {
+        let mut dir = PagedCatalogDirectory::new((**dir_root).clone());
+        return dir.to_flat_pointers(manifests).await;
+    }
+    Ok(snapshot.partitions.clone())
 }
 
 async fn load_existing(

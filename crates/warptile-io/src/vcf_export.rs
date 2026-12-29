@@ -29,8 +29,8 @@ pub use self::cohort::{
     CohortSample, CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, call_width, site_batches,
 };
 use self::listed::for_each_listed_record;
-pub use self::output::FileIndex;
 use self::output::Output;
+pub use self::output::{FileIndex, IndexFormat};
 pub use self::parallel_bgzf::ParallelBgzf;
 use self::record::{build_capsule_record_bufs, ensure_header_definitions};
 use crate::contig::ContigRegistry;
@@ -100,7 +100,7 @@ impl CallsetExport<'_> {
     /// Returns [`CoreError::Codec`] if the site list does not belong to the capsule and for header
     /// or record failures, and [`CoreError::Storage`] on I/O errors.
     pub fn write<W: Write>(&self, writer: W, format: CohortVcfFormat) -> Result<(), CoreError> {
-        self.write_records(writer, format, false).map(|_| ())
+        self.write_records(writer, format, None).map(|_| ())
     }
 
     /// As [`Self::write`], and returns an index of a compressed file. There is none if the records
@@ -113,19 +113,32 @@ impl CallsetExport<'_> {
         writer: W,
         format: CohortVcfFormat,
     ) -> Result<Option<FileIndex>, CoreError> {
-        self.write_records(writer, format, true)
+        self.write_records(writer, format, Some(IndexFormat::Auto))
+    }
+
+    /// As [`Self::write_with_index`], requesting an explicit [`IndexFormat`] (`Auto`, `Tbi`, `Csi`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] when `Tbi` is requested for `BCF` or `> 512 Mb` coordinates.
+    pub fn write_with_index_format<W: Write>(
+        &self,
+        writer: W,
+        format: CohortVcfFormat,
+        index_format: IndexFormat,
+    ) -> Result<Option<FileIndex>, CoreError> {
+        self.write_records(writer, format, Some(index_format))
     }
 
     fn write_records<W: Write>(
         &self,
         writer: W,
         format: CohortVcfFormat,
-        with_index: bool,
+        with_index: Option<IndexFormat>,
     ) -> Result<Option<FileIndex>, CoreError> {
         let (text, header, records) = self.records()?;
         let mut out = Output::new(writer, format);
-        if with_index {
-            out.start_index(records.end);
+        if let Some(index_format) = with_index {
+            out.start_index_with_format(records.end, index_format)?;
         }
         let mut out = if format == CohortVcfFormat::Bcf {
             let mut out = bcf::io::Writer::from(out);

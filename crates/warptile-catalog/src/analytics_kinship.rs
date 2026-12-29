@@ -221,7 +221,7 @@ impl WarptileEngine {
                 context: "subjects of a kinship matrix (30 bits)",
             });
         }
-        let windows = self.common_windows(&plan.sites);
+        let windows = self.common_windows(&plan.sites)?;
         let limits = SiteLimits {
             min_maf: plan.options.min_maf,
             min_call_rate: plan.options.min_call_rate,

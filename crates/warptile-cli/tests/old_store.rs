@@ -167,6 +167,10 @@ fn callsets_of_an_old_store_have_no_input_file() {
 
 /// The first change of an old store replaces its records of persons, and nothing is lost.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_old_store_gets_compact_records_when_it_changes() {
     let store = old_store();
     let root = store.path("store");
@@ -227,6 +231,10 @@ fn everything(store: &Store) -> [String; 2] {
 /// The first change moves the catalog of a store with files per window to pages of many windows. Tiles
 /// stay where they are until they change.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn a_store_with_files_per_window_gets_packed_objects() {
     let vcf = |names: &str, dave: bool| {
         let mut text =

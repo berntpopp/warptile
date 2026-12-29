@@ -41,6 +41,7 @@ fn examples() -> Vec<(WindowId, StripeStateRef)> {
     packed.window_summary = Some(WindowSummaryRef {
         object_key: "data/summaries/000000000100_2f.wsums#7-9".to_owned(),
         byte_len: 9,
+        deltas: Vec::new(),
     });
     let part = |key: &str, has_sidecar: bool| TilePart {
         object_key: key.to_owned(),
@@ -171,6 +172,7 @@ fn pages_that_cannot_be_right_are_refused() {
         summary.window_summary = Some(WindowSummaryRef {
             object_key: piece,
             byte_len: 1,
+            deltas: Vec::new(),
         });
         for tile in [first, sidecar, summary] {
             let bytes = encode_tiles(&[(window(256), &tile)]).unwrap();

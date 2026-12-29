@@ -398,6 +398,10 @@ fn interrupted(full: &Store, command: &str, args: &[&str], persons: usize) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_change_can_be_repeated() {
     let mut state = 9;
     let samples = &SAMPLES[..2];
@@ -426,6 +430,10 @@ fn an_interrupted_change_can_be_repeated() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_erasure_of_a_version_is_finished() {
     let mut state = 31;
     let [old, new] = std::array::from_fn(|_| vcf(&mut state, &SAMPLES[..1]));

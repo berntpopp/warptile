@@ -310,6 +310,10 @@ fn holds(dir: &str, text: &str) -> bool {
 
 /// Erases a subject whose name is in a file name and a label, with a crash at every point.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn erasure_removes_file_names_and_labels() {
     let full = Store::init(&["--plaintext"]);
     ingest_one(&full);
@@ -363,6 +367,10 @@ fn erasure_removes_file_names_and_labels() {
 
 /// Whatever callsets an interrupted replacement leaves have the record of their own file.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_replacement_keeps_the_right_records() {
     let full = Store::init(&["--plaintext"]);
     ingest_one(&full);

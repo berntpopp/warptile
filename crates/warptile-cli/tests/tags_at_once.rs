@@ -11,6 +11,10 @@ use common::Store;
 use common::people::{column, selected, table, vcf};
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_import_without_capsules_gives_tags_and_values() {
     for (profile, persons) in [("locus-gt", 20), ("locus-bcf", 20), ("locus-bcf", 6)] {
         let empty = Store::init(&["--plaintext"]);

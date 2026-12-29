@@ -97,6 +97,10 @@ pub struct EngineConfig {
     /// that concerns few people. A page that cannot be read fails the next commit, not the call that
     /// needs it, see [`CallsetTable::ensure_read`](crate::CallsetTable::ensure_read).
     pub callsets_on_demand: bool,
+    /// When opening a V9 catalog with a 2-level [`crate::ManifestDirectoryRoot`], keep L1/L2
+    /// directory shards unloaded on open (`O(1)` cold open, zero L1/L2 GETs) so callers resolve
+    /// pages lazily through [`WarptileEngine::open_paged_directory`] and unified metadata APIs.
+    pub lazy_directory: bool,
 }
 
 impl Default for EngineConfig {
@@ -118,6 +122,7 @@ impl Default for EngineConfig {
             tile_part_limits: TilePartLimits::default(),
             pack_limits: PackLimits::default(),
             callsets_on_demand: false,
+            lazy_directory: false,
         }
     }
 }
@@ -137,6 +142,7 @@ pub struct WarptileEngine {
     pub(crate) vectors: BTreeMap<SubjectStripeId, StripeMvccVector>,
     pub(crate) dirty_vectors: BTreeSet<SubjectStripeId>,
     pub(crate) staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
+    pub(crate) staged_meta: Box<crate::meta_catalog::StagedCatalogMeta>,
     pub(crate) tile_cache: Arc<LruSuperTileCache>,
     pub(crate) wal: ShardedMemWal,
     pub(crate) config: EngineConfig,
@@ -153,6 +159,9 @@ pub struct WarptileEngine {
     pub(crate) guard: Option<Arc<dyn crate::CommitGuard>>,
     /// Dropped together with the engine; see [`WarptileEngine::hold`].
     pub(crate) held: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// `true` when opened via `EngineConfig::lazy_directory` without hydrating full partitions;
+    /// mutations and flushes are refused fail-closed to prevent overwriting unloaded pages.
+    pub(crate) lazy_readonly: bool,
 }
 
 impl std::fmt::Debug for WarptileEngine {
@@ -225,7 +234,7 @@ impl WarptileEngine {
                 Err(e) => return Err(e),
             }
         }
-        Self::open_latest(store, manifests, writer, config).await
+        Box::pin(Self::open_latest(store, manifests, writer, config)).await
     }
 
     /// Opens an existing catalog, never creating one.
@@ -239,7 +248,13 @@ impl WarptileEngine {
         config: EngineConfig,
     ) -> Result<Self, CoreError> {
         let manifests = ManifestManager::new(kv, "");
-        Self::open_latest(store, manifests, WriterState::new()?, config).await
+        Box::pin(Self::open_latest(
+            store,
+            manifests,
+            WriterState::new()?,
+            config,
+        ))
+        .await
     }
 
     /// Opens an existing catalog from a store URI. Unlike [`Self::open_uri`], a mistyped path is
@@ -262,6 +277,26 @@ impl WarptileEngine {
     /// Replaces or clears the attached [`EnvelopeCryptor`].
     pub fn set_cryptor(&mut self, cryptor: Option<Arc<dyn EnvelopeCryptor>>) {
         self.cryptor = cryptor;
+    }
+
+    /// Returns `true` when this engine was opened in `lazy_directory` read-only mode (zero L1/L2
+    /// shard hydration on open).
+    #[must_use]
+    pub const fn is_lazy_readonly(&self) -> bool {
+        self.lazy_readonly
+    }
+
+    /// Refuses mutations/commits on a `lazy_directory` engine whose full partition tables were
+    /// intentionally not hydrated on open.
+    pub(crate) fn ensure_writable(&self) -> Result<(), CoreError> {
+        if self.lazy_readonly {
+            return Err(CoreError::Storage(
+                "engine opened with lazy_directory is read-only; reopen with \
+                 lazy_directory: false before mutating or flushing"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Borrows the attached [`EnvelopeCryptor`], if any.
@@ -508,6 +543,7 @@ impl WarptileEngine {
             wal: self.wal.view(),
             scanned: ScanSubjects::All,
             call_filter: self.call_filter.as_deref(),
+            lazy_readonly: self.lazy_readonly,
         }
     }
 

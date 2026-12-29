@@ -190,7 +190,7 @@ impl StoreMeta {
     }
 
     /// Removes those of `candidates` that are listed and that no live callset carries from the site
-    /// index only, because a callset that was set aside may have them. Returns their number.
+    /// index only, because a callset that was set aside may have them. Returns the removed alleles.
     ///
     /// # Errors
     /// Returns read, storage or decoding errors.
@@ -198,9 +198,10 @@ impl StoreMeta {
         &mut self,
         engine: &WarptileEngine,
         candidates: &BTreeSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let gone = without_carrier(engine, self.listed_among(candidates)?)?;
-        Ok(self.unlist(&gone)?.len())
+        let _ = self.unlist(&gone)?;
+        Ok(gone)
     }
 
     /// Forgets the subjects among `candidates` of whom no callset is stored any more.

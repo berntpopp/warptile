@@ -225,7 +225,8 @@ async fn wtl_supertile_lazy_lru_single_framed_col_graph_snarl_ann_and_witness_ga
     let lof = ConsequenceSet::of(&[ConsequenceClass::LossOfFunction]);
     eng.set_allele_consequence(lin_uid, lof).unwrap();
     eng.set_allele_consequence(snarl_uid, lof).unwrap();
-    eng.set_allele_consequence_in_window(w0, snarl_uid, lof);
+    eng.set_allele_consequence_in_window(w0, snarl_uid, lof)
+        .unwrap();
     eng.flush().await.unwrap();
     drop(eng);
 

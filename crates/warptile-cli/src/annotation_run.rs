@@ -1,16 +1,23 @@
 //! Runs VEP or vep-rs on the alleles of a store and reads what it writes, see `annotate --vep`.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
-use warptile_core::CoreError;
+use warptile_catalog::allele_linear_locus;
+use warptile_core::{AlleleUid, CoreError};
 use warptile_io::ContigRegistry;
 
+use crate::annotation_input::{AlleleText, AnnotatedAllele, AnnotationInput};
+use crate::annotation_layer::{AnnotationLayer, GeneEffect, LayerHeader};
+use crate::annotation_source::ImportPlan;
+use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
 
 /// Bytes of output that are read at a time.
@@ -34,19 +41,42 @@ impl VepCommand {
         CoreError::Storage(format!("{} {message}", self.program.display()))
     }
 
-    /// Starts the program.
+    /// Starts the program on all sites of the store (returning `Ok(None)` if the store has no
+    /// sites to annotate).
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] if the sites cannot be written or the program not be started.
+    #[allow(dead_code)]
     pub fn start(
         &self,
         sites: &mut RegionSites<'_>,
         contigs: &ContigRegistry,
-    ) -> Result<RunningVep, CoreError> {
+    ) -> Result<Option<RunningVep>, CoreError> {
+        self.start_skipping(sites, contigs, &BTreeSet::new())
+            .map(|(running, _)| running)
+    }
+
+    /// Starts the program on only the alleles NOT present in `already_annotated` (#42 incremental
+    /// annotation), returning `(Option<RunningVep>, written_allele_count)`.
+    ///
+    /// When `written_allele_count == 0`, skips spawning the external VEP process entirely and
+    /// returns `(None, 0)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the sites cannot be written or the program not be started.
+    pub fn start_skipping(
+        &self,
+        sites: &mut RegionSites<'_>,
+        contigs: &ContigRegistry,
+        already_annotated: &BTreeSet<AlleleUid>,
+    ) -> Result<(Option<RunningVep>, usize), CoreError> {
         let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
         let input = tempfile::Builder::new().suffix(".vcf").tempfile();
         let input = input.map_err(io_err)?;
-        write_sites(sites, contigs, input.as_file())?;
+        let written = write_sites_filtered(sites, contigs, input.as_file(), already_annotated)?;
+        if written == 0 {
+            return Ok((None, 0));
+        }
         let mut command = Command::new(&self.program);
         command.args(&self.arguments).arg("--input_file");
         command.arg(input.path()).args([
@@ -62,12 +92,183 @@ impl VepCommand {
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let child = command.spawn();
         let child = child.map_err(|e| self.error(&format!("cannot be started: {e}")))?;
-        Ok(RunningVep {
-            command: self.clone(),
-            child,
-            _input: input,
-        })
+        Ok((
+            Some(RunningVep {
+                command: self.clone(),
+                child,
+                _input: input,
+            }),
+            written,
+        ))
     }
+}
+
+/// Starts an incremental VEP run when a compatible layer already exists, replaying retained rows
+/// into `input` and invoking VEP only on unannotated alleles (skipping VEP spawn if 0 remain).
+///
+/// # Errors
+/// Returns storage or decoding errors when reading existing layers or starting VEP.
+#[allow(clippy::too_many_arguments)]
+pub fn start_incremental_vep(
+    vep: Option<&VepCommand>,
+    dir: &Path,
+    name: &str,
+    plan: &ImportPlan,
+    meta: &mut StoreMeta,
+    contigs: &ContigRegistry,
+    input: &mut AnnotationInput,
+    already_annotated: &mut BTreeSet<AlleleUid>,
+    full_refresh: bool,
+) -> Result<(Option<RunningVep>, Option<usize>), CoreError> {
+    let Some(vep_cmd) = vep else {
+        return Ok((None, None));
+    };
+    if !full_refresh
+        && let Some(mut existing) = AnnotationLayer::open(dir, name)?
+        && is_incremental_vep_compatible(&existing.header, plan, vep_cmd)
+    {
+        retain_existing_vep_layer(&mut existing, input, already_annotated)?;
+    }
+    let (child, sent) =
+        vep_cmd.start_skipping(&mut meta.region_sites()?, contigs, already_annotated)?;
+    Ok((child, Some(sent)))
+}
+
+fn is_incremental_vep_compatible(
+    existing: &LayerHeader,
+    plan: &ImportPlan,
+    vep: &VepCommand,
+) -> bool {
+    if existing.has_united_numbers || existing.ignores_rules {
+        return false;
+    }
+    let existing_text_names: Vec<&str> = existing
+        .text_fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let plan_text_names: Vec<&str> = plan.text_fields.iter().map(String::as_str).collect();
+    let existing_rules: Vec<_> = (0..existing.fields.len())
+        .map(|i| existing.rule(i))
+        .collect();
+    if existing.fields != plan.fields
+        || existing_rules != plan.rules
+        || existing_text_names != plan_text_names
+    {
+        return false;
+    }
+    let existing_tx = existing
+        .origin
+        .get("transcripts_with")
+        .and_then(Value::as_str);
+    if existing_tx != plan.transcripts_with.as_deref() {
+        return false;
+    }
+    existing.origin.get("vep") == Some(&vep.describe())
+}
+
+fn retain_existing_vep_layer(
+    existing: &mut AnnotationLayer,
+    input: &mut AnnotationInput,
+    already_annotated: &mut BTreeSet<AlleleUid>,
+) -> Result<(), CoreError> {
+    if let Some(arr) = existing
+        .header
+        .origin
+        .get("annotator")
+        .and_then(Value::as_array)
+    {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                input.versions.push(s.to_owned());
+            }
+        }
+    }
+    let windows = existing.load_where(|_| true)?;
+    let hdr = &existing.header;
+    let n_fields = hdr.fields.len();
+    let n_texts = hdr.text_fields.len();
+    for (win_id, lw) in windows {
+        let sites = lw.sites.sites()?;
+        for (site_idx, (site, row_opt)) in sites.iter().zip(&lw.rows).enumerate() {
+            let Some(row) = row_opt else {
+                continue;
+            };
+            already_annotated.insert(site.allele_uid);
+            let mut effects = Vec::with_capacity(row.len());
+            for ge in row {
+                let g_idx = usize::try_from(ge.gene).unwrap_or(usize::MAX);
+                let e_idx = usize::try_from(ge.effect).unwrap_or(usize::MAX);
+                let (Some(gene), Some(effect)) = (hdr.genes.get(g_idx), hdr.effects.get(e_idx))
+                else {
+                    continue;
+                };
+                effects.push(GeneEffect {
+                    gene: input.genes.index_of(gene.clone())?,
+                    effect: input.effects.index_of(effect.clone())?,
+                });
+            }
+            let mut numbers = Vec::with_capacity(n_fields.saturating_mul(effects.len() + 1));
+            if effects.is_empty() {
+                for col in &lw.numbers {
+                    numbers.push(col.get(site_idx, None));
+                }
+            } else {
+                // When gene rows exist, leave allele-level numbers as NaN so `NumberDraft::add`
+                // preserves each gene's distinct score instead of overwriting all genes with max.
+                numbers.extend(std::iter::repeat_n(f32::NAN, n_fields));
+                for gene_pos in 0..effects.len() {
+                    for col in &lw.numbers {
+                        numbers.push(col.get(site_idx, Some(gene_pos)));
+                    }
+                }
+            }
+            let mut texts = Vec::new();
+            for field_idx in 0..n_texts {
+                let dict = lw.text.dictionary(&hdr.text_fields, field_idx);
+                for idx in lw.text.indices(field_idx, site_idx, None) {
+                    if let Some(val) = usize::try_from(idx).ok().and_then(|i| dict.get(i)) {
+                        texts.push(AlleleText {
+                            field: field_idx,
+                            gene: None,
+                            value: Arc::clone(val),
+                        });
+                    }
+                }
+                for (gene_pos, ge) in effects.iter().enumerate() {
+                    for idx in lw.text.indices(field_idx, site_idx, Some(gene_pos)) {
+                        if let Some(val) = usize::try_from(idx).ok().and_then(|i| dict.get(i)) {
+                            texts.push(AlleleText {
+                                field: field_idx,
+                                gene: Some(ge.gene),
+                                value: Arc::clone(val),
+                            });
+                        }
+                    }
+                }
+            }
+            let span = site
+                .alt_bases
+                .starts_with(b"<")
+                .then(|| allele_linear_locus(&site.allele_uid).map(|(_, _, span)| span))
+                .flatten();
+            input
+                .windows
+                .entry(win_id)
+                .or_default()
+                .push(AnnotatedAllele {
+                    pos_0based: site.pos_0based,
+                    ref_bases: site.ref_bases.clone(),
+                    alt_bases: site.alt_bases.clone(),
+                    span,
+                    effects,
+                    numbers,
+                    texts,
+                });
+            input.alleles = input.alleles.saturating_add(1);
+        }
+    }
+    Ok(())
 }
 
 /// A program that runs. It is stopped if nobody waits for its end.
@@ -129,12 +330,14 @@ impl Drop for RunningVep {
     }
 }
 
-/// Writes a `VCF` with one line per allele, so that VEP cannot confuse the alleles of a position.
-fn write_sites(
+/// Writes a `VCF` with one line per unannotated allele, so that VEP cannot confuse the alleles of
+/// a position and already-annotated alleles can be skipped during incremental refreshes (#42).
+pub(crate) fn write_sites_filtered(
     sites: &mut RegionSites<'_>,
     contigs: &ContigRegistry,
     file: &File,
-) -> Result<(), CoreError> {
+    already_annotated: &BTreeSet<AlleleUid>,
+) -> Result<usize, CoreError> {
     let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
     let mut out = BufWriter::new(file);
     let windows = sites.all_windows();
@@ -143,12 +346,25 @@ fn write_sites(
          ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of the allele\">\n\
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
     out.write_all(header.as_bytes()).map_err(io_err)?;
+    let mut written = 0_usize;
     for window in windows {
         let contig = contigs.name_or_fallback(window.contig);
         let block = sites.read(window, window)?.window(window)?;
-        for site in block.labels()? {
+        let alleles = if already_annotated.is_empty() {
+            Vec::new()
+        } else {
+            block.alleles()?
+        };
+        for (idx, site) in block.labels()?.into_iter().enumerate() {
             // A deletion that began before has no effect of its own here.
             if site.alt_bases == b"*" {
+                continue;
+            }
+            if !already_annotated.is_empty()
+                && alleles
+                    .get(idx)
+                    .is_some_and(|uid| already_annotated.contains(uid))
+            {
                 continue;
             }
             let pos = u64::from(site.pos_0based).saturating_add(1);
@@ -166,7 +382,67 @@ fn write_sites(
                 ".".to_owned()
             };
             writeln!(out, "{info}").map_err(io_err)?;
+            written = written.saturating_add(1);
         }
     }
-    out.flush().map_err(io_err)
+    out.flush().map_err(io_err)?;
+    Ok(written)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use warptile_core::{AllelePayload, ContigId, CoordSystemDigest, LocusAnchor, VariantClass};
+    use warptile_io::CohortVariantSite;
+
+    use super::*;
+
+    #[test]
+    fn incremental_vep_skips_already_annotated_alleles() {
+        let coord = CoordSystemDigest::from_descriptor("GRCh38");
+        let make_site = |pos: u32| {
+            let uid = AlleleUid::compute(
+                coord,
+                &LocusAnchor::Linear {
+                    contig: ContigId(1),
+                    pos_0based: pos,
+                    ref_len: 1,
+                },
+                &AllelePayload::LinearAlt {
+                    ref_bases: b"A".to_vec(),
+                    alt_bases: b"G".to_vec(),
+                },
+            );
+            CohortVariantSite {
+                contig: ContigId(1),
+                pos_0based: pos,
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+                allele_uid: uid,
+                variant_class: VariantClass::Snv,
+                record_id: None,
+            }
+        };
+        let s1 = make_site(100);
+        let s2 = make_site(200);
+        let all = vec![s1.clone(), s2.clone()];
+        let contigs = ContigRegistry::grch38_default();
+        let mut already = BTreeSet::new();
+        already.insert(s1.allele_uid);
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut region_sites = RegionSites::Loaded(&all);
+        let written =
+            write_sites_filtered(&mut region_sites, &contigs, tmp.as_file(), &already).unwrap();
+        assert_eq!(written, 1);
+        let text = std::fs::read_to_string(tmp.path()).unwrap();
+        assert!(
+            !text.contains("\t101\t"),
+            "already-annotated allele must be skipped"
+        );
+        assert!(
+            text.contains("\t201\t"),
+            "unannotated allele must be written"
+        );
+    }
 }

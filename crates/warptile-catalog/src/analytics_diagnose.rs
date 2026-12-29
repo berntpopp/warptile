@@ -44,6 +44,7 @@ impl WarptileEngine {
         let mut index = SubjectIndex::new(vec![proband])?;
         index.accept_planes();
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let windows = self.gwas_windows(region);
         let mut carried = Vec::new();
         map_in_order(
@@ -121,6 +122,7 @@ impl WarptileEngine {
             .transpose()?;
 
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let windows = self.gwas_windows(request.region);
         let mut scanned = 0_u64;
         let mut filtered_internal = 0_u64;

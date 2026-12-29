@@ -162,6 +162,7 @@ impl WarptileEngine {
         loci: &[LocusQuery],
         columns: &CohortColumns,
     ) -> Result<Vec<Vec<GenotypeCell>>, CoreError> {
+        self.query_context().ensure_hydrated()?;
         self.genotype_scanner(columns).cells(loci)
     }
 
@@ -176,6 +177,7 @@ impl WarptileEngine {
         exclude: Option<GlobalSubjectId>,
     ) -> Result<HashSet<AlleleUid>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut by_window: BTreeMap<WindowId, HashSet<AlleleUid>> = BTreeMap::new();
         for uid in candidates {
             if let Some((contig, pos, _)) = allele_linear_locus(uid) {
@@ -203,6 +205,7 @@ impl WarptileEngine {
         sites: &BTreeSet<(ContigId, u32)>,
     ) -> Result<BTreeSet<(ContigId, u32)>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut by_window: BTreeMap<WindowId, BTreeSet<u32>> = BTreeMap::new();
         for &(contig, pos) in sites {
             let window = WindowId::from_linear_pos(contig, pos).0;

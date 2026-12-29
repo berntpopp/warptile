@@ -162,6 +162,10 @@ fn tags_stay_with_the_person() {
 /// At every point of an interruption, the persons whose callsets are stored have the values and the
 /// others do not, for readers at once and also after the next change.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_import_has_values_with_its_callsets_only() {
     let empty = Store::init(&["--plaintext"]);
     let input = empty.write("in.vcf", &cohort());

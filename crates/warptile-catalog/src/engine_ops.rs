@@ -55,6 +55,7 @@ impl WarptileEngine {
         subject: GlobalSubjectId,
         karyotype: SexKaryotype,
     ) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.ensure_not_shredded(subject)?;
         let stripe = subject.stripe_id()?;
         self.partitions
@@ -385,6 +386,7 @@ impl WarptileEngine {
     /// Returns [`CoreError::NotFound`] if unknown, [`CoreError::CryptoShredded`] if shredded, or
     /// [`CoreError::Storage`] if already inactive.
     pub fn delete_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
         let desc = self.partitions.callsets.known(callset)?;
         ensure_active_callset(&desc)?;

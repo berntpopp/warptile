@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::{
-    AlleleUid, BlobPackId, CallsetId, ConsequenceSet, CoreError, LocalSubjectId, ModalitySlot,
-    PartitionKind, SubjectStripeId, WindowId,
+    AlleleUid, BlobPackId, CallsetId, ConsequenceSet, CoreError, GlobalSubjectId, LocalSubjectId,
+    ModalitySlot, PartitionKind, SubjectStripeId, WindowId,
 };
 
 use crate::blob_pack::BlobPackManager;
@@ -44,6 +44,8 @@ pub(crate) struct OpenedState {
     pub(crate) staged_annotations: BTreeMap<WindowId, BTreeMap<AlleleUid, ConsequenceSet>>,
     pub(crate) packs: BlobPackManager,
     pub(crate) wal: ShardedMemWal,
+    pub(crate) replayed_shredded: BTreeSet<GlobalSubjectId>,
+    pub(crate) lazy_readonly: bool,
 }
 
 impl OpenedState {
@@ -207,6 +209,7 @@ impl OpenedState {
                 let local: LocalSubjectId = subject.local_id();
                 if *shredded {
                     self.staged.shredded_subjects.insert(*subject);
+                    self.replayed_shredded.insert(*subject);
                     self.partitions
                         .scrub_karyotype(*subject, &mut self.dirty_partitions);
                     let cids: Vec<CallsetId> = self.partitions.callsets_of(*subject).to_vec();

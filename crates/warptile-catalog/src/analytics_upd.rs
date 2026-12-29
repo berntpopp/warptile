@@ -429,6 +429,7 @@ impl WarptileEngine {
             ));
         }
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let model = Model::new(params.error_rate);
         let mut out = UpdCalls {
             segments: Vec::new(),

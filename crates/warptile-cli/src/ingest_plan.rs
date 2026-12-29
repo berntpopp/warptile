@@ -345,7 +345,7 @@ pub(crate) fn takes_all_at_once(
     profile: StorageProfile,
 ) -> Result<bool, CoreError> {
     let input = args.input_path()?;
-    if is_stdin_path(input) {
+    if is_stdin_path(input) || input.to_str().is_some_and(warptile_io::is_remote_input_uri) {
         return Ok(args.bulk_load);
     }
     if args.bulk_load || !profile.is_locus_only() {

@@ -39,6 +39,10 @@ fn exported_samples(store: &Store) -> u64 {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn queries_and_exports_agree_after_an_interrupted_ingest() {
     let empty = Store::init(&["--plaintext"]);
     let vcf = empty.write("in.vcf", &cohort(5));

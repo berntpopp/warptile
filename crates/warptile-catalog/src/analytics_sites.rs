@@ -107,6 +107,7 @@ impl SubjectIndex {
         engine: &WarptileEngine,
         modality: Option<ModalitySlot>,
     ) -> Result<Self, CoreError> {
+        engine.query_context().ensure_hydrated()?;
         let mut subjects = Vec::new();
         for (&stripe, vector) in &engine.vectors {
             let mut active = Bitmap::new();

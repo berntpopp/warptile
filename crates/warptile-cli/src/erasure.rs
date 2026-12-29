@@ -249,16 +249,17 @@ impl PendingErasure {
             let mut stored = stored.filter_map(|id| engine.callset(id));
             !tiles_only || stored.any(|c| c.status == by && c.location.is_some())
         });
-        if let Some(new) = self.replacement.take() {
+        if let Some(new) = self.replacement.as_ref() {
             if engine.callset(new.callset).is_some() {
                 let karyotype = engine.subject_karyotype(new.subject)?;
                 meta.register_sample(new.subject.0, &new.sample_name, karyotype)?;
             } else {
-                self.alleles.extend(new.added);
+                self.alleles.extend(new.added.iter().copied());
             }
         }
         engine.partitions().callsets.ensure_read()?;
-        let erased = if let Some(switch) = self.switch.take() {
+        let removed_alleles = if let Some(switch) = self.switch.as_ref() {
+            self.alleles.extend(switch.added.iter().copied());
             if tiles_only {
                 switch.settle_planned(engine, meta, &self.alleles)?
             } else {
@@ -275,7 +276,7 @@ impl PendingErasure {
                 self.alleles.extend(dropped);
             }
             engine.partitions().callsets.ensure_read()?;
-            let gone = meta.prune_alleles(engine, &self.alleles, self.sites);
+            let gone = meta.prune_alleles(engine, &self.alleles, self.sites.clone());
             let gone = gone.await?;
             // Without capsules only the tiles would still name them, for others without a call.
             let mut found = tiles_only && Box::pin(engine.forget_alleles(&gone)).await?;
@@ -292,8 +293,10 @@ impl PendingErasure {
                     Box::pin(engine.erase_history()).await?;
                 }
             }
-            gone.len()
+            gone
         };
+        self.alleles.extend(removed_alleles.iter().copied());
+        let erased = removed_alleles.len();
         meta.retain_stored_samples(engine, &self.subjects);
         engine.partitions().callsets.ensure_read()?;
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
@@ -305,7 +308,7 @@ impl PendingErasure {
         crate::cmd_meth::erase_subjects(meta, &keep, keyring.as_deref())?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
-        lists.erase_stars(engine, self.stars).await?;
+        lists.erase_stars(engine, self.stars.clone()).await?;
         lists.remove_unused(engine)?;
         meta.name_lists().remove_unused(engine)?;
         if self.shred.is_some() || self.purge.is_some() {
@@ -313,7 +316,15 @@ impl PendingErasure {
             let kept = &engine.current_snapshot().header_templates;
             meta.headers.retain(|sha| kept.contains_key(sha));
         }
+        // Persist the updated `PendingErasure` (with merged `self.alleles` including any `0/0` /
+        // `named` / `gone` alleles discovered above) BEFORE `meta.save()` so a crash between
+        // `meta.save()` and `reconcile_after_erasure_if_unified` still reconciles them in WALP.
+        if engine.has_catalog_metadata() && !self.alleles.is_empty() {
+            self.save(&access.local_state_root()?)?;
+        }
         meta.save()?;
+        crate::store_meta_catalog::reconcile_after_erasure_if_unified(engine, meta, &self.alleles)
+            .await?;
         if self.shred.is_some() {
             remove_crash_leftovers(access)?;
         }
@@ -332,7 +343,7 @@ impl Switch {
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         going: &BTreeSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let is_current = |id: &CallsetId| {
             let callset = engine.callset(*id);
             callset.is_some_and(|c| c.status == CallsetStatus::Active)
@@ -356,7 +367,7 @@ impl Switch {
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         carried: &BTreeSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let done = self.targets.iter().all(|id| {
             engine
                 .callset(*id)
@@ -447,6 +458,11 @@ pub async fn complete(
     warn!("an earlier change of callsets was interrupted; finishing it first");
     if let Some(subject) = pending.shred {
         engine.stage_annotation_removal(&pending.alleles)?;
+        crate::store_meta_catalog::remove_erased_alleles_if_unified(
+            engine,
+            meta,
+            &pending.alleles,
+        )?;
         engine.shred_and_scrub_subject_detailed(subject).await?;
     }
     // Opening the store may have replayed a removal from the log that no manifest has yet. Readers do

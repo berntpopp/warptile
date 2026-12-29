@@ -172,6 +172,10 @@ fn assert_same(found: &str, expected: &str, context: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn batches_give_the_store_of_one_import() {
     let mut state = 5;
     for (profile, skip) in PROFILES.into_iter().flat_map(|p| [(p, false), (p, true)]) {

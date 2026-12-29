@@ -104,6 +104,10 @@ fn text_of_all() -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn changes_in_pages_and_parts_give_the_store_of_those_left() {
     let text = text_of_all();
     for profile in ["clinical-dual", "biobank-dual", "locus-bcf", "locus-gt"] {
@@ -159,6 +163,10 @@ fn changes_in_pages_and_parts_give_the_store_of_those_left() {
 
 /// An erasure that stops is finished by the next one. `durability_faults.rs` has every write.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn an_interrupted_erasure_in_pages_and_parts_is_finished() {
     let text = text_of_all();
     let full = divided(&text, "clinical-dual");

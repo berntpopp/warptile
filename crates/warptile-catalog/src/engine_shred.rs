@@ -96,6 +96,7 @@ impl WarptileEngine {
     /// Returns [`CoreError::IntegerOverflow`] on invalid stripe IDs, cryptor errors, or
     /// [`CoreError::Storage`] while a bulk ingest session is open.
     pub fn shred_subject(&mut self, subject: GlobalSubjectId) -> Result<bool, CoreError> {
+        self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
         let stripe = subject.stripe_id()?;
         let local = subject.local_id();
@@ -103,6 +104,9 @@ impl WarptileEngine {
             cryptor.shred_subject(subject)?;
         }
         let newly_shredded = self.staged.shredded_subjects.insert(subject);
+        if self.has_catalog_metadata() {
+            self.remove_catalog_sample(subject)?;
+        }
         self.partitions
             .scrub_karyotype(subject, &mut self.dirty_partitions);
 
@@ -207,7 +211,69 @@ impl WarptileEngine {
         self.ensure_writer().await?;
         let columns = self.redact_columns(subject, stripe).await?;
 
+        // Capture compacted AND uncompacted WAL windows AND `subject`'s sole-carrier/sole-witness
+        // alleles BEFORE `shred_subject()` scrubs WAL entries and tombstones `subject` (A-H1, M1).
+        // Restricting to alleles carried or witnessed by `subject` preserves unrelated `0/0`
+        // alleles belonging to other subjects in the same window.
+        let mut touched_windows: BTreeSet<WindowId> = self
+            .stored_windows_of(stripe)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
+        touched_windows.extend(self.wal.view().windows_of_stripe(stripe));
+
+        let mut store_wide_gone: Vec<(WindowId, AlleleUid)> = Vec::new();
+        if self.has_catalog_metadata() {
+            let mut candidates: BTreeSet<AlleleUid> = self.alleles_carried_only_by(subject)?;
+            let mut window_records: Vec<(WindowId, crate::allele_pages::CatalogAlleleRecord)> =
+                Vec::new();
+            for &window in &touched_windows {
+                for rec in self.query_catalog_alleles_in_window(window).await? {
+                    if crate::facts::allele_linear_locus(&rec.allele_uid).is_some() {
+                        window_records.push((window, rec));
+                    }
+                }
+            }
+            // Also identify any linear WALP allele where `subject` is the sole witness (no other
+            // subject carries or witnesses it), without disturbing unrelated `0/0` alleles.
+            let non_carried: Vec<AlleleUid> = window_records
+                .iter()
+                .filter(|(_, rec)| !candidates.contains(&rec.allele_uid))
+                .map(|(_, rec)| rec.allele_uid)
+                .collect();
+            let live_other = if non_carried.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                self.alleles_with_live_calls(&non_carried, Some(subject))?
+            };
+            for (window, rec) in window_records {
+                let is_sole_carrier = candidates.remove(&rec.allele_uid);
+                if !is_sole_carrier && live_other.contains(&rec.allele_uid) {
+                    continue;
+                }
+                let witnesses = self.query_subthreshold_witnesses(
+                    rec.contig,
+                    rec.pos_0based,
+                    Some(rec.allele_uid),
+                )?;
+                let has_other_witness = witnesses.iter().any(|w| w.subject != subject);
+                if has_other_witness {
+                    continue;
+                }
+                let is_sole_witness = witnesses.iter().any(|w| w.subject == subject);
+                if is_sole_carrier || is_sole_witness {
+                    store_wide_gone.push((window, rec.allele_uid));
+                }
+            }
+        }
+
         let newly_shredded = self.shred_subject(subject)?;
+        // Stage store-wide WALP removals immediately after `shred_subject()` (which already
+        // tombstoned `subject` and scrubbed its WAL entries) so any retry after transient I/O
+        // errors during pack/segment redaction still carries the staged WALP removals (M1).
+        if !store_wide_gone.is_empty() {
+            self.remove_catalog_alleles(store_wide_gone)?;
+        }
         if let Some(listed) = listed.filter(|_| can_scrub_stripe_inplace(self, stripe)) {
             // First the summaries lose the person, then the tiles.
             let windows: BTreeSet<WindowId> =

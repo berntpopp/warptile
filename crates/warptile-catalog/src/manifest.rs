@@ -18,7 +18,10 @@ use warptile_core::{
 
 use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
+use crate::lsm_summary::SummaryDeltaRef;
+use crate::manifest_directory::ManifestDirectoryRoot;
 use crate::memwal::WalSegmentRef;
+use crate::meta_catalog::CatalogMetaRef;
 use crate::model::CallsetStatus;
 pub use crate::partition_pointers::PartitionPointers;
 use crate::tile_parts::TilePart;
@@ -62,6 +65,9 @@ pub struct WindowSummaryRef {
     pub object_key: String,
     /// Object length in bytes.
     pub byte_len: u64,
+    /// Append-only LSM delta segments folded on top of the base summary (#29).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<SummaryDeltaRef>,
 }
 
 /// Super-Tile descriptor stored under `tile/` in [`crate::kv::CatalogKvStore`].
@@ -354,6 +360,15 @@ pub struct ManifestSnapshot {
     /// Unreferenced `.wal` segments of writer epochs below this are dead.
     #[serde(default)]
     pub wal_floor_epoch: u64,
+    /// Optional 2-level binary manifest directory root (`< 4 KiB` even at `N = 10^9`, #29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<Box<ManifestDirectoryRoot>>,
+    /// Optional unified in-catalog metadata root (contigs, sharded alleles & samples, #29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_catalog: Option<Box<CatalogMetaRef>>,
+    /// Whether any tile page carries V9 LSM window summary delta references (#29).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_summary_deltas: bool,
 }
 
 const fn legacy_wal_open() -> bool {
@@ -381,6 +396,8 @@ pub const MAGIC_MANIFEST_V7: [u8; 8] = *b"WMNF\x07\x00\x00\x00";
 /// Manifest magic of a store with pages of the vectors of many stripes, which older releases would
 /// overlook (see `docs/spec/catalog-pages-v2.md`).
 pub const MAGIC_MANIFEST_V8: [u8; 8] = *b"WMNF\x08\x00\x00\x00";
+/// Manifest magic of a store with a 2-level manifest directory or unified catalog metadata (#29).
+pub const MAGIC_MANIFEST_V9: [u8; 8] = *b"WMNF\x09\x00\x00\x00";
 
 impl ManifestSnapshot {
     /// Creates an empty bootstrap snapshot (`seq = 0`).
@@ -411,6 +428,9 @@ impl ManifestSnapshot {
             writer_id: String::new(),
             wal_open: false,
             wal_floor_epoch: 0,
+            directory: None,
+            meta_catalog: None,
+            has_summary_deltas: false,
         }
     }
 
@@ -459,26 +479,39 @@ impl ManifestSnapshot {
 
     /// Encodes the CRC32-framed binary manifest.
     ///
+    /// When `directory` is present (V9), the authoritative 2-level directory replaces the flat
+    /// `partitions` map on disk so root snapshots stay `< 8 KiB` even at billion-sample scale.
+    ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on serialization failure.
     pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
-        let body = serde_json::to_vec(self).map_err(|e| json_err(&e))?;
-        let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
-        w.write_raw(if !self.partitions.vectors.is_empty() {
-            &MAGIC_MANIFEST_V8
-        } else if self.partitions.is_packed() {
-            &MAGIC_MANIFEST_V7
-        } else if self.counts.divided_tiles > 0 {
-            &MAGIC_MANIFEST_V6
-        } else if !self.partitions.subjects.is_empty() {
-            &MAGIC_MANIFEST_V5
-        } else if self.partitions.is_compact() {
-            &MAGIC_MANIFEST_V4
-        } else if self.counts.kept_callsets > 0 {
-            &MAGIC_MANIFEST_V3
+        let body = if self.directory.is_some() {
+            let mut compact = self.clone();
+            compact.partitions = PartitionPointers::default();
+            serde_json::to_vec(&compact).map_err(|e| json_err(&e))?
         } else {
-            &MAGIC_MANIFEST_V2
-        });
+            serde_json::to_vec(self).map_err(|e| json_err(&e))?
+        };
+        let mut w = WireWriter::with_capacity(body.len().saturating_add(48));
+        w.write_raw(
+            if self.directory.is_some() || self.meta_catalog.is_some() || self.has_summary_deltas {
+                &MAGIC_MANIFEST_V9
+            } else if !self.partitions.vectors.is_empty() {
+                &MAGIC_MANIFEST_V8
+            } else if self.partitions.is_packed() {
+                &MAGIC_MANIFEST_V7
+            } else if self.counts.divided_tiles > 0 {
+                &MAGIC_MANIFEST_V6
+            } else if !self.partitions.subjects.is_empty() {
+                &MAGIC_MANIFEST_V5
+            } else if self.partitions.is_compact() {
+                &MAGIC_MANIFEST_V4
+            } else if self.counts.kept_callsets > 0 {
+                &MAGIC_MANIFEST_V3
+            } else {
+                &MAGIC_MANIFEST_V2
+            },
+        );
         w.write_u64(self.seq.0);
         w.write_u16(self.epoch.0);
         w.write_u16(0);
@@ -496,7 +529,7 @@ impl ManifestSnapshot {
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], [`CoreError::WireEof`],
     /// or [`CoreError::Codec`] when header and body disagree.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_MANIFEST_V8, bytes)?;
+        CoreError::reject_newer(MAGIC_MANIFEST_V9, bytes)?;
         let framed_len = bytes.len().checked_sub(4).ok_or(CoreError::WireEof {
             needed: 4,
             remaining: bytes.len(),
@@ -515,9 +548,10 @@ impl ManifestSnapshot {
             MAGIC_MANIFEST_V6,
             MAGIC_MANIFEST_V7,
             MAGIC_MANIFEST_V8,
+            MAGIC_MANIFEST_V9,
         ];
         if !known.contains(&magic) {
-            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V8, magic));
+            return Err(CoreError::unknown_magic(MAGIC_MANIFEST_V9, magic));
         }
         let seq = cur.read_u64()?;
         let epoch = cur.read_u16()?;
@@ -529,6 +563,15 @@ impl ManifestSnapshot {
             return Err(CoreError::Codec("trailing bytes in manifest".to_owned()));
         }
         let snapshot: Self = serde_json::from_slice(body).map_err(|e| json_err(&e))?;
+        if magic != MAGIC_MANIFEST_V9
+            && (snapshot.directory.is_some()
+                || snapshot.meta_catalog.is_some()
+                || snapshot.has_summary_deltas)
+        {
+            return Err(CoreError::Codec(
+                "V9 manifest features require MAGIC_MANIFEST_V9".to_owned(),
+            ));
+        }
         if snapshot.seq.0 != seq
             || snapshot.epoch.0 != epoch
             || snapshot.created_at_epoch_ms != created
@@ -543,84 +586,5 @@ impl ManifestSnapshot {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manifest_binary_crc_and_json_roundtrip() {
-        let mut snap = ManifestSnapshot::empty(CatalogEpochId(2), 1_700_000_000_000);
-        snap.seq = SnapshotSeq(5);
-        snap.parent_seq = Some(SnapshotSeq(4));
-        snap.header_templates.insert(
-            [0xAB; 32],
-            HeaderTemplateEntry {
-                first_callset: CallsetId(1),
-                ref_count: 3,
-            },
-        );
-
-        let raw = snap.encode().unwrap();
-        assert_eq!(ManifestSnapshot::decode(&raw).unwrap(), snap);
-
-        let mut bad = raw;
-        let mid = bad.len() / 2;
-        bad[mid] ^= 0x55;
-        assert!(matches!(
-            ManifestSnapshot::decode(&bad),
-            Err(CoreError::ChecksumMismatch { .. })
-        ));
-
-        let json = snap.to_json_pretty().unwrap();
-        assert_eq!(ManifestSnapshot::from_json(&json).unwrap(), snap);
-    }
-
-    #[test]
-    fn legacy_manifest_and_callset_descriptor_serde_compat() {
-        let snap = ManifestSnapshot::empty(CatalogEpochId(1), 1_700_000_000_000);
-        let mut val: serde_json::Value = serde_json::to_value(&snap).unwrap();
-        val.as_object_mut().unwrap().remove("storage_profile");
-        let legacy_snap: ManifestSnapshot = serde_json::from_value(val).unwrap();
-        assert_eq!(legacy_snap.storage_profile, StorageProfile::ClinicalDual);
-
-        let bare_desc_json = r#"{
-            "callset_id": 7,
-            "subject": 42,
-            "modality": "SrsWgs",
-            "partition": "GermlineDiploid",
-            "location": { "pack": 3, "slot": 11 },
-            "status": "Active",
-            "header_template_sha256": null
-        }"#;
-        let desc: CallsetDescriptor = serde_json::from_str(bare_desc_json).unwrap();
-        assert_eq!(
-            desc.location,
-            Some(CapsuleLocation {
-                pack: warptile_core::BlobPackId(3),
-                slot: warptile_core::PackSlot(11),
-            })
-        );
-
-        let locus_only_json = r#"{
-            "callset_id": 8,
-            "subject": 43,
-            "modality": "SrsWgs",
-            "partition": "GermlineDiploid",
-            "location": null,
-            "status": "Active",
-            "header_template_sha256": null
-        }"#;
-        let locus_desc: CallsetDescriptor = serde_json::from_str(locus_only_json).unwrap();
-        assert_eq!(locus_desc.location, None);
-
-        let omitted_json = r#"{
-            "callset_id": 9,
-            "subject": 44,
-            "modality": "SrsWgs",
-            "partition": "GermlineDiploid",
-            "status": "Active",
-            "header_template_sha256": null
-        }"#;
-        let omitted_desc: CallsetDescriptor = serde_json::from_str(omitted_json).unwrap();
-        assert_eq!(omitted_desc.location, None);
-    }
-}
+#[path = "manifest_tests.rs"]
+mod tests;

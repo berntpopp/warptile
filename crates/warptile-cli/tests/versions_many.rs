@@ -146,6 +146,10 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn many_persons_change_together_or_not_at_all() {
     for profile in ["clinical-dual", "locus-bcf"] {
         change_together_or_not_at_all(profile);
@@ -197,6 +201,10 @@ fn change_together_or_not_at_all(profile: &str) {
 /// While another command reads the store, nothing is deleted; `cleanup` does it afterwards, also in
 /// several attempts.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn outdated_files_wait_for_readers_and_survive_interrupted_cleanups() {
     let store = store_with(&["--plaintext"], &["--label", "a"], &vcf(1, 12));
     // Many files, so that there is something to interrupt.

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
-use warptile_core::{ConsequenceClass, ConsequenceSet, CoreError, WindowId};
+use warptile_core::{AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, WindowId};
 use warptile_io::{decode_uid_hex, encode_uid_hex};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput, InputOptions, Interner};
@@ -23,7 +23,7 @@ use crate::annotation_numbers::NumberDraft;
 use crate::annotation_parquet::{open_annotations, parts_of};
 use crate::annotation_read::{NamedText, read_annotations};
 use crate::annotation_rules::NumberRule;
-use crate::annotation_run::VepCommand;
+use crate::annotation_run::{VepCommand, start_incremental_vep};
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
 use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
@@ -63,7 +63,7 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 
     let mut annotated_uids = Vec::with_capacity(targets.len());
     for (uid, window) in targets {
-        engine.set_allele_consequence_in_window(window, uid, consequence_set);
+        engine.set_allele_consequence_in_window(window, uid, consequence_set)?;
         let _row = meta.annotate_allele_in_window(window, uid, &classes)?;
         annotated_uids.push(encode_uid_hex(&uid));
     }
@@ -94,16 +94,27 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         program: program.clone(),
         arguments: args.vep_arguments.clone(),
     });
-    let running = vep
-        .as_ref()
-        .map(|vep| vep.start(&mut meta.region_sites()?, &contigs));
-    let running = running.transpose()?;
+    let mut input = AnnotationInput::default();
+    let mut already_annotated: BTreeSet<AlleleUid> = BTreeSet::new();
+    let (running, vep_alleles_sent) = start_incremental_vep(
+        vep.as_ref(),
+        &dir,
+        &args.name,
+        &plan,
+        &mut meta,
+        &contigs,
+        &mut input,
+        &mut already_annotated,
+        args.full_refresh,
+    )?;
     let mut join = Join::new(
         meta.region_sites()?,
         plan.rules.clone(),
         plan.text_fields.len(),
     );
-    let mut input = AnnotationInput::default();
+    if !input.windows.is_empty() {
+        join.add(&mut input)?;
+    }
     let mut read = |file: NamedText<'_>| {
         let take = |input: &mut AnnotationInput| join.add(input);
         read_annotations(file, &contigs, options, &mut input, take)
@@ -153,20 +164,50 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         ignores_rules: false,
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
-    Ok(json!({
+    Ok(build_import_report(
+        &args.name,
+        &origin,
+        (input.alleles, input.unknown_contig, input.symbolic),
+        &totals,
+        &header,
+        &plan.text_fields,
+        bytes,
+        vep_alleles_sent,
+        already_annotated.len(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_import_report(
+    name: &str,
+    origin: &Value,
+    input_counts: (u64, u64, u64),
+    totals: &JoinTotals,
+    header: &LayerHeader,
+    text_fields: &[String],
+    bytes: usize,
+    vep_alleles_sent: Option<usize>,
+    vep_retained: usize,
+) -> Value {
+    let mut report = json!({
         "status": "annotated",
-        "name": args.name,
+        "name": name,
         "origin": origin,
-        "alleles_in_input": input.alleles,
+        "alleles_in_input": input_counts.0,
         "alleles_in_store": totals.sites,
         "alleles_annotated": totals.annotated,
-        "input_on_unknown_contigs": input.unknown_contig,
-        "input_symbolic": input.symbolic,
+        "input_on_unknown_contigs": input_counts.1,
+        "input_symbolic": input_counts.2,
         "genes": header.genes.iter().filter(|g| !g.symbol.is_empty()).count(),
         "fields": header.fields,
-        "text_fields": plan.text_fields,
+        "text_fields": text_fields,
         "bytes": bytes,
-    }))
+    });
+    if let Some(sent) = vep_alleles_sent {
+        set_value(&mut report, "vep_alleles_sent", json!(sent));
+        set_value(&mut report, "vep_retained_alleles", json!(vep_retained));
+    }
+    report
 }
 
 /// What to import according to the arguments, or according to the layer to refresh.

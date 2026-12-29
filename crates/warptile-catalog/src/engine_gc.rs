@@ -64,11 +64,13 @@ impl WarptileEngine {
         let mut live = BTreeSet::new();
         collect_referenced_keys(&self.committed, &self.committed_partitions, &mut live);
         collect_referenced_keys(&self.staged, &self.partitions, &mut live);
-        let latest = self
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest disappeared".to_owned()))?;
+        latest.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
         let pages = latest.partitions.without_people();
         let latest_parts = CatalogPartitions::load(&self.manifests, &pages).await?;
         collect_referenced_keys(&latest, &latest_parts, &mut live);
@@ -92,12 +94,21 @@ impl WarptileEngine {
             let mut seq = latest.seq;
             while replaced_ms >= cutoff && seq.0 > 0 {
                 seq = SnapshotSeq(seq.0.saturating_sub(1));
-                let older = match self.manifests.load(seq).await {
+                let mut older = match self.manifests.load(seq).await {
                     Ok(older) => older,
                     Err(CoreError::NotFound(_)) => break,
                     Err(e) => return Err(e),
                 };
                 replaced_ms = older.created_at_epoch_ms;
+                older.partitions =
+                    match crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &older)
+                        .await
+                    {
+                        Ok(ptrs) => ptrs,
+                        // An erasure purged this snapshot's L1 directory shards; nobody can open it.
+                        Err(CoreError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
                 let mut older_pages = older.partitions.without_people();
                 older_pages.tile.retain(|_, key| !read_pages.contains(key));
                 older_pages.vec.retain(|_, key| !read_pages.contains(key));
@@ -165,9 +176,15 @@ impl WarptileEngine {
     /// describe the erased subject.
     pub(crate) async fn purge_catalog_history(&self) -> Result<u64, CoreError> {
         let kv: &ObjectStoreCatalogKv = self.manifests.kv();
-        let live = page_keys(&self.committed.partitions);
+        let mut live: BTreeSet<String> = page_keys(&self.committed.partitions)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        live.extend(self.collect_v9_live_keys(&self.committed).await?);
         let mut doomed = Vec::new();
-        for namespace in ["cs/", "subj/", "pack/", "tile/", "vec/", "ann/"] {
+        for namespace in [
+            "cs/", "subj/", "pack/", "tile/", "vec/", "ann/", "dir/", "meta/",
+        ] {
             let prefix = self.manifests.prefixed_key(namespace);
             for (key, meta) in kv.list_objects(&prefix).await? {
                 if !live.contains(key.as_str()) {

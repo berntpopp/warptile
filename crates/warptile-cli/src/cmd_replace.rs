@@ -115,7 +115,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     meta.save_without_sites()?;
-    prepare_sites_for_commit(&args.access, &engine, &mut meta)?;
+    prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();

@@ -36,7 +36,7 @@ fn max_batch_bytes() -> usize {
 pub(super) const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The empty `BGZF` block that marks a complete file.
-pub(super) const BGZF_EOF: [u8; 28] = [
+pub(crate) const BGZF_EOF: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, 0x42, 0x43, 0x02, 0, 0x1b, 0, 0x03, 0, 0,
     0, 0, 0, 0, 0, 0, 0,
 ];
@@ -201,6 +201,15 @@ impl<'r> VariantSource<'r> {
         regions: &[IngestRegion],
     ) -> Result<Self, CoreError> {
         open_path_with_regions(path, regions)
+    }
+
+    /// Opens ONLY the header of `path` (supporting remote `http://`/`gs://` BGZF URLs without
+    /// requiring `--region` or fetching the body).
+    ///
+    /// # Errors
+    /// Same as [`Self::open`].
+    pub(super) fn open_header_only(path: &Path) -> Result<Self, CoreError> {
+        super::source_open::open_path_header_only(path)
     }
 
     /// Replaces the underlying body stream (used after reading a header before indexed seeking).
@@ -510,7 +519,7 @@ fn newline_end(bytes: &[u8]) -> Option<usize> {
 }
 
 /// First bytes of a `gzip` member, with which `BGZF` starts too.
-pub(super) const GZIP: [u8; 2] = [0x1f, 0x8b];
+pub(crate) const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 /// The first bytes of `file`, which is rewound.
 pub(super) fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreError> {
@@ -522,7 +531,7 @@ pub(super) fn read_probe(path: &Path, file: &mut File) -> Result<Vec<u8>, CoreEr
 }
 
 /// Whether a `gzip` header has the field of `BGZF`.
-pub(super) fn names_bgzf(probe: &[u8]) -> bool {
+pub(crate) fn names_bgzf(probe: &[u8]) -> bool {
     probe.get(12..14) == Some(b"BC")
 }
 

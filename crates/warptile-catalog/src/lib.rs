@@ -4,6 +4,7 @@
 //! `EnvelopeCryptor` GDPR crypto-shredding + GC, and unified [`WarptileEngine`] facade.
 #![forbid(unsafe_code)]
 
+pub mod allele_pages;
 pub mod analytics;
 mod analytics_allele_test;
 mod analytics_ancestry;
@@ -113,6 +114,7 @@ mod engine_commit;
 mod engine_compact;
 mod engine_forget;
 mod engine_gc;
+mod engine_meta_catalog;
 mod engine_ops;
 mod engine_rebase;
 mod engine_recover;
@@ -145,11 +147,14 @@ mod kept_facts;
 pub mod kv;
 mod kv_object_store;
 mod local_files;
+pub mod lsm_summary;
 pub mod manifest;
+pub mod manifest_directory;
 mod manifest_manager;
 pub mod memwal;
 mod memwal_fast_entry;
 mod memwal_segment;
+pub mod meta_catalog;
 pub mod model;
 mod ordered;
 mod pack_files;
@@ -208,6 +213,10 @@ mod window_summary_stripes;
 mod window_summary_wire;
 mod window_track;
 
+pub use allele_pages::{
+    AlleleMetadataPage, CatalogAlleleRecord, CatalogSampleRecord, MAGIC_ALLELE_PAGE_V1,
+    MAGIC_SAMPLE_PAGE_V1, MAX_PAGE_BYTES, SampleMetadataPage,
+};
 pub use analytics::{
     PrsCohortReport, PrsWeightEntry, RohParams, RohPreset, RohReport, RohRequest, RohSegment,
     SubjectPrsScore,
@@ -345,17 +354,30 @@ pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
 };
+pub use lsm_summary::{
+    AlleleCountDelta, DEFAULT_MAX_SUMMARY_DELTAS, LsmWindowSummary, MAGIC_WSUM_DELTA_V1,
+    StripeWatermark, SummaryDeltaRef, WindowSummaryDelta,
+};
 pub use manifest::{
     AnnotationTableRef, CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor,
-    HeaderTemplateEntry, INGEST_RULES_VERSION, ManifestCounts, ManifestManager, ManifestSnapshot,
-    ModalityQcState, PartitionPointers, QueryPolicy, StripeStateRef, StripeVectorRecord,
-    SuperTileDescriptor, VectorRef, WindowSummaryRef,
+    HeaderTemplateEntry, INGEST_RULES_VERSION, MAGIC_MANIFEST_V9, ManifestCounts, ManifestManager,
+    ManifestSnapshot, ModalityQcState, PartitionPointers, QueryPolicy, StripeStateRef,
+    StripeVectorRecord, SuperTileDescriptor, VectorRef, WindowSummaryRef,
+};
+pub use manifest_directory::{
+    DirectoryIoStats, DirectoryNamespace, MAGIC_MANIFEST_DIR_V1, ManifestDirectoryRoot,
+    PagedCatalogDirectory, TILE_L1_STRIPE_GROUP_SHIFT, U64_L1_BUCKET_SHIFT, U64DirShard,
+    WindowDirShard, stripe_l1_shard, tile_l1_shard, u64_l1_shard,
 };
 pub use memwal::{
     CATALOG_WINDOW, CallsetRegistration, MemWalView, RetireReason, ShardedMemWal,
     WINDOW_GLOBAL_STRIPE, WalEntry, WalRecord, WalSegmentRef, WalShardKey,
 };
 pub use memwal_segment::{MAGIC_WAL_V2, MAGIC_WAL_V3};
+pub use meta_catalog::{
+    CATALOG_SAMPLE_META_KEY_SUBJECT, CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef,
+    StagedCatalogMeta,
+};
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
@@ -382,6 +404,8 @@ pub use store_uri_s3::{S3ObjectStore, S3StoreConfig};
 pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};
+pub use tile_pages::WindowPageId;
+pub use tile_parts::TilePart;
 pub use window_summary::{WindowSummary, allele_list_digest};
 pub use window_summary_wire::{
     MAGIC_WINDOW_SUMMARY_V1, MAGIC_WINDOW_SUMMARY_V2, MAGIC_WINDOW_SUMMARY_V3,

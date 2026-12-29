@@ -104,7 +104,8 @@ impl WarptileEngine {
         if self.writer.claimed {
             return Ok(());
         }
-        let latest = self
+        self.ensure_writable()?;
+        let mut latest = self
             .manifests
             .load_latest()
             .await?
@@ -112,6 +113,8 @@ impl WarptileEngine {
         if latest.seq != self.committed.seq {
             return Err(self.lost_store_err());
         }
+        latest.partitions =
+            crate::engine_recover::resolve_snapshot_pointers(&self.manifests, &latest).await?;
         let epoch = latest
             .writer_epoch
             .checked_add(1)
@@ -236,6 +239,7 @@ impl WarptileEngine {
     /// Checks everything that must hold before a mutation may start: no open bulk session, this
     /// engine may write, and the `MemWAL` is within its ceilings.
     pub(crate) async fn prepare_mutation(&mut self) -> Result<(), CoreError> {
+        self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
         if self.config.durable_wal {
             self.ensure_writer().await?;

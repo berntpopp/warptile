@@ -499,6 +499,10 @@ fn dosages_belong_to_the_current_callset() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
 fn a_replacement_has_its_own_dosages() {
     for dosages in [false, true] {
         let store = Store::init(&["--plaintext"]);

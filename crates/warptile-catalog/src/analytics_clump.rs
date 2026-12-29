@@ -55,7 +55,7 @@ impl WarptileEngine {
         p_values: &BTreeMap<AlleleUid, f64>,
         rule: &ClumpRule,
     ) -> Result<(Vec<Clump>, usize), CoreError> {
-        let alleles = self.alleles_read(&plan);
+        let alleles = self.alleles_read(&plan)?;
         plan.keep_alleles(near_an_index(p_values, rule));
         let plan = &plan;
         let people = plan.subjects().len();
@@ -65,8 +65,9 @@ impl WarptileEngine {
         // For each allele, those that belong to it if it names a group.
         let mut linked: Vec<Vec<usize>> = Vec::new();
         let mut near = Near::default();
+        let windows = self.common_windows(plan)?;
         map_few_in_order(
-            &self.common_windows(plan),
+            &windows,
             ahead,
             |&window| {
                 let sites = self.common_sites(plan, window, |site| {

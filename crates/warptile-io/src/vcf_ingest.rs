@@ -28,6 +28,7 @@ mod held_capsules;
 mod io_helpers;
 mod multi_bulk;
 mod multi_bulk_sweep;
+mod normalize;
 mod notes;
 mod open_facts;
 mod own_calls;
@@ -35,12 +36,12 @@ mod pieces;
 mod pipeline;
 mod record;
 mod reference;
-mod region;
+pub(crate) mod region;
 mod sample_slots;
 mod site;
 mod site_index;
 mod site_info;
-mod source;
+pub(crate) mod source;
 mod source_open;
 mod spool;
 mod sv;
@@ -58,6 +59,9 @@ pub use self::dosages::{
 pub use self::multi_bulk::{
     DEFAULT_WAVE_FILES, PlannedFile, WaveOutput, inspect_vcf_headers, stream_vcf_wave_bulk,
     wave_file_limit,
+};
+pub use self::normalize::{
+    NormalizedVariant, normalize_indel_with_ref, normalize_variant_on_genome,
 };
 pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;

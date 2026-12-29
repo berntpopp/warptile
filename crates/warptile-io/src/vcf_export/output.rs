@@ -23,6 +23,18 @@ const MIN_SHIFT: u8 = 14;
 const TABIX_DEPTH: u8 = 5;
 const TABIX_END: u32 = 1 << 29;
 
+/// Index format selector for BGZF-compressed `VCF` and `BCF` exports (#34).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IndexFormat {
+    /// Emit `.tbi` for `VCF.gz` when all coordinates are `<= 512 Mb`, `.csi` for `> 512 Mb` or `BCF`.
+    #[default]
+    Auto,
+    /// Force Tabix `.tbi` (requires `VCF.gz` and all coordinates `<= 512 Mb`).
+    Tbi,
+    /// Force Coordinate-Sorted Index `.csi` (works for both `VCF.gz` and `BCF`, including `> 512 Mb`).
+    Csi,
+}
+
 /// Index of an exported file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileIndex {
@@ -64,8 +76,38 @@ impl<W: Write> Output<W> {
     /// Starts an index for records up to `end`, unless the output is plain text.
     pub(super) fn start_index(&mut self, end: u32) {
         if matches!(self.sink, Sink::Bgzf(_)) {
-            self.index = RecordIndex::new(end);
+            self.index = RecordIndex::new(end, IndexFormat::Auto);
         }
+    }
+
+    /// Starts an index in an explicit [`IndexFormat`] (`Auto`, `Tbi`, or `Csi`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `Tbi` is requested for `BCF` or for coordinates exceeding
+    /// the Tabix `512 Mb` (`2^29`) limit.
+    pub(super) fn start_index_with_format(
+        &mut self,
+        end: u32,
+        index_format: IndexFormat,
+    ) -> Result<(), CoreError> {
+        if !matches!(self.sink, Sink::Bgzf(_)) {
+            return Ok(());
+        }
+        if index_format == IndexFormat::Tbi {
+            if self.format == CohortVcfFormat::Bcf {
+                return Err(CoreError::Codec(
+                    "BCF files cannot use a Tabix (.tbi) index; use --write-index csi".to_owned(),
+                ));
+            }
+            if end > TABIX_END {
+                return Err(CoreError::Codec(format!(
+                    "coordinate {end} exceeds the Tabix (.tbi) 512 Mb limit ({TABIX_END}); use \
+                     --write-index csi"
+                )));
+            }
+        }
+        self.index = RecordIndex::new(end, index_format);
+        Ok(())
     }
 
     /// Uncompressed bytes written so far; stays 0 for plain text, which has no index.
@@ -136,6 +178,7 @@ struct Waiting {
 struct RecordIndex {
     indexer: Indexer<LinearIndex>,
     depth: u8,
+    index_format: IndexFormat,
     /// Contigs with records, in the order of the file.
     names: Vec<String>,
     waiting: VecDeque<Waiting>,
@@ -143,12 +186,13 @@ struct RecordIndex {
 }
 
 impl RecordIndex {
-    fn new(end: u32) -> Option<Self> {
+    fn new(end: u32, index_format: IndexFormat) -> Option<Self> {
         // One more level holds all positions of 32 bits.
         let depth = TABIX_DEPTH + u8::from(end > TABIX_END);
         Some(Self {
             indexer: Indexer::new(MIN_SHIFT, depth)?,
             depth,
+            index_format,
             names: Vec::new(),
             waiting: VecDeque::new(),
             is_sorted: true,
@@ -196,7 +240,9 @@ impl RecordIndex {
             self.names.iter().map(|n| n.as_bytes().into()).collect();
         let vcf = HeaderBuilder::vcf().set_reference_sequence_names(names);
         let index = self.indexer.set_header(vcf.build()).build(self.names.len());
-        if header.is_none() && self.depth == TABIX_DEPTH {
+        let write_tbi =
+            header.is_none() && self.depth == TABIX_DEPTH && self.index_format != IndexFormat::Csi;
+        if write_tbi {
             let mut writer = tabix::io::Writer::new(Vec::new());
             writer.write_index(&index)?;
             let bytes = writer.into_inner().finish()?;
