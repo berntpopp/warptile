@@ -521,7 +521,11 @@ pub fn write_layer(
         1 => second,
         _ => third,
     };
-    layer_file::write(&path, version, &header.encode()?, &blocks)
+    let written = layer_file::write(&path, version, &header.encode()?, &blocks)?;
+    if header.origin.get("vep").is_none() {
+        crate::annotation_run::cache::remove_vep_seen(dir, name);
+    }
+    Ok(written)
 }
 
 /// Moves dictionaries of text fields that are small enough from the windows to the header, for which
@@ -544,6 +548,7 @@ pub fn retain<T>(list: &mut Vec<T>, keep: &[bool]) {
 /// Returns read, decoding and write errors.
 pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
     for name in layer_names(dir)? {
+        crate::annotation_run::cache::prune_vep_seen(dir, &name, gone)?;
         let Some(mut layer) = AnnotationLayer::open(dir, &name)? else {
             continue;
         };

@@ -98,14 +98,16 @@ impl NumberRule {
         }
     }
 
-    /// The number that counts of those in `text`, which annotators separate by `&`. A score can
-    /// follow a word, as in `tolerated(0.2)`. `NaN` without any.
+    /// The number that counts of those in `text`, which annotators separate by `&`, `,`, or `;`.
+    /// A score can follow a word, as in `tolerated(0.2)`. Missing markers such as `.` and empty
+    /// tokens are ignored. Returns `NaN` if no numeric value is present.
     pub fn read(self, text: &str) -> f32 {
         let number = |term: &str| {
+            let term = term.trim();
             let inner = || term.strip_suffix(')')?.rsplit_once('(')?.1.parse().ok();
             term.parse::<f32>().ok().or_else(inner)
         };
-        let numbers = text.split('&').filter_map(number);
+        let numbers = text.split(['&', ',', ';']).filter_map(number);
         numbers.fold(f32::NAN, |a, b| self.pick(a, b))
     }
 }
@@ -155,6 +157,13 @@ mod tests {
         }
         assert!(Smallest.read("").is_nan());
         assert!(Smallest.read("tolerated").is_nan());
+        // Comma- and semicolon-separated multi-transcript scores (SnpSift dbNSFP, VEP plugins).
+        assert_eq!(Largest.read(".,0.027"), 0.027);
+        assert_eq!(Largest.read("0.1;0.9;."), 0.9);
+        assert_eq!(Smallest.read(".,0.85,0.01;0.4"), 0.01);
+        assert_eq!(NearestToZero.read(".;-12,45;."), -12.0);
+        assert!(Largest.read(".,.,.").is_nan());
+        assert!(Largest.read(".;.").is_nan());
     }
 
     #[test]

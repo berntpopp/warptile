@@ -24,10 +24,11 @@ pub const CSQ_FIELDS: [&str; 7] = [
 pub const SITE_FIELDS: [&str; 3] = ["Uploaded_variation", "Location", "UPLOADED_ALLELE"];
 
 fn record_fields(columns: Columns, options: InputOptions) -> RecordFields {
+    let fields = options.fields.iter();
     let texts = options.text_fields.iter();
     RecordFields {
         columns,
-        fields: options.fields.to_vec(),
+        fields: fields.map(|name| (name.clone(), String::new())).collect(),
         text_fields: texts.map(|name| (name.clone(), String::new())).collect(),
     }
 }
