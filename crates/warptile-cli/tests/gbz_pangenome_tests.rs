@@ -182,9 +182,47 @@ P\tGRCh38#0#chr1\t1+,2+,4+\t*
     let gbz = GbzGraph::from_path(&gbz_path).unwrap();
     assert_eq!(gbz.detect_snarls(), snarls_sr0);
 
-    // Explicit --reference-sample MUST be honored even on SR:i:0 graphs (errors if absent!).
+    // Explicit --reference-sample MUST be honored even on SR:i:0 graphs (errors if absent!),
+    // AND `gbz encode --reference-sample HG002 -> gbz inspect` must preserve the override!
     assert!(g_sr0.detect_snarls_for_reference(Some("NOPE")).is_err());
     assert!(g_sr0.detect_snarls_for_reference(Some("HG002")).is_ok());
+
+    let sr0_path = dir.path().join("sr0.rgfa");
+    let sr0_override_gbz = dir.path().join("sr0_hg002.gbz");
+    fs::write(&sr0_path, sr0_rgfa).unwrap();
+    let enc_override = Command::new(warptile_bin())
+        .args([
+            "gbz",
+            "encode",
+            "--input",
+            sr0_path.to_str().unwrap(),
+            "--output",
+            sr0_override_gbz.to_str().unwrap(),
+            "--reference-sample",
+            "HG002",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        enc_override.status.success(),
+        "gbz encode --reference-sample HG002 failed: {}",
+        String::from_utf8_lossy(&enc_override.stderr)
+    );
+    let insp_override = Command::new(warptile_bin())
+        .args([
+            "gbz",
+            "inspect",
+            "--input",
+            sr0_override_gbz.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_override.status.success());
+    let gbz_override = GbzGraph::from_path(&sr0_override_gbz).unwrap();
+    let override_snarls = gbz_override.detect_snarls_checked().unwrap();
+    assert_eq!(override_snarls.len(), 2);
+    // HG002's walk (>1>3>4>6>7) is now the reference spine (node 3 in bubble 1, NOT SR:i:0 node 2)!
+    assert_eq!(override_snarls[0].ref_walk[1].node_id, 3);
 
     // `warptile ingest --reference-sample HG002` ingests a non-human/no-SR0/no-RS graph cleanly!
     let custom_store = dir.path().join("custom_ref_store");

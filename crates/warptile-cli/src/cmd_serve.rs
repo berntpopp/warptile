@@ -22,7 +22,7 @@ use warptile_catalog::{
     EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
 };
 use warptile_core::duo::{AccessRequest, ConsentRegistry};
-use warptile_core::vrs::{grch38_refget_accession, refget_accession};
+use warptile_core::vrs::{grch38_refget_accession, is_grch38_assembly, refget_accession};
 use warptile_core::{CoreError, assembly_names};
 
 #[path = "cmd_serve_http.rs"]
@@ -106,8 +106,7 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     };
 
     let assembly = resolve_beacon_assembly(engine.coord_system(), args.assembly.as_deref())?;
-    let is_grch38 =
-        assembly.eq_ignore_ascii_case("GRCh38") || assembly.eq_ignore_ascii_case("hg38");
+    let is_grch38 = is_grch38_assembly(&assembly);
     let mut cfg = BeaconConfig::default_human(&assembly);
     cfg.beacon_id.clone_from(&args.beacon_id);
     cfg.name.clone_from(&args.name);
@@ -271,8 +270,7 @@ pub fn load_reference_fasta_into_config(
     let file = File::open(fasta_path)
         .map_err(|e| CoreError::Storage(format!("open FASTA {}: {e}", fasta_path.display())))?;
     let reader = BufReader::new(file);
-    let is_grch38 = cfg.assembly_id.eq_ignore_ascii_case("GRCh38")
-        || cfg.assembly_id.eq_ignore_ascii_case("hg38");
+    let is_grch38 = is_grch38_assembly(&cfg.assembly_id);
     let mut current_name: Option<String> = None;
     let mut current_seq: Vec<u8> = Vec::new();
     let mut matched_contigs = 0_usize;

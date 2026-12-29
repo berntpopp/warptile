@@ -163,6 +163,17 @@ impl VrsAllele {
     }
 }
 
+/// Returns `true` iff `descriptor` names a `GRCh38` human assembly (`GRCh38`, `GRCh38.p14`,
+/// `hg38`, `hg38.p13`, `hs38`, `hs38DH`, etc.), matching [`crate::ParIntervals::of_assembly`].
+#[must_use]
+pub fn is_grch38_assembly(descriptor: &str) -> bool {
+    let name = descriptor.trim().to_ascii_lowercase();
+    ["grch38", "hg38", "hs38"].iter().any(|known| {
+        name.strip_prefix(known)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 /// Returns the official GA4GH Refget `SQ.*` accession for a `GRCh38` primary assembly contig
 /// (verified against NCBI `RefSeq` `NC_*` GA4GH `SeqCol` `41Q6kDYWPOs4h-tpnmW0xyNosJFgX8tH`).
 ///
@@ -293,6 +304,14 @@ mod tests {
 
     #[test]
     fn grch38_refget_and_linear_substitution_only() {
+        assert!(is_grch38_assembly("GRCh38"));
+        assert!(is_grch38_assembly("GRCh38.p14"));
+        assert!(is_grch38_assembly("hg38.p13"));
+        assert!(is_grch38_assembly("hs38DH"));
+        assert!(!is_grch38_assembly("GRCh37"));
+        assert!(!is_grch38_assembly("hg380"));
+        assert!(!is_grch38_assembly("T2T-CHM13v2.0"));
+
         assert_eq!(
             grch38_refget_accession("chr19"),
             Some("SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl")

@@ -250,4 +250,105 @@ async fn commit_batch_with_manifest_is_idempotent_across_crash_and_concurrent_co
             .active_callsets,
         37
     );
+
+    // 3. Forced racing-coordinator interleaving: Coordinator A begins on b4, records ATTEMPT.json
+    //    at floor_seq, Coordinator B commits b4 to the manifest WITHOUT writing COMMITTED.json,
+    //    and then Coordinator A finishes — A MUST see B's commit and NOT double-apply!
+    let _ = stage_shard(
+        &store,
+        "b4",
+        "w0",
+        vec![SubjectStripeId(3)],
+        vec![random_blob_pack_id().unwrap()],
+        vec![],
+        5,
+    )
+    .await
+    .unwrap();
+    let floor_before_b4 = mgr.load_latest().await.unwrap().unwrap();
+    let mut b_snap = floor_before_b4.clone();
+    b_snap.counts.active_callsets += 5;
+    b_snap.writer_id = "warptile-batch:b4".to_owned();
+    let b_committed = mgr.commit(floor_before_b4.seq, b_snap).await.unwrap();
+    let attempt_json = format!(
+        r#"{{"batch_id":"b4","floor_seq":{}}}"#,
+        floor_before_b4.seq.0
+    );
+    let _ = store
+        .put(
+            &ObjPath::from("stage/b4/ATTEMPT.json"),
+            object_store::PutPayload::from_bytes(Bytes::from(attempt_json)),
+        )
+        .await
+        .unwrap();
+    let a_apply_ct = AtomicU32::new(0);
+    let (a_rec, a_seq) = commit_batch_with_manifest(&store, &mgr, "b4", &["w0"], |snap, rec| {
+        a_apply_ct.fetch_add(1, Ordering::SeqCst);
+        snap.counts.active_callsets += rec.total_callsets;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(a_apply_ct.load(Ordering::SeqCst), 0);
+    assert_eq!(a_seq, b_committed.seq);
+    assert_eq!(a_rec.manifest_seq, Some(b_committed.seq.0));
+    assert_eq!(
+        mgr.load_latest()
+            .await
+            .unwrap()
+            .unwrap()
+            .counts
+            .active_callsets,
+        42
+    );
+
+    // 4. Retired-snapshot fail-closed: if b5's committed snapshot is retired before COMMITTED.json
+    //    was written, retrying b5 MUST return Err instead of silently double-applying!
+    let _ = stage_shard(
+        &store,
+        "b5",
+        "w0",
+        vec![SubjectStripeId(4)],
+        vec![random_blob_pack_id().unwrap()],
+        vec![],
+        9,
+    )
+    .await
+    .unwrap();
+    let (_, b5_seq) = commit_batch_with_manifest(&store, &mgr, "b5", &["w0"], |snap, rec| {
+        snap.counts.active_callsets += rec.total_callsets;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    store
+        .delete(&ObjPath::from("stage/b5/COMMITTED.json"))
+        .await
+        .unwrap();
+    let mut after_b5 = mgr.load_latest().await.unwrap().unwrap();
+    after_b5.writer_id = "other-writer".to_owned();
+    let _ = mgr.commit(b5_seq, after_b5).await.unwrap();
+    mgr.retire(b5_seq).await.unwrap();
+
+    let b5_apply_ct = AtomicU32::new(0);
+    let retired_res = commit_batch_with_manifest(&store, &mgr, "b5", &["w0"], |snap, rec| {
+        b5_apply_ct.fetch_add(1, Ordering::SeqCst);
+        snap.counts.active_callsets += rec.total_callsets;
+        Ok(())
+    })
+    .await;
+    assert!(
+        retired_res.is_err(),
+        "retry must fail closed when a snapshot in (floor_seq+1)..=base.seq is retired"
+    );
+    assert_eq!(b5_apply_ct.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        mgr.load_latest()
+            .await
+            .unwrap()
+            .unwrap()
+            .counts
+            .active_callsets,
+        51
+    );
 }

@@ -83,15 +83,21 @@ pub struct GbzGraph {
 impl GbzGraph {
     /// Builds a [`GbzGraph`] from an existing [`RgfaGraph`], preserving full segment metadata and
     /// `RS:Z:` / explicit reference sample declarations.
+    ///
+    /// When an explicit `reference_samples` override is supplied, clears `SR:i:` `stable_rank`
+    /// markers so subsequent `gbz inspect` / snarl decomposition honors the overridden reference
+    /// sample instead of falling back to the original `SR:i:0` spine.
     #[must_use]
     pub fn from_rgfa(rgfa: &RgfaGraph, reference_samples: Option<&str>) -> Self {
         let mut tags = Vec::new();
-        let ref_list = reference_samples
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                (!rgfa.reference_samples.is_empty()).then(|| rgfa.reference_samples.join(" "))
-            });
+        let explicit_override = reference_samples
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_explicit_override = explicit_override.is_some();
+        let ref_list = explicit_override.or_else(|| {
+            (!rgfa.reference_samples.is_empty()).then(|| rgfa.reference_samples.join(" "))
+        });
         if let Some(ref_samples) = ref_list {
             tags.push(GbzTag {
                 key: "reference_samples".to_owned(),
@@ -113,7 +119,11 @@ impl GbzGraph {
                         name: seg.name.clone(),
                         stable_name: seg.stable_name.clone(),
                         stable_offset: seg.stable_offset,
-                        stable_rank: seg.stable_rank,
+                        stable_rank: if has_explicit_override {
+                            None
+                        } else {
+                            seg.stable_rank
+                        },
                     },
                 )
             })

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use warptile_core::ContigId;
 use warptile_core::duo::{AccessRequest, ConsentRegistry};
-use warptile_core::vrs::grch38_refget_accession;
+use warptile_core::vrs::{grch38_refget_accession, is_grch38_assembly};
 
 /// Safe non-zero default k-anonymity floor for Beacon v2 disclosures.
 pub const DEFAULT_BEACON_MIN_COUNT: u64 = 5;
@@ -58,13 +58,14 @@ pub struct BeaconConfig {
 impl BeaconConfig {
     /// Builds a default Beacon v2 configuration for `assembly_id` with standard human contigs.
     ///
-    /// Authentic GA4GH Refget `SQ.*` accessions are populated ONLY for `GRCh38` / `hg38` (verified
-    /// against GA4GH `SeqCol` `Ba88PY52_qeifhJrgUXyin6UITdXNsg3`). Other assemblies leave Refget
-    /// accessions as `None` unless a reference FASTA is loaded.
+    /// Authentic GA4GH Refget `SQ.*` accessions are populated ONLY for `GRCh38` / `hg38` / `hs38*`
+    /// assemblies (verified against NCBI `RefSeq` `NC_*` GA4GH `SeqCol`
+    /// `41Q6kDYWPOs4h-tpnmW0xyNosJFgX8tH`). Other assemblies leave Refget accessions as `None`
+    /// unless a reference FASTA is loaded.
     #[must_use]
     pub fn default_human(assembly_id: impl Into<String>) -> Self {
         let asm = assembly_id.into();
-        let is_grch38 = asm.eq_ignore_ascii_case("GRCh38") || asm.eq_ignore_ascii_case("hg38");
+        let is_grch38 = is_grch38_assembly(&asm);
         let mut contigs = BTreeMap::new();
         for n in 1_u16..=22 {
             let cname = format!("chr{n}");

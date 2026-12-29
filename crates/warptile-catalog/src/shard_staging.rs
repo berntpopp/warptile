@@ -259,7 +259,7 @@ async fn validate_and_summarize_batch(
                 "batch {batch_id:?} was already committed"
             )));
         }
-        if !key.to_ascii_lowercase().ends_with(".json") {
+        if key.ends_with("/ATTEMPT.json") || !key.to_ascii_lowercase().ends_with(".json") {
             continue;
         }
         let raw = store
@@ -383,41 +383,107 @@ async fn write_commit_marker_idempotent(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchAttemptRecord {
+    batch_id: String,
+    floor_seq: u64,
+}
+
 fn batch_idempotency_tag(batch_id: &str) -> String {
     format!("warptile-batch:{batch_id}")
 }
 
-/// Scans committed manifest snapshots (newest first, skipping retired/unreadable snapshots) to
-/// detect whether `batch_id` was already committed by an earlier crashed or racing coordinator.
-async fn find_committed_batch_seq<K: CatalogKvStore>(
+/// Atomically records an immutable `stage/{batch_id}/ATTEMPT.json` with `floor_seq` before the
+/// first manifest commit attempt for `batch_id`. If already present (from a prior crashed or
+/// racing coordinator), loads and returns the persisted `floor_seq`.
+async fn ensure_attempt_floor(
+    store: &Arc<dyn ObjectStore>,
+    batch_id: &str,
+    initial_floor_seq: u64,
+) -> Result<u64, CoreError> {
+    let key = ObjPath::from(format!("stage/{batch_id}/ATTEMPT.json"));
+    let rec = BatchAttemptRecord {
+        batch_id: batch_id.to_owned(),
+        floor_seq: initial_floor_seq,
+    };
+    let payload = serde_json::to_vec(&rec)
+        .map_err(|e| CoreError::Codec(format!("serialize batch attempt marker: {e}")))?;
+    match store
+        .put_opts(
+            &key,
+            PutPayload::from_bytes(Bytes::from(payload)),
+            PutOptions {
+                mode: PutMode::Create,
+                ..PutOptions::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(initial_floor_seq),
+        Err(object_store::Error::AlreadyExists { .. }) => {
+            let raw = store
+                .get(&key)
+                .await
+                .map_err(|e| store_err(&e))?
+                .bytes()
+                .await
+                .map_err(|e| store_err(&e))?;
+            let existing: BatchAttemptRecord = serde_json::from_slice(&raw)
+                .map_err(|e| CoreError::Codec(format!("corrupt attempt marker {key}: {e}")))?;
+            if existing.batch_id != batch_id {
+                return Err(CoreError::Codec(format!(
+                    "attempt marker {key} batch_id mismatch"
+                )));
+            }
+            Ok(existing.floor_seq)
+        }
+        Err(e) => Err(store_err(&e)),
+    }
+}
+
+/// Verifies EVERY snapshot in `(floor_seq + 1)..=base_seq` for `batch_id`'s idempotency token.
+///
+/// Fails closed (`Err`) if ANY snapshot in that range cannot be loaded (e.g. retired by cleanup
+/// or transient I/O error), so a retry can never silently double-apply an already-committed batch.
+async fn scan_committed_batch_since<K: CatalogKvStore>(
     manifest_mgr: &ManifestManager<K>,
     batch_id: &str,
+    floor_seq: u64,
+    base_seq: SnapshotSeq,
 ) -> Result<Option<SnapshotSeq>, CoreError> {
     let tag = batch_idempotency_tag(batch_id);
-    let mut seqs = manifest_mgr.list_snapshots().await?;
-    seqs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-    for seq in seqs {
-        if let Ok(snap) = manifest_mgr.load(seq).await
-            && snap.writer_id == tag
-        {
+    let start = floor_seq.saturating_add(1);
+    if start > base_seq.0 {
+        return Ok(None);
+    }
+    for seq_num in start..=base_seq.0 {
+        let seq = SnapshotSeq(seq_num);
+        let snap = manifest_mgr.load(seq).await.map_err(|e| {
+            CoreError::Storage(format!(
+                "cannot verify batch {batch_id:?} idempotency at snapshot {seq_num} (retired or unreadable): {e}"
+            ))
+        })?;
+        if snap.writer_id == tag {
             return Ok(Some(seq));
         }
     }
     Ok(None)
 }
 
-/// Phase 2 + Manifest CAS: validates staged receipts, commits the catalog [`ManifestManager`]
-/// snapshot FIRST under optimistic concurrency control with an embedded batch idempotency token
-/// (`writer_id = "warptile-batch:<batch_id>"`), and ONLY AFTER the manifest CAS succeeds writes
-/// `stage/{batch_id}/COMMITTED.json`.
+/// Phase 2 + Manifest CAS: validates staged receipts, records an immutable
+/// `stage/{batch_id}/ATTEMPT.json` (`floor_seq`) before the first commit, loads `base`, scans
+/// every snapshot in `(floor_seq + 1)..=base.seq` for `"warptile-batch:<batch_id>"`, commits under
+/// CAS (`commit(base.seq, next)`), and writes `stage/{batch_id}/COMMITTED.json` after CAS succeeds.
 ///
-/// If a coordinator crashes between manifest CAS and marker write, or two coordinators race on the
-/// same `batch_id`, the retry/loser detects the already-committed snapshot by its batch token,
-/// skips `apply_to_snapshot` (zero double-apply), ensures `COMMITTED.json` exists, and returns the
-/// original committed [`SnapshotSeq`].
+/// - **No TOCTOU race**: `base` is loaded FIRST, then `(floor_seq + 1)..=base.seq` is scanned,
+///   then `commit(base.seq, next)` executes — any concurrent commit after `base` causes
+///   `CasConflict` and retries cleanly.
+/// - **Fail-closed on retirement/I/O**: if any snapshot in `(floor_seq + 1)..=base.seq` was
+///   retired or fails to read before `COMMITTED.json` was written, returns `Err` instead of
+///   risking a double-apply.
 ///
 /// # Errors
-/// Propagates validation errors or CAS errors from [`ManifestManager`].
+/// Propagates validation, retirement/I/O fail-closed, or CAS errors.
 pub async fn commit_batch_with_manifest<K, F>(
     store: &Arc<dyn ObjectStore>,
     manifest_mgr: &ManifestManager<K>,
@@ -430,6 +496,11 @@ where
     F: Fn(&mut ManifestSnapshot, &BatchCommitReceipt) -> Result<(), CoreError> + Send + Sync,
 {
     let mut receipt = validate_and_summarize_batch(store, batch_id, expected_shards).await?;
+    let initial_base = manifest_mgr
+        .load_latest()
+        .await?
+        .ok_or_else(|| CoreError::NotFound("manifest not bootstrapped".to_owned()))?;
+    let floor_seq = ensure_attempt_floor(store, batch_id, initial_base.seq.0).await?;
     let batch_tag = batch_idempotency_tag(batch_id);
     let max_retries = 8_u32;
     let mut last_conflict = CoreError::CasConflict {
@@ -441,15 +512,18 @@ where
         if attempt > 0 {
             tokio::time::sleep(crate::manifest_manager::jittered_backoff(attempt - 1)).await;
         }
-        if let Some(existing_seq) = find_committed_batch_seq(manifest_mgr, batch_id).await? {
-            receipt.manifest_seq = Some(existing_seq.0);
-            write_commit_marker_idempotent(store, &receipt).await?;
-            return Ok((receipt, existing_seq));
-        }
+        // Load `base` FIRST so any concurrent commit after `base` triggers CasConflict!
         let base = manifest_mgr
             .load_latest()
             .await?
             .ok_or_else(|| CoreError::NotFound("manifest not bootstrapped".to_owned()))?;
+        if let Some(existing_seq) =
+            scan_committed_batch_since(manifest_mgr, batch_id, floor_seq, base.seq).await?
+        {
+            receipt.manifest_seq = Some(existing_seq.0);
+            write_commit_marker_idempotent(store, &receipt).await?;
+            return Ok((receipt, existing_seq));
+        }
         let mut next = base.clone();
         apply_to_snapshot(&mut next, &receipt)?;
         next.writer_id.clone_from(&batch_tag);
@@ -470,10 +544,10 @@ where
 
 fn validate_shard_id(shard_id: &str) -> Result<(), CoreError> {
     validate_stage_token(shard_id, "shard_id")?;
-    if shard_id.eq_ignore_ascii_case("COMMITTED") {
-        return Err(CoreError::Codec(
-            "shard_id \"COMMITTED\" is reserved for batch commit markers".to_owned(),
-        ));
+    if shard_id.eq_ignore_ascii_case("COMMITTED") || shard_id.eq_ignore_ascii_case("ATTEMPT") {
+        return Err(CoreError::Codec(format!(
+            "shard_id {shard_id:?} is reserved for batch commit/attempt markers"
+        )));
     }
     Ok(())
 }
