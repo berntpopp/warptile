@@ -13,6 +13,7 @@ use warptile_catalog::WarptileEngine;
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use crate::cmd_gene_extra::{ExtraGeneData, SummaryExporter};
+use crate::gene_priors::{BufferedGeneRow, GeneRowSpool};
 use crate::gene_sets::{Pick, Sets, batch_size};
 use crate::store_meta::WindowAlleles;
 
@@ -49,6 +50,7 @@ pub fn run_table_excluding_masks(
     contig_name: impl Fn(WindowId) -> String + Sync,
     allele_labels: Option<&WindowAlleles<'_>>,
     mut exporter: Option<&mut SummaryExporter>,
+    mut spool: Option<&mut GeneRowSpool>,
     write: &mut impl FnMut(&str) -> Result<(), CoreError>,
 ) -> Result<usize, CoreError> {
     let mut last_window = HashMap::new();
@@ -111,12 +113,22 @@ pub fn run_table_excluding_masks(
             .into_iter()
             .filter_map(|(id, key)| Some((id, key, unfinished.remove(&key)?)))
             .collect();
-        let lines: Vec<String> = complete
-            .par_iter()
-            .map(|(id, gene, g)| format_gene_lines(config, plan, &contig_name(*id), *gene, g))
-            .collect();
-        for text in &lines {
-            write(text)?;
+        if let Some(spool) = spool.as_deref_mut() {
+            let rows: Vec<Vec<BufferedGeneRow>> = complete
+                .par_iter()
+                .map(|(id, gene, g)| collect_gene_rows(config, plan, &contig_name(*id), *gene, g))
+                .collect();
+            for group in rows {
+                spool.push_batch(group)?;
+            }
+        } else {
+            let lines: Vec<String> = complete
+                .par_iter()
+                .map(|(id, gene, g)| format_gene_lines(config, plan, &contig_name(*id), *gene, g))
+                .collect();
+            for text in &lines {
+                write(text)?;
+            }
         }
         if let Some(exp) = exporter.as_deref_mut() {
             for (id, gene, gathered) in &complete {
@@ -225,7 +237,18 @@ fn format_place(
     ))
 }
 
-#[allow(clippy::too_many_lines)]
+fn collect_gene_rows(
+    config: &ExcludedTableConfig<'_>,
+    plan: &GenePlan,
+    chrom: &str,
+    gene: u32,
+    gathered: &GatheredAlleles,
+) -> Vec<BufferedGeneRow> {
+    let mut out = Vec::new();
+    emit_gene_rows(config, plan, chrom, gene, gathered, |row| out.push(row));
+    out
+}
+
 fn format_gene_lines(
     config: &ExcludedTableConfig<'_>,
     plan: &GenePlan,
@@ -234,10 +257,30 @@ fn format_gene_lines(
     gathered: &GatheredAlleles,
 ) -> String {
     let mut text = String::new();
+    emit_gene_rows(config, plan, chrom, gene, gathered, |row| {
+        text.push_str(&row.line);
+        text.push('\n');
+    });
+    text
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_gene_rows(
+    config: &ExcludedTableConfig<'_>,
+    plan: &GenePlan,
+    chrom: &str,
+    gene: u32,
+    gathered: &GatheredAlleles,
+    mut emit: impl FnMut(BufferedGeneRow),
+) {
     let mut alleles: Vec<&(Arc<GeneAllele>, u64)> = gathered.alleles.iter().collect();
     alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
     let Some((name, id)) = config.sets.name(gene).filter(|_| !alleles.is_empty()) else {
-        return text;
+        return;
+    };
+    let gene_id_index = match &config.sets {
+        Sets::Genes(header, _) if header.gene(gene).is_some() => Some(gene),
+        _ => None,
     };
     let (mut func_bits, mut ctrl_bits) = (0_u64, 0_u64);
     for (bit, &mask) in (0_u32..64).zip(config.masks) {
@@ -325,8 +368,16 @@ fn format_gene_lines(
             if res.alleles == 0 && res.low_call_rate == 0 {
                 continue;
             }
-            let _ = write!(text, "{place}\t{mask}\t{max_af}\t{trait_name}");
-            push_result(&mut text, config.case_control, config.options, res);
+            let mut line = format!("{place}\t{mask}\t{max_af}\t{trait_name}");
+            push_result(&mut line, config.case_control, config.options, res);
+            emit(BufferedGeneRow {
+                line,
+                group: (trait_name.clone(), mask.to_owned(), format!("{max_af}")),
+                gene_id_index,
+                gene_symbol: name.to_owned(),
+                gene_id: id.to_owned(),
+                p_value: res.p,
+            });
         }
         let together = |p: fn(&GeneTest) -> Option<f64>| {
             cauchy_combination(func_res.iter().filter_map(p).map(|p| (p, 1.0)))
@@ -336,12 +387,12 @@ fn format_gene_lines(
             && p.is_some()
             && let Some(place) = func_place.as_deref()
         {
-            let _ = write!(text, "{place}\tALL\tNA\t{trait_name}");
-            text.push_str(&"\tNA".repeat(if config.case_control { 12 } else { 10 }));
-            push_number(&mut text, p, true);
+            let mut line = format!("{place}\tALL\tNA\t{trait_name}");
+            line.push_str(&"\tNA".repeat(if config.case_control { 12 } else { 10 }));
+            push_number(&mut line, p, true);
             let skat_o = together(|r| r.p_skato);
             if config.options.skat_o {
-                push_number(&mut text, skat_o, true);
+                push_number(&mut line, skat_o, true);
             }
             if config.options.sbat {
                 let tests = [
@@ -350,20 +401,26 @@ fn format_gene_lines(
                     skat_o,
                     func_sbat,
                 ];
-                push_number(&mut text, func_sbat, true);
+                push_number(&mut line, func_sbat, true);
                 push_number(
-                    &mut text,
+                    &mut line,
                     cauchy_combination(tests.into_iter().flatten().map(|v| (v, 1.0))),
                     true,
                 );
             }
             if config.options.staar_o {
-                push_number(&mut text, together(|r| r.p_staar_o), true);
+                push_number(&mut line, together(|r| r.p_staar_o), true);
             }
-            text.push('\n');
+            emit(BufferedGeneRow {
+                line,
+                group: (trait_name.clone(), "ALL".to_owned(), "NA".to_owned()),
+                gene_id_index,
+                gene_symbol: name.to_owned(),
+                gene_id: id.to_owned(),
+                p_value: p,
+            });
         }
     }
-    text
 }
 
 fn push_result(text: &mut String, case_control: bool, options: GeneTestOptions, result: &GeneTest) {
@@ -389,7 +446,6 @@ fn push_result(text: &mut String, case_control: bool, options: GeneTestOptions, 
     if options.staar_o {
         push_number(text, result.p_staar_o, true);
     }
-    text.push('\n');
 }
 
 fn push_number(text: &mut String, value: Option<f64>, scientific: bool) {

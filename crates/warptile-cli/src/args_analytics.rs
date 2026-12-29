@@ -6,6 +6,7 @@ use clap::{Args, ValueEnum};
 
 use crate::args::{ModalityArg, StoreAccessArgs};
 use crate::args_filter::{FilterArgs, USES_DEFINITIONS, USES_GROUPS};
+use crate::args_gene_priors::GenePriorsArgs;
 
 /// Arguments for `warptile prs` (multi-trait polygenic scores).
 ///
@@ -325,7 +326,7 @@ pub struct GeneTestArgs {
     /// Which alleles to test. The expression is evaluated for each gene, and an allele is tested only
     /// with the genes for which it holds. Without `--mask`, all of these are one mask, `where`.
     #[command(flatten)]
-    pub filter: FilterArgs,
+    pub filter: Box<FilterArgs>,
     /// Annotation with the genes and effects, see `warptile annotate --input`.
     #[arg(long, value_name = "NAME", default_value = "default")]
     pub annotation: String,
@@ -389,7 +390,7 @@ pub struct GeneTestArgs {
     /// weights all alike.
     #[arg(long, value_delimiter = ',', num_args = 1, default_value = "1,25")]
     pub weights: Vec<f64>,
-    /// Test only these genes (symbols or identifiers) or sets of `--set-list`.
+    /// Test only these genes (symbols, identifiers, `@FILE` lists, or sets of `--set-list`).
     #[arg(long, value_delimiter = ',')]
     pub genes: Vec<String>,
     /// Test only alleles on this contig.
@@ -432,6 +433,9 @@ pub struct GeneTestArgs {
     /// Collapsing, negative-control masks, and BED interval filters (`#76`).
     #[command(flatten)]
     pub ergonomics: Box<crate::args_gene_ergonomics::GeneTestErgonomicsArgs>,
+    /// Optional gene-prior weighted FDR (`wBH`) parameters (`#75`).
+    #[command(flatten)]
+    pub priors: GenePriorsArgs,
 }
 
 /// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).

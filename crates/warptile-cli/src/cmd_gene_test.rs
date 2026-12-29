@@ -27,6 +27,7 @@ use crate::gene_ergonomics::{
     CollapseDiagnostics, ExcludedTableConfig, prepare_gene_test_args, run_table_excluding_masks,
     warn_excluded_summary_export,
 };
+use crate::gene_priors::{GenePriors, GeneRowSpool, expand_genes_arg, load_priors};
 use crate::gwas_models::Described;
 use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
@@ -49,6 +50,7 @@ pub(super) struct Gathered {
 #[allow(clippy::too_many_lines)]
 pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
+    args.genes = expand_genes_arg(&args.genes)?;
     let prepared = prepare_gene_test_args(args)?;
     let mut options = options(args)?;
     let (mut engine, mut meta, _keyring) = if options.recessive_compound_het {
@@ -60,6 +62,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     } else {
         open_store_for_query(&args.access).await?
     };
+    let priors = load_priors(&args.priors, &meta.annotations_dir(), &args.annotation)?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
     apply_assume_hom_ref(
         &mut engine,
@@ -126,6 +129,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         case_control: args.traits.case_control,
         options,
         extra: &alleles.extra,
+        with_priors: priors.is_some(),
     };
     let mut exporter = args
         .export_summary
@@ -155,6 +159,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         &excluded,
         allele_labels.as_ref(),
         exporter.as_mut(),
+        priors.as_ref(),
         &mut plan,
     )?;
     let exported_summary = exporter.map(SummaryExporter::commit).transpose()?;
@@ -165,7 +170,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         }
         traits.report_constant(&constant);
     }
-    Ok(finalize_gene_test_result(
+    let mut out = finalize_gene_test_result(
         args,
         &engine,
         &traits,
@@ -179,7 +184,11 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         exported_summary,
         loco_desc,
         started,
-    ))
+    );
+    if let Some(p) = &priors {
+        set(&mut out, "gene_priors", p.describe());
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,6 +202,7 @@ fn run_gene_table(
     excluded: &BTreeSet<String>,
     allele_labels: Option<&crate::store_meta::WindowAlleles>,
     mut exporter: Option<&mut SummaryExporter>,
+    priors: Option<&GenePriors>,
     plan: &mut impl FnMut(Option<ContigId>) -> Result<GenePlan, CoreError>,
 ) -> Result<(usize, CollapseDiagnostics), CoreError> {
     let mut file = OutputFile::create(&args.out)?;
@@ -233,6 +243,7 @@ fn run_gene_table(
             })
         })
         .transpose()?;
+    let mut spool: Option<GeneRowSpool> = priors.map(|_| GeneRowSpool::new()).transpose()?;
     let mut tested_sets = 0_usize;
     for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
@@ -251,6 +262,7 @@ fn run_gene_table(
                     name,
                     allele_labels,
                     exporter.as_deref_mut(),
+                    spool.as_mut(),
                     &mut write,
                 )?
             } else {
@@ -261,11 +273,15 @@ fn run_gene_table(
                     name,
                     allele_labels,
                     exporter.as_deref_mut(),
+                    spool.as_mut(),
                     &mut write,
                 )?
             };
             tested_sets = tested_sets.saturating_add(sets);
         }
+    }
+    if let (Some(priors), Some(spool)) = (priors, spool) {
+        spool.write_with_fdr(&mut write, priors)?;
     }
     file.commit()?;
     Ok((tested_sets, diagnostics))

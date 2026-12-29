@@ -340,4 +340,86 @@ chr1\t40000\t.\tA\tG\t.\t.\tCSQ=G|synonymous_variant|LOW|GENE_ONLY_SYN|ENSG_O|Tr
         assert!(String::from_utf8_lossy(&out.stderr).contains(expected_substr));
         assert!(!store.path("bad_ctrl.tsv").exists());
     }
+
+    // 6. M4 combined glue: `--gene-priors` + `--control-mask` + `--genes @FILE` emit matching
+    //    column counts (`PRIOR_W`, `Q_BH`, `Q_WBH`) on every row and preserve `MASK = ALL` parity.
+    let priors_path = store.write(
+        "priors.tsv",
+        "GENE\tSCORE\nGENE_FUNC\t0.95\nGENE_SYN\t0.05\n",
+    );
+    let panel_path = store.write("panel.txt", "GENE_FUNC\nGENE_SYN\n");
+    let panel_arg = format!("@{panel_path}");
+    let priors_base = store.path_str("priors_base.tsv");
+    let priors_ctrl = store.path_str("priors_ctrl.tsv");
+    store.run(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &qt_path,
+            "--mask",
+            "M1=HIGH",
+            "--mask",
+            "M2=MODERATE",
+            "--max-af",
+            "0.1",
+            "--gene-p",
+            "--gene-priors",
+            &priors_path,
+            "--genes",
+            &panel_arg,
+            "--out",
+            &priors_base,
+        ],
+    );
+    store.run(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &qt_path,
+            "--mask",
+            "M1=HIGH",
+            "--mask",
+            "M2=MODERATE",
+            "--control-mask",
+            "N=synonymous_variant",
+            "--max-af",
+            "0.1",
+            "--gene-p",
+            "--gene-priors",
+            &priors_path,
+            "--genes",
+            &panel_arg,
+            "--out",
+            &priors_ctrl,
+        ],
+    );
+    let ctrl_raw = std::fs::read_to_string(&priors_ctrl).unwrap();
+    let expected_cols = ctrl_raw.lines().next().unwrap().split('\t').count();
+    for (idx, line) in ctrl_raw.lines().enumerate() {
+        assert_eq!(
+            line.split('\t').count(),
+            expected_cols,
+            "row {idx} column count mismatch with --gene-priors + --control-mask: {line}"
+        );
+    }
+    let base_priors_rows = read_tsv(&priors_base);
+    let ctrl_priors_rows = read_tsv(&priors_ctrl);
+    assert!(
+        ctrl_priors_rows
+            .iter()
+            .any(|r| r["MASK"] == "N" && r["PRIOR_W"] != "NA" && r["Q_WBH"] != "NA"),
+        "control mask row must receive PRIOR_W and Q_WBH"
+    );
+    let all_base: Vec<_> = base_priors_rows
+        .iter()
+        .filter(|r| r["MASK"] == "ALL")
+        .collect();
+    let all_ctrl: Vec<_> = ctrl_priors_rows
+        .iter()
+        .filter(|r| r["MASK"] == "ALL")
+        .collect();
+    assert_eq!(
+        all_base, all_ctrl,
+        "MASK = ALL (including PRIOR_W/Q_BH/Q_WBH) must match with and without --control-mask"
+    );
 }

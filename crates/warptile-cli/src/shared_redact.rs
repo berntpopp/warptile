@@ -59,6 +59,17 @@ fn without_annotation_source(header: &[u8]) -> Result<Option<Vec<u8>>, CoreError
     for file in files.into_iter().flatten() {
         remove(file, &["file", "path"]);
     }
+    let gene_tables = origin.get_mut("gene_tables").and_then(Value::as_array_mut);
+    for table in gene_tables.into_iter().flatten() {
+        remove(table, &["file", "path"]);
+    }
+    let merged = origin.get_mut("merged").and_then(Value::as_array_mut);
+    for entry in merged.into_iter().flatten() {
+        let mfiles = entry.get_mut("files").and_then(Value::as_array_mut);
+        for file in mfiles.into_iter().flatten() {
+            remove(file, &["file", "path"]);
+        }
+    }
     remove(&mut origin, &["file", "path"]);
     if let Some(vep) = origin.get_mut("vep") {
         remove(vep, &["program", "arguments"]);
@@ -112,6 +123,8 @@ mod tests {
         let origin = json!({
             "warptile": "1",
             "files": [{"file": "Smith.vcf", "path": "/x/Smith.vcf", "sha256": "ab", "format": "vcf"}],
+            "gene_tables": [{"file": "Smith_ncs.tsv", "path": "/x/Smith_ncs.tsv", "sha256": "cd", "format": "gene_table"}],
+            "merged": [{"files": [{"file": "Smith_nvs.tsv", "path": "/x/Smith_nvs.tsv", "sha256": "ef", "format": "table"}], "fields": ["nvs"]}],
             "vep": {"program": "/home/smith/vep", "arguments": ["--cache"]},
             "annotator": ["##VEP=\"v110\" cache=\"/home/smith\"", "##SnpEffCmd=\"x Smith.vcf\""],
         });
@@ -128,6 +141,8 @@ mod tests {
         let expected = json!({
             "warptile": "1",
             "files": [{"sha256": "ab", "format": "vcf"}],
+            "gene_tables": [{"sha256": "cd", "format": "gene_table"}],
+            "merged": [{"files": [{"sha256": "ef", "format": "table"}], "fields": ["nvs"]}],
             "vep": {},
             "annotator": ["##VEP=\"v110\""],
         });

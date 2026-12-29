@@ -8,12 +8,14 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 pub use crate::annotation_effects::{Effect, Impact, LofConfidence};
+use crate::annotation_gene_table::GeneFields;
 use crate::annotation_numbers::{NumberColumn, number_cell};
 use crate::annotation_rules::NumberRule;
 use crate::annotation_source::warn_if_outdated;
@@ -70,6 +72,10 @@ pub struct LayerHeader {
     /// A field has the largest number, but another one counts by its name: the version that wrote the
     /// file had no rules.
     pub ignores_rules: bool,
+    /// Optional gene-level numeric and text columns indexed by `GeneId`.
+    pub gene_fields: Arc<GeneFields>,
+    /// File wire version when decoded from disk (keeps in-place header updates magic-compatible).
+    pub wire_version: Option<usize>,
 }
 
 /// Annotation of the sites of one window.
@@ -78,9 +84,9 @@ pub struct LayerWindow {
     pub sites: SiteBlock,
     /// Per site, `None` if the input did not have it.
     pub rows: Vec<Option<Vec<GeneEffect>>>,
-    /// The numeric fields.
+    /// The numeric fields (variant-level, plus gene-level columns materialized on decode).
     pub numbers: Vec<NumberColumn>,
-    /// The text fields.
+    /// The text fields (variant-level, plus gene-level columns materialized on decode).
     pub text: WindowText,
 }
 
@@ -92,7 +98,15 @@ pub struct GeneEffect {
 }
 
 impl LayerWindow {
-    fn encode(&self, window: WindowId, header: &LayerHeader) -> Result<RawBlock, CoreError> {
+    /// Encodes this window as an uncompressed block.
+    ///
+    /// # Errors
+    /// Returns encoding errors.
+    pub(crate) fn encode(
+        &self,
+        window: WindowId,
+        header: &LayerHeader,
+    ) -> Result<RawBlock, CoreError> {
         let sites = self.sites.raw();
         let mut w = WireWriter::with_capacity(sites.len().saturating_mul(2));
         w.write_bytes_u32(sites)?;
@@ -104,15 +118,19 @@ impl LayerWindow {
             w.write_varint_u64(entry.gene.into());
             w.write_varint_u64(entry.effect.into());
         }
-        for column in &self.numbers {
+        let var_nums = self
+            .numbers
+            .get(..header.variant_field_count())
+            .unwrap_or(&self.numbers);
+        for column in var_nums {
             column.encode_best(&mut w);
         }
         if header.version() > 0 {
-            for column in &self.numbers {
+            for column in var_nums {
                 column.encode_exceptions(&self.rows, &mut w);
             }
         }
-        self.text.encode(&header.text_fields, &mut w);
+        self.text.encode(header.variant_text_fields(), &mut w);
         Ok(RawBlock {
             window,
             count: self.sites.count(),
@@ -146,7 +164,7 @@ impl LayerWindow {
             }
             rows.push(Some(row));
         }
-        let numbers = header.fields.iter();
+        let numbers = header.variant_fields().iter();
         let mut numbers = numbers
             .map(|_| NumberColumn::decode_best(&mut cur, count))
             .collect::<Result<Vec<_>, CoreError>>()?;
@@ -155,7 +173,16 @@ impl LayerWindow {
                 column.decode_exceptions(&rows, header.rule(i), &mut cur)?;
             }
         }
-        let text = WindowText::decode(&mut cur, &rows, &header.text_fields)?;
+        header
+            .gene_fields
+            .append_window_numbers(&rows, &mut numbers);
+        let text = header.gene_fields.decode_window_text(
+            &mut cur,
+            raw,
+            &rows,
+            header.variant_text_fields(),
+            &header.text_fields,
+        )?;
         if !cur.is_eof() {
             return Err(CoreError::Codec(
                 "annotation layer: a block is longer than its content".to_owned(),
@@ -204,9 +231,12 @@ impl LayerHeader {
         self.rules.get(field).copied().unwrap_or_default()
     }
 
-    /// Whether another number than the largest counts for a field, by its rule or its name.
+    /// Whether another number than the largest counts for a variant field, by its rule or its name.
     fn needs_rules(&self) -> bool {
-        let of_names = self.fields.iter().map(|name| NumberRule::of_name(name));
+        let of_names = self
+            .variant_fields()
+            .iter()
+            .map(|name| NumberRule::of_name(name));
         let mut all = self.rules.iter().copied().chain(of_names);
         all.any(|rule| rule != NumberRule::Largest)
     }
@@ -405,15 +435,22 @@ impl AnnotationLayer {
 
 impl LayerHeader {
     /// Position in [`VERSIONS`] of the oldest version that can hold the layer.
-    fn version(&self) -> usize {
+    pub fn version(&self) -> usize {
+        if let Some(v) = self.wire_version {
+            return v;
+        }
         if !self.ignores_rules && self.needs_rules() {
             return 2;
         }
-        let has_numbers_per_gene = !self.fields.is_empty() && !self.has_united_numbers;
-        usize::from(has_numbers_per_gene || !self.text_fields.is_empty())
+        let has_numbers_per_gene = !self.variant_fields().is_empty() && !self.has_united_numbers;
+        usize::from(has_numbers_per_gene || !self.variant_text_fields().is_empty())
     }
 
-    fn encode(&self) -> Result<Vec<u8>, CoreError> {
+    /// Serializes the header, including any optional trailing gene-field block.
+    ///
+    /// # Errors
+    /// Returns encoding errors.
+    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
         let mut w = WireWriter::new();
         w.write_str_u32(&self.origin.to_string())?;
         let count = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
@@ -428,18 +465,20 @@ impl LayerHeader {
             w.write_u8(effect.lof as u8);
             w.write_str_u32(&effect.terms)?;
         }
-        w.write_varint_u64(count(self.fields.len()));
-        for field in &self.fields {
+        let var_fields = self.variant_fields();
+        w.write_varint_u64(count(var_fields.len()));
+        for field in var_fields {
             w.write_str_u32(field)?;
         }
         if self.version() > 0 {
-            TextField::encode_all(&self.text_fields, &mut w)?;
+            TextField::encode_all(self.variant_text_fields(), &mut w)?;
         }
         if self.version() > 1 {
-            for field in 0..self.fields.len() {
+            for field in 0..var_fields.len() {
                 w.write_u8(self.rule(field).code());
             }
         }
+        self.gene_fields.encode(self.genes.len(), &mut w)?;
         Ok(w.into_bytes())
     }
 
@@ -449,6 +488,7 @@ impl LayerHeader {
             .map_err(|e| CoreError::Codec(format!("annotation layer origin: {e}")))?;
         let mut out = Self {
             origin,
+            wire_version: Some(version),
             ..Self::default()
         };
         for _ in 0..cur.read_varint_u64()? {
@@ -478,17 +518,29 @@ impl LayerHeader {
                     out.rules.push(NumberRule::from_code(cur.read_u8()?)?);
                 }
             }
+        }
+        if !cur.is_eof() {
+            let gf = GeneFields::decode(&mut cur, out.genes.len(), &out.fields, &out.text_fields)?;
             if !cur.is_eof() {
                 return Err(CoreError::Codec(
                     "annotation layer: the header is longer than its content".to_owned(),
                 ));
             }
+            out.set_gene_fields(gf)?;
         }
         Ok(out)
     }
 }
 
-fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
+/// Magic bytes for wire format `version` (`0`, `1`, or `2`).
+#[must_use]
+pub const fn magic_for_version(version: usize) -> Magic {
+    match (version, VERSIONS) {
+        (0, [m, _, _]) | (1, [_, m, _]) | (_, [_, _, m]) => m,
+    }
+}
+
+pub(crate) fn layer_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
     layer_file::named_path(dir, name, "annotation layer", EXTENSION)
 }
 
@@ -515,12 +567,7 @@ pub fn write_layer(
         .iter()
         .map(|(id, window)| window.encode(*id, header))
         .collect::<Result<Vec<_>, _>>()?;
-    let [first, second, third] = VERSIONS;
-    let version = match header.version() {
-        0 => first,
-        1 => second,
-        _ => third,
-    };
+    let version = magic_for_version(header.version());
     let pending = crate::annotation_run::cache::take_pending_vep_seen(dir, name);
     let written = layer_file::write(&path, version, &header.encode()?, &blocks)?;
     if header.origin.get("vep").is_none() {
@@ -570,10 +617,12 @@ pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreE
         if keep.iter().flatten().all(|k| *k) {
             continue;
         }
+        let saved = layer.header.detach_gene_fields();
+        let var_texts = layer.header.text_fields.clone();
         for ((_, window), keep) in windows.iter_mut().zip(&keep) {
+            window.numbers.truncate(layer.header.fields.len());
             // Also those that lose nothing, as the dictionary of the layer can change.
-            let fields = &layer.header.text_fields;
-            let texts = window.text.draft(&window.rows, fields, keep)?;
+            let texts = window.text.draft(&window.rows, &var_texts, keep)?;
             if !keep.iter().all(|k| *k) {
                 let mut sites = window.sites.sites()?;
                 retain(&mut sites, keep);
@@ -586,9 +635,9 @@ pub fn erase_alleles(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreE
             window.text = WindowText::build(&window.rows, texts)?;
         }
         windows.retain(|(_, window)| window.sites.count() > 0);
-        let names = layer.header.text_fields.iter().map(|f| f.name.clone());
-        let names: Vec<String> = names.collect();
+        let names: Vec<String> = var_texts.iter().map(|f| f.name.clone()).collect();
         layer.header.text_fields = share_texts(&names, &mut windows);
+        layer.header.set_gene_fields(saved)?;
         write_layer(dir, &name, &layer.header, &windows)?;
     }
     Ok(())

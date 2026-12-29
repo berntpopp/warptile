@@ -48,6 +48,12 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 }
 
 async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
+    if args.gene_table.is_some() {
+        return crate::annotation_gene_table::run_gene_table(args).await;
+    }
+    if args.merge {
+        return crate::annotation_merge::run_merge(args).await;
+    }
     if args.refresh || args.vep.is_some() || !args.input.is_empty() {
         return import(args).await;
     }
@@ -78,9 +84,48 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 }
 
 /// Joins the alleles of files with those of the store and writes a layer.
+#[allow(clippy::too_many_lines)]
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
+    let existing_layer = match AnnotationLayer::open(&dir, &args.name) {
+        Ok(layer) => layer,
+        Err(err) if !args.refresh && args.vep.is_none() => {
+            warn!(
+                "existing annotation {:?} is unreadable ({err}); overwriting it without \
+                 preserving prior gene-level fields",
+                args.name
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    let had_merged_columns = existing_layer
+        .as_ref()
+        .is_some_and(|l| l.header.origin.get("merged").is_some());
+    if args.vep.is_some() && !args.full_refresh && had_merged_columns {
+        return Err(CoreError::Codec(format!(
+            "annotation {:?} contains variant columns attached via `annotate --merge`; pass \
+             `--full-refresh` to rebuild it from VEP and then re-apply `annotate --merge`",
+            args.name
+        )));
+    }
+    if had_merged_columns && !args.refresh {
+        warn!(
+            "annotation {:?} previously had variant columns attached via `annotate --merge`; \
+             re-apply `warptile annotate --name {} --merge ...` after this import to restore them",
+            args.name, args.name
+        );
+    }
+    let preserved_gene_fields = existing_layer
+        .filter(|l| !l.header.gene_fields.is_empty())
+        .map(|l| {
+            (
+                l.header.genes,
+                (*l.header.gene_fields).clone(),
+                l.header.origin.get("gene_tables").cloned(),
+            )
+        });
     let plan = plan(args, &dir)?;
     check_text_fields(&plan)?;
     let options = InputOptions {
@@ -153,7 +198,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     if let Some(vep) = &vep {
         set_value(&mut origin, "vep", vep.describe());
     }
-    let header = LayerHeader {
+    let mut header = LayerHeader {
         origin: origin.clone(),
         genes: input.genes.values,
         effects: input.effects.values,
@@ -162,7 +207,33 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         rules: plan.rules,
         has_united_numbers: false,
         ignores_rules: false,
+        ..LayerHeader::default()
     };
+    if let Some((old_genes, old_gf, old_gt_origin)) = preserved_gene_fields {
+        let reserved: BTreeSet<&str> = header
+            .fields
+            .iter()
+            .map(String::as_str)
+            .chain(header.text_fields.iter().map(|t| t.name.as_str()))
+            .collect();
+        let (remapped, unmapped_new_genes) =
+            old_gf.remap_genes(&old_genes, &header.genes, &reserved);
+        if !remapped.is_empty() {
+            if unmapped_new_genes > 0 {
+                warn!(
+                    "annotation {:?}: {unmapped_new_genes} new gene(s) introduced during refresh \
+                     have missing (NA) values for preserved gene-level fields; re-run `warptile \
+                     annotate --name {} --gene-table ...` to populate them",
+                    args.name, args.name
+                );
+            }
+            header.set_gene_fields(remapped)?;
+            if let Some(gt) = old_gt_origin {
+                set_value(&mut origin, "gene_tables", gt);
+                header.origin = origin.clone();
+            }
+        }
+    }
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(build_import_report(
         &args.name,
