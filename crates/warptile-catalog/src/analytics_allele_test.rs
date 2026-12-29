@@ -17,7 +17,7 @@ use crate::analytics_null::Null;
 use crate::analytics_planes::{Coded, Planes, commonest};
 use crate::analytics_shared::{Fitted, by_block, project};
 use crate::analytics_sites::SiteGenotypes;
-use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa};
+use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa, logistic_spa_shifted};
 use crate::analytics_stats::{chi_square_1_tail, fisher_exact_two_sided};
 
 /// Dosages of an allele for the subjects of a trait.
@@ -520,29 +520,43 @@ impl Trait {
         cache: &mut Option<(Vec<u32>, Option<Null>)>,
         firth_p_threshold: f64,
     ) -> Option<(CaseControlTest, Estimate)> {
-        // Check `|Z| <= SPA_Z_CUTOFF` via the fast `close` projection before paying for a
-        // `null_without(missing)` refit when only a few subjects are missing (#35 Part A M1).
-        let mut fast_found = projection;
+        let exact_effort = crate::analytics_case_control::Effort {
+            always_firth: true,
+            visit_all: effort.visit_all,
+        };
+        // Fast Woodbury `Close` path: evaluate `O(k)` SPA directly using `close.lower` and
+        // `close.step` without allocating or IRLS-refitting `null_without(missing)` (`#79`).
         if !missing.is_empty()
             && self.relatives.is_none()
             && self.null.fitted
             && let Some(close) = close
         {
-            let found = fast_found
-                .take()
-                .or_else(|| close.project(&self.y, &coded.others))?;
-            if let Some(variance) = found.variance() {
-                let z = found.score / variance.sqrt();
-                if z.is_finite() && z.abs() <= SPA_Z_CUTOFF {
-                    let est = Estimate {
-                        beta: found.score / variance,
-                        se: variance.sqrt().recip(),
-                        z,
-                    };
-                    return Some((CaseControlTest::Score, est));
-                }
+            let found = projection.or_else(|| close.project(&self.y, &coded.others))?;
+            let variance = found.variance()?;
+            let spa = logistic_spa_shifted(
+                &self.null,
+                &self.rows,
+                &coded.others,
+                found.score,
+                variance,
+                &found.explained,
+                SPA_Z_CUTOFF,
+                Some((&close.lower, &close.step)),
+            )?;
+            if !spa.used_spa {
+                return Some((CaseControlTest::Score, spa.estimate));
             }
-            fast_found = Some(found);
+            if spa.p_value >= firth_p_threshold {
+                return Some((CaseControlTest::Spa, spa.estimate));
+            }
+            if let Some(hit) = self.test_without(close, missing, coded, exact_effort, Some(found)) {
+                return Some(hit);
+            }
+            if cache.as_ref().is_none_or(|(key, _)| key != missing) {
+                *cache = Some((missing.to_vec(), self.null_without(missing)));
+            }
+            let null = cache.as_ref()?.1.as_ref()?;
+            return self.test(null, coded, exact_effort, None);
         }
         let null = if missing.is_empty() {
             &self.null
@@ -557,13 +571,7 @@ impl Trait {
         if !null.fitted {
             return self.test(null, coded, effort, None);
         }
-        let found = if let Some(found) = fast_found {
-            found
-        } else if let Some(close) = close {
-            close.project(&self.y, &coded.others)?
-        } else {
-            null.project(&coded.others, &self.rows)?
-        };
+        let found = projection.or_else(|| null.project(&coded.others, &self.rows))?;
         let variance = found.variance()?;
         let spa = logistic_spa(
             null,
@@ -581,10 +589,6 @@ impl Trait {
             return Some((CaseControlTest::Spa, spa.estimate));
         }
         // Significant hit (`P_SPA < firth_p_threshold`): escalate to exact Firth for unbiased BETA/SE/P.
-        let exact_effort = crate::analytics_case_control::Effort {
-            always_firth: true,
-            visit_all: effort.visit_all,
-        };
         self.test(null, coded, exact_effort, Some(found))
     }
 }
