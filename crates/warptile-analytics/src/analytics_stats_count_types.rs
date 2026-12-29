@@ -3,7 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
+use warptile_catalog::query::QueryContext;
+use warptile_catalog::query_window::{RegionRequest, Visit, WindowScan};
+use warptile_core::{
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, PrecedenceOrder,
+    SubjectStripeId, VariantClass, WindowId,
+};
 
 use crate::analytics_qc::classify_ts_tv;
 use crate::analytics_sites::SiteGenotypes;
@@ -18,6 +23,8 @@ pub(crate) const GT_ABSENT: u8 = 0x08;
 pub(crate) const GT_HAPLOID: u8 = 0x10;
 /// Flag bit: subject carries at least one spanning deletion (`*`) copy.
 pub(crate) const GT_STAR: u8 = 0x20;
+/// Flag bit: subject carries two spanning deletion (`*/*`) copies (exact from `LocusState::star_two`).
+pub(crate) const GT_STAR_TWO: u8 = 0x40;
 
 /// Populates `buf` with ploidy- and star-aware genotype state bytes for all indexed subjects.
 ///
@@ -65,10 +72,10 @@ pub(crate) fn fill_site_gt_states(site: &SiteGenotypes, buf: &mut [u8]) {
     }
 }
 
-/// Computes `(alt_copies, non_star_copies)` for one subject's state byte, given `zero_star_an`
-/// (`0` when `0/*`-vs-`*/*` diploid zero-dosage star subjects are `*/*`, `1` when `0/*`).
+/// Computes exact `(alt_copies, non_star_copies)` for one subject's state byte (with exact
+/// [`GT_STAR_TWO`] resolved from [`warptile_catalog::query_eval::LocusState::star_two`]).
 #[must_use]
-pub(crate) const fn subject_ac_an(state: u8, zero_star_an: u64) -> (u64, u64) {
+pub(crate) const fn subject_ac_an(state: u8) -> (u64, u64) {
     if (state & (GT_ABSENT | GT_MISSING)) != 0 {
         return (0, 0);
     }
@@ -85,37 +92,62 @@ pub(crate) const fn subject_ac_an(state: u8, zero_star_an: u64) -> (u64, u64) {
     } else if has_star {
         if dosage >= 1 {
             (1, 1)
+        } else if (state & GT_STAR_TWO) != 0 {
+            (0, 0)
         } else {
-            (0, zero_star_an)
+            (0, 1)
         }
     } else {
         (dosage, 2)
     }
 }
 
-/// Infers the per-subject non-star `AN` (`0` for `*/*`, `1` for `0/*`) for diploid subjects with
-/// `dosage == 0` and `GT_STAR` using the site's exact `star_ac`.
-#[must_use]
-pub(crate) fn infer_zero_star_an(gt_buf: &[u8], site_star_ac: u64) -> u64 {
-    let mut known_star = 0_u64;
-    let mut zero_star_dip = 0_u64;
-    for &s in gt_buf {
-        if (s & (GT_ABSENT | GT_MISSING)) != 0 || (s & GT_STAR) == 0 {
-            continue;
-        }
-        let dosage = s & GT_DOSAGE_MASK;
-        if (s & GT_HAPLOID) != 0 {
-            if dosage == 0 {
-                known_star = known_star.saturating_add(1);
-            }
-        } else if dosage >= 1 {
-            known_star = known_star.saturating_add(1);
-        } else {
-            zero_star_dip = zero_star_dip.saturating_add(1);
+/// Resolves exact per-subject `*/*` (`GT_STAR_TWO`) vs `0/*` copies from `WindowScan` whenever
+/// a site has diploid zero-dosage `GT_STAR` subjects (no-op on non-star sites).
+pub(crate) fn resolve_exact_star_two(
+    ctx: QueryContext<'_>,
+    subjects: &[GlobalSubjectId],
+    window: WindowId,
+    pos: u32,
+    uid: AlleleUid,
+    modality: Option<ModalitySlot>,
+    gt_buf: &mut [u8],
+) -> Result<(), CoreError> {
+    let mut ambiguous: Vec<(usize, SubjectStripeId, LocalSubjectId)> = Vec::new();
+    for (sidx, &s) in gt_buf.iter().enumerate() {
+        if (s & (GT_ABSENT | GT_MISSING | GT_HAPLOID)) == 0
+            && (s & GT_STAR) != 0
+            && (s & GT_DOSAGE_MASK) == 0
+            && let Some(&sub) = subjects.get(sidx)
+        {
+            ambiguous.push((sidx, sub.stripe_id()?, sub.local_id()));
         }
     }
-    let rem = site_star_ac.saturating_sub(known_star);
-    u64::from(!(zero_star_dip > 0 && rem >= zero_star_dip.saturating_mul(2)))
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let only_uid = BTreeSet::from([uid]);
+    let req = RegionRequest {
+        contig: window.contig,
+        range: pos..pos.saturating_add(1),
+        order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+        only: modality,
+        alleles: Some(&only_uid),
+    };
+    let mut ws = WindowScan::load(ctx, window, &req)?;
+    ws.visit(|visit| {
+        if let Visit::Stripe { scan, .. } = visit {
+            for &(sidx, stripe, local) in &ambiguous {
+                if stripe == scan.stripe
+                    && scan.state.star_two.contains(local.0)
+                    && let Some(slot) = gt_buf.get_mut(sidx)
+                {
+                    *slot |= GT_STAR_TWO;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Variant allele class matching `bcftools stats` / `bcftools +counts` + SV split.

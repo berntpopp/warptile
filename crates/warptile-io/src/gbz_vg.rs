@@ -324,7 +324,23 @@ fn decode_gbwt_bwt(
     } else {
         cur.read_byte_vec(MAX_GBZ_DECOMPRESSED_BYTES)?
     };
+    let expected_records = header
+        .alphabet_size
+        .checked_sub(header.offset)
+        .ok_or_else(|| {
+            CoreError::Codec(format!(
+                "VG GBWT offset ({}) exceeds alphabet_size ({})",
+                header.offset, header.alphabet_size
+            ))
+        })?;
+    let actual_records = u64::try_from(index.values.len()).unwrap_or(u64::MAX);
+    if actual_records != expected_records {
+        return Err(CoreError::Codec(format!(
+            "VG GBWT BWT record count ({actual_records}) != alphabet_size - offset ({expected_records})"
+        )));
+    }
     let mut records = Vec::with_capacity(index.values.len());
+    let mut total_edges = 0_u64;
     let mut total_runs = 0_u64;
     let mut total_entries = 0_u64;
     for (i, &start_u64) in index.values.iter().enumerate() {
@@ -345,7 +361,7 @@ fn decode_gbwt_bwt(
                 data.len()
             ))
         })?;
-        let rec = GbwtRecord::decode(slice, &mut total_runs)?;
+        let rec = GbwtRecord::decode(slice, actual_records, &mut total_edges, &mut total_runs)?;
         total_entries =
             total_entries
                 .checked_add(rec.total_len())
@@ -599,3 +615,7 @@ fn extract_walks(
     }
     Ok(walks)
 }
+
+#[cfg(test)]
+#[path = "gbz_vg_tests.rs"]
+mod tests;

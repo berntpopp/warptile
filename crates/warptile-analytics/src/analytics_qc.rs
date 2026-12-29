@@ -16,14 +16,17 @@ use scan::{BufferedAllele, QcScanState, SampleAcc};
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::query_window::RegionRequest;
 use warptile_core::{
-    AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, PrecedenceOrder, VariantClass,
-    WindowId,
+    AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, PrecedenceOrder, SexKaryotype,
+    VariantClass, WindowId,
 };
 
 use crate::AnalyticsEngine as _;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
-use crate::analytics_stats_count::types::{fill_site_gt_states, infer_zero_star_an, subject_ac_an};
+use crate::analytics_stats_count::types::{
+    GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR, fill_site_gt_states,
+    resolve_exact_star_two, subject_ac_an,
+};
 use types::{KinshipAcc, f64_u64};
 pub use types::{
     QcAlleleBases, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics, QcTrio, QcTrioMetrics,
@@ -70,8 +73,24 @@ pub(crate) fn run_single_pass_qc(
     let index = SubjectIndex::new(options.subjects.clone())?;
     let kinship = (options.compute_kinship && (2..=MAX_INLINE_KINSHIP_SAMPLES).contains(&n))
         .then(|| KinshipAcc::new(n));
+    let no_y_mask: Vec<bool> = index
+        .subjects
+        .iter()
+        .map(|&s| {
+            matches!(
+                engine.subject_karyotype(s),
+                Ok(SexKaryotype::XX | SexKaryotype::XO)
+            )
+        })
+        .collect();
+    let is_female_x: Vec<bool> = index
+        .subjects
+        .iter()
+        .map(|&s| matches!(engine.subject_karyotype(s), Ok(SexKaryotype::XX)))
+        .collect();
     let mut scan = QcScanState {
         options,
+        is_female_x,
         samples: (0..n).map(|_| SampleAcc::default()).collect(),
         sites_out: Vec::new(),
         kinship,
@@ -89,103 +108,192 @@ pub(crate) fn run_single_pass_qc(
     let mut gt_buf = vec![0_u8; n];
     let mut pos_group: Vec<BufferedAllele> = Vec::new();
 
-    // Neutral karyotypes on X/Y prevent circularity from stated sex; autosomes/M use regular ctx.
+    // Main pass uses stated karyotypes for accurate AC/AN/AF, female-only chrX HWE, and
+    // male-vs-female chrY missingness (H-1, H-2). Sex-inference uses neutral karyotypes ONLY on
+    // non-PAR chrX/chrY windows to avoid circularity from stated sex.
     let windows = engine.gwas_windows(GwasRegion::default());
-    engine.with_default_karyotypes(|neutral_ctx| {
-        let regular_ctx = engine.query_context();
-        regular_ctx.ensure_hydrated()?;
-        neutral_ctx.ensure_hydrated()?;
-        let par = neutral_ctx.manifest.par.clone();
+    let mut sex_windows: Vec<(WindowId, ContigPloidyKind)> = Vec::new();
+    let regular_ctx = engine.query_context();
+    regular_ctx.ensure_hydrated()?;
+    let par = regular_ctx.manifest.par.clone();
 
-        for &window in &windows {
-            if let Some(allowed) = &options.allowed_alleles
-                && !allowed.contains_key(&window)
-            {
-                continue;
-            }
-            let kind = regular_ctx.manifest.contig_kind(window.contig);
-            if kind == ContigPloidyKind::Autosome
-                && let Some(prim) = &options.primary_autosomes
-                && !prim.contains(&window.contig)
-            {
-                continue;
-            }
-            let win_alleles = options
-                .allowed_alleles
-                .as_ref()
-                .and_then(|map| map.get(&window));
-            let win_ts_tv = bases_for_window(window)?;
-            let request = RegionRequest {
-                contig: window.contig,
-                range: 0..u32::MAX,
-                order: PrecedenceOrder::default_for_class(VariantClass::Snv),
-                only: options.modality,
-                alleles: win_alleles,
-            };
-            let active_ctx = match kind {
-                ContigPloidyKind::ChrX | ContigPloidyKind::ChrY => neutral_ctx,
-                _ => regular_ctx,
-            };
-            let is_par_at = |pos: u32| match kind {
-                ContigPloidyKind::ChrX => par.is_x_par(pos),
-                ContigPloidyKind::ChrY => par.is_y_par(pos),
-                _ => false,
-            };
-            engine.leaving_tile_cache(window, || {
-                for_each_site(
-                    active_ctx,
-                    &index,
-                    window,
-                    &request,
-                    |site: &mut SiteGenotypes| {
-                        let Some(uid) = site.uid else {
-                            return Ok(());
-                        };
-                        if let Some(prev) = pos_group.first()
-                            && prev.pos != site.pos
-                        {
-                            scan.flush_position_group(
-                                window.contig,
-                                kind,
-                                is_par_at(prev.pos),
-                                &pos_group,
-                            );
-                            pos_group.clear();
-                        }
-                        scan.total_sites = scan.total_sites.saturating_add(1);
-                        fill_site_gt_states(site, &mut gt_buf);
-                        let zero_star_an = infer_zero_star_an(&gt_buf, site.star_ac);
-                        let (mut ac, mut an) = (0_u64, 0_u64);
-                        for &s in &gt_buf {
-                            let (alt_c, called_n) = subject_ac_an(s, zero_star_an);
-                            ac = ac.saturating_add(alt_c);
-                            an = an.saturating_add(called_n);
-                        }
-                        let af = if an > 0 {
-                            f64_u64(ac) / f64_u64(an)
-                        } else {
-                            0.0
-                        };
-                        pos_group.push(BufferedAllele {
-                            pos: site.pos,
-                            uid,
-                            gt: gt_buf.clone(),
-                            ts_tv: win_ts_tv.get(&uid).copied().flatten(),
-                            ac,
-                            an,
-                            af,
-                        });
-                        Ok(())
-                    },
-                )
-            })?;
-            if let Some(first) = pos_group.first() {
-                scan.flush_position_group(window.contig, kind, is_par_at(first.pos), &pos_group);
-                pos_group.clear();
-            }
+    for &window in &windows {
+        if let Some(allowed) = &options.allowed_alleles
+            && !allowed.contains_key(&window)
+        {
+            continue;
         }
-        Ok(())
-    })?;
+        let kind = regular_ctx.manifest.contig_kind(window.contig);
+        if kind == ContigPloidyKind::Autosome
+            && let Some(prim) = &options.primary_autosomes
+            && !prim.contains(&window.contig)
+        {
+            continue;
+        }
+        if matches!(kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY) {
+            sex_windows.push((window, kind));
+        }
+        let win_alleles = options
+            .allowed_alleles
+            .as_ref()
+            .and_then(|map| map.get(&window));
+        let win_ts_tv = bases_for_window(window)?;
+        let request = RegionRequest {
+            contig: window.contig,
+            range: 0..u32::MAX,
+            order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+            only: options.modality,
+            alleles: win_alleles,
+        };
+        let is_par_at = |pos: u32| match kind {
+            ContigPloidyKind::ChrX => par.is_x_par(pos),
+            ContigPloidyKind::ChrY => par.is_y_par(pos),
+            _ => false,
+        };
+        engine.leaving_tile_cache(window, || {
+            for_each_site(
+                regular_ctx,
+                &index,
+                window,
+                &request,
+                |site: &mut SiteGenotypes| {
+                    let Some(uid) = site.uid else {
+                        return Ok(());
+                    };
+                    if let Some(prev) = pos_group.first()
+                        && prev.pos != site.pos
+                    {
+                        scan.flush_position_group(
+                            window.contig,
+                            kind,
+                            is_par_at(prev.pos),
+                            &pos_group,
+                        );
+                        pos_group.clear();
+                    }
+                    scan.total_sites = scan.total_sites.saturating_add(1);
+                    fill_site_gt_states(site, &mut gt_buf);
+                    resolve_exact_star_two(
+                        regular_ctx,
+                        &index.subjects,
+                        window,
+                        site.pos,
+                        uid,
+                        options.modality,
+                        &mut gt_buf,
+                    )?;
+                    if kind == ContigPloidyKind::ChrY && !par.is_y_par(site.pos) {
+                        for (slot, &no_y) in gt_buf.iter_mut().zip(&no_y_mask) {
+                            if no_y && (*slot & GT_MISSING) != 0 {
+                                *slot |= GT_ABSENT;
+                            }
+                        }
+                    }
+                    let (mut ac, mut an) = (0_u64, 0_u64);
+                    for &s in &gt_buf {
+                        let (alt_c, called_n) = subject_ac_an(s);
+                        ac = ac.saturating_add(alt_c);
+                        an = an.saturating_add(called_n);
+                    }
+                    let af = if an > 0 {
+                        f64_u64(ac) / f64_u64(an)
+                    } else {
+                        0.0
+                    };
+                    pos_group.push(BufferedAllele {
+                        pos: site.pos,
+                        uid,
+                        gt: gt_buf.clone(),
+                        ts_tv: win_ts_tv.get(&uid).copied().flatten(),
+                        ac,
+                        an,
+                        af,
+                    });
+                    Ok(())
+                },
+            )
+        })?;
+        if let Some(first) = pos_group.first() {
+            scan.flush_position_group(window.contig, kind, is_par_at(first.pos), &pos_group);
+            pos_group.clear();
+        }
+    }
+
+    // Neutral-karyotype sex-check counters ONLY over chrX/chrY windows (never alters AC/AN/HWE/F_MISS).
+    if !sex_windows.is_empty() {
+        engine.with_default_karyotypes(|neutral_ctx| {
+            neutral_ctx.ensure_hydrated()?;
+            for &(window, kind) in &sex_windows {
+                let win_alleles = options
+                    .allowed_alleles
+                    .as_ref()
+                    .and_then(|map| map.get(&window));
+                let request = RegionRequest {
+                    contig: window.contig,
+                    range: 0..u32::MAX,
+                    order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+                    only: options.modality,
+                    alleles: win_alleles,
+                };
+                let mut last_pos: Option<u32> = None;
+                engine.leaving_tile_cache(window, || {
+                    for_each_site(
+                        neutral_ctx,
+                        &index,
+                        window,
+                        &request,
+                        |site: &mut SiteGenotypes| {
+                            if last_pos == Some(site.pos) {
+                                return Ok(());
+                            }
+                            last_pos = Some(site.pos);
+                            fill_site_gt_states(site, &mut gt_buf);
+                            match kind {
+                                ContigPloidyKind::ChrX if !par.is_x_par(site.pos) => {
+                                    let (mut ac, mut an) = (0_u64, 0_u64);
+                                    for &s in &gt_buf {
+                                        let (alt_c, called_n) = subject_ac_an(s);
+                                        ac = ac.saturating_add(alt_c);
+                                        an = an.saturating_add(called_n);
+                                    }
+                                    if an > 1 && ac > 0 && ac < an {
+                                        let af = f64_u64(ac) / f64_u64(an);
+                                        let copies = f64_u64(an);
+                                        let exp_hom =
+                                            1.0 - 2.0 * af * (1.0 - af) * copies / (copies - 1.0);
+                                        scan.x_sites = scan.x_sites.saturating_add(1);
+                                        for (acc, &state) in scan.samples.iter_mut().zip(&gt_buf) {
+                                            if (state & (GT_ABSENT | GT_MISSING)) != 0 {
+                                                continue;
+                                            }
+                                            acc.x_called = acc.x_called.saturating_add(1);
+                                            acc.x_exp_hom += exp_hom;
+                                            if (state & (GT_HAPLOID | GT_STAR)) == 0
+                                                && (state & GT_DOSAGE_MASK) == 1
+                                            {
+                                                acc.x_het = acc.x_het.saturating_add(1);
+                                            }
+                                        }
+                                    }
+                                }
+                                ContigPloidyKind::ChrY if !par.is_y_par(site.pos) => {
+                                    scan.y_sites = scan.y_sites.saturating_add(1);
+                                    for (acc, &state) in scan.samples.iter_mut().zip(&gt_buf) {
+                                        if (state & (GT_ABSENT | GT_MISSING)) == 0 {
+                                            acc.y_called = acc.y_called.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        },
+                    )
+                })?;
+            }
+            Ok(())
+        })?;
+    }
 
     for acc in &mut scan.samples {
         acc.roh.close(options.roh_min_bp, options.roh_min_sites);

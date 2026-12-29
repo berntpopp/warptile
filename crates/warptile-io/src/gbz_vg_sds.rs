@@ -485,10 +485,21 @@ pub(crate) fn decode_dedup_string_array(
         )?
     };
     let count = usize::try_from(n).unwrap_or(0);
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(65_536));
+    let mut total_copied = 0_u64;
     for i in 0..n {
         let off = offsets.get(i).unwrap_or(0);
         let len = lengths.get(i).unwrap_or(0);
+        total_copied = total_copied
+            .checked_add(len)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "SDS dedup total copied bytes",
+            })?;
+        if total_copied > MAX_GBZ_DECOMPRESSED_BYTES {
+            return Err(CoreError::Codec(format!(
+                "SDS DeduplicatedStringArray cumulative output ({total_copied} bytes) exceeds safety bound {MAX_GBZ_DECOMPRESSED_BYTES}"
+            )));
+        }
         let start = usize::try_from(off).map_err(|_| CoreError::IntegerOverflow {
             context: "SDS dedup start",
         })?;

@@ -191,10 +191,22 @@ pub fn ingest_paf_assembly(
         capsule.add_qv_interval(iv)?;
     }
 
-    // 3. Project variants, mark multiply-covered spans uncallable, and enforce haploid ploidy.
+    // 3. Project variants, cut reference blocks using original deletion spans BEFORE filtering
+    //    multiply-covered spans (M-2), and honor explicit `--flagger-bed` even if 0 intervals lift (M-3).
     let (aligned_spans, multi_covered) =
         alignment_coverage_spans(capsule.alignments(), &ref_name_to_id);
     let (mut records, mut spanning_deletions) = capsule.project_variants()?;
+
+    let raw_ref_blocks = if flagger_bed_path.is_some() {
+        if qv_ct == 0 {
+            Vec::new()
+        } else {
+            intersect_ref_blocks_with_spans(capsule.to_reference_blocks()?, &aligned_spans)
+        }
+    } else {
+        synthesize_aligned_ref_blocks(&aligned_spans)
+    };
+    let mut ref_blocks = subtract_intervals_from_callable(raw_ref_blocks, &spanning_deletions);
 
     if multi_covered.values().any(|v| !v.is_empty()) {
         records.retain(|rec| match rec.anchor {
@@ -212,21 +224,12 @@ pub fn ingest_paf_assembly(
                 .get(&del.contig)
                 .is_none_or(|spans| !overlaps_any(spans, del.start_0based, del.end_0based_excl))
         });
+        ref_blocks = mask_multi_covered(ref_blocks, &multi_covered);
     }
     for span in &mut spanning_deletions {
         if span.called_ploidy.is_none() {
             span.called_ploidy = Some(1);
         }
-    }
-
-    let raw_ref_blocks = if capsule.flagger_qv_intervals().is_empty() {
-        synthesize_aligned_ref_blocks(&aligned_spans)
-    } else {
-        intersect_ref_blocks_with_spans(capsule.to_reference_blocks()?, &aligned_spans)
-    };
-    let mut ref_blocks = subtract_intervals_from_callable(raw_ref_blocks, &spanning_deletions);
-    if multi_covered.values().any(|v| !v.is_empty()) {
-        ref_blocks = mask_multi_covered(ref_blocks, &multi_covered);
     }
     // Enforce haploid ploidy on every assembly reference block (H9).
     for block in &mut ref_blocks {

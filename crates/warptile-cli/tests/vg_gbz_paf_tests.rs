@@ -515,4 +515,97 @@ ctg2\t40\t0\t40\t+\tchr1\t300\t250\t290\t40\t40\t1\ttp:A:P\tcg:Z:40=
         "--plaintext",
     ]);
     assert_eq!(an_ok["an_non_star"], 1);
+
+    // M-2 + M-3: (a) deletion crossing multiply-covered boundary does NOT turn non-overlapped
+    // deleted bases into Band 3 hom-ref; (b) explicit empty `--flagger-bed` yields 0 Band 3 blocks.
+    let s2 = dir.path().join("paf_m2_store");
+    let s3 = dir.path().join("paf_m3_store");
+    let paf_m2 = dir.path().join("m2.paf");
+    let asm_m2 = dir.path().join("m2.fa");
+    let empty_bed = dir.path().join("empty.bed");
+    // ctg_del covers chr1:0..140 with a 60 bp deletion at 40..100; ctg_ov covers chr1:80..140
+    // (multiply-covered = 80..140, crossing the 40..100 deletion!). Pos 50 (inside non-overlapped
+    // deleted region 40..80) MUST NOT become Band 3 hom-ref (`an_non_star == 0`)!
+    let ctg_del = format!("{}{}", &ref_seq[0..40], &ref_seq[100..140]); // 80 bp
+    let ctg_ov = ref_seq[80..140].to_owned(); // 60 bp
+    fs::write(&asm_m2, format!(">ctg_del\n{ctg_del}\n>ctg_ov\n{ctg_ov}\n")).unwrap();
+    fs::write(
+        &paf_m2,
+        "ctg_del\t80\t0\t80\t+\tchr1\t300\t0\t140\t80\t140\t60\ttp:A:P\tcg:Z:40=60D40=\n\
+         ctg_ov\t60\t0\t60\t+\tchr1\t300\t80\t140\t60\t60\t60\ttp:A:P\tcg:Z:60=\n",
+    )
+    .unwrap();
+    fs::write(&empty_bed, "# empty flagger bed\n").unwrap();
+
+    for st in [&s2, &s3] {
+        run_ok(&[
+            "init",
+            "--store",
+            st.to_str().unwrap(),
+            "--coord-system",
+            "GRCh38",
+            "--plaintext",
+        ]);
+    }
+    run_json(&[
+        "ingest",
+        "--store",
+        s2.to_str().unwrap(),
+        "--format",
+        "paf",
+        "--input",
+        paf_m2.to_str().unwrap(),
+        "--fasta",
+        asm_m2.to_str().unwrap(),
+        "--ref-fasta",
+        ref_fa.to_str().unwrap(),
+        "--modality",
+        "de-novo-assembly",
+        "--plaintext",
+    ]);
+    let an_del_part = run_json(&[
+        "an",
+        "--store",
+        s2.to_str().unwrap(),
+        "--contig",
+        "chr1",
+        "--pos",
+        "50",
+        "--plaintext",
+    ]);
+    assert_eq!(an_del_part["an_non_star"], 0, "M-2: {an_del_part}");
+
+    // M-3: explicit empty Flagger BED -> 0 ref blocks -> aligned pos 5 has an_non_star == 0!
+    let r3 = run_json(&[
+        "ingest",
+        "--store",
+        s3.to_str().unwrap(),
+        "--format",
+        "paf",
+        "--input",
+        paf_m2.to_str().unwrap(),
+        "--fasta",
+        asm_m2.to_str().unwrap(),
+        "--ref-fasta",
+        ref_fa.to_str().unwrap(),
+        "--flagger-bed",
+        empty_bed.to_str().unwrap(),
+        "--modality",
+        "de-novo-assembly",
+        "--plaintext",
+    ]);
+    assert_eq!(r3["qv_intervals"], 0);
+    // Only the multiply-covered Band0 uncallable mask (1 block) may exist; zero Band3 callable blocks!
+    assert_eq!(r3["ref_blocks"], 1);
+    let an_empty_bed = run_json(&[
+        "an",
+        "--store",
+        s3.to_str().unwrap(),
+        "--contig",
+        "chr1",
+        "--pos",
+        "5",
+        "--plaintext",
+    ]);
+    assert_eq!(an_empty_bed["an_non_star"], 0, "M-3: {an_empty_bed}");
 }

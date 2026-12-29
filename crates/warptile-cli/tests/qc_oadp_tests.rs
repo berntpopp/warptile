@@ -117,16 +117,26 @@ fn single_pass_qc_sample_site_sex_roh_kinship_and_trio_mendel() {
     );
     for i in 0..15_u32 {
         let pos = 10_000_000 + i * 10_000;
+        // i == 0 uses haploid male GT (`0`/`1`) to verify non-PAR chrX AN=8 (not 10);
+        // i >= 1 uses diploid-encoded male GT (`0/0`/`1/1`) to verify female-only chrX HWE!
+        let (dad_x, dup_x) = if i == 0 {
+            ("0:40", "1:40")
+        } else {
+            ("0/0:40", "1/1:40")
+        };
         let _ = writeln!(
             vcf,
-            "chrX\t{pos}\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t0/0:40\t0/1:40\t0/1:40\t1/1:40\t0/1:40"
+            "chrX\t{pos}\t.\tC\tT\t50\tPASS\t.\tGT:GQ\t{dad_x}\t0/1:40\t0/1:40\t{dup_x}\t0/1:40"
         );
     }
     for i in 0..8_u32 {
         let pos = 5_000_000 + i * 10_000;
+        // DUP (XY male) is missing on 1 of 8 chrY sites to test H-2 (male chrY missing counted,
+        // while XX females MOM/KID/ROH_S remain GT_ABSENT with n_missing == 0!).
+        let dup_y = if i == 0 { "./.:0" } else { "1/1:40" };
         let _ = writeln!(
             vcf,
-            "chrY\t{pos}\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t1/1:40\t./.:0\t./.:0\t1/1:40\t./.:0"
+            "chrY\t{pos}\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t1/1:40\t./.:0\t./.:0\t{dup_y}\t./.:0"
         );
     }
     fs::write(&vcf_path, &vcf).unwrap();
@@ -186,14 +196,38 @@ fn single_pass_qc_sample_site_sex_roh_kinship_and_trio_mendel() {
     assert!(find("ROH_S")["f_roh"].as_f64().unwrap() > 0.9);
     assert!(find("ROH_S")["roh_segments"].as_u64().unwrap() >= 1);
     assert!(find("DAD")["ti_tv"].as_f64().unwrap() > 1.0);
-    // H3: chrY sites must report hwe_mid_p == null (NA)!
-    let y_site = qc_json["sites"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["chrom"] == "chrY")
-        .unwrap();
+    // H-1: non-PAR chrX counts haploid XY males as AN=1 (2*1 + 3*2 = 8) and excludes XY males
+    // (both haploid and diploid-encoded `0/0`/`1/1`) from chrX HWE (`n_hom_ref+n_het+n_hom_alt==3`)!
+    let sites = qc_json["sites"].as_array().unwrap();
+    let find_site = |c: &str, p: u64| {
+        sites
+            .iter()
+            .find(|s| s["chrom"] == c && s["pos"] == p)
+            .unwrap()
+    };
+    let x_hap = find_site("chrX", 10_000_000);
+    let x_dip = find_site("chrX", 10_010_000);
+    assert_eq!(x_hap["an"], 8, "x_hap={x_hap}");
+    assert_eq!(x_hap["ac"], 4, "x_hap={x_hap}");
+    for x_site in [x_hap, x_dip] {
+        let dip_n = x_site["n_hom_ref"].as_u64().unwrap()
+            + x_site["n_het"].as_u64().unwrap()
+            + x_site["n_hom_alt"].as_u64().unwrap();
+        assert_eq!(dip_n, 3, "chrX HWE must be female-only: {x_site}");
+    }
+    // H-2 + H-3: chrY reports hwe_mid_p == null, females absent (not missing), DUP missing counted!
+    let y_site = find_site("chrY", 5_000_000);
     assert!(y_site["hwe_mid_p"].is_null());
+    assert_eq!(
+        y_site["n_missing"], 1,
+        "only XY DUP missing on chrY: {y_site}"
+    );
+    assert_eq!(
+        y_site["n_called"], 1,
+        "only XY DAD called on chrY: {y_site}"
+    );
+    // DUP had 20 missing autosomal sites + 1 missing chrY site = 21 total missing!
+    assert_eq!(find("DUP")["n_missing"], 21);
 
     let trio = &qc_json["trios"][0];
     assert_eq!(trio["family"], "FAM1");
@@ -250,60 +284,38 @@ chr1\t3000\t.\tG\tA\t50\tPASS\t.\tGT:GQ\t1/1:40\t1/1:40\t1/1:40\t1/1:40\t0/1:40\
     let mtx_out = dir.path().join("ld.mtx");
     let npz_out = dir.path().join("ld.npz");
 
-    let r_tsv = run_json(&[
-        "ld",
-        "--store",
-        s_str,
-        "--export-matrix",
-        tsv_out.to_str().unwrap(),
-        "--matrix-min-r2",
-        "0.5",
-        "--plaintext",
-    ]);
+    let ld_export = |out: &std::path::Path, extra: &[&str]| {
+        let mut args = vec![
+            "ld",
+            "--store",
+            s_str,
+            "--export-matrix",
+            out.to_str().unwrap(),
+            "--plaintext",
+        ];
+        args.extend_from_slice(extra);
+        run_json(&args)
+    };
+    let r_tsv = ld_export(&tsv_out, &["--matrix-min-r2", "0.5"]);
     assert_eq!(r_tsv["matrix_sites"], 3);
     assert_eq!(r_tsv["matrix_entries"], 3);
     let tsv_text = fs::read_to_string(&tsv_out).unwrap();
     assert!(tsv_text.contains("1.000000\t1.000000\t12"));
     assert!(tsv_text.contains("-1.000000\t1.000000\t12"));
 
-    run_json(&[
-        "ld",
-        "--store",
-        s_str,
-        "--export-matrix",
-        coo_out.to_str().unwrap(),
-        "--matrix-min-r2",
-        "0.5",
-        "--plaintext",
-    ]);
+    ld_export(&coo_out, &["--matrix-min-r2", "0.5"]);
     let coo_text = fs::read_to_string(&coo_out).unwrap();
     assert!(coo_text.contains("0\t1\t1.000000\t1.000000\t12"));
     assert!(coo_text.contains("0\t2\t-1.000000\t1.000000\t12"));
 
-    run_json(&[
-        "ld",
-        "--store",
-        s_str,
-        "--export-matrix",
-        mtx_out.to_str().unwrap(),
-        "--include-diagonal",
-        "--plaintext",
-    ]);
+    ld_export(&mtx_out, &["--include-diagonal"]);
     let mtx_text = fs::read_to_string(&mtx_out).unwrap();
     assert!(mtx_text.starts_with("%%MatrixMarket matrix coordinate real symmetric"));
     assert!(mtx_text.contains("3 3 6\n"));
     assert!(mtx_text.contains("2 1 1.000000"));
     assert!(mtx_text.contains("3 1 -1.000000"));
 
-    let r_npz = run_json(&[
-        "ld",
-        "--store",
-        s_str,
-        "--export-matrix",
-        npz_out.to_str().unwrap(),
-        "--include-diagonal",
-        "--plaintext",
-    ]);
+    let r_npz = ld_export(&npz_out, &["--include-diagonal"]);
     assert_eq!(r_npz["matrix_format"], "npz");
     let npz_bytes = fs::read(&npz_out).unwrap();
     assert!(npz_bytes.starts_with(b"PK\x03\x04"));
@@ -596,6 +608,8 @@ fn pca_and_qc_support_where_bed_and_exclude_gl_decoy_contigs_by_default() {
     assert_eq!(qc_bed["summary"]["autosomal_sites"], 10);
 
     // M5: --oadp without --project and --project with --regions must be rejected cleanly.
+    let p_def = pca_default.to_str().unwrap();
+    let p_all = pca_all.to_str().unwrap();
     for bad_args in [
         vec![
             "pca",
@@ -603,7 +617,7 @@ fn pca_and_qc_support_where_bed_and_exclude_gl_decoy_contigs_by_default() {
             s_str,
             "--oadp",
             "--out",
-            pca_default.to_str().unwrap(),
+            p_def,
             "--plaintext",
         ],
         vec![
@@ -611,11 +625,11 @@ fn pca_and_qc_support_where_bed_and_exclude_gl_decoy_contigs_by_default() {
             "--store",
             s_str,
             "--project",
-            pca_default.to_str().unwrap(),
+            p_def,
             "--regions",
             "chr1",
             "--out",
-            pca_all.to_str().unwrap(),
+            p_all,
             "--plaintext",
         ],
     ] {

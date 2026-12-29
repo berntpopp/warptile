@@ -564,3 +564,6 @@ chr1\t200\t.\tA\tG\t10\tLowQual\t.\tGT:DP:GQ\t0/1:4:10
     assert_eq!(pass_only["cohort"]["records"], 1);
     assert_eq!(pass_only["cohort"]["total_ac"], 1);
 }
+
+#[path = "stats_count_tests/r2_audit.rs"]
+mod r2_audit;

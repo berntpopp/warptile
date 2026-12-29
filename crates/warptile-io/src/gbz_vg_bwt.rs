@@ -6,6 +6,8 @@ use crate::gbz_vg_sds::read_gbwt_bytecode;
 
 /// Maximum permitted total BWT runs across all records in a single VG `.gbz` file.
 pub(crate) const MAX_TOTAL_BWT_RUNS: u64 = 16_000_000;
+/// Maximum permitted total BWT edges across all records in a single VG `.gbz` file.
+pub(crate) const MAX_TOTAL_BWT_EDGES: u64 = 16_000_000;
 
 /// Decoded outgoing edge `(dest_gbwt_node, rank_before_v)` of one GBWT record.
 #[derive(Debug, Clone, Copy)]
@@ -40,8 +42,18 @@ impl GbwtRecord {
         self.runs.last().map_or(0, |r| r.cum_end)
     }
 
-    /// Decodes a single GBWT node record from its byte slice, enforcing a global run budget.
-    pub(crate) fn decode(slice: &[u8], total_runs: &mut u64) -> Result<Self, CoreError> {
+    /// Decodes a single GBWT node record from its byte slice, enforcing global edge & run budgets,
+    /// `sigma <= max_records`, and strictly ascending outgoing edge destinations.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "GBWT RLE record decoder with edge/run caps and cumulative prefix ranks"
+    )]
+    pub(crate) fn decode(
+        slice: &[u8],
+        max_records: u64,
+        total_edges: &mut u64,
+        total_runs: &mut u64,
+    ) -> Result<Self, CoreError> {
         if slice.is_empty() {
             return Ok(Self::default());
         }
@@ -50,14 +62,30 @@ impl GbwtRecord {
         if sigma == 0 {
             return Ok(Self::default());
         }
+        if sigma > max_records {
+            return Err(CoreError::Codec(format!(
+                "VG GBWT record local alphabet sigma ({sigma}) exceeds record count ({max_records})"
+            )));
+        }
+        *total_edges = total_edges.saturating_add(sigma);
+        if *total_edges > MAX_TOTAL_BWT_EDGES {
+            return Err(CoreError::Codec(format!(
+                "VG GBWT total edge count exceeds safety bound {MAX_TOTAL_BWT_EDGES}"
+            )));
+        }
         let sigma_usize = usize::try_from(sigma).map_err(|_| CoreError::IntegerOverflow {
             context: "GBWT local alphabet sigma",
         })?;
         let mut edges = Vec::with_capacity(sigma_usize.min(4096));
         let mut prev_dest = 0_u64;
-        for _ in 0..sigma_usize {
+        for edge_i in 0..sigma_usize {
             let delta = read_gbwt_bytecode(slice, &mut pos)?;
             let rank = read_gbwt_bytecode(slice, &mut pos)?;
+            if edge_i > 0 && delta == 0 {
+                return Err(CoreError::Codec(
+                    "VG GBWT outgoing edges are not strictly ascending".to_owned(),
+                ));
+            }
             let dest = prev_dest
                 .checked_add(delta)
                 .ok_or(CoreError::IntegerOverflow {

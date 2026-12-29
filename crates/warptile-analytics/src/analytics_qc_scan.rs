@@ -40,6 +40,7 @@ pub(crate) struct BufferedAllele {
 
 pub(crate) struct QcScanState<'a> {
     pub(crate) options: &'a QcOptions,
+    pub(crate) is_female_x: Vec<bool>,
     pub(crate) samples: Vec<SampleAcc>,
     pub(crate) sites_out: Vec<QcSiteMetrics>,
     pub(crate) kinship: Option<KinshipAcc>,
@@ -73,14 +74,15 @@ impl QcScanState<'_> {
         let is_multiallelic = group.len() >= 2;
         let n = self.samples.len();
 
-        // 1. Emit per-site metrics per allele (diploid-only HWE & F_het; NA on haploid/Y/M/multi).
+        // 1. Emit per-site metrics per allele (diploid-only HWE & F_het; female-only on non-PAR chrX; NA on Y/M/multi).
         if self.options.collect_sites {
             let diploid_contig =
                 matches!(kind, ContigPloidyKind::Autosome | ContigPloidyKind::ChrX);
+            let non_par_x = kind == ContigPloidyKind::ChrX && !in_par;
             for a in group {
                 let (mut n_called, mut n_miss) = (0_u64, 0_u64);
                 let (mut dip_hom_ref, mut dip_het, mut dip_hom_alt) = (0_u64, 0_u64, 0_u64);
-                for &s in &a.gt {
+                for (sidx, &s) in a.gt.iter().enumerate() {
                     if (s & GT_ABSENT) != 0 {
                         continue;
                     }
@@ -89,7 +91,9 @@ impl QcScanState<'_> {
                         continue;
                     }
                     n_called = n_called.saturating_add(1);
-                    if (s & (GT_HAPLOID | GT_STAR)) == 0 {
+                    let hwe_eligible = is_diploid_non_star(s)
+                        && (!non_par_x || self.is_female_x.get(sidx).copied().unwrap_or(false));
+                    if hwe_eligible {
                         match s & GT_DOSAGE_MASK {
                             0 => dip_hom_ref = dip_hom_ref.saturating_add(1),
                             1 => dip_het = dip_het.saturating_add(1),
@@ -218,36 +222,11 @@ impl QcScanState<'_> {
                     }
                 }
             }
-            ContigPloidyKind::ChrX if !in_par => {
-                if first.an > 1 && first.af > 0.0 && first.af < 1.0 {
-                    let copies = f64_u64(first.an);
-                    let exp_hom = 1.0 - 2.0 * first.af * (1.0 - first.af) * copies / (copies - 1.0);
-                    self.x_sites = self.x_sites.saturating_add(1);
-                    for (acc, &state) in self.samples.iter_mut().zip(&first.gt) {
-                        if (state & (GT_ABSENT | GT_MISSING)) != 0 {
-                            continue;
-                        }
-                        acc.x_called = acc.x_called.saturating_add(1);
-                        acc.x_exp_hom += exp_hom;
-                        if is_diploid_non_star(state) && (state & GT_DOSAGE_MASK) == 1 {
-                            acc.x_het = acc.x_het.saturating_add(1);
-                        }
-                    }
-                }
-                for (acc, &state) in self.samples.iter_mut().zip(&first.gt) {
-                    accumulate_general_sample(acc, state, first.ts_tv, is_singleton);
-                }
-            }
-            ContigPloidyKind::ChrY if !in_par => {
-                self.y_sites = self.y_sites.saturating_add(1);
-                for (acc, &state) in self.samples.iter_mut().zip(&first.gt) {
-                    if (state & (GT_ABSENT | GT_MISSING)) == 0 {
-                        acc.y_called = acc.y_called.saturating_add(1);
-                        accumulate_general_sample(acc, state, first.ts_tv, is_singleton);
-                    }
-                }
-            }
             _ => {
+                // Non-autosomal contigs (chrX, chrY, chrM) accumulate sample metrics under stated
+                // karyotypes (where XX/XO on non-PAR chrY are marked `GT_ABSENT`, and XY males on
+                // non-PAR chrY count missing calls normally!). Unbiased sex-check counters are
+                // collected separately under neutral karyotypes in `analytics_qc.rs`.
                 for (acc, &state) in self.samples.iter_mut().zip(&first.gt) {
                     accumulate_general_sample(acc, state, first.ts_tv, is_singleton);
                 }
@@ -316,7 +295,7 @@ impl QcScanState<'_> {
                 }
             }
             if !any_called {
-                if any_missing && kind != ContigPloidyKind::ChrY {
+                if any_missing {
                     acc.n_missing = acc.n_missing.saturating_add(1);
                 }
                 continue;
