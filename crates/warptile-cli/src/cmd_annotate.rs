@@ -88,7 +88,18 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
-    let existing_layer = AnnotationLayer::open(&dir, &args.name)?;
+    let existing_layer = match AnnotationLayer::open(&dir, &args.name) {
+        Ok(layer) => layer,
+        Err(err) if !args.refresh && args.vep.is_none() => {
+            warn!(
+                "existing annotation {:?} is unreadable ({err}); overwriting it without \
+                 preserving prior gene-level fields",
+                args.name
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
     let had_merged_columns = existing_layer
         .as_ref()
         .is_some_and(|l| l.header.origin.get("merged").is_some());

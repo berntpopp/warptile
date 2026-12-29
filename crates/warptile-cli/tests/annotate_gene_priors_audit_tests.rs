@@ -282,6 +282,17 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
     assert!(reimport.status.success(), "{reimport_stderr}");
     assert!(reimport_stderr.contains("--merge"), "{reimport_stderr}");
     assert!(query_ngs("after_reimport.tsv").contains("0.95"));
+
+    // R4-1: Plain `--input` still repairs/overwrites a corrupted `.wann` file with a warning.
+    let vep_path = store.path("store/warptile_meta/annotations/vep.wann");
+    fs::write(&vep_path, b"CORRUPTED_HEADER").unwrap();
+    let repair = store.output(
+        "annotate",
+        &["--name", "vep", "--input", &base, "--fields", "X"],
+    );
+    let repair_stderr = String::from_utf8_lossy(&repair.stderr);
+    assert!(repair.status.success(), "{repair_stderr}");
+    assert!(repair_stderr.contains("unreadable"), "{repair_stderr}");
 }
 
 #[test]

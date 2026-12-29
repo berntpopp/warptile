@@ -51,7 +51,8 @@ pub struct AnnotateArgs {
     /// provenance.
     #[arg(long, requires = "input", conflicts_with_all = ["vep", "refresh", "gene_table", "allele", "contig", "consequence"])]
     pub merge: bool,
-    /// Name of the annotation. Importing under the same name again replaces it.
+    /// Name of the annotation. Importing under the same name again replaces its variant columns
+    /// while preserving and remapping any gene-level `--gene-table` fields.
     #[arg(long, default_value = "default", requires = "import")]
     pub name: String,
     /// Numeric fields to keep, such as `gnomADe_AF,CADD_PHRED`: of `CSQ`, `INFO`, or the table.
