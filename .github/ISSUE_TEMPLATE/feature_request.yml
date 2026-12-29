@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new CLI command, storage/format capability, or analytical feature
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case and problem statement
+      description: Describe the genomic, clinical, or biobank workflow you are trying to run and what currently blocks or slows it down.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI / API behavior
+      description: Sketch the desired subcommand, flags, Rust/Python API, SQL table, or output schema. Note any impact on on-disk formats (`docs/spec/`).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds, existing external tools, or alternative designs you have considered.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I am interested in opening a pull request for this feature.

@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a crash, wrong result, or unexpected error in Warptile
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report security vulnerabilities privately via [SECURITY.md](https://github.com/berntpopp/warptile/blob/main/SECURITY.md), not here.
+        **Never attach real patient data, sample IDs, or clinical phenotypes.**
+  - type: input
+    id: version
+    attributes:
+      label: Warptile version
+      description: Output of `warptile --version` or the git commit SHA you built from.
+      placeholder: warptile 0.5.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and cluster / storage environment
+      description: OS, CPU architecture, filesystem (local NVMe, NFSv4, Lustre, CephFS, BeeGFS), or object store (GCS, S3, ADLS, HTTP), and Rust version if built from source.
+      placeholder: Ubuntu 24.04 x86_64, Lustre / SLURM, Rust 1.100.1
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: Exact command line (with any sensitive paths or bucket names redacted).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: What you expected to happen, what happened instead, and full error/log output (redact sensitive paths).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal synthetic reproducer
+      description: Smallest synthetic VCF/BCF/PGEN/BGEN/TSV snippet or script that reproduces the issue.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Clinical data privacy confirmation
+      options:
+        - label: I confirm this report and all attached inputs/logs contain zero real patient data, sample identifiers, or clinical phenotypes.
+          required: true
