@@ -594,3 +594,41 @@ pub(crate) const fn matches_zygosity(
         Some(StatsZygosity::HomRef) => alt_c == 0 && called_n > 0,
     }
 }
+
+pub(crate) fn apply_capsule_rejections(
+    cfg: &StatsCountConfig,
+    uid: AlleleUid,
+    contig: ContigId,
+    pos_0based: u32,
+    gt_buf: &mut [u8],
+) {
+    if let Some(rej_map) = &cfg.rejected_calls
+        && let Some(rej_list) = rej_map.get(&uid)
+    {
+        for &sidx in rej_list {
+            if let Some(slot) = gt_buf.get_mut(usize::try_from(sidx).unwrap_or(usize::MAX)) {
+                *slot |= GT_MISSING;
+            }
+        }
+    }
+    if let Some(ref_rej) = &cfg.rejected_ref_intervals {
+        for (sidx, slot) in gt_buf.iter_mut().enumerate() {
+            if (*slot & (GT_ABSENT | GT_MISSING)) != 0 {
+                continue;
+            }
+            let Ok(sidx_u32) = u32::try_from(sidx) else {
+                continue;
+            };
+            if let Some(spans) = ref_rej.get(&(sidx_u32, contig))
+                && interval_contains(spans, pos_0based)
+            {
+                *slot |= GT_MISSING;
+            }
+        }
+    }
+}
+
+fn interval_contains(sorted_spans: &[(u32, u32)], pos: u32) -> bool {
+    let idx = sorted_spans.partition_point(|&(s, _)| s <= pos);
+    idx > 0 && sorted_spans.get(idx - 1).is_some_and(|&(_, end)| pos < end)
+}

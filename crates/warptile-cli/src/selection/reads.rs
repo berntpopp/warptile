@@ -47,15 +47,24 @@ pub(super) struct SettledCounts {
     tests: usize,
 }
 
+/// One allele with undecided reads in the current batch.
+struct OpenAllele {
+    contig: ContigId,
+    pos: u32,
+    uid: AlleleUid,
+    /// Row index in [`SettledCounts::counts`].
+    settled_row: usize,
+}
+
 /// Counts that are not final.
 struct Work<'a> {
     calls: OpenCalls<'a>,
     filter: &'a Filter,
     settled: SettledCounts,
-    /// First row that is not final.
-    first_row: usize,
-    /// Contig, 0-based position, and allele of the rows from there on.
-    alleles: Vec<(ContigId, u32, AlleleUid)>,
+    /// Number of rows already stored in [`SettledCounts::counts`].
+    settled_rows: usize,
+    /// Open alleles awaiting capsule reads in the current batch.
+    alleles: Vec<OpenAllele>,
     max_rows: usize,
     unknown: u64,
 }
@@ -152,7 +161,7 @@ impl<'a> Work<'a> {
                 tests: filter.sample_tests().len(),
                 ..SettledCounts::default()
             },
-            first_row: 0,
+            settled_rows: 0,
             alleles: Vec::new(),
             max_rows: max_open_rows(),
             unknown: 0,
@@ -165,19 +174,31 @@ impl<'a> Work<'a> {
 
     fn add(&mut self, contig: ContigId, counted: Vec<CountedAllele>) -> Result<(), CoreError> {
         for allele in counted {
-            let row = self.first_row.saturating_add(self.alleles.len());
-            let row = u32::try_from(row).map_err(|_| overflow("alleles of a filter"))?;
             // Where an allele is listed twice, one place can need reads that the other does not.
             let is_final = allele.open.is_empty() && allele.open_others.is_empty();
             if is_final && self.settled.rows.contains_key(&allele.uid) {
                 continue;
             }
-            self.settled.rows.insert(allele.uid, row);
+            let settled_idx = self.settled_rows;
+            let settled_row =
+                u32::try_from(settled_idx).map_err(|_| overflow("alleles of a filter"))?;
+            self.settled.rows.insert(allele.uid, settled_row);
+            self.settled.counts.extend(allele.counts);
+            self.settled_rows = self.settled_rows.saturating_add(1);
+            self.unknown = self.unknown.saturating_add(allele.unknown);
+            if is_final {
+                continue;
+            }
+            let open_row =
+                u32::try_from(self.alleles.len()).map_err(|_| overflow("alleles of a filter"))?;
             let (contig, pos) =
                 allele_linear_locus(&allele.uid).map_or((contig, 0), |(c, pos, _)| (c, pos));
-            self.alleles.push((contig, pos, allele.uid));
-            self.settled.counts.extend(allele.counts);
-            self.unknown = self.unknown.saturating_add(allele.unknown);
+            self.alleles.push(OpenAllele {
+                contig,
+                pos,
+                uid: allele.uid,
+                settled_row: settled_idx,
+            });
             let question = |test: usize, case| {
                 let test = u16::try_from(test).map_err(|_| overflow("tests of a filter"))?;
                 Ok::<_, CoreError>(Question { test, case })
@@ -185,14 +206,14 @@ impl<'a> Work<'a> {
             for open in &allele.open {
                 let place = self.calls.place(open.subject, open.modality)?;
                 self.calls
-                    .add(row, place, question(open.test, open.case)?)?;
+                    .add(open_row, place, question(open.test, open.case)?)?;
             }
             for open in &allele.open_others {
                 let question = question(open.test, open.case + MAX_CASES)?;
                 for local in members(&open.subjects) {
                     let subject = GlobalSubjectId::from_stripe_and_local(open.stripe, local);
                     let place = self.calls.place(subject, open.modality)?;
-                    self.calls.add(row, place, question)?;
+                    self.calls.add(open_row, place, question)?;
                 }
             }
         }
@@ -206,7 +227,6 @@ impl<'a> Work<'a> {
             return Ok(());
         }
         if self.calls.is_empty() {
-            self.first_row = self.first_row.saturating_add(rows);
             self.alleles.clear();
             return Ok(());
         }
@@ -219,14 +239,9 @@ impl<'a> Work<'a> {
             .collect();
         let tested = self.filter.sample_tests().iter();
         let conditions: Vec<&GenotypeCondition> = tested.map(|test| &test.condition).collect();
-        let (alleles, first_row) = (&self.alleles, self.first_row);
-        // Index of a row in `alleles`.
-        let place = |row: u32| usize::try_from(row).ok()?.checked_sub(first_row);
-        let allele_of = |row| {
-            alleles
-                .get(place(row)?)
-                .map(|(contig, pos, uid)| (*contig, *pos, uid))
-        };
+        let alleles = &self.alleles;
+        let place = |row: u32| usize::try_from(row).ok();
+        let allele_of = |row| alleles.get(place(row)?).map(|a| (a.contig, a.pos, &a.uid));
         let each =
             |unknown: &mut UnknownReads, row, question: Question, reads: Option<&CallReads>| {
                 let test = usize::from(question.test);
@@ -254,17 +269,27 @@ impl<'a> Work<'a> {
         let unknown = self.calls.decide_all(allele_of, each)?;
         let unknown: u64 = unknown.iter().map(|(count, _)| count).sum();
         // The counts of other alleles may stay open, as the result does not depend on that.
-        let start = self.first_row.saturating_mul(tests);
-        let counts = self.settled.counts.iter_mut().skip(start).zip(more);
-        let is_read = is_read
-            .into_iter()
-            .flat_map(|read| std::iter::repeat_n(read.into_inner(), tests));
-        for ((count, more), _) in counts.zip(is_read).filter(|(_, is_read)| *is_read) {
-            count.holds = count.holds.saturating_add(more.into_inner());
-            count.open = 0;
+        if tests > 0 {
+            for ((allele, is_read), more_counts) in self
+                .alleles
+                .iter()
+                .zip(is_read)
+                .zip(more.chunks_exact(tests))
+            {
+                if !is_read.into_inner() {
+                    continue;
+                }
+                let start = allele.settled_row.saturating_mul(tests);
+                let end = start.saturating_add(tests);
+                if let Some(dst) = self.settled.counts.get_mut(start..end) {
+                    for (count, more) in dst.iter_mut().zip(more_counts) {
+                        count.holds = count.holds.saturating_add(more.load(Ordering::Relaxed));
+                        count.open = 0;
+                    }
+                }
+            }
         }
         self.unknown = self.unknown.saturating_add(unknown);
-        self.first_row = self.first_row.saturating_add(rows);
         self.alleles.clear();
         Ok(())
     }

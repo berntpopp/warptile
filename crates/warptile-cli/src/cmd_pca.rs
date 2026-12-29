@@ -8,7 +8,7 @@ use warptile_analytics::AnalyticsEngine;
 use serde_json::json;
 use tracing::warn;
 use warptile_analytics::{PcaOptions, Projection, SitePlan};
-use warptile_catalog::WarptileEngine;
+use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_pca::PcaArgs;
@@ -16,9 +16,7 @@ use crate::cmd_analytics::{finish, set};
 use crate::cmd_ld::{describe, people, pruning, rule, those};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
-use crate::cmd_stats_io::{
-    RegionFilter, build_filtered_alleles_by_window, primary_autosome_contigs,
-};
+use crate::cmd_stats_io::{RegionFilter, primary_autosome_contigs};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
@@ -96,27 +94,34 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
         )?;
         let primary_auto = (!args.all_contigs && !region_filter.active)
             .then(|| primary_autosome_contigs(&meta.contigs));
-        // Only materialize per-window allele lists when `--where` or `--regions`/`--bed` is active,
-        // or when `--alleles` is supplied; when only excluding decoy autosomes on an unfiltered
-        // store, prune per primary autosome contig at the window/contig level (zero full site-index RAM).
-        let has_decoy_autosomes = primary_auto.as_ref().is_some_and(|prim| {
-            meta.contigs.iter().any(|(cid, name)| {
-                warptile_io::classify_contig_ploidy(name)
-                    == warptile_core::ContigPloidyKind::Autosome
-                    && !prim.contains(&cid)
-            })
-        });
+        if let Some(prim) = &primary_auto {
+            plan.restrict_contigs(prim.clone());
+        }
+        let retain_by_filters = |alleles: &mut warptile_analytics::AllelesByWindow| {
+            if let Some(prim) = &primary_auto {
+                alleles.retain(|w, _| prim.contains(&w.contig));
+            }
+            if region_filter.active {
+                alleles.retain(|w, uids| {
+                    if !region_filter.admits_contig(w.contig) {
+                        return false;
+                    }
+                    uids.retain(|u| {
+                        allele_linear_locus(u).is_some_and(|(c, pos, span)| {
+                            region_filter.matches(c, pos, span.max(1))
+                        })
+                    });
+                    !uids.is_empty()
+                });
+            }
+        };
         let (alleles, choice) = if let Some(path) = &args.alleles {
-            let prefilter = build_filtered_alleles_by_window(
-                selected.as_ref().map(SelectedAlleles::by_window),
-                &region_filter,
-                primary_auto.as_ref(),
-                &mut meta,
-            )?;
+            // Read `--alleles` first and filter in-place (zero full-store site-index scan).
             let mut from_file = read_alleles(path, &mut meta)?;
-            if let Some(allowed) = &prefilter {
+            retain_by_filters(&mut from_file);
+            if let Some(sel) = selected.as_ref().map(SelectedAlleles::by_window) {
                 from_file.retain(|w, uids| {
-                    let Some(keep) = allowed.get(w) else {
+                    let Some(keep) = sel.get(w) else {
                         return false;
                     };
                     uids.retain(|u| keep.contains(u));
@@ -124,47 +129,14 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
                 });
             }
             (from_file, choice_of(path)?)
-        } else if selected.is_some() || region_filter.active {
-            let prefilter = build_filtered_alleles_by_window(
-                selected.as_ref().map(SelectedAlleles::by_window),
-                &region_filter,
-                primary_auto.as_ref(),
-                &mut meta,
-            )?;
-            if let Some(allowed) = prefilter {
-                plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
-            }
-            let found = engine.prune(&plan, &pruning(&args.sites)?)?;
-            describe(&mut result, &args.sites, &found);
-            (found.kept, rule(&args.sites))
-        } else if has_decoy_autosomes && let Some(prim) = &primary_auto {
-            // Prune each primary autosome contig directly without reading the whole site index.
-            let prune_cfg = pruning(&args.sites)?;
-            let mut merged = warptile_analytics::Pruned {
-                kept: warptile_analytics::AllelesByWindow::new(),
-                count: 0,
-                usable: 0,
-            };
-            for &cid in prim {
-                plan.restrict(
-                    warptile_analytics::GwasRegion {
-                        contig: Some(cid),
-                        start_0based: None,
-                        end_0based_excl: None,
-                    },
-                    None,
-                );
-                let part = engine.prune(&plan, &prune_cfg)?;
-                merged.count = merged.count.saturating_add(part.count);
-                merged.usable = merged.usable.saturating_add(part.usable);
-                for (w, uids) in part.kept {
-                    merged.kept.entry(w).or_default().extend(uids);
-                }
-            }
-            plan.restrict(warptile_analytics::GwasRegion::default(), None);
-            describe(&mut result, &args.sites, &merged);
-            (merged.kept, rule(&args.sites))
         } else {
+            if let Some(sel) = selected.as_ref().map(SelectedAlleles::by_window) {
+                let mut allowed = sel.clone();
+                retain_by_filters(&mut allowed);
+                plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
+            } else if region_filter.active {
+                plan.restrict_intervals(region_filter.to_assume_hom_ref());
+            }
             let found = engine.prune(&plan, &pruning(&args.sites)?)?;
             describe(&mut result, &args.sites, &found);
             (found.kept, rule(&args.sites))

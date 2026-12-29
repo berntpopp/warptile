@@ -9,7 +9,8 @@ use std::path::Path;
 
 pub(crate) use caps::collect_capsule_call_rejections;
 use warptile_analytics::{StatsCountReport, StatsSummary};
-use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError};
+use warptile_catalog::AssumeHomRef;
+use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, WindowId};
 use warptile_io::{ContigRegistry, IngestRegion};
 
 use crate::analytics_input::listed_alleles;
@@ -101,6 +102,28 @@ impl RegionFilter {
     pub(crate) fn admits_contig(&self, contig: ContigId) -> bool {
         !self.active || self.intervals.contains_key(&contig)
     }
+
+    /// Returns `true` when `window` (extending by `max_ref_len - 1` bp for boundary-crossing
+    /// deletions) can contain any allele overlapping the filter (or filter inactive).
+    pub(crate) fn overlaps_window(&self, window: WindowId, max_ref_len: u64) -> bool {
+        if !self.active {
+            return true;
+        }
+        let Some(list) = self.intervals.get(&window.contig) else {
+            return false;
+        };
+        let win_start = window.start_pos_0based();
+        let win_end = window
+            .end_pos_0based()
+            .saturating_add(max_ref_len.saturating_sub(1));
+        let idx = list.partition_point(|iv| u64::from(iv.1) <= win_start);
+        list.get(idx).is_some_and(|iv| u64::from(iv.0) < win_end)
+    }
+
+    /// Converts an active filter into an [`AssumeHomRef`] interval mask for streaming analytics.
+    pub(crate) fn to_assume_hom_ref(&self) -> AssumeHomRef {
+        AssumeHomRef::with_targets(self.intervals.clone())
+    }
 }
 
 /// Returns `true` when `name` is an unplaced, decoy, alt, patch, or viral contig (`GL*`, `KI*`,
@@ -161,20 +184,21 @@ pub(crate) fn build_filtered_alleles_by_window(
     let contigs = meta.contigs.clone();
     let mut region_sites = meta.region_sites()?;
     let mut out: warptile_analytics::AllelesByWindow = BTreeMap::new();
-    let mut windows: Vec<warptile_core::WindowId> = Vec::new();
-    for (cid, _) in contigs.iter() {
-        if !region_filter.admits_contig(cid) {
+    let mut windows: Vec<WindowId> = Vec::new();
+    for (w, longest_ref) in region_sites.longest_refs() {
+        if contigs.name_of(w.contig).is_none() || !region_filter.admits_contig(w.contig) {
             continue;
         }
         if let Some(prim) = primary_autosomes
-            && !prim.contains(&cid)
+            && !prim.contains(&w.contig)
         {
             continue;
         }
-        for w in region_sites.windows(cid, &(0..u32::MAX)) {
-            if selected.is_none_or(|sel| sel.contains_key(&w)) {
-                windows.push(w);
-            }
+        if !region_filter.overlaps_window(w, longest_ref) {
+            continue;
+        }
+        if selected.is_none_or(|sel| sel.contains_key(&w)) {
+            windows.push(w);
         }
     }
     if windows.is_empty() {

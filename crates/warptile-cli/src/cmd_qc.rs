@@ -68,12 +68,21 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         &engine,
         &mut meta,
     )?;
-    let allowed_alleles = build_filtered_alleles_by_window(
-        selected.as_ref().map(SelectedAlleles::by_window),
-        &region_filter,
-        None,
-        &mut meta,
-    )?;
+    let (allowed_alleles, region_intervals) = if selected.is_some() {
+        (
+            build_filtered_alleles_by_window(
+                selected.as_ref().map(SelectedAlleles::by_window),
+                &region_filter,
+                None,
+                &mut meta,
+            )?,
+            None,
+        )
+    } else if region_filter.active {
+        (None, Some(region_filter.to_assume_hom_ref()))
+    } else {
+        (None, None)
+    };
     let primary_autosomes = (!args.all_contigs && !region_filter.active)
         .then(|| primary_autosome_contigs(&meta.contigs));
 
@@ -103,6 +112,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         kinship_threshold: args.kinship_threshold,
         collect_sites: need_site_labels,
         allowed_alleles,
+        region_intervals,
         primary_autosomes,
     };
 
@@ -116,6 +126,10 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
                 let mut ts_tv_map = HashMap::new();
                 if let Ok(block) = blocks.window(window) {
                     for site in block.sites()? {
+                        let ref_len = u32::try_from(site.ref_bases.len()).unwrap_or(1);
+                        if !region_filter.matches(window.contig, site.pos_0based, ref_len) {
+                            continue;
+                        }
                         let cls = classify_ts_tv(&site.ref_bases, &site.alt_bases);
                         ts_tv_map.insert(site.allele_uid, cls);
                         if need_site_labels {

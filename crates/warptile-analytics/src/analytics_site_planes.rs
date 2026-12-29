@@ -184,6 +184,11 @@ impl SitePlan {
         self.intervals = Some(intervals);
     }
 
+    /// Whether explicit genomic target intervals are configured on this plan.
+    pub(crate) const fn has_intervals(&self) -> bool {
+        self.intervals.is_some()
+    }
+
     /// Also uses positions with several of the alleles.
     pub const fn share_positions(&mut self) {
         self.shared_positions = true;
@@ -282,10 +287,15 @@ pub(crate) fn common_sites<T>(
             window,
             &request,
             |site| {
-                if let Some(intervals) = &plan.intervals
-                    && !intervals.covers(window.contig, site.pos)
-                {
-                    return Ok(());
+                if let Some(intervals) = &plan.intervals {
+                    let span = site
+                        .uid
+                        .as_ref()
+                        .and_then(allele_linear_locus)
+                        .map_or(1, |(_, _, len)| len.max(1));
+                    if !intervals.covers_span(window.contig, site.pos, span) {
+                        return Ok(());
+                    }
                 }
                 if !plan.shared_positions
                     && let Some((pos, kept)) = &mut before

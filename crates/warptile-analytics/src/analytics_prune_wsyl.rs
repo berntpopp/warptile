@@ -241,7 +241,7 @@ pub(crate) fn try_load_wsyl_pruning_window(
     window: WindowId,
     limits: SiteLimits,
 ) -> Result<Option<Vec<PruneSiteEntry>>, CoreError> {
-    if engine.call_filter().is_some() {
+    if engine.call_filter().is_some() || plan.has_intervals() {
         return Ok(None);
     }
     let region = plan.region();

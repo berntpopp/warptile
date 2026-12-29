@@ -1,7 +1,7 @@
 //! CLI handler for `warptile stats`: ultra-fast filtered Axis-2/Axis-3 & `.wsum` variant
 //! counting and summaries per cohort, contig, group, consequence, and sample.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use warptile_catalog::WarptileEngine;
 use warptile_core::{
     AlleleUid, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, WindowId,
 };
+use warptile_io::ContigRegistry;
 
 use crate::annotation_layer::AnnotationLayer;
 use crate::args_stats::{StatsArgs, StatsFormatArg};
@@ -27,7 +28,11 @@ use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::selection::{DEFAULT_ANNOTATION, chosen_samples, with_groups};
 use crate::store_meta::StoreMeta;
+use crate::store_sites::RegionSites;
 use crate::subject_table::SEX;
+
+/// Windows loaded and folded per streaming batch, per Rayon worker thread.
+const STATS_WINDOWS_PER_THREAD: usize = 16;
 
 /// Executes `warptile stats`.
 ///
@@ -122,19 +127,6 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
     let wanted_classes: BTreeSet<VariantAlleleClass> =
         args.class.iter().copied().map(Into::into).collect();
 
-    // Pre-build per-window site metadata (zero capsule reads!).
-    let windows = build_window_inputs(
-        &engine,
-        &mut meta,
-        &region_filter,
-        set_list_alleles.as_ref(),
-        &wanted_genes,
-        &wanted_cons,
-        &wanted_classes,
-        ann_layer.as_mut(),
-        args.by_consequence || !wanted_cons.is_empty(),
-    )?;
-
     // Optional capsule pass ONLY when `--pass-only`, `--min-dp`, or `--min-gq > 0` requires it.
     let (rejected_calls, rejected_ref_intervals, rejected_sites) = if needs_capsules {
         let cryptor: Option<&dyn EnvelopeCryptor> =
@@ -177,7 +169,57 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         rejected_sites,
     };
 
-    let report = engine.stats_counts(&config, &windows)?;
+    let need_consequence = args.by_consequence || !wanted_cons.is_empty();
+    let need_wsum_alleles = config.is_full_cohort
+        && config.modality.is_none()
+        && !config.by_sample
+        && config.groups.is_empty()
+        && config.private_group.is_none()
+        && config.zygosity.is_none()
+        && config.rejected_calls.is_none()
+        && config.rejected_ref_intervals.is_none();
+
+    // Stream window site metadata in bounded batches (`threads * 16`) so peak RAM stays O(batch).
+    let report = {
+        let contigs = meta.contigs.clone();
+        let mut region_sites = meta.region_sites()?;
+        let windows_vec: Vec<WindowId> = region_sites
+            .longest_refs()
+            .into_iter()
+            .filter(|&(w, longest)| {
+                contigs.name_of(w.contig).is_some()
+                    && region_filter.admits_contig(w.contig)
+                    && region_filter.overlaps_window(w, longest)
+            })
+            .map(|(w, _)| w)
+            .collect();
+        let batch_windows = rayon::current_num_threads()
+            .saturating_mul(STATS_WINDOWS_PER_THREAD)
+            .max(1);
+        let mut chunks = windows_vec.chunks(batch_windows);
+        engine.stats_counts_stream(&config, &mut || {
+            for chunk in chunks.by_ref() {
+                let batch = build_window_chunk(
+                    &engine,
+                    &contigs,
+                    &mut region_sites,
+                    chunk,
+                    &region_filter,
+                    set_list_alleles.as_ref(),
+                    &wanted_genes,
+                    &wanted_cons,
+                    &wanted_classes,
+                    ann_layer.as_mut(),
+                    need_consequence,
+                    need_wsum_alleles,
+                )?;
+                if !batch.is_empty() {
+                    return Ok(Some(batch));
+                }
+            }
+            Ok(None)
+        })?
+    };
 
     match args.format {
         StatsFormatArg::Tsv => {
@@ -326,11 +368,13 @@ fn resolve_private_group(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "pre-filters window sites from store index and optional annotation layer"
+    reason = "pre-filters one bounded batch of window sites from store index and optional annotation layer"
 )]
-fn build_window_inputs(
+fn build_window_chunk(
     engine: &WarptileEngine,
-    meta: &mut StoreMeta,
+    contigs: &ContigRegistry,
+    region_sites: &mut RegionSites<'_>,
+    chunk: &[WindowId],
     region_filter: &RegionFilter,
     set_list_alleles: Option<&BTreeSet<AlleleUid>>,
     wanted_genes: &BTreeSet<String>,
@@ -338,21 +382,12 @@ fn build_window_inputs(
     wanted_classes: &BTreeSet<VariantAlleleClass>,
     mut ann_layer: Option<&mut AnnotationLayer>,
     need_consequence: bool,
+    need_wsum_alleles: bool,
 ) -> Result<Vec<StatsWindowInput>, CoreError> {
-    let contigs = meta.contigs.clone();
-    let mut region_sites = meta.region_sites()?;
-    let mut all_windows: BTreeSet<WindowId> = BTreeSet::new();
-    for (contig, _) in contigs.iter() {
-        if !region_filter.admits_contig(contig) {
-            continue;
-        }
-        all_windows.extend(region_sites.windows(contig, &(0..u32::MAX)));
-    }
-    let windows_vec: Vec<WindowId> = all_windows.into_iter().collect();
-    if windows_vec.is_empty() {
+    if chunk.is_empty() {
         return Ok(Vec::new());
     }
-    let window_set: std::collections::HashSet<WindowId> = windows_vec.iter().copied().collect();
+    let window_set: HashSet<WindowId> = chunk.iter().copied().collect();
     let site_blocks = region_sites.read_where(|w| window_set.contains(&w))?;
     let ann_windows = match ann_layer.as_deref_mut() {
         Some(layer) if !wanted_genes.is_empty() || need_consequence => {
@@ -363,13 +398,18 @@ fn build_window_inputs(
     let ann_header = ann_layer.as_deref().map(|l| &l.header);
     let ann_by_win: BTreeMap<WindowId, _> = ann_windows.into_iter().collect();
 
-    // Load store-level AlleleAnnotationTable consequences for windows when needed.
-    let mut out = Vec::with_capacity(windows_vec.len());
-    for window in windows_vec {
+    let mut out = Vec::with_capacity(chunk.len());
+    for &window in chunk {
         let block = site_blocks.window(window)?;
         let decoded_sites = block.sites()?;
-        let digest = *block.digest();
-        let wsum_alleles: Vec<AlleleUid> = decoded_sites.iter().map(|s| s.allele_uid).collect();
+        let (wsum_digest, wsum_alleles) = if need_wsum_alleles {
+            (
+                Some(*block.digest()),
+                decoded_sites.iter().map(|s| s.allele_uid).collect(),
+            )
+        } else {
+            (None, Vec::new())
+        };
         let contig_name = contigs.name_or_fallback(window.contig);
 
         let ann_win = ann_by_win.get(&window);
@@ -492,7 +532,7 @@ fn build_window_inputs(
             out.push(StatsWindowInput {
                 window,
                 contig_name,
-                wsum_digest: Some(digest),
+                wsum_digest,
                 wsum_alleles,
                 sites,
             });

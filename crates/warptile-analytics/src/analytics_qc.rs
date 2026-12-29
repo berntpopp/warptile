@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use scan::{BufferedAllele, QcScanState, SampleAcc};
 use warptile_catalog::engine::WarptileEngine;
+use warptile_catalog::facts::allele_linear_locus;
 use warptile_catalog::query_window::RegionRequest;
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, PrecedenceOrder, SexKaryotype,
@@ -128,6 +129,11 @@ pub(crate) fn run_single_pass_qc(
         {
             continue;
         }
+        if let Some(intervals) = &options.region_intervals
+            && !intervals.overlaps_window(window)
+        {
+            continue;
+        }
         let kind = regular_ctx.manifest.contig_kind(window.contig);
         if kind == ContigPloidyKind::Autosome
             && let Some(prim) = &options.primary_autosomes
@@ -166,6 +172,12 @@ pub(crate) fn run_single_pass_qc(
                     let Some(uid) = site.uid else {
                         return Ok(());
                     };
+                    if let Some(intervals) = &options.region_intervals {
+                        let ref_len = allele_linear_locus(&uid).map_or(1, |(_, _, len)| len.max(1));
+                        if !intervals.covers_span(window.contig, site.pos, ref_len) {
+                            return Ok(());
+                        }
+                    }
                     if let Some(prev) = pos_group.first()
                         && prev.pos != site.pos
                     {
@@ -283,6 +295,16 @@ pub(crate) fn run_single_pass_qc(
                         window,
                         &request,
                         |site: &mut SiteGenotypes| {
+                            if let Some(intervals) = &options.region_intervals {
+                                let ref_len = site
+                                    .uid
+                                    .as_ref()
+                                    .and_then(allele_linear_locus)
+                                    .map_or(1, |(_, _, len)| len.max(1));
+                                if !intervals.covers_span(window.contig, site.pos, ref_len) {
+                                    return Ok(());
+                                }
+                            }
                             match kind {
                                 ContigPloidyKind::ChrX if !par.is_x_par(site.pos) => {
                                     if let Some((prev_pos, _)) = pending_x {

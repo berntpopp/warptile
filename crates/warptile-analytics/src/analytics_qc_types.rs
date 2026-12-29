@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use warptile_catalog::AssumeHomRef;
 use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
 
 use crate::analytics_stats_count::types::{
@@ -57,6 +58,9 @@ pub struct QcOptions {
     pub collect_sites: bool,
     /// Optional per-window allele allowlist (from `--where`, `--bed`, or `--regions`).
     pub allowed_alleles: Option<BTreeMap<WindowId, BTreeSet<AlleleUid>>>,
+    /// Optional genomic target intervals (`--regions`/`--bed`) streamed per window without
+    /// upfront site-index materialization.
+    pub region_intervals: Option<AssumeHomRef>,
     /// Optional set of allowed primary autosomal contigs (`None` accepts all autosomes).
     pub primary_autosomes: Option<BTreeSet<ContigId>>,
 }

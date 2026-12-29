@@ -309,6 +309,14 @@ impl AnalyticsEngine for WarptileEngine {
         crate::analytics_stats_count::compute_stats_counts(self, config, windows)
     }
 
+    fn stats_counts_stream(
+        &self,
+        config: &StatsCountConfig,
+        next_batch: &mut dyn FnMut() -> Result<Option<Vec<StatsWindowInput>>, CoreError>,
+    ) -> Result<StatsCountReport, CoreError> {
+        crate::analytics_stats_count::compute_stats_counts_stream(self, config, next_batch)
+    }
+
     fn prune(&self, plan: &SitePlan, pruning: &Pruning) -> Result<Pruned, CoreError> {
         crate::analytics_prune::prune(self, plan, pruning)
     }

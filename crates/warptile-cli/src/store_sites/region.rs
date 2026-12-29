@@ -146,8 +146,9 @@ impl SiteBatch<'_> {
     pub fn window(&self, window: WindowId) -> Result<SiteBlock, CoreError> {
         match self {
             Self::Packed(bytes, entries) => entries
-                .iter()
-                .find(|e| e.window == window)
+                .binary_search_by_key(&window, |e| e.window)
+                .ok()
+                .and_then(|idx| entries.get(idx))
                 .map_or_else(|| SiteBlock::from_sites(&[]), |entry| bytes.unpack(entry)),
             Self::Loaded(sites) => SiteBlock::from_sites(sites_of(sites, window)),
         }

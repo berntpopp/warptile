@@ -426,6 +426,18 @@ pub trait AnalyticsEngine {
         windows: &[StatsWindowInput],
     ) -> Result<StatsCountReport, CoreError>;
 
+    /// Streaming/chunked variant of [`Self::stats_counts`]: pulls bounded window batches from
+    /// `next_batch`, folds per-thread accumulators into a single running accumulator, and
+    /// finalizes summary ratios once at the end.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on storage, decoding, subject-index, or batch-producer errors.
+    fn stats_counts_stream(
+        &self,
+        config: &StatsCountConfig,
+        next_batch: &mut dyn FnMut() -> Result<Option<Vec<StatsWindowInput>>, CoreError>,
+    ) -> Result<StatsCountReport, CoreError>;
+
     /// Chooses alleles of `plan` on autosomes of which no two that are close are correlated.
     ///
     /// # Errors
