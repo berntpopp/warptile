@@ -117,6 +117,129 @@ impl VrsAllele {
         let allele = format!(r#"{{"location":"{location}","state":{state},"type":"Allele"}}"#);
         format!("ga4gh:VA.{}", sha512t24u_b64url(allele.as_bytes()))
     }
+
+    /// Computes the GA4GH VRS 2.0 `SequenceLocation` digest (`ga4gh:SL.<sha512t24u>`).
+    #[must_use]
+    pub fn location_identifier(&self, accession: &str) -> String {
+        let (start, end) = (self.start, self.end);
+        let location = format!(
+            r#"{{"end":{end},"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"start":{start},"type":"SequenceLocation"}}"#
+        );
+        format!("ga4gh:SL.{}", sha512t24u_b64url(location.as_bytes()))
+    }
+
+    /// Builds a structured GA4GH VRS 2.0 `Allele` JSON object (suitable for Beacon v2
+    /// `/api/g_variants` responses).
+    #[must_use]
+    pub fn to_vrs2_json(&self, accession: &str) -> serde_json::Value {
+        let id = self.identifier(accession);
+        let loc_id = self.location_identifier(accession);
+        let state = match &self.state {
+            VrsState::Literal(bases) => serde_json::json!({
+                "type": "LiteralSequenceExpression",
+                "sequence": String::from_utf8_lossy(bases),
+            }),
+            VrsState::ReferenceLength { length, unit } => serde_json::json!({
+                "type": "ReferenceLengthExpression",
+                "length": length,
+                "repeatSubunitLength": unit,
+            }),
+        };
+        serde_json::json!({
+            "id": id,
+            "type": "Allele",
+            "location": {
+                "id": loc_id,
+                "type": "SequenceLocation",
+                "sequenceReference": {
+                    "type": "SequenceReference",
+                    "refgetAccession": accession,
+                },
+                "start": self.start,
+                "end": self.end,
+            },
+            "state": state,
+        })
+    }
+}
+
+/// Returns `true` iff `descriptor` names a `GRCh38` human assembly (`GRCh38`, `GRCh38.p14`,
+/// `hg38`, `hg38.p13`, `hs38`, `hs38DH`, etc.), matching [`crate::ParIntervals::of_assembly`].
+#[must_use]
+pub fn is_grch38_assembly(descriptor: &str) -> bool {
+    let name = descriptor.trim().to_ascii_lowercase();
+    ["grch38", "hg38", "hs38"].iter().any(|known| {
+        name.strip_prefix(known)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Returns the official GA4GH Refget `SQ.*` accession for a `GRCh38` primary assembly contig
+/// (verified against NCBI `RefSeq` `NC_*` GA4GH `SeqCol` `41Q6kDYWPOs4h-tpnmW0xyNosJFgX8tH`).
+///
+/// Accepts both UCSC (`chr1`..`chr22`, `chrX`, `chrY`, `chrM`) and Ensembl (`1`..`22`, `X`, `Y`,
+/// `M`, `MT`) primary contig names. Returns `None` for non-GRCh38 or unmapped contigs.
+#[must_use]
+pub fn grch38_refget_accession(contig_name: &str) -> Option<&'static str> {
+    match contig_name {
+        "chr1" | "1" => Some("SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO"),
+        "chr2" | "2" => Some("SQ.pnAqCRBrTsUoBghSD1yp_jXWSmlbdh4g"),
+        "chr3" | "3" => Some("SQ.Zu7h9AggXxhTaGVsy7h_EZSChSZGcmgX"),
+        "chr4" | "4" => Some("SQ.HxuclGHh0XCDuF8x6yQrpHUBL7ZntAHc"),
+        "chr5" | "5" => Some("SQ.aUiQCzCPZ2d0csHbMSbh2NzInhonSXwI"),
+        "chr6" | "6" => Some("SQ.0iKlIQk2oZLoeOG9P1riRU6hvL5Ux8TV"),
+        "chr7" | "7" => Some("SQ.F-LrLMe1SRpfUZHkQmvkVKFEGaoDeHul"),
+        "chr8" | "8" => Some("SQ.209Z7zJ-mFypBEWLk4rNC6S_OxY5p7bs"),
+        "chr9" | "9" => Some("SQ.KEO-4XBcm1cxeo_DIQ8_ofqGUkp4iZhI"),
+        "chr10" | "10" => Some("SQ.ss8r_wB0-b9r44TQTMmVTI92884QvBiB"),
+        "chr11" | "11" => Some("SQ.2NkFm8HK88MqeNkCgj78KidCAXgnsfV1"),
+        "chr12" | "12" => Some("SQ.6wlJpONE3oNb4D69ULmEXhqyDZ4vwNfl"),
+        "chr13" | "13" => Some("SQ._0wi-qoDrvram155UmcSC-zA5ZK4fpLT"),
+        "chr14" | "14" => Some("SQ.eK4D2MosgK_ivBkgi6FVPg5UXs1bYESm"),
+        "chr15" | "15" => Some("SQ.AsXvWL1-2i5U_buw6_niVIxD6zTbAuS6"),
+        "chr16" | "16" => Some("SQ.yC_0RBj3fgBlvgyAuycbzdubtLxq-rE0"),
+        "chr17" | "17" => Some("SQ.dLZ15tNO1Ur0IcGjwc3Sdi_0A6Yf4zm7"),
+        "chr18" | "18" => Some("SQ.vWwFhJ5lQDMhh-czg06YtlWqu0lvFAZV"),
+        "chr19" | "19" => Some("SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl"),
+        "chr20" | "20" => Some("SQ.-A1QmD_MatoqxvgVxBLZTONHz9-c7nQo"),
+        "chr21" | "21" => Some("SQ.5ZUqxCmDDgN4xTRbaSjN8LwgZironmB8"),
+        "chr22" | "22" => Some("SQ.7B7SHsmchAR0dFcDCuSFjJAo7tX87krQ"),
+        "chrX" | "X" => Some("SQ.w0WZEvgJF0zf_P4yyTzjjv9oW1z61HHP"),
+        "chrY" | "Y" => Some("SQ.8_liLu1aycC0tPQPFmUaGXJLDs5SbPZ5"),
+        "chrM" | "M" | "MT" => Some("SQ.k3grVkjY-hoWcCUojHw6VU6GE3MZ8Sct"),
+        _ => None,
+    }
+}
+
+/// Builds a VRS 2.0 `Allele` directly from linear coordinates `(pos_0based, ref_bases, alt_bases)`
+/// ONLY for non-indel substitutions (SNVs/MNVs where both trimmed alleles are non-empty).
+///
+/// Returns `None` for insertions and deletions when no reference FASTA sequence is supplied,
+/// because GA4GH VRS 2.0 VOCA/repeat justification requires the full flanking reference sequence.
+/// Callers with a reference FASTA should use [`VrsAllele::new`] directly.
+#[must_use]
+pub fn vrs2_substitution_from_linear(
+    pos_0based: u32,
+    ref_bases: &[u8],
+    alt_bases: &[u8],
+) -> Option<VrsAllele> {
+    let start = usize::try_from(pos_0based).ok()?;
+    let prefix = common(ref_bases.iter().copied(), alt_bases.iter().copied());
+    let r = ref_bases.get(prefix..).unwrap_or_default();
+    let a = alt_bases.get(prefix..).unwrap_or_default();
+    let suffix = common(r.iter().rev().copied(), a.iter().rev().copied());
+    let r = r.get(..r.len().saturating_sub(suffix)).unwrap_or_default();
+    let a = a.get(..a.len().saturating_sub(suffix)).unwrap_or_default();
+    if r.is_empty() || a.is_empty() {
+        return None;
+    }
+    let norm_start = start.saturating_add(prefix);
+    let norm_end = norm_start.saturating_add(r.len());
+    Some(VrsAllele {
+        start: norm_start,
+        end: norm_end,
+        state: VrsState::Literal(a.to_ascii_uppercase()),
+    })
 }
 
 /// The longest unit, of a length that divides that of the inserted bases, with which the end of `old`
@@ -177,5 +300,44 @@ mod tests {
         assert_eq!(allele(1, "GCA", "GTT"), literal(2, 4, "TT"));
         assert_eq!(allele(0, "A", "T"), None);
         assert_eq!(allele(10, "TT", "T"), None);
+    }
+
+    #[test]
+    fn grch38_refget_and_linear_substitution_only() {
+        assert!(is_grch38_assembly("GRCh38"));
+        assert!(is_grch38_assembly("GRCh38.p14"));
+        assert!(is_grch38_assembly("hg38.p13"));
+        assert!(is_grch38_assembly("hs38DH"));
+        assert!(!is_grch38_assembly("GRCh37"));
+        assert!(!is_grch38_assembly("hg380"));
+        assert!(!is_grch38_assembly("T2T-CHM13v2.0"));
+
+        assert_eq!(
+            grch38_refget_accession("chr19"),
+            Some("SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl")
+        );
+        assert_eq!(
+            grch38_refget_accession("chr7"),
+            Some("SQ.F-LrLMe1SRpfUZHkQmvkVKFEGaoDeHul")
+        );
+        assert_eq!(
+            grch38_refget_accession("1"),
+            Some("SQ.Ya6Rs7DHhDeg7YaOSg1EoNi3U_nQ9SvO")
+        );
+        assert_eq!(
+            grch38_refget_accession("MT"),
+            Some("SQ.k3grVkjY-hoWcCUojHw6VU6GE3MZ8Sct")
+        );
+        assert_eq!(grch38_refget_accession("chrUn_gl000220"), None);
+
+        // Substitution (SNV) matches the VRS 2.0 spec identifier for chr19:44908822C>T.
+        let snv = vrs2_substitution_from_linear(44_908_821, b"C", b"T").unwrap();
+        assert_eq!(
+            snv.identifier(grch38_refget_accession("chr19").unwrap()),
+            "ga4gh:VA.0AePZIWZUNsUlQTamyLrjm2HWUw2opLt"
+        );
+        // Indels return None without reference FASTA (must never emit unjustified VRS IDs).
+        assert!(vrs2_substitution_from_linear(100, b"A", b"AT").is_none());
+        assert!(vrs2_substitution_from_linear(100, b"ATG", b"A").is_none());
     }
 }

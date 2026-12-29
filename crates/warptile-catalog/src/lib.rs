@@ -13,8 +13,10 @@ mod analytics_case_control;
 mod analytics_clans;
 mod analytics_close;
 mod analytics_clump;
+pub mod analytics_cna;
 mod analytics_columns;
 mod analytics_condition;
+pub mod analytics_cosmic;
 mod analytics_covariates;
 mod analytics_dense;
 mod analytics_depth;
@@ -53,6 +55,7 @@ mod analytics_pca_basis;
 mod analytics_pca_project;
 mod analytics_pcg;
 mod analytics_planes;
+pub mod analytics_pon;
 mod analytics_projection;
 mod analytics_prune;
 mod analytics_quadratic;
@@ -67,6 +70,7 @@ mod analytics_singles;
 mod analytics_site_planes;
 mod analytics_site_sums;
 mod analytics_sites;
+pub mod analytics_somatic;
 mod analytics_spa;
 mod analytics_spa_cox;
 mod analytics_spa_gxe;
@@ -74,10 +78,13 @@ mod analytics_sparse;
 mod analytics_staar;
 mod analytics_stats;
 mod analytics_subset_sums;
+pub mod analytics_svqtl;
 mod analytics_table;
 mod analytics_tr;
 mod analytics_trios;
 mod analytics_upd;
+pub mod beacon;
+mod beacon_types;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
@@ -93,6 +100,8 @@ mod compact_pages;
 pub mod compactor;
 mod conditional_put;
 pub mod deletion_vectors;
+pub mod disk_cache;
+mod disk_cache_index;
 pub mod engine;
 mod engine_admin;
 mod engine_batch;
@@ -128,6 +137,8 @@ pub mod frame;
 mod genotype_scanner;
 mod hidden_slots;
 mod hmm;
+pub mod hoisted_coalesce;
+pub mod hoisted_range;
 mod karyotype_block;
 mod karyotype_table;
 mod kept_facts;
@@ -160,10 +171,13 @@ pub mod query_region;
 mod query_resolve;
 mod query_stripe;
 mod query_window;
+pub mod shard_staging;
 mod shared_objects;
 mod slot_swaps;
 mod store_lease;
 pub mod store_uri;
+pub mod store_uri_s3;
+mod store_uri_s3_wire;
 mod stored_facts;
 mod subject_facts;
 mod tile_assembled;
@@ -203,6 +217,15 @@ pub use analytics_case_control::{
     CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind,
 };
 pub use analytics_clump::{Clump, ClumpRule};
+pub use analytics_cna::{
+    CnaCallerConfig, CnaMarkerBin, CnaReport, CnaSegment, CnaState, call_cna_segments,
+};
+pub use analytics_cosmic::{
+    COSMIC_GENOME_BUILD, COSMIC_TABLE_SHA256, COSMIC_VERSION, CosmicDecompositionReport,
+    CosmicSignature, SBS6_CLASSES, SBS96_CHANNELS, SignatureExposure, builtin_cosmic_sbs96,
+    decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, parse_cosmic_sbs96_tsv,
+    parse_sbs96_label, sbs96_channel_index, sbs96_channel_label, tally_sbs96_spectrum,
+};
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
@@ -238,10 +261,17 @@ pub use analytics_meth::{
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};
 pub use analytics_pca_project::Projection;
+pub use analytics_pon::{
+    MAGIC_PON_V1, NormalSiteObservation, PanelOfNormals, PonBuildConfig, canonical_pon_allele_uid,
+};
 pub use analytics_prune::{PruneWindow, Pruned, Pruning};
 pub use analytics_relatives::{RelatedPair, RelativesReport, relatives_memory_budget};
 pub use analytics_sex::{SexEvidence, SexGenotypes};
 pub use analytics_site_planes::{AllelesByWindow, SiteLimits, SitePlan, allele_window};
+pub use analytics_somatic::{
+    FilteredSomaticCall, SomaticCallEvidence, SomaticFilterConfig, SomaticFilterFlag, SpecimenRole,
+    TmbReport, TumorNormalPair, compute_tmb, filter_somatic_calls,
+};
 pub use analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
 pub use analytics_spa_cox::{CoxNullModel, GwasSurvivalSite, SpaCoxResult};
 pub use analytics_spa_gxe::{
@@ -251,6 +281,10 @@ pub use analytics_staar::{
     AnnotationScale, StaarResult, infer_annotation_scale, normalize_annotation_track,
     normalize_annotation_track_scaled, phred_to_weight, prob_to_weight,
 };
+pub use analytics_svqtl::{
+    BubbleOmnibusSummary, PhasedHaplotypeGraph, SvQtlAlleleInput, SvQtlHit, SvQtlReport,
+    SvQtlTrait, run_dark_gene_svqtl,
+};
 pub use analytics_tr::{
     ClinicalRepeatThreshold, MAGIC_TR_V1, RepeatInheritance, TrAlleleCall, TrCatalog,
     TrClinicalClass, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery, TrSampleCall,
@@ -259,6 +293,10 @@ pub use analytics_tr::{
 };
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};
+pub use beacon::{
+    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery,
+    DEFAULT_BEACON_MIN_COUNT,
+};
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
     CapsuleLocation, SealedBlobPack, is_already_zstd_warp_capsule,
@@ -276,6 +314,7 @@ pub use compactor::{
 pub use deletion_vectors::{
     COMPACTION_TOMBSTONE_THRESHOLD, EncodedVector, INLINE_VECTOR_LIMIT, StripeMvccVector,
 };
+pub use disk_cache::{DiskCacheConfig, DiskCacheObjectStore, DiskCacheStats};
 pub use engine::{DEFAULT_MAX_SHARD_ENTRIES, DEFAULT_MAX_WAL_BYTES, EngineConfig, WarptileEngine};
 pub use engine_batch::{ChangeReceipt, DEFAULT_MANY_CHANGES, PlannedChange};
 pub use engine_bulk::{
@@ -297,6 +336,11 @@ pub use facts::{
 pub use facts_ploidy::settle_ploidy;
 pub use frame::MAGIC_TILE_AUX_V4;
 pub use genotype_scanner::{GenotypePlanes, GenotypeScanner};
+pub use hoisted_range::{
+    CoalescedPlan, CountingObjectStore, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_HOIST_PREFETCH_BYTES,
+    FLAG_HOISTED_META, HoistedRangeReader, HoistedSectionMeta, HoistedTileMeta,
+    MAGIC_HOISTED_META_V1, coalesce_ranges, encode_hoisted_tile, parse_hoisted_meta,
+};
 pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
@@ -327,9 +371,14 @@ pub use query_genotypes::{CohortColumns, GenotypeCell};
 pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
+pub use shard_staging::{
+    BatchCommitReceipt, StagedShardReceipt, commit_batch, commit_batch_with_manifest,
+    random_blob_pack_id, stage_shard,
+};
 pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};
 pub use store_lease::{LeaseTimes, StoreLease};
-pub use store_uri::StoreUri;
+pub use store_uri::{StoreUri, StoreUriOptions};
+pub use store_uri_s3::{S3ObjectStore, S3StoreConfig};
 pub use stored_facts::{AlleleNumbers, FactOwner, decode_stored_facts, encode_stored_facts};
 pub use tile_cache::{CachedSuperTile, DEFAULT_TILE_CACHE_CAPACITY, LruSuperTileCache};
 pub use tile_codec::{EncodedStripeTile, TileAuxData};

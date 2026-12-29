@@ -29,7 +29,9 @@ mod args_pca;
 mod args_relatedness;
 mod args_roh;
 mod args_samples;
+mod args_serve;
 mod args_sex;
+mod args_somatic;
 mod args_store;
 mod args_trios;
 mod bed_qc;
@@ -53,6 +55,7 @@ mod cmd_export_arrow;
 mod cmd_export_vcz;
 mod cmd_export_vrs;
 mod cmd_fields;
+mod cmd_gbz;
 mod cmd_gene_extra;
 mod cmd_gene_test;
 mod cmd_heteroplasmy;
@@ -64,13 +67,16 @@ mod cmd_ld;
 mod cmd_meta;
 mod cmd_meth;
 mod cmd_pca;
+mod cmd_pon;
 mod cmd_read;
 mod cmd_regions;
 mod cmd_relatedness;
 mod cmd_replace;
 mod cmd_roh;
 mod cmd_samples;
+mod cmd_serve;
 mod cmd_sex;
+mod cmd_somatic;
 mod cmd_tr;
 mod cmd_upd;
 mod cmd_versions;
@@ -315,6 +321,10 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Tr(args) => cmd_tr::run_tr(&args).await,
         Command::Meth(args) => cmd_meth::run_meth(&args).await,
         Command::Diagnose(args) => cmd_diagnose::run_diagnose(&args).await,
+        Command::Serve(args) => cmd_serve::run_serve(&args).await,
+        Command::Gbz(args) => cmd_gbz::run_gbz(&args),
+        Command::Pon(args) => cmd_pon::run_pon(&args),
+        Command::Somatic(args) => cmd_somatic::run_somatic(&args),
     }
 }
 

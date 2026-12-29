@@ -104,6 +104,14 @@ pub enum Command {
     Meth(crate::cmd_meth::MethArgs),
     /// Prioritize clinical rare-disease variants for a proband (Phenopacket/HPO, Axis-3 AF/AN, compound-het, de novo, ROH, UPD).
     Diagnose(crate::cmd_diagnose::DiagnoseArgs),
+    /// Serve a stateless read-only GA4GH Beacon v2 HTTP JSON service with VRS 2.0 and DUO RBAC.
+    Serve(crate::args_serve::ServeArgs),
+    /// Inspect/encode `.gbz` & HPRC `W`-line pangenome snarls and run dark-gene SV-QTL tests.
+    Gbz(crate::args_serve::GbzArgs),
+    /// Build or query a compact per-window Roaring Panel of Normals (`PoN`, `WPON\x01`).
+    Pon(crate::args_somatic::PonArgs),
+    /// Run matched tumor-normal & ctDNA somatic filtering, TMB, BAF/logR CNA/LOH, and COSMIC SBS96.
+    Somatic(crate::args_somatic::SomaticArgs),
 }
 
 /// Arguments for `warptile init`.
@@ -162,6 +170,9 @@ pub struct IngestArgs {
     /// Companion `rGFA` graph path when `--format gaf`.
     #[arg(long)]
     pub rgfa: Option<PathBuf>,
+    /// Optional reference sample name override for `rGFA`/`GFA` walk snarl decomposition.
+    #[arg(long)]
+    pub reference_sample: Option<String>,
     /// Starting `CallsetId` (multi-sample inputs increment sequentially).
     #[arg(long)]
     pub callset_id: Option<u64>,

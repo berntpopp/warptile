@@ -26,7 +26,10 @@ const READERS_LOCK_FILE: &str = ".readers.lock";
 fn readers_lock(access: &StoreAccessArgs) -> Result<Option<PathBuf>, CoreError> {
     Ok(match StoreUri::parse(&access.store)? {
         StoreUri::Local(store) => Some(store.join(META_DIR).join(READERS_LOCK_FILE)),
-        StoreUri::Gcs { .. } => None,
+        StoreUri::Gcs { .. }
+        | StoreUri::S3 { .. }
+        | StoreUri::Azure { .. }
+        | StoreUri::Http { .. } => None,
     })
 }
 

@@ -59,7 +59,10 @@ impl StoreAccessArgs {
         }
         match warptile_catalog::StoreUri::parse(&self.store)? {
             warptile_catalog::StoreUri::Local(path) => Ok(path),
-            remote @ warptile_catalog::StoreUri::Gcs { .. } => {
+            remote @ (warptile_catalog::StoreUri::Gcs { .. }
+            | warptile_catalog::StoreUri::S3 { .. }
+            | warptile_catalog::StoreUri::Azure { .. }
+            | warptile_catalog::StoreUri::Http { .. }) => {
                 Ok(std::env::temp_dir()
                     .join(format!("warptile-state-{}", remote.fingerprint_hex())))
             }

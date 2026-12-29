@@ -56,8 +56,12 @@ bitflags = { version = "2.13", features = ["serde"] }
 crc32fast = "1.5"
 flate2 = "1.1"
 bytes = "1.12"
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util", "time"] }
-object_store = { version = "0.14.3", features = ["fs", "gcp"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util", "time", "net"] }
+object_store = { version = "0.14.3", features = ["fs", "gcp", "azure", "http"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+url = "2.5.9"
+http = "1.6.0"
 noodles = { version = "0.122.0", features = ["vcf", "bcf", "bgzf", "core", "csi", "tabix", "fasta"] }
 noodles-bgzf = { version = "0.55.0", features = ["libdeflate"] }
 arrow-array = "60.2.0"

@@ -50,3 +50,4 @@ zstd.workspace = true
 
 [dev-dependencies]
 fastrand.workspace = true
+reqwest.workspace = true

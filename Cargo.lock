@@ -2915,26 +2915,34 @@ name = "warptile-catalog"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bytes",
+ "chacha20poly1305",
+ "chrono",
  "crc32fast",
  "croaring",
  "fastrand",
  "fearless_simd",
  "futures-util",
  "getrandom 0.4.4",
+ "http",
  "object_store",
  "proptest",
  "rayon",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "smallvec",
  "tempfile",
  "tokio",
+ "tracing",
+ "url",
  "warptile-capsule",
  "warptile-codec",
  "warptile-core",
  "warptile-stripe",
+ "zeroize",
  "zstd",
 ]
 
@@ -2955,6 +2963,7 @@ dependencies = [
  "object_store",
  "parquet",
  "rayon",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2993,12 +3002,15 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bitflags",
+ "chacha20poly1305",
  "crc32fast",
+ "getrandom 0.4.4",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

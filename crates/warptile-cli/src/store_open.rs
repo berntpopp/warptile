@@ -34,7 +34,11 @@ fn no_store(access: &StoreAccessArgs) -> CoreError {
 fn require_local_dir(access: &StoreAccessArgs) -> Result<(), CoreError> {
     match StoreUri::parse(&access.store)? {
         StoreUri::Local(path) if !path.is_dir() => Err(no_store(access)),
-        StoreUri::Local(_) | StoreUri::Gcs { .. } => Ok(()),
+        StoreUri::Local(_)
+        | StoreUri::Gcs { .. }
+        | StoreUri::S3 { .. }
+        | StoreUri::Azure { .. }
+        | StoreUri::Http { .. } => Ok(()),
     }
 }
 
