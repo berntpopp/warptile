@@ -108,6 +108,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     };
     let tested_sets = run_gene_table(
         args,
+        region,
         &engine,
         &meta,
         &table,
@@ -142,6 +143,7 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
 #[allow(clippy::too_many_arguments)]
 fn run_gene_table(
     args: &GeneTestArgs,
+    region: GwasRegion,
     engine: &WarptileEngine,
     meta: &crate::store_meta::StoreMeta,
     table: &Table<'_>,
@@ -162,6 +164,16 @@ fn run_gene_table(
     } else {
         Some(plan(None)?)
     };
+    if let Some(exp) = exporter.as_deref_mut() {
+        let meta_plan = if one.is_none() {
+            Some(plan(region.contig)?)
+        } else {
+            None
+        };
+        if let Some(p) = one.as_ref().or(meta_plan.as_ref()) {
+            exp.write_trait_metadata(engine, p, table.traits, region.contig, &meta.contigs)?;
+        }
+    }
     let mut tested_sets = 0_usize;
     for picks in all_picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
@@ -372,7 +384,6 @@ impl Table<'_> {
         }
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
         let export_all_af = exporter.is_some();
-        let need_phase = self.options.recessive_compound_het;
         let mut unfinished: BTreeMap<_, Gathered> = BTreeMap::new();
         let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String)> = BTreeMap::new();
         for picks in picks.chunks(batch_size()) {
@@ -383,9 +394,6 @@ impl Table<'_> {
                     let mut alleles = engine.gene_alleles(plan, *id, &wanted)?;
                     if !export_all_af {
                         alleles.retain(|a| a.frequency(plan) <= highest);
-                    }
-                    if need_phase {
-                        engine.populate_allele_phase(plan, *id, &mut alleles)?;
                     }
                     let alleles = alleles.into_iter().map(|a| (a.allele_uid, Arc::new(a)));
                     Ok(alleles.collect::<BTreeMap<_, _>>())
@@ -480,7 +488,6 @@ impl Table<'_> {
     ) -> Result<(), CoreError> {
         let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
         alleles.sort_unstable_by_key(|(a, _)| (a.pos_0based, a.allele_uid));
-        exporter.write_trait_metadata(plan, self.traits)?;
         let Some((name, id)) = self.sets.name(gene) else {
             return Ok(());
         };

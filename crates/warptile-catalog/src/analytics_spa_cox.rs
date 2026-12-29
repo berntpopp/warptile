@@ -10,7 +10,7 @@
 #[path = "analytics_spa_cox_fit.rs"]
 mod fit;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -185,7 +185,7 @@ impl CoxNullModel {
         carriers: &[(usize, f64)],
         excluded: &[usize],
     ) -> Option<SpaCoxResult> {
-        let mut cache = HashMap::new();
+        let mut cache = None;
         self.test_site_carriers_cached(carriers, excluded, &mut cache)
     }
 
@@ -193,7 +193,7 @@ impl CoxNullModel {
         &self,
         carriers: &[(usize, f64)],
         excluded: &[usize],
-        refit_cache: &mut HashMap<Vec<usize>, Option<Self>>,
+        refit_cache: &mut Option<(Vec<usize>, Option<Self>)>,
     ) -> Option<SpaCoxResult> {
         let mut active_excl: Vec<usize> = excluded
             .iter()
@@ -203,16 +203,21 @@ impl CoxNullModel {
         active_excl.sort_unstable();
         active_excl.dedup();
         if active_excl.len().saturating_mul(10) > self.n_subjects {
-            let cached = refit_cache.entry(active_excl.clone()).or_insert_with(|| {
+            // Bounded 1-slot cache (like `NullCache`) prevents OOM at 500k scale (`#65 H1`).
+            let hit = refit_cache
+                .as_ref()
+                .is_some_and(|(prev, _)| prev == &active_excl);
+            if !hit {
                 let mut sub_time = self.raw_time.clone();
                 for &s in &active_excl {
                     if let Some(slot) = sub_time.get_mut(s) {
                         *slot = None;
                     }
                 }
-                Self::fit(&sub_time, &self.raw_event, &self.raw_covs)
-            });
-            return cached.as_ref()?.test_carriers(carriers);
+                let fitted = Self::fit(&sub_time, &self.raw_event, &self.raw_covs);
+                *refit_cache = Some((active_excl, fitted));
+            }
+            return refit_cache.as_ref()?.1.as_ref()?.test_carriers(carriers);
         }
         let n_called = self.n_subjects.saturating_sub(active_excl.len());
         if n_called < 4 {
@@ -335,6 +340,14 @@ impl CoxNullModel {
             }
         }
         let v0 = m_var * (g_var - carrier_sq).max(0.0);
+        // Scale carrier CGF arguments by `sqrt(m_var / self.m_var)` so `K''(0) == variance`
+        // exactly under `<= 10%` excluded missingness (`#65 M3`).
+        let cgf_scale = (m_var / self.m_var).sqrt();
+        if (cgf_scale - 1.0).abs() > 1e-12 {
+            for (g, _) in &mut grouped {
+                *g *= cgf_scale;
+            }
+        }
         let abs_s = score.abs();
         let upper = self.empirical_tail(&grouped, v0, variance, abs_s, true);
         let lower_tail = self.empirical_tail(&grouped, v0, variance, -abs_s, false);
@@ -426,7 +439,7 @@ impl WarptileEngine {
         };
         let ctx = self.query_context();
         let mut out = Vec::new();
-        let mut refit_cache: HashMap<Vec<usize>, Option<CoxNullModel>> = HashMap::new();
+        let mut refit_cache: Option<(Vec<usize>, Option<CoxNullModel>)> = None;
         self.leaving_tile_cache(window, || {
             for_each_site(ctx, &index, window, &request, |site| {
                 let Some(uid) = site.uid else {
@@ -578,42 +591,24 @@ mod tests {
 
     #[test]
     fn spacox_low_missingness_projects_covariates_and_hermite_cgf_is_accurate() {
-        // 5% covariate-correlated missingness + covariate-correlated genotype (`#51 A-B2`):
-        // without projecting `M` orthogonal to `[1, X]` over called subjects, mean(Z) drifts far
-        // from 0 (`|mean(Z)| > 5`). Also checks cubic Hermite CGF accuracy `< 1e-8` (`#51 A-H1`).
+        // 5% covariate-correlated missingness + covariate-correlated genotype (`#51 A-B2`)
+        // plus cubic Hermite CGF `< 1e-8` (`#51 A-H1`) and CGF variance ratio scaling (`#65 M3`).
         let n = 400_usize;
-        let mut time = Vec::with_capacity(n);
-        let mut event = Vec::with_capacity(n);
-        let mut cov = Vec::with_capacity(n);
+        let (mut time, mut event, mut cov) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..n {
             let x: f64 = if i < n / 2 { -1.0 } else { 1.0 };
             cov.push(Some(x));
-            let hazard = (1.5 * x).exp();
-            let u = hash01(i * 13 + 7).clamp(1e-4, 0.9999);
-            let t_ev = -u.ln() / hazard;
+            let t_ev = -hash01(i * 13 + 7).clamp(1e-4, 0.9999).ln() / (1.5 * x).exp();
             let t_cens = 0.8 + 1.2 * hash01(i * 17 + 19);
             time.push(Some(t_ev.min(t_cens)));
             event.push(Some(t_ev <= t_cens));
         }
         let model = CoxNullModel::fit(&time, &event, &[cov]).unwrap();
-        // Verify cubic Hermite CGF matches exact_emp_cgf across interior knots to < 1e-8.
         for u in [-2.37, -0.41, 0.17, 1.83, 5.12] {
-            let interp = model.cgf_table.eval(&model.active_m, model.m_var, u);
-            let exact = fit::exact_emp_cgf(&model.active_m, model.m_var, u);
-            assert!(
-                (interp.0 - exact.0).abs() < 1e-8,
-                "K({u}): {interp:?} vs {exact:?}"
-            );
-            assert!(
-                (interp.1 - exact.1).abs() < 1e-7,
-                "K'({u}): {interp:?} vs {exact:?}"
-            );
-            assert!(
-                (interp.2 - exact.2).abs() < 1e-5,
-                "K''({u}): {interp:?} vs {exact:?}"
-            );
+            let (k0, k1, k2) = model.cgf_table.eval(&model.active_m, model.m_var, u);
+            let (e0, e1, e2) = fit::exact_emp_cgf(&model.active_m, model.m_var, u);
+            assert!((k0 - e0).abs() < 1e-8 && (k1 - e1).abs() < 1e-7 && (k2 - e2).abs() < 1e-5);
         }
-        // Exclude 5% of subjects (20 subjects, ALL in x = +1 arm and with events -> <= 10% path).
         let excl: Vec<usize> = (n / 2..n)
             .filter(|&i| event[i] == Some(true))
             .take(20)
@@ -624,18 +619,13 @@ mod tests {
             let carriers: Vec<(usize, f64)> = called
                 .iter()
                 .copied()
-                .filter(|&s| {
-                    let maf = if s < n / 2 { 0.05 } else { 0.45 };
-                    hash01(rep * 997 + s * 31 + 3) < maf
-                })
+                .filter(|&s| hash01(rep * 997 + s * 31 + 3) < if s < n / 2 { 0.05 } else { 0.45 })
                 .map(|s| (s, 1.0))
                 .collect();
             if let Some(r) = model.test_site_carriers(&carriers, &excl) {
                 z_sum += r.z;
                 tested += 1;
-                if r.p_value < 0.01 {
-                    fp_01 += 1;
-                }
+                fp_01 += usize::from(r.p_value < 0.01);
             }
         }
         let mean_z = z_sum / (tested as f64);

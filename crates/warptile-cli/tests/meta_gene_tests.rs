@@ -470,4 +470,47 @@ fn federated_meta_gene_exact_binary_parity_export_min_mac_and_mixed_trait_reject
         !mix_fail.status.success(),
         "mixing quantitative and case-control summaries must fail"
     );
+
+    // `#65 H5`: A per-chromosome summary file scoped to `chr2` must NOT inflate `N`/`AN` for
+    // `chr1` genes when passed alongside `chr1` inputs.
+    let chr2_prefix = pooled.path("chr2_only");
+    fs::write(
+        format!("{chr2_prefix}.sumstats.tsv"),
+        "GENE\tGENE_ID\tMASK\tTRAIT\tTRAIT_TYPE\tCOHORT_N\tCOHORT_AN\tCHROM\tPOS\tREF\tALT\t\
+         VARIANT_ID\tN\tN_CASES\tN_CONTROLS\tAC\tAN\tAF\tSCORE\tVAR\tEXCESS_4\tSE\tP\tDISPERSION\n\
+         #COHORT_TRAIT\tcc\tcase_control\t5000\t1000\t4000\t10000\tchr2\n",
+    )
+    .unwrap();
+    fs::write(
+        format!("{chr2_prefix}.cov.tsv"),
+        "GENE\tGENE_ID\tMASK\tTRAIT\tVAR1\tVAR2\tCOV\n",
+    )
+    .unwrap();
+    let scoped_out = pooled.path("scoped_meta.tsv");
+    let scoped_ok = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .arg("meta-gene")
+        .args([
+            "--input",
+            &sum_a,
+            "--input",
+            &sum_b,
+            "--input",
+            &chr2_prefix,
+            "--out",
+            &scoped_out,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scoped_ok.status.success(),
+        "scoped meta-gene failed: {}",
+        String::from_utf8_lossy(&scoped_ok.stderr)
+    );
+    let scoped_rows = read_tsv(&scoped_out);
+    let scoped_sig = find_gene(&scoped_rows, "GENE_SIG");
+    assert_eq!(scoped_sig["N"], m_sig["N"], "chr2 file inflated chr1 N!");
+    assert_eq!(
+        scoped_sig["COHORTS"], m_sig["COHORTS"],
+        "chr2 file inflated chr1 COHORTS!"
+    );
 }

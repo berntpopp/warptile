@@ -308,10 +308,13 @@ pub fn meta_analyze_gene_checked(
     if kept.is_empty() {
         return Ok(Some(out));
     }
-    if let (Some((_, first_v, _)), Some((_, last_v, _))) = (kept.first(), kept.last()) {
+    if let Some((_, first_v, _)) = kept.first() {
         out.chrom.clone_from(&first_v.chrom_display);
-        out.start_1based = first_v.pos_1based;
-        out.end_1based = last_v.pos_1based;
+    }
+    let mut real_pos = kept.iter().map(|(_, v, _)| v.pos_1based).filter(|&p| p > 0);
+    if let Some(first_p) = real_pos.next() {
+        out.start_1based = first_p;
+        out.end_1based = real_pos.next_back().unwrap_or(first_p);
     }
 
     let cov = assemble_meta_covariance(summaries, &kept, &cohort_maps)?;
@@ -503,39 +506,33 @@ fn pool_and_validate_variants(
         })
         .collect();
 
-    // Orient SNVs to observed pooled minor allele BEFORE adding monomorphic cohort ANs so pooling
-    // is order-independent (`#51 B-H2`), keeps minor-allele Burden signs, and counts absent cohorts
-    // as zero minor copies.
+    // Orient all non-collapsed variants (SNVs & ALT-major indels, preserving indel keys) to
+    // observed pooled minor allele BEFORE adding monomorphic cohort ANs (`#51 B-H2 & #65 H2`).
     let mut flipped: BTreeSet<VariantKey> = BTreeSet::new();
     for (key, mv) in &mut pooled {
-        if key.is_snv() && mv.ac.saturating_mul(2) > mv.an {
+        if key.ref_allele == "COLLAPSED" {
+            continue;
+        }
+        if mv.ac.saturating_mul(2) > mv.an {
             mv.ac = mv.an.saturating_sub(mv.ac);
             mv.score = -mv.score;
             flipped.insert(key.clone());
+        }
+        for (c_idx, &seen) in mv.seen_cohorts.iter().enumerate() {
+            if !seen
+                && !dropped_by_cohort
+                    .get(c_idx)
+                    .is_some_and(|s| s.contains(key))
+                && let Some(&c_an) = cohort_ans.get(c_idx)
+            {
+                mv.an = mv.an.saturating_add(c_an);
+            }
         }
     }
     if !flipped.is_empty() {
         for (ck, s) in cohort_maps.iter_mut().flat_map(BTreeMap::values_mut) {
             if flipped.contains(ck) {
                 *s = -*s;
-            }
-        }
-    }
-
-    // Add monomorphic cohorts' AN, skipping QC-dropped variants and collapsed super-markers.
-    for (key, mv) in &mut pooled {
-        if key.ref_allele == "COLLAPSED" {
-            continue;
-        }
-        for (c_idx, &seen) in mv.seen_cohorts.iter().enumerate() {
-            let dropped = dropped_by_cohort
-                .get(c_idx)
-                .is_some_and(|s| s.contains(key));
-            if !seen
-                && !dropped
-                && let Some(&c_an) = cohort_ans.get(c_idx)
-            {
-                mv.an = mv.an.saturating_add(c_an);
             }
         }
     }

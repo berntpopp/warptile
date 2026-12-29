@@ -23,7 +23,7 @@ use crate::output::OutputFile;
 #[path = "cmd_meta_io.rs"]
 mod io;
 pub use self::io::format_summary_block;
-use self::io::{CohortTraitMeta, read_cohort_summary};
+use self::io::{CohortTraitMap, read_cohort_summary, select_trait_meta};
 
 /// Companion file suffixes written by `warptile gene-test --export-summary <PREFIX>`.
 pub const SUMSTATS_SUFFIX: &str = ".sumstats.tsv";
@@ -57,7 +57,7 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
     }
 
     let mut by_group: BTreeMap<GroupKey, Vec<(usize, GeneSummary)>> = BTreeMap::new();
-    let mut cohort_traits: Vec<BTreeMap<String, CohortTraitMeta>> = Vec::with_capacity(pairs.len());
+    let mut cohort_traits: Vec<CohortTraitMap> = Vec::with_capacity(pairs.len());
     let mut has_annotations = false;
     let mut warned_uncalibrated_binary = false;
     for (c_idx, (sum_path, cov_path)) in pairs.iter().enumerate() {
@@ -98,11 +98,15 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
         let gene_id = all_blocks
             .first()
             .map_or_else(|| ".".to_owned(), |s| s.gene_id.clone());
-        // Include 0-variant cohorts via their `#COHORT_TRAIT` metadata so monomorphic `COHORT_AN`
-        // is never lost from meta-AF (`#51 B-H3`).
+        let gene_chrom: Option<String> = all_blocks
+            .iter()
+            .find_map(|s| s.variants.first().map(|v| v.chrom.clone()));
+        // Include 0-variant cohorts ONLY when their `#COHORT_TRAIT` contig scope covers this
+        // gene's chromosome (preventing N/AN inflation across per-chromosome inputs, `#65 H5`).
         for (c_idx, tmap) in cohort_traits.iter().enumerate() {
             if !present.contains(&c_idx)
-                && let Some(meta) = tmap.get(trait_name)
+                && let Some(metas) = tmap.get(trait_name)
+                && let Some(meta) = select_trait_meta(metas, gene_chrom.as_deref())
             {
                 all_blocks.push(GeneSummary {
                     gene: gene.clone(),

@@ -1,7 +1,7 @@
 //! Summary-statistic & sparse LD covariance TSV parsing and formatting for `warptile meta-gene`
 //! and `warptile gene-test --export-summary`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -10,15 +10,39 @@ use warptile_catalog::{AnnotationScale, CovEntry, GeneSummary, TraitKind, Varian
 use warptile_core::CoreError;
 
 use super::GroupKey;
+use crate::filter::plain_chrom;
 
-/// Cohort-level trait sample/allele count parsed from `#COHORT_TRAIT` comment headers (`#51 B-H3`).
-#[derive(Debug, Clone, Copy)]
+/// Cohort-level trait sample/allele count parsed from `#COHORT_TRAIT` comment headers (`#51 B-H3 & #65 H5`).
+#[derive(Debug, Clone)]
 pub(super) struct CohortTraitMeta {
     pub(super) trait_kind: TraitKind,
     pub(super) cohort_n: u64,
     pub(super) cohort_cases: u64,
     pub(super) cohort_controls: u64,
     pub(super) cohort_an: u64,
+    /// Normalized plain contig names covered by this input (`None` = wildcard `*`).
+    pub(super) contigs: Option<BTreeSet<String>>,
+}
+
+/// Per-trait list of contig-scoped cohort metadata headers.
+pub(super) type CohortTraitMap = BTreeMap<String, Vec<CohortTraitMeta>>;
+
+/// Selects the matching [`CohortTraitMeta`] for `chrom`, preferring an explicit contig match over
+/// a `*` wildcard and returning `None` when the input's contig scope does not cover `chrom` (`#65 H5`).
+pub(super) fn select_trait_meta<'a>(
+    entries: &'a [CohortTraitMeta],
+    chrom: Option<&str>,
+) -> Option<&'a CohortTraitMeta> {
+    if let Some(ch) = chrom {
+        let key = plain_chrom(ch);
+        if let Some(exact) = entries
+            .iter()
+            .find(|m| m.contigs.as_ref().is_some_and(|set| set.contains(key)))
+        {
+            return Some(exact);
+        }
+    }
+    entries.iter().find(|m| m.contigs.is_none())
 }
 
 /// Formats one [`GeneSummary`] into `(sumstats_lines, cov_lines)` for `--export-summary`.
@@ -205,12 +229,52 @@ impl SumstatsCols {
     }
 }
 
+fn parse_cohort_trait_line(
+    rest: &str,
+    sum_path: &Path,
+    line_no: usize,
+    trait_meta: &mut CohortTraitMap,
+) -> Result<(), CoreError> {
+    let cells: Vec<&str> = rest.split('\t').collect();
+    let Some(&[tname, kind_s, n_s, cases_s, ctrls_s, an_s]) = cells.get(..6) else {
+        return Ok(());
+    };
+    let trait_kind = parse_trait_kind(kind_s, sum_path, line_no)?;
+    let parse_u64 = |s: &str, lbl: &str| {
+        s.parse::<u64>().map_err(|_| {
+            CoreError::Codec(format!("{}:{line_no}: invalid {lbl}", sum_path.display()))
+        })
+    };
+    let contigs = cells.get(6).copied().and_then(|raw| {
+        let s = raw.trim();
+        (!s.is_empty() && s != "*").then(|| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| plain_chrom(c).to_owned())
+                .collect::<BTreeSet<String>>()
+        })
+    });
+    trait_meta
+        .entry(tname.to_owned())
+        .or_default()
+        .push(CohortTraitMeta {
+            trait_kind,
+            cohort_n: parse_u64(n_s, "COHORT_N")?,
+            cohort_cases: parse_u64(cases_s, "COHORT_CASES")?,
+            cohort_controls: parse_u64(ctrls_s, "COHORT_CONTROLS")?,
+            cohort_an: parse_u64(an_s, "COHORT_AN")?,
+            contigs,
+        });
+    Ok(())
+}
+
 /// Reads one cohort's `sumstats.tsv` (supporting Warptile, `BRaVa`, `SAIGE`, and `MetaSTAARlite`
 /// column aliases) and companion sparse `cov.tsv`.
 pub(super) fn read_cohort_summary(
     sum_path: &Path,
     cov_path: Option<&Path>,
-) -> Result<(Vec<GeneSummary>, BTreeMap<String, CohortTraitMeta>), CoreError> {
+) -> Result<(Vec<GeneSummary>, CohortTraitMap), CoreError> {
     let text = fs::read_to_string(sum_path)
         .map_err(|e| CoreError::Storage(format!("{}: {e}", sum_path.display())))?;
     let mut lines = text.trim_start_matches('\u{feff}').lines();
@@ -219,7 +283,7 @@ pub(super) fn read_cohort_summary(
         .ok_or_else(|| CoreError::Codec(format!("{}: empty summary file", sum_path.display())))?;
     let cols = SumstatsCols::parse(header_line, sum_path)?;
     let mut groups: BTreeMap<GroupKey, GeneSummary> = BTreeMap::new();
-    let mut trait_meta: BTreeMap<String, CohortTraitMeta> = BTreeMap::new();
+    let mut trait_meta: CohortTraitMap = BTreeMap::new();
     let mut qc_dropped: BTreeMap<GroupKey, Vec<String>> = BTreeMap::new();
     for (line_idx, line) in lines.enumerate() {
         let trimmed = line.trim();
@@ -228,25 +292,7 @@ pub(super) fn read_cohort_summary(
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("#COHORT_TRAIT\t") {
-            let cells: Vec<&str> = rest.split('\t').collect();
-            if let [tname, kind_s, n_s, cases_s, ctrls_s, an_s] = cells.as_slice() {
-                let trait_kind = parse_trait_kind(kind_s, sum_path, line_no)?;
-                let parse_u64 = |s: &str, lbl: &str| {
-                    s.parse::<u64>().map_err(|_| {
-                        CoreError::Codec(format!("{}:{line_no}: invalid {lbl}", sum_path.display()))
-                    })
-                };
-                trait_meta.insert(
-                    (*tname).to_owned(),
-                    CohortTraitMeta {
-                        trait_kind,
-                        cohort_n: parse_u64(n_s, "COHORT_N")?,
-                        cohort_cases: parse_u64(cases_s, "COHORT_CASES")?,
-                        cohort_controls: parse_u64(ctrls_s, "COHORT_CONTROLS")?,
-                        cohort_an: parse_u64(an_s, "COHORT_AN")?,
-                    },
-                );
-            }
+            parse_cohort_trait_line(rest, sum_path, line_no, &mut trait_meta)?;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("#QC_DROPPED\t") {
@@ -267,7 +313,10 @@ pub(super) fn read_cohort_summary(
     for (key, vids) in qc_dropped {
         if let Some(summary) = groups.get_mut(&key) {
             summary.qc_dropped_variants.extend(vids);
-        } else if let Some(meta) = trait_meta.get(&key.2) {
+        } else if let Some(metas) = trait_meta.get(&key.2)
+            && let Some(meta) =
+                select_trait_meta(metas, vids.first().and_then(|vid| vid.split(':').next()))
+        {
             groups.insert(
                 key.clone(),
                 GeneSummary {

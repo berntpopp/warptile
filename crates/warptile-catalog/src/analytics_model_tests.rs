@@ -203,18 +203,28 @@ fn genotypic_case_control_and_related_match_between_carriers_and_planes_with_dos
         y_qt.push(Some(if g == 1 { 1.4 } else { 0.0 } + 0.3 * noise));
         y_cc.push(Some(f64::from(u8::from(g == 1 || s.is_multiple_of(5)))));
     }
-    let diffs = vec![
-        Difference {
-            subject: 0,
-            copies: 0.0,
-            more: 0.2,
-        },
-        Difference {
-            subject: 1,
-            copies: 1.0,
-            more: -0.15,
-        },
-    ];
+    let mut diffs = Vec::new();
+    let mut dense_dosage = vec![0.0_f64; n];
+    for (s, slot) in dense_dosage.iter_mut().enumerate() {
+        if s == 17 {
+            continue;
+        }
+        let g = s % 3;
+        let ds = match g {
+            0 if s % 6 == 0 => 0.25,
+            1 if s % 4 == 1 => 0.82,
+            2 if s % 5 == 2 => 1.78,
+            _ => g as f64,
+        };
+        *slot = ds;
+        if (ds - g as f64).abs() > 1e-12 {
+            diffs.push(Difference {
+                subject: u32::try_from(s).unwrap(),
+                copies: g as f64,
+                more: ds - g as f64,
+            });
+        }
+    }
     let listed = SiteGenotypes {
         carriers,
         missing: vec![17],
@@ -227,6 +237,21 @@ fn genotypic_case_control_and_related_match_between_carriers_and_planes_with_dos
         differences: diffs,
         ..SiteGenotypes::default()
     };
+    // Verify `extract_genotypic_entries` matches dense dosages with zero duplicate subjects (`#65 B1`).
+    let (qt_traits, _) =
+        fit_traits(TraitKind::Quantitative, &[y_qt.clone()], None, &[], n).unwrap();
+    let extracted = extract_genotypic_entries(&qt_traits[0], &bitplaned, &[17]);
+    let expected: Vec<(usize, f64)> = dense_dosage
+        .iter()
+        .enumerate()
+        .filter(|&(s, &v)| s != 17 && v != 0.0)
+        .map(|(s, &v)| (s, v))
+        .collect();
+    assert_eq!(extracted.len(), expected.len());
+    for ((es, ev), (xs, xv)) in extracted.iter().zip(&expected) {
+        assert_eq!(es, xs);
+        assert!((ev - xv).abs() < 1e-12, "subject {es}: {ev} vs {xv}");
+    }
     for (kind, y) in [
         (TraitKind::Quantitative, y_qt),
         (TraitKind::CaseControl, y_cc),

@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use warptile_core::{CoreError, VariantClass, WindowId};
-
 use super::{Fitted, GeneAllele, GenePlan, GeneTest, GeneTestOptions, Marker, Usable};
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::TraitKind;
@@ -15,9 +13,6 @@ use crate::analytics_sbat::sbat;
 use crate::analytics_sites::SiteGenotypes;
 use crate::analytics_spa::{SPA_Z_CUTOFF, logistic_spa};
 use crate::analytics_staar::{AnnotationScale, evaluate_staar_with_builder};
-use crate::engine::WarptileEngine;
-use crate::model::LocusQuery;
-use crate::query_genotypes::CohortColumns;
 
 impl GeneAllele {
     pub(crate) fn new(
@@ -103,82 +98,6 @@ pub(super) fn combine(fitted: &Fitted<'_>, alleles: &[&Usable<'_>]) -> Vec<(usiz
             Some((usize::try_from(subject).ok()?, dosage))
         })
         .collect()
-}
-
-impl WarptileEngine {
-    /// Populates sparse haplotype phase on heterozygous carriers who carry `>= 2` alleles in
-    /// `alleles` (avoiding dense `alleles x N` scans and respecting `plan.modality`, `#51 B-H5`).
-    ///
-    /// Because `.wtl` bitplanes do not carry per-variant phase-set (`PS`) identifiers, phase-set
-    /// provenance is recorded as `None` here so cross-PS pairs are never falsely excluded as `cis`.
-    ///
-    /// # Errors
-    /// Returns `.wtl` storage or decoding errors.
-    pub fn populate_allele_phase(
-        &self,
-        plan: &GenePlan,
-        window: WindowId,
-        alleles: &mut [GeneAllele],
-    ) -> Result<(), CoreError> {
-        if alleles.len() < 2 {
-            return Ok(());
-        }
-        let mut het_counts: BTreeMap<u32, u32> = BTreeMap::new();
-        for allele in alleles.iter() {
-            for &(subj_idx, copies) in &allele.carriers {
-                if copies == 1 {
-                    let count = het_counts.entry(subj_idx).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-            }
-        }
-        let multi_het: Vec<(u32, warptile_core::GlobalSubjectId)> = het_counts
-            .into_iter()
-            .filter(|&(_, cnt)| cnt >= 2)
-            .filter_map(|(subj_idx, _)| {
-                let gid = *plan.index.subjects.get(usize::try_from(subj_idx).ok()?)?;
-                Some((subj_idx, gid))
-            })
-            .collect();
-        if multi_het.is_empty() {
-            return Ok(());
-        }
-        let gids: Vec<warptile_core::GlobalSubjectId> = multi_het.iter().map(|&(_, g)| g).collect();
-        let precedence = plan
-            .modality
-            .map(|m| warptile_core::PrecedenceOrder([m; 8]));
-        let loci: Vec<LocusQuery> = alleles
-            .iter()
-            .map(|a| LocusQuery {
-                contig: window.contig,
-                pos_0based: a.pos_0based,
-                allele: Some(a.allele_uid),
-                class: VariantClass::Snv,
-                precedence,
-            })
-            .collect();
-        let columns = CohortColumns::new(&gids)?;
-        let rows = self.scan_genotypes(&loci, &columns)?;
-        for (allele, cells) in alleles.iter_mut().zip(rows) {
-            let mut phased = Vec::new();
-            for (&(subj_idx, _), cell) in multi_het.iter().zip(&cells) {
-                if allele
-                    .carriers
-                    .binary_search_by_key(&subj_idx, |&(s, _)| s)
-                    .ok()
-                    .and_then(|p| allele.carriers.get(p))
-                    .is_some_and(|&(_, c)| c == 1)
-                    && cell.phase.is_phased()
-                {
-                    let hap = u8::from(!cell.phase.is_allele_first());
-                    phased.push((subj_idx, hap, None));
-                }
-            }
-            phased.sort_unstable_by_key(|&(s, _, _)| s);
-            allele.phased_hap = phased;
-        }
-        Ok(())
-    }
 }
 
 impl GenePlan {

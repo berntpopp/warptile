@@ -416,6 +416,9 @@ fn extract_genotypic_entries(
     }
     if !site.differences.is_empty() {
         entries.sort_unstable_by_key(|e| e.0);
+        // Binary-search only the immutable sorted prefix `..orig_len` so newly pushed non-carrier
+        // dosage entries cannot break sorted order for subsequent lookups (`#65 B1`).
+        let orig_len = entries.len();
         for d in &site.differences {
             if !keep(d.subject) {
                 continue;
@@ -423,7 +426,10 @@ fn extract_genotypic_entries(
             let Ok(idx) = usize::try_from(d.subject) else {
                 continue;
             };
-            if let Ok(pos) = entries.binary_search_by_key(&idx, |e| e.0) {
+            let found = entries
+                .get(..orig_len)
+                .and_then(|sorted| sorted.binary_search_by_key(&idx, |e| e.0).ok());
+            if let Some(pos) = found {
                 if let Some(slot) = entries.get_mut(pos) {
                     slot.1 += d.more;
                 }

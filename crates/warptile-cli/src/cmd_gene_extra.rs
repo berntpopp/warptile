@@ -516,31 +516,51 @@ impl SummaryExporter {
         })
     }
 
-    /// Writes cohort-level trait size metadata (`#COHORT_TRAIT`) once so cohorts with 0 variants
-    /// in a gene still contribute `COHORT_AN` to `warptile meta-gene` (`#51 B-H3`).
+    /// Writes contig-scoped, ploidy-aware cohort trait metadata (`#COHORT_TRAIT`) once so cohorts
+    /// with 0 variants in a gene still contribute exact `COHORT_AN` without cross-contig inflation
+    /// (`#51 B-H3 & #65 H5, M2`).
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] on write error.
+    /// Returns [`CoreError::Storage`] on karyotype or write error.
     pub fn write_trait_metadata(
         &mut self,
+        engine: &WarptileEngine,
         plan: &GenePlan,
         trait_names: &[String],
+        only_contig: Option<ContigId>,
+        registry: &ContigRegistry,
     ) -> Result<(), CoreError> {
         if self.wrote_trait_meta {
             return Ok(());
         }
         self.wrote_trait_meta = true;
+        let mut contigs: Vec<(Option<ContigId>, String)> = match only_contig {
+            Some(cid) => vec![(Some(cid), registry.name_or_fallback(cid))],
+            None => registry
+                .iter()
+                .map(|(cid, cname)| (Some(cid), cname.to_owned()))
+                .collect(),
+        };
+        if contigs.is_empty() {
+            contigs.push((None, "*".to_owned()));
+        }
         let mut buf = String::new();
-        for (idx, name) in trait_names.iter().enumerate() {
-            if let Some((kind, n, cases, ctrls, an)) = plan.trait_cohort_meta(idx) {
-                let kind_s = match kind {
-                    warptile_catalog::TraitKind::Quantitative => "quantitative",
-                    warptile_catalog::TraitKind::CaseControl => "case_control",
-                };
-                let _ = std::fmt::Write::write_fmt(
-                    &mut buf,
-                    format_args!("#COHORT_TRAIT\t{name}\t{kind_s}\t{n}\t{cases}\t{ctrls}\t{an}\n"),
-                );
+        for (cid, cname) in &contigs {
+            for (idx, name) in trait_names.iter().enumerate() {
+                if let Some((kind, n, cases, ctrls, an)) =
+                    plan.trait_cohort_meta_on_contig(engine, idx, *cid)?
+                {
+                    let kind_s = match kind {
+                        warptile_catalog::TraitKind::Quantitative => "quantitative",
+                        warptile_catalog::TraitKind::CaseControl => "case_control",
+                    };
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut buf,
+                        format_args!(
+                            "#COHORT_TRAIT\t{name}\t{kind_s}\t{n}\t{cases}\t{ctrls}\t{an}\t{cname}\n"
+                        ),
+                    );
+                }
             }
         }
         self.sum_file

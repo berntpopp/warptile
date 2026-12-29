@@ -1,26 +1,62 @@
 //! Federated rare-variant summary export (`GenePlan::export_set_summary`) and ultra-rare
 //! pre-collapsing (`--export-min-mac`) for `warptile gene-test`.
 
+use warptile_core::{ContigId, ContigPloidyKind, CoreError, SexKaryotype, expected_ploidy};
+
 use super::{Fitted, GeneAllele, GenePlan, GeneTestOptions, Marker};
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::TraitKind;
 use crate::analytics_meta::{CovEntry, GeneSummary, VariantSummary};
 use crate::analytics_staar::AnnotationScale;
+use crate::engine::WarptileEngine;
 
 /// Variant metadata `(chrom, ref_allele, alt_allele)` used when exporting federated summaries.
 pub type VariantLabel<'a> = (&'a str, &'a str, &'a str);
 
+/// Locus-aware cohort trait summary `(kind, n, cases, controls, an)`.
+pub type CohortTraitCounts = (TraitKind, u64, u64, u64, u64);
+
 impl GenePlan {
-    /// Returns `(trait_kind, cohort_n, cohort_cases, cohort_controls, cohort_an)` for trait `of`
-    /// so federated summary headers record total cohort size even for 0-variant genes (`#51 B-H3`).
-    #[must_use]
-    pub fn trait_cohort_meta(&self, of: usize) -> Option<(TraitKind, u64, u64, u64, u64)> {
-        let t = self.traits.get(of)?;
-        let (mut cases, mut controls) = (0_u64, 0_u64);
-        for &y in &t.y {
+    /// Returns locus-aware `(trait_kind, cohort_n, cohort_cases, cohort_controls, cohort_an)` for
+    /// trait `of` on `contig` (`None` = autosomal diploid), respecting `chrX`/`chrY`/`chrM` ploidy
+    /// and excluding subjects absent on `chrY` (`#51 B-H3 & #65 M2`).
+    ///
+    /// # Errors
+    /// Returns storage errors if karyotype pages cannot be read.
+    pub fn trait_cohort_meta_on_contig(
+        &self,
+        engine: &WarptileEngine,
+        of: usize,
+        contig: Option<ContigId>,
+    ) -> Result<Option<CohortTraitCounts>, CoreError> {
+        let Some(t) = self.traits.get(of) else {
+            return Ok(None);
+        };
+        let ctx = engine.query_context();
+        let kind = contig.map_or(ContigPloidyKind::Autosome, |c| ctx.manifest.contig_kind(c));
+        // Representative non-PAR coordinate (PAR1 ends ~2.8 Mb; PAR2 starts ~155 Mb).
+        let repr_pos = 50_000_000_u32;
+        let (mut cases, mut controls, mut an) = (0_u64, 0_u64, 0_u64);
+        for (idx, &y) in t.y.iter().enumerate() {
             if y.is_nan() {
                 continue;
             }
+            let copies = if kind == ContigPloidyKind::Autosome {
+                2_u8
+            } else {
+                let karyo = self
+                    .index
+                    .subjects
+                    .get(idx)
+                    .map(|&gid| ctx.partitions.karyotype(gid))
+                    .transpose()?
+                    .unwrap_or(SexKaryotype::Unknown);
+                expected_ploidy(karyo, kind, repr_pos, &ctx.manifest.par)
+            };
+            if copies == 0 {
+                continue;
+            }
+            an = an.saturating_add(u64::from(copies));
             if t.kind == TraitKind::CaseControl && y < 0.5 {
                 controls = controls.saturating_add(1);
             } else {
@@ -28,7 +64,7 @@ impl GenePlan {
             }
         }
         let n = cases.saturating_add(controls);
-        Some((t.kind, n, cases, controls, n.saturating_mul(2)))
+        Ok(Some((t.kind, n, cases, controls, an)))
     }
 
     /// Exports dispersion-standardized variant scores and the sparse upper-triangular regional
@@ -69,7 +105,10 @@ impl GenePlan {
             let u = match fitted.usable(allele, options) {
                 Ok(u) => u,
                 Err(true) => {
-                    qc_dropped_variants.push(variant_id);
+                    // Never leak individual QC-dropped variant IDs when `--export-min-mac > 0` (`#65 H4`).
+                    if export_min_mac == 0 {
+                        qc_dropped_variants.push(variant_id);
+                    }
                     continue;
                 }
                 Err(false) => continue,
@@ -215,14 +254,23 @@ fn collapse_exported_rare(
         }
         new_cov.push(row);
     }
+    let sign_of = |idx: usize| -> f64 {
+        variants.get(idx).map_or(1.0, |v| {
+            if v.ac.saturating_mul(2) > v.an {
+                -1.0
+            } else {
+                1.0
+            }
+        })
+    };
     if let Some(first_rare) = rare_idx.first().and_then(|&i| variants.get(i)) {
         let (mut r_score, mut r_e4) = (0.0_f64, 0.0_f64);
-        let (mut r_ac, mut r_minor, mut r_n, mut r_alleles) = (0_u64, 0_u64, 0_u64, 0_u64);
+        let (mut r_minor, mut r_n, mut r_alleles) = (0_u64, 0_u64, 0_u64);
         for &i in &rare_idx {
             if let Some(v) = variants.get(i) {
-                r_score += v.score;
+                // Orient each collapsed variant to its minor allele before summing (`#65 H3`).
+                r_score += sign_of(i) * v.score;
                 r_e4 += v.excess_4;
-                r_ac = r_ac.saturating_add(v.ac);
                 r_minor = r_minor.saturating_add(mac_of(v));
                 r_n = r_n.max(v.n);
                 r_alleles = r_alleles.max(v.an);
@@ -231,13 +279,14 @@ fn collapse_exported_rare(
         if r_minor >= min_mac {
             let mut r_row = Vec::with_capacity(keep_idx.len().saturating_add(1));
             for &j in &keep_idx {
-                r_row.push(rare_idx.iter().map(|&r| entry(r, j)).sum());
+                r_row.push(rare_idx.iter().map(|&r| sign_of(r) * entry(r, j)).sum());
             }
             let mut r_var = 0.0_f64;
             for (pos, &a) in rare_idx.iter().enumerate() {
+                let sa = sign_of(a);
                 r_var += entry(a, a);
                 for &b in rare_idx.iter().skip(pos.saturating_add(1)) {
-                    r_var += 2.0 * entry(a, b);
+                    r_var += 2.0 * sa * sign_of(b) * entry(a, b);
                 }
             }
             r_row.push(r_var.max(0.0));
@@ -266,7 +315,7 @@ fn collapse_exported_rare(
                 n: r_n,
                 n_cases: first_rare.n_cases,
                 n_controls: first_rare.n_controls,
-                ac: r_ac.min(r_alleles),
+                ac: r_minor.min(r_alleles),
                 an: r_alleles,
                 score: r_score,
                 variance: r_var.max(0.0),
@@ -467,5 +516,85 @@ mod tests {
             )
             .is_none()
         );
+
+        // `#65 H3 & H2 & M1`: ALT-major rare variant + minor rare variant collapse with aligned
+        // minor-allele signs, ALT-major indel orients to minor allele, and sentinel pos 0 is
+        // ignored when computing gene `start_1based`/`end_1based`.
+        let is_minor2 = |s: u32| s == 5 || s == 6 || s == 30;
+        let minor_c: Vec<(u32, u8)> = (0..n as u32)
+            .filter(|&s| is_minor2(s))
+            .map(|s| (s, 1))
+            .collect();
+        let major_c: Vec<(u32, u8)> = (0..n as u32)
+            .map(|s| (s, if is_minor2(s) { 1 } else { 2 }))
+            .collect();
+        let a_r1 = mk(300, 5, vec![(0, 1), (1, 1), (20, 1)]);
+        let a_r2_min = mk(350, 6, minor_c);
+        let a_r2_maj = mk(350, 7, major_c);
+        let exp3 = |a2: &GeneAllele, lbl2: VariantLabel<'_>, o: &GeneTestOptions| {
+            plan.export_set_summary(
+                0,
+                &[&a_minor, &a_r1, a2],
+                &[0, 1, 2],
+                &[("chr1", "A", "G"), ("chr1", "C", "T"), lbl2],
+                ("G", ".", "m", "cc"),
+                &[],
+                &[],
+                &[],
+                5,
+                o,
+            )
+            .unwrap()
+        };
+        let s_col_min = exp3(&a_r2_min, ("chr1", "AT", "A"), &opts);
+        let s_col_maj = exp3(&a_r2_maj, ("chr1", "A", "AT"), &opts);
+        let raw_c_min = exp3(&a_r2_min, ("chr1", "AT", "A"), &raw_opts);
+        let raw_c_maj = exp3(&a_r2_maj, ("chr1", "A", "AT"), &raw_opts);
+        let find_col = |s: &GeneSummary| {
+            s.variants
+                .iter()
+                .find(|v| v.ref_allele == "COLLAPSED")
+                .unwrap()
+                .clone()
+        };
+        let (c_min, c_maj) = (find_col(&s_col_min), find_col(&s_col_maj));
+        let (uncal_a, uncal_b) = (find_col(&raw_c_min), find_col(&raw_c_maj));
+        assert_eq!(uncal_a.ac, uncal_b.ac);
+        assert!((uncal_a.score - uncal_b.score).abs() < 1e-10);
+        assert!((uncal_a.variance - uncal_b.variance).abs() < 1e-10);
+        assert_eq!(c_min.ac, c_maj.ac);
+        assert!((c_min.score - c_maj.score).abs() < 1e-10);
+        assert!((c_min.variance - c_maj.variance).abs() <= 0.05 * c_min.variance.max(1e-6));
+        // Meta-analysis ignores sentinel pos=0 for start/end and flips ALT-major indels (#65 H2/M1).
+        let meta_col = meta_analyze_gene_checked(
+            &[&s_col_maj],
+            &MetaGeneOptions {
+                collapse_copies: 0,
+                max_af: 0.05,
+                ..MetaGeneOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(meta_col.start_1based, 101);
+        assert_eq!(meta_col.end_1based, 101);
+        // `#65 H4`: QC-dropped singletons are never emitted when `export_min_mac > 0`.
+        let mut a_low_cr = mk(400, 8, vec![(0, 1)]);
+        a_low_cr.missing = (1..200_u32).map(|s| (s, 2)).collect();
+        let s_priv = plan
+            .export_set_summary(
+                0,
+                &[&a_minor, &a_low_cr],
+                &[0, 1],
+                &[("chr1", "A", "G"), ("chr1", "G", "T")],
+                ("G", ".", "m", "cc"),
+                &[],
+                &[],
+                &[],
+                5,
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(s_priv.qc_dropped_variants.len(), 0);
     }
 }

@@ -369,7 +369,8 @@ pub struct GeneTestArgs {
     /// Use fast logistic CGF Saddlepoint Approximation (`SPA`) for binary marker calibration.
     #[arg(long, requires = "case_control")]
     pub spa: bool,
-    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | trans/unphased >=2 alleles`).
+    /// Recessive / biallelic burden collapse (`hom_alt | true hemizygous | >=2 rare het alleles`;
+    /// phase-set `PS` cis exclusion is not performed from `.wtl` bitplanes).
     #[arg(long, conflicts_with_all = ["export_summary", "skat_o", "gene_p", "staar_weights"])]
     pub recessive_compound_het: bool,
     /// Comma-separated numeric annotation fields for multi-annotation `STAAR-O` weighting (e.g.
