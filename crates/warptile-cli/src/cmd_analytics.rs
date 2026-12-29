@@ -273,6 +273,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
             layout,
             summary: summary.as_ref(),
             has_dosages: dosages.source.is_some(),
+            include_allele_uid: !args.no_allele_uid,
         },
     )?;
     let all_tests = summary.map(|s| s.describe());
@@ -339,6 +340,16 @@ fn finalize_gwas_result(
             allele_linear_locus(uid).is_some_and(|(contig, pos, _)| region.contains(contig, pos))
         };
         selected.describe(&mut result, selected.alleles().filter(is_here));
+    }
+    if !output.skipped_traits.is_empty() {
+        for (trait_name, reason) in &output.skipped_traits {
+            tracing::warn!(
+                trait_name = %trait_name,
+                reason = %reason,
+                "emitting NA for trait in multi-trait batch and continuing"
+            );
+        }
+        set(&mut result, "skipped_traits", json!(output.skipped_traits));
     }
     describe_rejected(&mut result, engine);
     traits.describe(&mut result);

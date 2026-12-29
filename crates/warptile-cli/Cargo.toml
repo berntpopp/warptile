@@ -16,8 +16,9 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "sql"]
 mimalloc = ["dep:mimalloc"]
+sql = ["dep:warptile-sql"]
 
 [dependencies]
 arrow-array.workspace = true
@@ -45,6 +46,7 @@ warptile-catalog.workspace = true
 warptile-codec.workspace = true
 warptile-core.workspace = true
 warptile-io.workspace = true
+warptile-sql = { workspace = true, optional = true }
 warptile-stripe.workspace = true
 zmij.workspace = true
 zstd.workspace = true

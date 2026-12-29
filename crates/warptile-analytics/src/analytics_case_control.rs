@@ -40,7 +40,9 @@ const MIN_SUBJECTS_TO_SCREEN: u64 = 1000;
 #[path = "analytics_case_control_types.rs"]
 mod types;
 pub(crate) use types::Effort;
-pub use types::{CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind};
+pub use types::{
+    CaseControlCounts, CaseControlTest, FirthAccuracy, GroupCounts, TraitKind, TraitSkipReason,
+};
 
 /// Logistic regressions of a case-control GWAS, or linear ones that account for relatives, ready to
 /// be applied to sites.
@@ -81,6 +83,8 @@ pub(crate) struct Trait {
     faster: OnceLock<Faster>,
     /// The information close to the fit of `screen`, made when first needed.
     pub(crate) orders: OnceLock<Option<Orders>>,
+    /// Explicit skip reason in multi-trait case-control batches (emits `NA` instead of aborting).
+    pub(crate) skip_reason: Option<TraitSkipReason>,
 }
 
 impl CaseControlModel {
@@ -146,6 +150,7 @@ pub(crate) fn fit_traits(
     // The checks of the linear model hold for the covariates of a logistic one, too.
     let checked = AdjustedModel::new(phenotypes, covariates, n_subjects)?;
     let constant_covariates = checked.constant_covariates;
+    let allow_skip = kind == TraitKind::CaseControl && phenotypes.len() > 1;
     let traits = phenotypes.iter().zip(&constant_covariates).enumerate();
     let traits = traits
         .map(|(i, (y, constant))| {
@@ -156,9 +161,9 @@ pub(crate) fn fit_traits(
                 .map(|(_, column)| column)
                 .chain(own)
                 .collect();
-            Trait::new(kind, y, &covariates.columns, &columns).map_err(|problem| {
-                CoreError::Codec(format!("trait column {}: {problem}", i.saturating_add(1)))
-            })
+            let col_num = i.saturating_add(1);
+            Trait::new_with_skip(kind, y, &covariates.columns, &columns, allow_skip)
+                .map_err(|problem| CoreError::Codec(format!("trait column {col_num}: {problem}")))
         })
         .collect::<Result<_, _>>()?;
     let mut traits: Vec<Trait> = traits;
@@ -194,11 +199,23 @@ fn varies(column: &[Option<f64>], y: &[Option<f64>]) -> bool {
 }
 
 impl Trait {
+    #[allow(dead_code)]
     pub(crate) fn new(
         kind: TraitKind,
         y: &[Option<f64>],
         all: &[Vec<Option<f64>>],
         used: &[&Vec<Option<f64>>],
+    ) -> Result<Self, String> {
+        Self::new_with_skip(kind, y, all, used, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn new_with_skip(
+        kind: TraitKind,
+        y: &[Option<f64>],
+        all: &[Vec<Option<f64>>],
+        used: &[&Vec<Option<f64>>],
+        allow_skip: bool,
     ) -> Result<Self, String> {
         let complete = |s: usize| all.iter().all(|c| matches!(c.get(s), Some(Some(_))));
         let y: Vec<f64> = y
@@ -216,13 +233,18 @@ impl Trait {
                 return Err(format!("a case-control trait has values 0 and 1, not {y}"));
             }
         }
+        let mut skip_reason = None;
         if kind == TraitKind::CaseControl && (cases == 0 || controls == 0) {
-            return Err(format!(
-                "{cases} cases and {controls} controls have genotypes and all covariates; both \
-                 groups are needed"
-            ));
+            if allow_skip {
+                skip_reason = Some(TraitSkipReason::ZeroCasesOrControls);
+            } else {
+                return Err(format!(
+                    "{cases} cases and {controls} controls have genotypes and all covariates; both \
+                     groups are needed"
+                ));
+            }
         }
-        let n = u64_to_f64(cases.saturating_add(controls));
+        let n = u64_to_f64(cases.saturating_add(controls)).max(1.0);
         let present = |column: &[Option<f64>]| -> Vec<f64> {
             let values = column.iter().zip(&y);
             let values = values.map(|(v, y)| if y.is_nan() { None } else { *v });
@@ -235,8 +257,12 @@ impl Trait {
             let squares = column.iter().zip(&y).filter(|(_, y)| !y.is_nan());
             let squares: f64 = squares.map(|(v, _)| (v - mean) * (v - mean)).sum();
             let deviation = (squares / n).sqrt();
-            for v in &mut column {
-                *v = (*v - mean) / deviation;
+            if deviation > 0.0 {
+                for v in &mut column {
+                    *v = (*v - mean) / deviation;
+                }
+            } else {
+                column.fill(0.0);
             }
             columns.push(column);
         }
@@ -247,18 +273,35 @@ impl Trait {
             rows.extend(columns.iter().filter_map(|c| c.get(s)));
         }
         let everyone = taking_part(&y, &[]);
-        let null = match kind {
-            TraitKind::CaseControl => Null::fit(&y, &rows, None, &vec![0.0; width], &everyone),
-            TraitKind::Quantitative => Null::linear(&y, &rows, width, &everyone),
+        let null = if skip_reason.is_some() {
+            let mut skipped = Null::at(vec![0.0; width], &y, &rows, None, &everyone);
+            skipped.weight.fill(0.0);
+            skipped
+        } else {
+            let fitted = match kind {
+                TraitKind::CaseControl => Null::fit(&y, &rows, None, &vec![0.0; width], &everyone),
+                TraitKind::Quantitative => Null::linear(&y, &rows, width, &everyone),
+            };
+            if fitted.is_none() && kind == TraitKind::Quantitative {
+                return Err("no subject has a genotype, a phenotype and all covariates".to_owned());
+            }
+            match fitted {
+                Some(n) => n,
+                None if allow_skip => {
+                    skip_reason = Some(TraitSkipReason::CovariateSeparation);
+                    let mut skipped = Null::at(vec![0.0; width], &y, &rows, None, &everyone);
+                    skipped.weight.fill(0.0);
+                    skipped
+                }
+                None => {
+                    return Err(
+                        "the covariates separate cases from controls (almost) completely, so an \
+                         association cannot be tested; remove the covariate that does"
+                            .to_owned(),
+                    );
+                }
+            }
         };
-        if null.is_none() && kind == TraitKind::Quantitative {
-            return Err("no subject has a genotype, a phenotype and all covariates".to_owned());
-        }
-        let null = null.ok_or_else(|| {
-            "the covariates separate cases from controls (almost) completely, so an association \
-             cannot be tested; remove the covariate that does"
-                .to_owned()
-        })?;
         let case = |y: &f64| kind == TraitKind::Quantitative || *y > 0.5;
         let groups = [
             plane_of(y.iter().map(|y| !y.is_nan() && case(y))),
@@ -280,6 +323,7 @@ impl Trait {
             screen: OnceLock::new(),
             faster: OnceLock::new(),
             orders: OnceLock::new(),
+            skip_reason,
         })
     }
 
@@ -316,7 +360,11 @@ impl Trait {
 
     /// Whether the traits have the same subjects and covariates.
     pub(crate) fn is_like(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.everyone == other.everyone && self.rows == other.rows
+        self.skip_reason.is_none()
+            && other.skip_reason.is_none()
+            && self.kind == other.kind
+            && self.everyone == other.everyone
+            && self.rows == other.rows
     }
 
     /// Fits the trait with the covariance of relatives. The polygenic part is estimated.
@@ -324,6 +372,15 @@ impl Trait {
     /// # Errors
     /// Returns what prevents a fit.
     pub(crate) fn correct_for(&mut self, relatives: &Relatives) -> Result<RelativesReport, String> {
+        if self.skip_reason.is_some() {
+            return Ok(RelativesReport {
+                subjects_with_relatives: 0,
+                largest_group: 0,
+                polygenic_share: 0.0,
+                backend: "skipped".to_owned(),
+                pcg_slq_probes: None,
+            });
+        }
         let null = self.fit_related(relatives, &taking_part(&self.y, &[]), None);
         self.null = null.ok_or_else(|| {
             "the model with relatives has no solution; there may be too few cases for the \

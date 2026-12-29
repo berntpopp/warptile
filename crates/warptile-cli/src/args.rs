@@ -109,6 +109,10 @@ pub enum Command {
     Pon(crate::args_somatic::PonArgs),
     /// Run matched tumor-normal & ctDNA somatic filtering, TMB, BAF/logR CNA/LOH, and COSMIC SBS96.
     Somatic(crate::args_somatic::SomaticArgs),
+    /// Atomically upgrade a store to V9 (`WMDR` 2-level directory + `WALP`/`WCSP` metadata).
+    Migrate(crate::args_migrate::MigrateArgs),
+    /// Execute Apache `DataFusion` SQL queries with window/region and consequence-bitmap pushdown.
+    Sql(crate::args_sql::SqlArgs),
 }
 
 /// Arguments for `warptile init`.

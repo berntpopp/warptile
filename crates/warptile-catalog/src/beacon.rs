@@ -10,7 +10,7 @@
 //!   authenticate with a valid `Authorization: Bearer <token>` registered in `bearer_tokens`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use croaring::Bitmap;
@@ -20,7 +20,7 @@ use warptile_core::duo::AccessRequest;
 use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
-    ModalitySlot, SubjectStripeId, VariantClass, normalize_linear_allele,
+    ModalitySlot, SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
 };
 use warptile_stripe::StripeBitset;
 
@@ -31,12 +31,16 @@ pub use crate::beacon_types::{
 use crate::engine::WarptileEngine;
 use crate::model::LocusQuery;
 
+/// Maximum number of lazily hydrated V9 single-window engines cached in RAM by [`BeaconService`].
+const MAX_LAZY_BEACON_WINDOWS: usize = 64;
+
 /// Stateless, read-only GA4GH Beacon v2 service backed by [`WarptileEngine`].
 pub struct BeaconService {
     engine: Arc<WarptileEngine>,
     config: BeaconConfig,
     coord_digest: CoordSystemDigest,
     readonly_keyring: Option<Arc<ReadOnlyStripeKeyring>>,
+    lazy_windows: Mutex<BTreeMap<WindowId, Arc<WarptileEngine>>>,
 }
 
 impl std::fmt::Debug for BeaconService {
@@ -68,6 +72,7 @@ impl BeaconService {
             config,
             coord_digest,
             readonly_keyring,
+            lazy_windows: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -306,16 +311,143 @@ impl BeaconService {
         }
     }
 
+    /// Async version of [`Self::handle_individuals`] supporting V9 `lazy_directory: true` engines
+    /// without hydrating tile/callset/pack shards (`#29`).
+    pub async fn handle_individuals_async(
+        &self,
+        bearer_token: Option<&str>,
+        duo_codes: Option<&str>,
+        requested_granularity: Option<BeaconGranularity>,
+    ) -> BeaconHttpResponse {
+        if !self.engine.is_lazy_readonly() || self.config.consent_registry.is_some() {
+            return self.handle_individuals(bearer_token, duo_codes, requested_granularity);
+        }
+        let t0 = Instant::now();
+        if let Err(resp) = self.resolve_access(bearer_token, duo_codes) {
+            return resp;
+        }
+        let gran = self.effective_granularity(requested_granularity);
+        let authorized_subjects = match self.engine.count_active_subjects_lazy().await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(error = %e, "lazy V9 Beacon individual count failed");
+                return self.err_response(500, "internal query error");
+            }
+        };
+        let exists =
+            authorized_subjects > 0 && authorized_subjects >= self.config.min_count_threshold;
+        let mut response_summary = Map::new();
+        response_summary.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            response_summary.insert(
+                "numTotalResults".to_owned(),
+                json!(if exists { authorized_subjects } else { 0 }),
+            );
+        }
+        let mut result_set = Map::new();
+        result_set.insert("id".to_owned(), json!("warptile-cohort"));
+        result_set.insert("setType".to_owned(), json!("dataset"));
+        result_set.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            result_set.insert(
+                "resultsCount".to_owned(),
+                json!(if exists { authorized_subjects } else { 0 }),
+            );
+        }
+        result_set.insert("results".to_owned(), json!([]));
+        let body = json!({
+            "meta": {
+                "beaconId": self.config.beacon_id,
+                "apiVersion": "v2.0.0",
+                "returnedGranularity": gran,
+            },
+            "responseSummary": Value::Object(response_summary),
+            "response": { "resultSets": [Value::Object(result_set)] }
+        });
+        BeaconHttpResponse {
+            status: 200,
+            body,
+            latency_us: elapsed_us(t0),
+        }
+    }
+
+    /// Async version of [`Self::handle_g_variants`] that lazily hydrates ONLY the single queried
+    /// `64 kb` window when backed by a V9 `lazy_directory: true` engine (`#29`).
+    pub async fn handle_g_variants_async(
+        &self,
+        query: &BeaconVariantQuery,
+        bearer_token: Option<&str>,
+    ) -> BeaconHttpResponse {
+        if !self.engine.is_lazy_readonly() {
+            return self.handle_g_variants(query, bearer_token);
+        }
+        let Some((contig, _)) = self.config.contigs.get(&query.reference_name) else {
+            return self.handle_g_variants(query, bearer_token);
+        };
+        let ref_upper = query.reference_bases.trim().to_ascii_uppercase();
+        let alt_upper = query.alternate_bases.trim().to_ascii_uppercase();
+        if ref_upper.is_empty() || alt_upper.is_empty() {
+            return self.err_response(400, "referenceBases and alternateBases must be non-empty");
+        }
+        let (norm_pos, _, _) =
+            normalize_linear_allele(query.start, ref_upper.as_bytes(), alt_upper.as_bytes());
+        let window = WindowId::from_linear_pos(*contig, norm_pos).0;
+        let hydrated = match self.get_or_hydrate_window(window).await {
+            Ok(eng) => eng,
+            Err(e) => {
+                tracing::error!(error = %e, "lazy V9 Beacon window hydration failed");
+                return self.err_response(500, "internal query error");
+            }
+        };
+        self.handle_g_variants_with_engine(&hydrated, query, bearer_token)
+    }
+
+    async fn get_or_hydrate_window(
+        &self,
+        window: WindowId,
+    ) -> Result<Arc<WarptileEngine>, CoreError> {
+        {
+            let guard = self
+                .lazy_windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.get(&window) {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let hydrated = Arc::new(self.engine.hydrate_single_window(window).await?);
+        let mut guard = self
+            .lazy_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_LAZY_BEACON_WINDOWS
+            && let Some(oldest) = guard.keys().next().copied()
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(window, Arc::clone(&hydrated));
+        Ok(hydrated)
+    }
+
     /// Handles `GET` / `POST /api/g_variants` evaluating Axis-3 `AN`/`AC`/`AF`/`homAlt` with
     /// authenticated DUO RBAC cohort masking, k-anonymity + complement/small-cell protection, and
     /// authentic GA4GH VRS 2.0 allele representations.
     #[must_use]
+    pub fn handle_g_variants(
+        &self,
+        query: &BeaconVariantQuery,
+        bearer_token: Option<&str>,
+    ) -> BeaconHttpResponse {
+        self.handle_g_variants_with_engine(&self.engine, query, bearer_token)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "full Beacon v2 g_variants query & DUO Axis-3 dispatch"
     )]
-    pub fn handle_g_variants(
+    fn handle_g_variants_with_engine(
         &self,
+        engine: &WarptileEngine,
         query: &BeaconVariantQuery,
         bearer_token: Option<&str>,
     ) -> BeaconHttpResponse {
@@ -385,7 +517,7 @@ impl BeaconService {
             LocusQuery::at(*contig, norm_pos, VariantClass::Snv).with_allele(allele_uid);
 
         let counts = match &cohort_masks {
-            None => match self.engine.query_locus_an(&locus_query) {
+            None => match engine.query_locus_an(&locus_query) {
                 Ok(r) => VariantTallies {
                     ac: r.ac,
                     an: r.an.an_total_with_star,
@@ -402,7 +534,7 @@ impl BeaconService {
                 }
             },
             Some(masks) if masks.is_empty() => VariantTallies::default(),
-            Some(masks) => match self.engine.query_context().resolve(&locus_query) {
+            Some(masks) => match engine.query_context().resolve(&locus_query) {
                 Ok(res) => {
                     let mut t = VariantTallies::default();
                     for subj in res.resolved {

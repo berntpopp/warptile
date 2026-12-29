@@ -129,3 +129,48 @@ fn woodbury_downdate_matches_full_refit_to_machine_precision() {
             && (fast.p - ref_slope.p).abs() < 1e-12
     );
 }
+
+#[test]
+fn saddlepoint_tail_returns_exact_discrete_boundary_probability() {
+    // 4 positive-g subjects with mu = 0.05 and 1 negative-g subject with mu = 0.2.
+    let eta_pos = (0.05_f64 / 0.95_f64).ln();
+    let eta_neg = (0.20_f64 / 0.80_f64).ln();
+    let terms = vec![
+        (eta_pos, 0.05, 1.0),
+        (eta_pos, 0.05, 1.0),
+        (eta_pos, 0.05, 1.0),
+        (eta_pos, 0.05, 1.0),
+        (eta_neg, 0.20, -0.5),
+    ];
+    let v_total: f64 = terms
+        .iter()
+        .map(|&(_, mu, g)| g * g * mu * (1.0 - mu))
+        .sum();
+    let upper_bound: f64 = terms.iter().map(|&(_, mu, g)| g.max(0.0) - mu * g).sum();
+    let lower_bound: f64 = terms.iter().map(|&(_, mu, g)| g.min(0.0) - mu * g).sum();
+
+    let p_upper = saddlepoint_tail(&terms, 0.0, v_total, upper_bound, true);
+    let expected_upper = 0.05_f64.powi(4) * 0.80;
+    assert!(
+        (p_upper - expected_upper).abs() < 1e-15,
+        "p_upper={p_upper:e}, expected={expected_upper:e}"
+    );
+    assert!(p_upper > 0.0);
+
+    let p_lower = saddlepoint_tail(&terms, 0.0, v_total, lower_bound, false);
+    let expected_lower = 0.95_f64.powi(4) * 0.20;
+    assert!(
+        (p_lower - expected_lower).abs() < 1e-15,
+        "p_lower={p_lower:e}, expected={expected_lower:e}"
+    );
+
+    // Strictly beyond the support must remain 0.0.
+    assert_eq!(
+        saddlepoint_tail(&terms, 0.0, v_total, upper_bound + 1e-3, true),
+        0.0
+    );
+    assert_eq!(
+        saddlepoint_tail(&terms, 0.0, v_total, lower_bound - 1e-3, false),
+        0.0
+    );
+}

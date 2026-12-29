@@ -357,6 +357,7 @@ impl Trait {
     }
 
     /// Tests the trait. `found` are the products with the dosage if they are known.
+    #[allow(clippy::too_many_lines)]
     fn regress(
         &self,
         site: &SiteGenotypes,
@@ -373,6 +374,10 @@ impl Trait {
         } = without;
         let absent = site.absent.iter().filter(|s| self.y(**s).is_some());
         let mut result = self.sums(site, &counts, dosage, found.as_ref());
+        if let Some(reason) = self.skip_reason {
+            counts.skip_reason = Some(reason);
+            return (result, counts);
+        }
         let compared = self.kind == TraitKind::Quantitative || counts.controls.n > 0;
         if dosage.carriers == 0 || counts.cases.n == 0 || !compared {
             return (result, counts);
@@ -555,8 +560,13 @@ impl Trait {
             if cache.as_ref().is_none_or(|(key, _)| key != missing) {
                 *cache = Some((missing.to_vec(), self.null_without(missing)));
             }
-            let null = cache.as_ref()?.1.as_ref()?;
-            return self.test(null, coded, exact_effort, None);
+            if let Some(null) = cache.as_ref().and_then(|(_, n)| n.as_ref())
+                && let Some(hit) = self.test(null, coded, exact_effort, None)
+            {
+                return Some(hit);
+            }
+            // Fall back to the valid SPA estimate if exact Firth escalation did not converge (#67.3).
+            return Some((CaseControlTest::Spa, spa.estimate));
         }
         let null = if missing.is_empty() {
             &self.null
@@ -588,8 +598,10 @@ impl Trait {
         if spa.p_value >= firth_p_threshold {
             return Some((CaseControlTest::Spa, spa.estimate));
         }
-        // Significant hit (`P_SPA < firth_p_threshold`): escalate to exact Firth for unbiased BETA/SE/P.
+        // Significant hit (`P_SPA < firth_p_threshold`): escalate to exact Firth for unbiased
+        // BETA/SE/P, falling back to the valid SPA estimate if Firth fails to converge (#67.3).
         self.test(null, coded, exact_effort, Some(found))
+            .or(Some((CaseControlTest::Spa, spa.estimate)))
     }
 }
 

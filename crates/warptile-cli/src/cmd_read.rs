@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::GRAPH_CONTIG;
-use warptile_catalog::{LocusQuery, LocusQueryResult, QueryPolicy, WarptileEngine};
+use warptile_catalog::{
+    EngineConfig, LocusQuery, LocusQueryResult, QueryPolicy, StoreUri, WarptileEngine,
+};
 use warptile_core::{
-    AlleleUid, ConsequenceClass, ContigId, CoreError, GlobalSubjectId, ModalitySlot, STRIPE_WIDTH,
-    VariantClass,
+    AlleleUid, ConsequenceClass, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
+    ModalitySlot, STRIPE_WIDTH, VariantClass, WindowId,
 };
 use warptile_io::{ContigRegistry, decode_uid_hex, encode_uid_hex};
 use warptile_stripe::StripeCascadeBenchUnit;
@@ -178,27 +180,38 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
 
 /// Executes `warptile an` computing Three-Factor `AN`/`AC`/`*` + cross-technology concordance.
 ///
+/// Uses V9 `WMDR` region-scoped lazy shard hydration + `WALP` allele lookup on V9 stores (`#29`)
+/// so 1M+ sample stores open in `< 10 ms` without loading full flat partitions.
+///
 /// # Errors
 /// Returns [`CoreError::NotFound`] or propagates [`WarptileEngine::query_locus_an`] errors.
 pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
-    let (mut engine, mut meta, _keyring) =
-        open_store_for_region(&args.access, &args.contig, &at(args.pos)).await?;
+    let (mut engine, mut meta, _keyring, used_v9_lazy) =
+        open_an_region_lazy(&args.access, &args.contig, args.pos).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
     warn_about_basis(&engine, args.min_gq.is_some());
     apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
-    let contig = meta
-        .contigs
-        .id_of(&args.contig)
-        .ok_or_else(|| CoreError::NotFound(format!("contig {}", args.contig)))?;
+    let contig = resolve_an_contig(&engine, &meta, &args.contig).await?;
     let class = VariantClass::from(args.class);
     let alleles: Vec<Option<AlleleUid>> = if let Some(hex) = &args.allele {
         vec![Some(decode_uid_hex(hex)?)]
     } else {
         let mut found = engine.alleles_at_pos(contig, args.pos)?;
-        // The data names carried alleles only.
-        for site in meta.region_sites()?.at(contig, args.pos)? {
-            if !found.contains(&site.allele_uid) {
-                found.push(site.allele_uid);
+        // Prefer V9 sharded WALP lookup (1 page) over flat alleles.wmeta when available (#29).
+        if engine.has_catalog_metadata() {
+            let walp = engine
+                .query_catalog_alleles_in_region(contig, args.pos, args.pos.saturating_add(1))
+                .await?;
+            for rec in walp {
+                if !found.contains(&rec.allele_uid) {
+                    found.push(rec.allele_uid);
+                }
+            }
+        } else {
+            for site in meta.region_sites()?.at(contig, args.pos)? {
+                if !found.contains(&site.allele_uid) {
+                    found.push(site.allele_uid);
+                }
             }
         }
         if found.is_empty() {
@@ -226,10 +239,77 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
         map.insert("pos_0based".to_owned(), json!(args.pos));
         map.insert("allele_count".to_owned(), json!(rows.len()));
         map.insert("alleles".to_owned(), json!(rows));
+        if used_v9_lazy {
+            map.insert("v9_lazy_directory".to_owned(), json!(true));
+        }
     }
     state_basis(&engine, &mut out);
     attach_range_fetch_stats(&mut out, &engine);
     Ok(out)
+}
+
+async fn resolve_an_contig(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    name: &str,
+) -> Result<ContigId, CoreError> {
+    if let Some(id) = meta.contigs.id_of(name) {
+        return Ok(id);
+    }
+    if let Some(reg) = engine.catalog_contigs_opt().await?
+        && let Some(entry) = reg.entries.values().find(|e| e.name == name)
+    {
+        return Ok(entry.id);
+    }
+    Err(CoreError::NotFound(format!("contig {name}")))
+}
+
+async fn open_an_region_lazy(
+    access: &crate::args::StoreAccessArgs,
+    contig_name: &str,
+    pos: u32,
+) -> Result<
+    (
+        WarptileEngine,
+        StoreMeta,
+        Option<std::sync::Arc<warptile_capsule::FileEnvelopeKeyring>>,
+        bool,
+    ),
+    CoreError,
+> {
+    let uri = StoreUri::parse(&access.store)?;
+    if matches!(&uri, StoreUri::Local(p) if !p.is_dir()) {
+        let (e, m, k) = open_store_for_region(access, contig_name, &at(pos)).await?;
+        return Ok((e, m, k, false));
+    }
+    let state_root = access.local_state_root()?;
+    let pending_erasure = state_root
+        .join("warptile_meta/pending_erasure.bin")
+        .exists();
+    if !pending_erasure
+        && let Ok(meta) = StoreMeta::load_minimal(&state_root)
+        && let Some(cid) = meta.contigs.id_of(contig_name)
+    {
+        let win = WindowId::from_linear_pos(cid, pos).0;
+        let cfg = EngineConfig {
+            contig_kinds: meta.contigs.ploidy_kind_map(),
+            ..EngineConfig::default()
+        };
+        if let Ok((mut eng, stats)) =
+            WarptileEngine::open_lazy_windows(&uri, cfg, vec![win..=win]).await
+            && stats.used_v9_directory
+        {
+            let keyring = crate::store_lock::open_keyring_for_read(access)?;
+            if let Some(ref kr) = keyring {
+                let dyn_cryptor: std::sync::Arc<dyn EnvelopeCryptor> =
+                    std::sync::Arc::<warptile_capsule::FileEnvelopeKeyring>::clone(kr);
+                eng.set_cryptor(Some(dyn_cryptor));
+            }
+            return Ok((eng, meta, keyring, true));
+        }
+    }
+    let (e, m, k) = open_store_for_region(access, contig_name, &at(pos)).await?;
+    Ok((e, m, k, false))
 }
 
 fn an_row(allele: Option<&AlleleUid>, result: &LocusQueryResult) -> serde_json::Value {

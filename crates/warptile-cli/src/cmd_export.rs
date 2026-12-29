@@ -20,6 +20,7 @@ use crate::args_export::{ExportArgs, ExportFormatArg, WriteIndexArg};
 use crate::cmd_export_arrow::export_arrow;
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
+use crate::cmd_migrate_export::try_run_v9_lazy_region_export;
 use crate::cmd_write::open_store_for_read;
 use crate::cohort_scan::{CohortScope, count_every_call, select_sites};
 use crate::count_basis::{state_basis, warn_about_basis};
@@ -47,6 +48,9 @@ const TILES_NOTE: &str = "tiles: one record per allele, only fields kept by the 
 /// capsule, scan, encoding and write errors. A failed export leaves an existing output unchanged.
 pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreError> {
     check_options(args)?;
+    if let Some(status) = try_run_v9_lazy_region_export(args).await? {
+        return Ok(status);
+    }
     let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     // Before the policy changes, so that the expression means the same as in `query`.
     let annotation = args.annotation.as_deref();
@@ -334,6 +338,15 @@ fn export_cohort(
     )
 }
 
+pub(crate) fn write_cohort_scope(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    scope: &CohortScope<'_>,
+) -> Result<serde_json::Value, CoreError> {
+    write_cohort(engine, meta, args, scope)
+}
+
 fn write_cohort(
     engine: &WarptileEngine,
     meta: &StoreMeta,
@@ -409,6 +422,15 @@ fn export_pgen(
     selected: Option<&SelectedAlleles>,
 ) -> Result<serde_json::Value, CoreError> {
     let scope = CohortScope::resolve(engine, meta, args, selected)?;
+    write_pgen_scope(engine, meta, args, &scope)
+}
+
+pub(crate) fn write_pgen_scope(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    args: &ExportArgs,
+    scope: &CohortScope<'_>,
+) -> Result<serde_json::Value, CoreError> {
     let sample_ct = u32::try_from(scope.samples.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "PGEN sample count (u32)",
     })?;

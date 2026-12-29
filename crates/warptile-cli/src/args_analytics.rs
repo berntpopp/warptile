@@ -152,6 +152,18 @@ pub struct LocoArgs {
     /// and tells how many sites fit.
     #[arg(long, value_name = "GB", value_parser = parse_gigabytes, requires = "loco")]
     pub loco_memory: Option<f64>,
+    /// Persist fitted Step-1 `--loco` predictions (`WLOC\x01`, Zstd + CRC32) to this file for reuse
+    /// in subsequent `gwas` or `gene-test` runs via `--load-loco` (`#25`).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "loco",
+        conflicts_with = "load_loco"
+    )]
+    pub save_loco: Option<PathBuf>,
+    /// Reuse previously saved Step-1 `--loco` predictions from this file (`#25`).
+    #[arg(long, value_name = "FILE", requires = "loco")]
+    pub load_loco: Option<PathBuf>,
 }
 
 /// Layout of the result table of `warptile gwas`.
@@ -263,6 +275,9 @@ pub struct GwasArgs {
     /// It has the alleles with an effect, which is the log odds ratio with `--case-control`.
     #[arg(long, value_enum, default_value_t = GwasFormatArg::Tsv)]
     pub format: GwasFormatArg,
+    /// Omit the 128-character hex `ALLELE_UID` column from TSV output tables (`#41`).
+    #[arg(long)]
+    pub no_allele_uid: bool,
     /// Optional TSV output file path: one line per allele and trait with N, AC, AN, BETA, SE,
     /// `T_STAT` and P (1-based `POS`), and with `--case-control` the counts of each group. A path that
     /// ends in `.gz` is compressed (`BGZF`), to about a quarter of the size.

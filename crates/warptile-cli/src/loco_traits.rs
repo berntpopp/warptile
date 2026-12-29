@@ -33,15 +33,30 @@ impl<'a> LocoTraits<'a> {
         modality: Option<ModalitySlot>,
         depth: Option<&DepthFilter>,
     ) -> Result<Self, CoreError> {
-        let options = LocoOptions {
-            max_sites: args.loco_sites,
-            memory: args.loco_memory.map(bytes),
-            ..LocoOptions::default()
+        let loco = if !args.loco {
+            None
+        } else if let Some(load_path) = &args.load_loco {
+            let live = engine.live_subjects(modality)?;
+            Some(LocoPrediction::load_from_path(
+                load_path,
+                &traits.names,
+                &live,
+            )?)
+        } else {
+            let options = LocoOptions {
+                max_sites: args.loco_sites,
+                memory: args.loco_memory.map(bytes),
+                ..LocoOptions::default()
+            };
+            let (columns, covariates) = (&traits.columns, traits.covariates.as_ref());
+            let pred =
+                engine.loco_prediction(columns, covariates, &options, modality, depth.cloned())?;
+            if let Some(save_path) = &args.save_loco {
+                let live = engine.live_subjects(modality)?;
+                pred.save_to_path(save_path, &traits.names, &live)?;
+            }
+            Some(pred)
         };
-        let (columns, covariates) = (&traits.columns, traits.covariates.as_ref());
-        let predict =
-            || engine.loco_prediction(columns, covariates, &options, modality, depth.cloned());
-        let loco = args.loco.then(predict).transpose()?;
         Ok(Self { traits, loco })
     }
 

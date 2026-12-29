@@ -1,9 +1,10 @@
 //! Incremental diff sync and full hydration between 2-level [`PagedCatalogDirectory`] and
 //! [`PartitionPointers`] (#29).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
-use warptile_core::{CoreError, SubjectStripeId};
+use warptile_core::{CoreError, SubjectStripeId, WindowId};
 
 use crate::kv::CatalogKvStore;
 use crate::manifest::{ManifestManager, PartitionPointers};
@@ -109,6 +110,102 @@ impl PagedCatalogDirectory {
             })?;
             ptrs.subj.insert(SubjectStripeId(stripe), v);
         }
+        let mut vec_raw = BTreeMap::new();
+        self.hydrate_u64_namespace(manifests, DirectoryNamespace::Vectors, &mut vec_raw)
+            .await?;
+        for (k, v) in vec_raw {
+            let group = u32::try_from(k)
+                .map_err(|_| CoreError::Codec(format!("vector directory group overflow {k}")))?;
+            ptrs.vectors.insert(group, v);
+        }
+        Ok(ptrs)
+    }
+
+    /// Resolves ONLY the L2 page pointers needed to query `windows` (tiles overlapping `windows`,
+    /// annotations for touched contigs/windows, stripe vectors, and on-demand karyotype pointers),
+    /// skipping ALL `callsets`, `subjects`, `packs`, and untouched contig annotation L1 shards
+    /// (`#29`).
+    ///
+    /// # Errors
+    /// Returns KV or decoding errors.
+    pub async fn to_window_scoped_pointers<K: CatalogKvStore>(
+        &mut self,
+        manifests: &ManifestManager<K>,
+        windows: &[RangeInclusive<WindowId>],
+    ) -> Result<PartitionPointers, CoreError> {
+        let mut ptrs = PartitionPointers::default();
+        if windows.is_empty() {
+            return Ok(ptrs);
+        }
+        let overlaps = |page: &WindowPageId| {
+            let (first, last) = page.windows();
+            windows
+                .iter()
+                .any(|range| first <= *range.end() && last >= *range.start())
+        };
+        // 1. Tile L1 shards: keep only L2 tile pages overlapping `windows`.
+        let tile_ids: Vec<u32> = self.root.tile_shards.keys().copied().collect();
+        for id in tile_ids {
+            if let Some(shard) = self
+                .load_window_shard(manifests, DirectoryNamespace::Tiles, id)
+                .await?
+            {
+                for (page, key) in shard.entries {
+                    if overlaps(&page) {
+                        ptrs.tiles.insert(page, key);
+                    }
+                }
+            }
+        }
+        // 2. Annotation L1 shards: load ONLY contigs touched by `windows`.
+        let mut contigs: BTreeSet<u32> = BTreeSet::new();
+        for range in windows {
+            for c in range.start().contig.0..=range.end().contig.0 {
+                contigs.insert(u32::from(c));
+            }
+        }
+        for contig_shard in contigs {
+            if let Some(shard) = self
+                .load_window_shard(manifests, DirectoryNamespace::Annotations, contig_shard)
+                .await?
+            {
+                for (page, key) in shard.entries {
+                    if overlaps(&page) {
+                        ptrs.annotations.insert(page, key);
+                    }
+                }
+            }
+        }
+        // 3. Stripe vectors (tiny O(stripes/256)) and on-demand karyotype page pointers.
+        let mut vec_raw = BTreeMap::new();
+        self.hydrate_u64_namespace(manifests, DirectoryNamespace::Vectors, &mut vec_raw)
+            .await?;
+        for (k, v) in vec_raw {
+            let group = u32::try_from(k)
+                .map_err(|_| CoreError::Codec(format!("vector directory group overflow {k}")))?;
+            ptrs.vectors.insert(group, v);
+        }
+        let mut subj_raw = BTreeMap::new();
+        self.hydrate_u64_namespace(manifests, DirectoryNamespace::Karyotypes, &mut subj_raw)
+            .await?;
+        for (k, v) in subj_raw {
+            let stripe = u32::try_from(k).map_err(|_| {
+                CoreError::Codec(format!("karyotype directory stripe overflow {k}"))
+            })?;
+            ptrs.subj.insert(SubjectStripeId(stripe), v);
+        }
+        Ok(ptrs)
+    }
+
+    /// Resolves ONLY the stripe vector L2 pointers (0 tile/callset/pack/annotation L1 reads).
+    ///
+    /// # Errors
+    /// Returns KV or decoding errors.
+    pub async fn to_vector_pointers_only<K: CatalogKvStore>(
+        &mut self,
+        manifests: &ManifestManager<K>,
+    ) -> Result<PartitionPointers, CoreError> {
+        let mut ptrs = PartitionPointers::default();
         let mut vec_raw = BTreeMap::new();
         self.hydrate_u64_namespace(manifests, DirectoryNamespace::Vectors, &mut vec_raw)
             .await?;

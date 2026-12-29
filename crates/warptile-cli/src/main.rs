@@ -25,6 +25,7 @@ mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_migrate;
 mod args_pca;
 mod args_relatedness;
 mod args_roh;
@@ -32,6 +33,7 @@ mod args_samples;
 mod args_serve;
 mod args_sex;
 mod args_somatic;
+mod args_sql;
 mod args_store;
 mod args_trios;
 mod bed_qc;
@@ -66,6 +68,8 @@ mod cmd_ingest_multi;
 mod cmd_ld;
 mod cmd_meta;
 mod cmd_meth;
+mod cmd_migrate;
+mod cmd_migrate_export;
 mod cmd_pca;
 mod cmd_pon;
 mod cmd_read;
@@ -77,6 +81,7 @@ mod cmd_samples;
 mod cmd_serve;
 mod cmd_sex;
 mod cmd_somatic;
+mod cmd_sql;
 mod cmd_tr;
 mod cmd_upd;
 mod cmd_versions;
@@ -249,6 +254,7 @@ async fn async_main() -> ExitCode {
         Command::Callsets(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Gwas(args) => args.out.as_deref().is_some_and(output::is_stdout),
         Command::Query(args) => args.out.as_deref().is_some_and(output::is_stdout),
+        Command::Sql(args) => args.out.as_deref().is_some_and(output::is_stdout),
         _ => false,
     };
 
@@ -327,6 +333,8 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Gbz(args) => cmd_gbz::run_gbz(&args),
         Command::Pon(args) => cmd_pon::run_pon(&args),
         Command::Somatic(args) => cmd_somatic::run_somatic(&args),
+        Command::Migrate(args) => cmd_migrate::run_migrate(&args).await,
+        Command::Sql(args) => cmd_sql::run_sql(&args).await,
     }
 }
 

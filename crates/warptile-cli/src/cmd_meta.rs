@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::warn;
 use warptile_analytics::{
@@ -20,6 +21,8 @@ use crate::args_analytics::MetaGeneArgs;
 use crate::cmd_analytics::finish;
 use crate::output::OutputFile;
 
+#[path = "cmd_meta_cov.rs"]
+mod cov;
 #[path = "cmd_meta_io.rs"]
 mod io;
 pub use self::io::format_summary_block;
@@ -46,6 +49,7 @@ type GroupKey = (String, String, String);
 /// Returns [`CoreError::Storage`] on unreadable files or [`CoreError::Codec`] on malformed inputs,
 /// missing covariance files (without `--assume-independent`), mixed trait types, or duplicate
 /// variants/covariance entries.
+#[allow(clippy::too_many_lines)]
 pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError> {
     let started = Instant::now();
     let options = parse_meta_options(args)?;
@@ -56,12 +60,21 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
         ));
     }
 
+    let parsed: Vec<(usize, Vec<GeneSummary>, CohortTraitMap)> = pairs
+        .par_iter()
+        .enumerate()
+        .map(|(c_idx, (sum_path, cov_path))| {
+            let (summaries, trait_meta) = read_cohort_summary(sum_path, cov_path.as_deref())?;
+            Ok((c_idx, summaries, trait_meta))
+        })
+        .collect::<Result<_, CoreError>>()?;
+
     let mut by_group: BTreeMap<GroupKey, Vec<(usize, GeneSummary)>> = BTreeMap::new();
     let mut cohort_traits: Vec<CohortTraitMap> = Vec::with_capacity(pairs.len());
     let mut has_annotations = false;
     let mut warned_uncalibrated_binary = false;
-    for (c_idx, (sum_path, cov_path)) in pairs.iter().enumerate() {
-        let (summaries, trait_meta) = read_cohort_summary(sum_path, cov_path.as_deref())?;
+    for (c_idx, summaries, trait_meta) in parsed {
+        let sum_path = pairs.get(c_idx).map(|(p, _)| p.as_path());
         cohort_traits.push(trait_meta);
         for s in summaries {
             if s.variants.iter().any(|v| !v.annotations.is_empty()) {
@@ -73,11 +86,13 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
                 && s.cohort_cases.min(s.cohort_controls).saturating_mul(10) <= s.cohort_n
                 && s.variants.iter().all(|v| v.excess_4 == 0.0)
             {
-                warn!(
-                    "{}: severely imbalanced binary summary lacks EXCESS_4 kurtosis terms; \
-                     SKAT/SKAT-O tails may be anti-conservative",
-                    sum_path.display()
-                );
+                if let Some(p) = sum_path {
+                    warn!(
+                        "{}: severely imbalanced binary summary lacks EXCESS_4 kurtosis terms; \
+                         SKAT/SKAT-O tails may be anti-conservative",
+                        p.display()
+                    );
+                }
                 warned_uncalibrated_binary = true;
             }
             let key = (s.gene.clone(), s.mask.clone(), s.trait_name.clone());
@@ -90,50 +105,52 @@ pub fn run_meta_gene(args: &MetaGeneArgs) -> Result<serde_json::Value, CoreError
         opts.staar_o = true;
     }
 
-    let mut results: Vec<MetaGeneResult> = Vec::with_capacity(by_group.len());
-    for ((gene, mask, trait_name), entries) in &by_group {
-        let mut all_blocks: Vec<GeneSummary> = entries.iter().map(|(_, s)| s.clone()).collect();
-        let present: std::collections::BTreeSet<usize> =
-            entries.iter().map(|&(idx, _)| idx).collect();
-        let gene_id = all_blocks
-            .first()
-            .map_or_else(|| ".".to_owned(), |s| s.gene_id.clone());
-        let gene_chrom: Option<String> = all_blocks
-            .iter()
-            .find_map(|s| s.variants.first().map(|v| v.chrom.clone()));
-        // Include 0-variant cohorts ONLY when their `#COHORT_TRAIT` contig scope covers this
-        // gene's chromosome (preventing N/AN inflation across per-chromosome inputs, `#65 H5`).
-        for (c_idx, tmap) in cohort_traits.iter().enumerate() {
-            if !present.contains(&c_idx)
-                && let Some(metas) = tmap.get(trait_name)
-                && let Some(meta) = select_trait_meta(metas, gene_chrom.as_deref())
-            {
-                all_blocks.push(GeneSummary {
-                    gene: gene.clone(),
-                    gene_id: gene_id.clone(),
-                    mask: mask.clone(),
-                    trait_name: trait_name.clone(),
-                    trait_kind: meta.trait_kind,
-                    cohort_n: meta.cohort_n,
-                    cohort_cases: meta.cohort_cases,
-                    cohort_controls: meta.cohort_controls,
-                    cohort_an: meta.cohort_an,
-                    dispersion: 1.0,
-                    annotation_names: Vec::new(),
-                    annotation_scales: Vec::new(),
-                    qc_dropped_variants: Vec::new(),
-                    variants: Vec::new(),
-                    covariance: Vec::new(),
-                });
+    let group_list: Vec<(&GroupKey, &Vec<(usize, GeneSummary)>)> = by_group.iter().collect();
+    let results: Vec<MetaGeneResult> = group_list
+        .par_iter()
+        .map(|((gene, mask, trait_name), entries)| {
+            let mut all_blocks: Vec<GeneSummary> = entries.iter().map(|(_, s)| s.clone()).collect();
+            let present: std::collections::BTreeSet<usize> =
+                entries.iter().map(|&(idx, _)| idx).collect();
+            let gene_id = all_blocks
+                .first()
+                .map_or_else(|| ".".to_owned(), |s| s.gene_id.clone());
+            let gene_chrom: Option<String> = all_blocks
+                .iter()
+                .find_map(|s| s.variants.first().map(|v| v.chrom.clone()));
+            // Include 0-variant cohorts ONLY when their `#COHORT_TRAIT` contig scope covers this
+            // gene's chromosome (preventing N/AN inflation across per-chromosome inputs, `#65 H5`).
+            for (c_idx, tmap) in cohort_traits.iter().enumerate() {
+                if !present.contains(&c_idx)
+                    && let Some(metas) = tmap.get(trait_name)
+                    && let Some(meta) = select_trait_meta(metas, gene_chrom.as_deref())
+                {
+                    all_blocks.push(GeneSummary {
+                        gene: gene.clone(),
+                        gene_id: gene_id.clone(),
+                        mask: mask.clone(),
+                        trait_name: trait_name.clone(),
+                        trait_kind: meta.trait_kind,
+                        cohort_n: meta.cohort_n,
+                        cohort_cases: meta.cohort_cases,
+                        cohort_controls: meta.cohort_controls,
+                        cohort_an: meta.cohort_an,
+                        dispersion: 1.0,
+                        annotation_names: Vec::new(),
+                        annotation_scales: Vec::new(),
+                        qc_dropped_variants: Vec::new(),
+                        variants: Vec::new(),
+                        covariance: Vec::new(),
+                    });
+                }
             }
-        }
-        let refs: Vec<&GeneSummary> = all_blocks.iter().collect();
-        if let Some(res) = meta_analyze_gene_checked(&refs, &opts)?
-            && res.alleles > 0
-        {
-            results.push(res);
-        }
-    }
+            let refs: Vec<&GeneSummary> = all_blocks.iter().collect();
+            Ok(meta_analyze_gene_checked(&refs, &opts)?.filter(|res| res.alleles > 0))
+        })
+        .collect::<Result<Vec<Option<MetaGeneResult>>, CoreError>>()?
+        .into_iter()
+        .flatten()
+        .collect();
 
     write_meta_output(&args.out, &results, opts.staar_o)?;
     let status = json!({

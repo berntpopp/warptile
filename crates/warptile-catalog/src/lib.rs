@@ -77,6 +77,7 @@ pub mod memwal;
 mod memwal_fast_entry;
 mod memwal_segment;
 pub mod meta_catalog;
+pub mod migrate_v9;
 pub mod model;
 #[doc(hidden)]
 pub mod ordered;
@@ -93,6 +94,7 @@ mod query_carriers;
 #[doc(hidden)]
 pub mod query_eval;
 mod query_genotypes;
+pub mod query_lazy;
 mod query_overlay;
 mod query_own;
 #[doc(hidden)]
@@ -224,6 +226,10 @@ pub use meta_catalog::{
     CATALOG_SAMPLE_META_KEY_SUBJECT, CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef,
     StagedCatalogMeta,
 };
+pub use migrate_v9::{
+    MigrationContig, V9MigrationMetadata, V9MigrationPlan, V9MigrationReport, V9VerifyReport,
+    migrate_engine_to_v9, plan_v9_migration, rollback_v9_to_flat,
+};
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,
     ConsequenceClass, ConsequenceSet, EngineSummary, IngestReceipt, LocusQuery, LocusQueryResult,
@@ -238,6 +244,7 @@ pub use query::expected_copies;
 pub use query::{LocusResolution, QueryContext, ResolvedSubject};
 pub use query_carriers::{AlleleCarrier, CarriedAllele, CarriedCopies, CarrierRequest};
 pub use query_genotypes::{CohortColumns, GenotypeCell};
+pub use query_lazy::LazyOpenStats;
 pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
