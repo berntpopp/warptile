@@ -73,7 +73,7 @@ fn rank_normalize(values: &[Option<f64>]) -> Vec<Option<f64>> {
     let n = order.len() as f64;
     let mut out = vec![None; values.len()];
     for (rank, &(idx, _)) in order.iter().enumerate() {
-        out[idx] = Some(inv_normal((rank as f64 + 0.5) / n));
+        out[idx] = Some(inv_normal((rank as f64 + 1.0 - 3.0 / 8.0) / (n + 0.25)));
     }
     out
 }

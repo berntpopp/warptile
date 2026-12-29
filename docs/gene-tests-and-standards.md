@@ -56,6 +56,7 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
   `--rank-normalize` quantitative traits and binary traits (Firth or `--spa`, tested at both 10% and 5%
   case prevalence, with `P_SKAT` conservative at 5% prevalence) are well-calibrated across all five tests
   (`P_BURDEN`, `P_SKAT`, `P_SKATO`, `P_ACATV`, `P`); un-normalized skewed or heavy-tailed quantitative traits
-  inflate single-marker `P_ACATV` and combined `P` on `MAC 2..10` alleles, so pass `--rank-normalize`
-  (recommended) or raise `--collapse-copies` (e.g. `10`) for un-normalized skewed quantitative traits.
+  inflate rare-variant gene tests (most strongly single-marker `P_ACATV` and combined `P` on `MAC 2..10`
+  alleles; raising `--collapse-copies` reduces but does not remove this inflation), so always pass
+  `--rank-normalize` for skewed or heavy-tailed quantitative traits.
 
