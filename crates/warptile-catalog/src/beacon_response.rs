@@ -152,3 +152,59 @@ pub(super) fn lookup_token_ct<'a>(
 pub(super) fn elapsed_us(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
+
+/// Returns `true` when `ref_upper` or `alt_upper` represents a symbolic SV allele (`<DEL>`,
+/// `<DUP>`, `<INV>`, `<INS>`, `<CNV>`, ...), spanning deletion (`*`), or VCF breakend (`[...]`,
+/// `]...]` or single breakend `.`).
+pub(super) fn is_symbolic_or_breakend_allele(ref_upper: &str, alt_upper: &str) -> bool {
+    ref_upper.starts_with('<')
+        || (alt_upper.starts_with('<') && alt_upper.ends_with('>'))
+        || alt_upper.contains('[')
+        || alt_upper.contains(']')
+        || alt_upper == "*"
+        || alt_upper.starts_with('.')
+        || alt_upper.ends_with('.')
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sv_reject_tests {
+    use std::sync::Arc;
+
+    use object_store::memory::InMemory;
+
+    use crate::beacon::{BeaconConfig, BeaconGranularity, BeaconService, BeaconVariantQuery};
+    use crate::{CasStrategy, EngineConfig, ObjectStoreCatalogKv, WarptileEngine};
+
+    #[tokio::test]
+    async fn beacon_returns_400_on_symbolic_and_breakend_sv_queries() {
+        let store = Arc::new(InMemory::new());
+        let kv = ObjectStoreCatalogKv::new(store.clone(), "", CasStrategy::ConditionalUpdate);
+        let engine = WarptileEngine::open_with(store, kv, EngineConfig::default())
+            .await
+            .unwrap();
+        let svc = BeaconService::new(
+            Arc::new(engine),
+            BeaconConfig::default_human("GRCh38"),
+            None,
+        );
+
+        for sym in ["<DEL>", "<DUP>", "<INV>", "<CNV>", "G]chr2:7]", ".A", "*"] {
+            let q = BeaconVariantQuery {
+                reference_name: "chr1".to_owned(),
+                start: 1000,
+                reference_bases: "N".to_owned(),
+                alternate_bases: sym.to_owned(),
+                assembly_id: Some("GRCh38".to_owned()),
+                requested_granularity: Some(BeaconGranularity::Boolean),
+                duo_codes: None,
+            };
+            let resp = svc.handle_g_variants(&q, None);
+            assert_eq!(
+                resp.status, 400,
+                "symbolic SV query {sym} must return 400 instead of false-negative exists:false"
+            );
+            assert!(resp.body.get("responseSummary").is_none());
+        }
+    }
+}

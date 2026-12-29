@@ -388,6 +388,10 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));
     }
+    let seqcol = engine
+        .catalog_contigs_opt()
+        .await?
+        .and_then(|reg| reg.seqcol);
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,
@@ -407,6 +411,7 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
         "header_templates": meta.headers.len(),
         "known_alleles": known_alleles,
         "contigs": meta.contigs.len(),
+        "seqcol": seqcol,
         "annotations": annotations,
         "coverage": crate::cmd_coverage::describe(&Coverage::open(&meta.coverage_dir())?),
         "dosages": crate::dosage_import::describe(&engine, &meta)?,

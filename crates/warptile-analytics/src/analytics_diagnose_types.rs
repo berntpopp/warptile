@@ -1,13 +1,21 @@
 //! Types and composite clinical scoring for [`crate::AnalyticsEngine::diagnose_proband`].
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
-use warptile_core::{AlleleUid, AlleleUidHashMap, ConsequenceSet, ContigId, GlobalSubjectId};
+use warptile_core::{
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, ConsequenceSet, ContigId, GlobalSubjectId,
+};
 use warptile_stripe::annotation::{ClinVarSignificance, ClinicalScores};
 
 use crate::analytics::{RohParams, RohSegment};
 use crate::analytics_diagnose_hpo::{HpoPrioritizer, PhenopacketQuery};
 use crate::analytics_gwas::GwasRegion;
+use crate::analytics_meth::MethCatalog;
+use crate::analytics_tr::TrCatalog;
 use crate::analytics_upd::{UpdParams, UpdSegment};
+
+use super::DiagnoseFindings;
 
 /// Per-allele annotation supplied to [`crate::AnalyticsEngine::diagnose_proband`].
 #[derive(Debug, Clone, Default)]
@@ -184,6 +192,16 @@ pub struct DiagnoseRequest<'a> {
     pub phenotype: Option<&'a PhenopacketQuery>,
     /// Optional HPO gene-to-phenotype prioritizer.
     pub hpo: Option<&'a HpoPrioritizer>,
+    /// Optional set of structural-variant `AlleleUid`s (`>=50 bp` or symbolic/breakend) that must
+    /// be evaluated with `VariantClass::StructuralVariant` modality precedence instead of SNV
+    /// precedence.
+    pub structural_alleles: Option<&'a AlleleUidHashSet>,
+    /// Optional tandem-repeat catalog (`.wtr`) for unscored clinical repeat & `second_hit` findings.
+    pub tr_catalog: Option<&'a TrCatalog>,
+    /// Optional methylation catalog (`.wmeth`) for curated germline ICR isodisomy checks.
+    pub meth_catalog: Option<&'a MethCatalog>,
+    /// Optional `ContigId -> name` map for matching curated `GRCh38` germline ICR contigs.
+    pub contig_names: Option<&'a BTreeMap<ContigId, String>>,
 }
 
 /// Pedigree Mendelian calibration sanity summary when both parents are present.
@@ -238,6 +256,9 @@ pub struct DiagnoseReport {
     pub pedigree_sanity: Option<PedigreeSanity>,
     pub variants_scanned: u64,
     pub filtered_by_internal_cohort: u64,
+    /// Unscored multi-omic findings (`.wtr` non-benign calls, UPD × germline ICRs, `second_hit`).
+    #[serde(default)]
+    pub findings: DiagnoseFindings,
 }
 
 /// Computes the composite diagnostic score combining pathogenicity, inheritance, background rarity

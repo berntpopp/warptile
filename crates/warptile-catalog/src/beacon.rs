@@ -393,6 +393,15 @@ impl BeaconService {
                 self.err_response(400, "referenceBases and alternateBases must be non-empty")
             );
         }
+        if is_symbolic_or_breakend_allele(&ref_upper, &alt_upper) {
+            return Err(self.err_response(
+                400,
+                &format!(
+                    "symbolic or breakend structural-variant query {alt_upper:?} is not supported \
+                     by linear Beacon v2 allele lookup; refusing to return a false-negative exists:false"
+                ),
+            ));
+        }
         let (norm_pos, norm_ref, norm_alt) =
             normalize_linear_allele(query.start, ref_upper.as_bytes(), alt_upper.as_bytes());
         Ok(ValidatedVariantRequest {
@@ -618,4 +627,4 @@ mod tests;
 
 #[path = "beacon_response.rs"]
 mod response;
-use response::{VariantTallies, elapsed_us, lookup_token_ct};
+use response::{VariantTallies, elapsed_us, is_symbolic_or_breakend_allele, lookup_token_ct};

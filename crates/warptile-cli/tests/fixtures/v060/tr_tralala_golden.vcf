@@ -1,0 +1,16 @@
+##fileformat=VCFv4.3
+##contig=<ID=chr4,length=190214555>
+##contig=<ID=chr9,length=138394717>
+##contig=<ID=chrX,length=156040895>
+##INFO=<ID=TRID,Number=1,Type=String,Description="Tandem repeat locus ID">
+##INFO=<ID=END,Number=1,Type=Integer,Description="End coordinate">
+##INFO=<ID=MOTIFS,Number=.,Type=String,Description="Repeat motifs">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AL,Number=.,Type=Integer,Description="Allele lengths">
+##FORMAT=<ID=MC,Number=.,Type=String,Description="Motif counts">
+##FORMAT=<ID=SD,Number=.,Type=Integer,Description="Spanning reads">
+##FORMAT=<ID=AM,Number=.,Type=Float,Description="Mean allele CpG methylation">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	PROBAND
+chr9	69037287	.	GAA	GAA,GAAGAA	.	PASS	TRID=FXN_GAA;END=69037304;MOTIFS=GAA	GT:AL:MC:SD:AM	1|2:27,270:9,90:22,19:0.12,0.82
+chrX	147912051	.	CGG	CGG,CGGCGG	.	PASS	TRID=FMR1_CGG;END=147912110;MOTIFS=CGG	GT:AL:MC:SD:AM	1|2:90,255:30,85:25,20:0.10,0.15
+chr4	3074877	.	CAG	CAG,CAGCAG	.	PASS	TRID=HTT_CAG;END=3074933;MOTIFS=CAG	GT:AL:MC:SD:AM	1|2:54,60:18,20:30,28:0.05,0.06

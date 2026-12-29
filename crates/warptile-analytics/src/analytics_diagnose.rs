@@ -1,5 +1,7 @@
 //! Rapid single-proband clinical diagnostic evaluation (`warptile diagnose`).
 
+#[path = "analytics_diagnose_findings.rs"]
+pub mod findings;
 #[path = "analytics_diagnose_scan.rs"]
 mod scan;
 #[path = "analytics_diagnose_types.rs"]
@@ -22,6 +24,7 @@ use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::ordered::map_in_order;
 use warptile_catalog::query_window::RegionRequest;
 
+pub use findings::{DiagnoseFindings, evaluate_diagnose_findings};
 use scan::{
     FamilySlots, MendelianTally, RawHit, resolve_compound_hets, scan_diagnose_window, subject_call,
     verify_de_novo_whole_parents,
@@ -61,6 +64,21 @@ pub(crate) fn proband_carried_windows(
                     }
                     Ok(())
                 })?;
+                if !any {
+                    let sv_req = RegionRequest {
+                        contig: window.contig,
+                        range: region.range(),
+                        order: PrecedenceOrder::default_for_class(VariantClass::StructuralVariant),
+                        only: None,
+                        alleles: None,
+                    };
+                    for_each_site(ctx, &index, window, &sv_req, |site| {
+                        if !any && subject_call(site, 0).is_some_and(|c| c.copies > 0) {
+                            any = true;
+                        }
+                        Ok(())
+                    })?;
+                }
                 Ok(any.then_some(window))
             })
         },
@@ -131,6 +149,7 @@ pub(crate) fn diagnose_proband(
                     window,
                     request.region,
                     request.annotations,
+                    request.structural_alleles,
                     FamilySlots {
                         p_idx,
                         f_idx,
@@ -472,6 +491,23 @@ pub(crate) fn diagnose_proband(
         c.rank = u32::try_from(i.saturating_add(1)).unwrap_or(u32::MAX);
     }
 
+    let contig_name = |cid: ContigId| -> String {
+        request
+            .contig_names
+            .and_then(|m| m.get(&cid))
+            .cloned()
+            .unwrap_or_else(|| format!("contig_{}", cid.0))
+    };
+    let findings = evaluate_diagnose_findings(
+        request.proband,
+        p_karyo,
+        &candidates,
+        &upd_segments,
+        &contig_name,
+        request.tr_catalog,
+        request.meth_catalog,
+    );
+
     Ok(DiagnoseReport {
         candidates,
         roh_segments,
@@ -480,5 +516,6 @@ pub(crate) fn diagnose_proband(
         pedigree_sanity,
         variants_scanned: scanned,
         filtered_by_internal_cohort: filtered_internal,
+        findings,
     })
 }

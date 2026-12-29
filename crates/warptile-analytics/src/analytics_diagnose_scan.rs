@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_core::bits::numbers;
 use warptile_core::{
-    AlleleUid, AlleleUidHashMap, ConsequenceClass, ContigId, ContigPloidyKind, CoreError,
-    GlobalSubjectId, PrecedenceOrder, SexKaryotype, VariantClass, WindowId, expected_ploidy,
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, ConsequenceClass, ContigId, ContigPloidyKind,
+    CoreError, GlobalSubjectId, PrecedenceOrder, SexKaryotype, VariantClass, WindowId,
+    expected_ploidy,
 };
 
 use super::{DiagnoseAlleleAnnotation, DiagnoseParams, DiagnoseRequest, InheritanceClass};
@@ -84,10 +85,36 @@ pub(super) fn subject_call(site: &SiteGenotypes, target: u32) -> Option<SubjectC
     })
 }
 
+/// Returns `true` when `uid` should be evaluated under `VariantClass::StructuralVariant`
+/// precedence (explicit SV set, `ConsequenceClass::Structural` annotation, or linear `ref_len >= 50`).
+fn is_structural_allele(
+    uid: AlleleUid,
+    annotations: &AlleleUidHashMap<DiagnoseAlleleAnnotation>,
+    structural_alleles: Option<&AlleleUidHashSet>,
+) -> bool {
+    if structural_alleles.is_some_and(|s| s.contains(&uid)) {
+        return true;
+    }
+    if annotations
+        .get(&uid)
+        .is_some_and(|a| a.consequences.contains(ConsequenceClass::Structural))
+    {
+        return true;
+    }
+    // Linear anchor sort key encodes tag=1 at [0] and big-endian ref_len at [8..12].
+    if uid.anchor_sort_key.first() == Some(&1)
+        && let Some(bytes) = uid.anchor_sort_key.get(8..12)
+        && let Ok(arr) = <[u8; 4]>::try_from(bytes)
+    {
+        return u32::from_be_bytes(arr) >= 50;
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "window scan carries index slots, annotations for rescue, and thresholds"
+    reason = "window scan carries index slots, annotations for rescue, SV precedence, and thresholds"
 )]
 pub(super) fn scan_diagnose_window(
     ctx: warptile_catalog::query::QueryContext<'_>,
@@ -95,34 +122,36 @@ pub(super) fn scan_diagnose_window(
     window: WindowId,
     region: GwasRegion,
     annotations: &AlleleUidHashMap<DiagnoseAlleleAnnotation>,
+    structural_alleles: Option<&AlleleUidHashSet>,
     fam: FamilySlots,
     max_af: f64,
     min_bg_ac: u64,
     min_an: u64,
 ) -> Result<(u64, u64, MendelianTally, Vec<RawHit>), CoreError> {
-    let req = RegionRequest {
-        contig: window.contig,
-        range: region.range(),
-        order: PrecedenceOrder::default_for_class(VariantClass::Snv),
-        only: None,
-        alleles: None,
-    };
     let contig_kind = ctx.manifest.contig_kind(window.contig);
     let mut scanned = 0_u64;
     let mut filtered = 0_u64;
     let mut mend = MendelianTally::default();
     let mut hits = Vec::new();
-    for_each_site(ctx, index, window, &req, |site| {
+    let mut sv_uids: BTreeSet<AlleleUid> = BTreeSet::new();
+
+    let process_site = |site: &SiteGenotypes,
+                        record_mendelian: bool,
+                        scanned: &mut u64,
+                        filtered: &mut u64,
+                        mend: &mut MendelianTally,
+                        hits: &mut Vec<RawHit>| {
         let Some(uid) = site.uid else {
-            return Ok(());
+            return;
         };
         let Some(p_call) = subject_call(site, fam.p_idx) else {
-            return Ok(());
+            return;
         };
         let f_call = fam.f_idx.and_then(|idx| subject_call(site, idx));
         let m_call = fam.m_idx.and_then(|idx| subject_call(site, idx));
 
-        if contig_kind == ContigPloidyKind::Autosome
+        if record_mendelian
+            && contig_kind == ContigPloidyKind::Autosome
             && let (Some(fc), Some(mc)) = (f_call, m_call)
             && !p_call.has_star
             && !fc.has_star
@@ -141,15 +170,15 @@ pub(super) fn scan_diagnose_window(
         }
 
         if p_call.copies == 0 {
-            return Ok(());
+            return;
         }
         let in_par = ctx.in_par(window.contig, site.pos);
         let p_exp = expected_ploidy(fam.p_karyo, contig_kind, site.pos, &ctx.manifest.par);
         if p_exp == 0 {
-            return Ok(());
+            return;
         }
 
-        scanned = scanned.saturating_add(1);
+        *scanned = scanned.saturating_add(1);
         let called_an = site.an.saturating_sub(site.star_ac);
         let internal_af = if called_an > 0 {
             u64_to_f64(site.ac) / u64_to_f64(called_an)
@@ -180,8 +209,8 @@ pub(super) fn scan_diagnose_window(
             .get(&uid)
             .is_some_and(DiagnoseAlleleAnnotation::is_clinvar_plp_rescue);
         if !is_rescue && (called_an < min_an || (other_alt >= min_bg_ac && other_freq > max_af)) {
-            filtered = filtered.saturating_add(1);
-            return Ok(());
+            *filtered = filtered.saturating_add(1);
+            return;
         }
         let internal_hom = site.ac.saturating_sub(site.with_copies);
         let fam_hom = u64::from(p_call.copies >= 2 && p_exp >= 2)
@@ -213,8 +242,53 @@ pub(super) fn scan_diagnose_window(
             bg_hom,
             on_x_non_par: contig_kind == ContigPloidyKind::ChrX && !in_par,
         });
+    };
+
+    let linear_req = RegionRequest {
+        contig: window.contig,
+        range: region.range(),
+        order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+        only: None,
+        alleles: None,
+    };
+    for_each_site(ctx, index, window, &linear_req, |site| {
+        if let Some(uid) = site.uid
+            && is_structural_allele(uid, annotations, structural_alleles)
+        {
+            sv_uids.insert(uid);
+            return Ok(());
+        }
+        process_site(
+            site,
+            true,
+            &mut scanned,
+            &mut filtered,
+            &mut mend,
+            &mut hits,
+        );
         Ok(())
     })?;
+
+    if !sv_uids.is_empty() {
+        let structural_req = RegionRequest {
+            contig: window.contig,
+            range: region.range(),
+            order: PrecedenceOrder::default_for_class(VariantClass::StructuralVariant),
+            only: None,
+            alleles: Some(&sv_uids),
+        };
+        for_each_site(ctx, index, window, &structural_req, |site| {
+            process_site(
+                site,
+                false,
+                &mut scanned,
+                &mut filtered,
+                &mut mend,
+                &mut hits,
+            );
+            Ok(())
+        })?;
+    }
     Ok((scanned, filtered, mend, hits))
 }
 

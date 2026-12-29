@@ -6,7 +6,9 @@
 #[path = "cmd_diagnose_ann.rs"]
 mod ann;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 use warptile_analytics::AnalyticsEngine;
@@ -15,20 +17,24 @@ use clap::Args;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_analytics::{
-    DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer,
-    PhenopacketQuery, RohParams, RohPreset, UpdParams,
+    DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer, MethCatalog,
+    PhenopacketQuery, RohParams, RohPreset, TrCatalog, UpdKind, UpdParams,
 };
-use warptile_core::{AlleleUid, AlleleUidHashMap, CoreError, GlobalSubjectId};
+use warptile_capsule::FileEnvelopeKeyring;
+use warptile_core::{
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, ContigId, CoreError, GlobalSubjectId,
+};
 use warptile_stripe::annotation::ClinVarSignificance;
 
 use crate::annotation_layer::AnnotationLayer;
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
 use crate::cmd_ld::for_each_name;
+use crate::cmd_meth::METH_DIR;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::cmd_roh::RohPresetArg;
-use crate::cmd_tr::parse_region_1based;
+use crate::cmd_tr::{TR_DIR, meta_root, open_sidecar, parse_region_1based};
 use crate::families::Families;
 use crate::pca_loadings::by_window;
 use crate::sample_lookup::SampleLookup;
@@ -149,7 +155,7 @@ pub async fn run_diagnose(args: &DiagnoseArgs) -> Result<Value, CoreError> {
 )]
 async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
-    let (mut engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
+    let (mut engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
     meta.ensure_samples_loaded()?;
     meta.ensure_headers_loaded()?;
@@ -226,6 +232,14 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
 
     let proband_phase =
         resolve_proband_phase_sets(&engine, &meta, proband, &active_windows, &annotations)?;
+    let structural_alleles = collect_structural_alleles(&mut meta, &active_windows)?;
+    let tr_catalog = load_optional_tr_catalog(&meta, keyring.as_deref())?;
+    let meth_catalog = load_optional_meth_catalog(&meta, keyring.as_deref())?;
+    let contig_names: BTreeMap<ContigId, String> = meta
+        .contigs
+        .iter()
+        .map(|(cid, name)| (cid, name.to_owned()))
+        .collect();
 
     let diag_started = Instant::now();
     let mut roh_params = RohParams::for_preset(RohPreset::from(args.roh_preset));
@@ -267,6 +281,10 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
         proband_phase: Some(&proband_phase),
         phenotype: (!pheno.observed_hpo.is_empty()).then_some(&pheno),
         hpo: hpo.as_ref(),
+        structural_alleles: (!structural_alleles.is_empty()).then_some(&structural_alleles),
+        tr_catalog: tr_catalog.as_ref(),
+        meth_catalog: meth_catalog.as_ref(),
+        contig_names: Some(&contig_names),
     };
     let report = engine.diagnose_proband(&req, &params)?;
     let diagnose_ms = diag_started.elapsed().as_secs_f64() * 1000.0;
@@ -306,6 +324,31 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
         })
         .collect();
 
+    let upd_details: Vec<Value> = report
+        .upd_segments
+        .iter()
+        .map(|u| {
+            let parent = if u.is_paternal {
+                "paternal"
+            } else {
+                "maternal"
+            };
+            let kind = match u.kind {
+                UpdKind::Isodisomy => "isodisomy",
+                UpdKind::Heterodisomy => "heterodisomy",
+                UpdKind::Unclear => "unclear",
+            };
+            json!({
+                "contig": meta.contigs.name_or_fallback(u.contig),
+                "start": u.start_0based.saturating_add(1),
+                "end": u.end_0based_excl,
+                "length_bp": u.end_0based_excl.saturating_sub(u.start_0based),
+                "parent": parent,
+                "kind": kind,
+            })
+        })
+        .collect();
+
     Ok(finish(
         json!({
             "proband": name_of(&meta, proband),
@@ -318,6 +361,8 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
             "roh_segments": report.roh_segments.len(),
             "f_roh": report.f_roh.map(|v| (v * 10_000.0).round() / 10_000.0),
             "upd_segments": report.upd_segments.len(),
+            "upd": upd_details,
+            "findings": report.findings,
             "pedigree_sanity": report.pedigree_sanity,
             "diagnose_ms": (diagnose_ms * 100.0).round() / 100.0,
             "total_ms": (total_ms * 100.0).round() / 100.0,
@@ -327,6 +372,98 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
         started,
         engine.range_fetch_stats(),
     ))
+}
+
+fn collect_structural_alleles(
+    meta: &mut StoreMeta,
+    active_windows: &[warptile_core::WindowId],
+) -> Result<AlleleUidHashSet, CoreError> {
+    let mut svs = AlleleUidHashSet::default();
+    if active_windows.is_empty() {
+        return Ok(svs);
+    }
+    let wanted: std::collections::BTreeSet<_> = active_windows.iter().copied().collect();
+    let mut sites = meta.region_sites()?;
+    let batch = sites.read_where(|w| wanted.contains(&w))?;
+    for &win in active_windows {
+        for site in batch.window(win)?.sites()? {
+            let is_sv = site.ref_bases.len() >= 50
+                || site.alt_bases.len() >= 50
+                || site.alt_bases.starts_with(b"<")
+                || site.alt_bases.contains(&b'[')
+                || site.alt_bases.contains(&b']');
+            if is_sv {
+                svs.insert(site.allele_uid);
+            }
+        }
+    }
+    Ok(svs)
+}
+
+fn load_optional_tr_catalog(
+    meta: &StoreMeta,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<Option<TrCatalog>, CoreError> {
+    let dir = meta_root(meta).join(TR_DIR);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wtr"))
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    paths.sort();
+    let mut combined = TrCatalog::new();
+    for path in paths {
+        let stored = fs::read(&path)
+            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let aad = format!("{TR_DIR}/{name}").into_bytes();
+        let plain = open_sidecar(&stored, &aad, keyring)?;
+        combined.merge(TrCatalog::decode(&plain)?);
+    }
+    Ok(Some(combined))
+}
+
+fn load_optional_meth_catalog(
+    meta: &StoreMeta,
+    keyring: Option<&FileEnvelopeKeyring>,
+) -> Result<Option<MethCatalog>, CoreError> {
+    let dir = meta_root(meta).join(METH_DIR);
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wmeth"))
+        .collect();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    paths.sort();
+    let mut combined = MethCatalog::new();
+    for path in paths {
+        let stored = fs::read(&path)
+            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let aad = format!("{METH_DIR}/{name}").into_bytes();
+        let plain = open_sidecar(&stored, &aad, keyring)?;
+        combined.merge(MethCatalog::decode(&plain)?);
+    }
+    Ok(Some(combined))
 }
 
 fn parse_gwas_region(spec: Option<&str>, meta: &StoreMeta) -> Result<GwasRegion, CoreError> {

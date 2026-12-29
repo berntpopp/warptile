@@ -54,6 +54,7 @@ pub enum Command {
     /// Delete outdated files, which earlier changes left behind.
     Cleanup(crate::args_catalog::CleanupArgs),
     /// Inspect manifest snapshot sequence, stripe stats, capsule count, and `.blob` packs.
+    #[command(visible_alias = "info")]
     Inspect(InspectArgs),
     /// Run a cascade-kernel micro-benchmark that repeats one synthetic in-memory stripe.
     Bench(BenchArgs),

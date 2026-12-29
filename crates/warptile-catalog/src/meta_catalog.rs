@@ -9,6 +9,9 @@ mod io;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use warptile_core::seqcol::{
+    SeqColComparison, SeqColContig, SeqColLevel1, SeqColMetadata, compare_shared_contigs,
+};
 use warptile_core::{
     AlleleUid, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, SubjectStripeId, WindowId,
 };
@@ -47,6 +50,16 @@ pub struct CatalogContigRegistry {
     /// Contigs indexed by [`ContigId`].
     #[serde(with = "map_as_vec")]
     pub entries: BTreeMap<ContigId, CatalogContigEntry>,
+    /// Optional GA4GH `seqcol` Level-1 RFC-8785 digests recorded when `--reference` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seqcol: Option<SeqColLevel1>,
+    /// Optional per-contig Refget `SQ.<sha512t24u>` digests stored as reference metadata.
+    #[serde(
+        default,
+        with = "map_as_vec",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub contig_digests: BTreeMap<ContigId, String>,
 }
 
 impl CatalogContigRegistry {
@@ -100,6 +113,41 @@ impl CatalogContigRegistry {
     #[must_use]
     pub fn name_of(&self, id: ContigId) -> Option<&str> {
         self.entries.get(&id).map(|e| e.name.as_str())
+    }
+
+    /// Attaches GA4GH `seqcol` Level-1 metadata and per-contig `SQ.*` digests to matching contigs
+    /// (strictly metadata; NEVER alters `AlleleUid` or `CoordSystemDigest`), returning the
+    /// shared-contig `(length, SQ.*)` verification result (including NCBI `chrY` PAR-masking
+    /// warnings).
+    pub fn apply_seqcol(&mut self, incoming: &SeqColMetadata) -> SeqColComparison {
+        let existing: Vec<SeqColContig> = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                Some(SeqColContig {
+                    name: e.name.clone(),
+                    length: e.length?,
+                    sequence_digest: self.contig_digests.get(&e.id)?.clone(),
+                })
+            })
+            .collect();
+        let cmp = compare_shared_contigs(&existing, &incoming.contigs);
+        for c in &incoming.contigs {
+            if let Some(cid) = self.id_of(&c.name) {
+                if let Some(entry) = self.entries.get_mut(&cid)
+                    && entry.length.is_none()
+                {
+                    entry.length = Some(c.length);
+                }
+                self.contig_digests
+                    .entry(cid)
+                    .or_insert_with(|| c.sequence_digest.clone());
+            }
+        }
+        if self.seqcol.is_none() {
+            self.seqcol = Some(incoming.level1.clone());
+        }
+        cmp
     }
 
     /// Encodes the registry into a CRC32-verified KV frame.

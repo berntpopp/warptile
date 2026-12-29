@@ -17,6 +17,7 @@ pub mod modality;
 pub mod ploidy;
 pub mod popgen;
 pub mod records;
+pub mod seqcol;
 pub mod traits;
 pub mod vcf45;
 pub mod vrs;
