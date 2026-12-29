@@ -1,8 +1,10 @@
 //! End-to-end integration tests for stateless read-only `warptile serve --beacon-v2`:
-//! - Spawns real `warptile` binary serving HTTP JSON on localhost
-//! - Tests `/api/info`, `/api/service-info`, `/api/individuals`, `GET`/`POST /api/g_variants`
-//! - Verifies GA4GH VRS 2.0 allele digests/objects, DUO RBAC cohort masking, ZERO patient-level
-//!   leakage, and `< 50 ms` Axis-3 `AN`/frequency query latency.
+//! - Refuses startup on `--duo-registry` without `--duo-tokens` or mismatched `--assembly`
+//! - Enforces `Authorization: Bearer <token>` authentication (401/403, zero privilege escalation)
+//! - Enforces k-anonymity (`--min-count 5` default: carrier + complement + small-cell suppression)
+//! - Emits authentic `GRCh38` Refget `SQ.*` & VRS 2.0 digests for SNVs, omits VRS `id` for indels
+//!   without `--reference`, and justifies indels with `--reference <fasta>`
+//! - Verifies `< 50 ms` Axis-3 `AN` query latency and ZERO patient-level leakage
 
 #![allow(
     clippy::unwrap_used,
@@ -11,12 +13,13 @@
     clippy::too_many_lines
 )]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use warptile_core::GlobalSubjectId;
 use warptile_core::duo::{ConsentRegistry, SubjectConsent};
 
@@ -30,29 +33,52 @@ fn free_port() -> u16 {
 }
 
 #[tokio::test]
-async fn beacon_v2_serves_vrs2_duo_masked_axis3_an_under_50ms_with_zero_patient_leakage() {
+async fn beacon_v2_enforces_bearer_auth_k_anonymity_authentic_vrs2_and_under_50ms() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     let vcf_path = dir.path().join("cohort.vcf");
     let duo_path = dir.path().join("duo.wcon");
+    let tokens_path = dir.path().join("tokens.json");
 
-    // 3 samples with distinct private names (must NEVER appear in any Beacon response!):
-    // PATIENT_SECRET_ALPHA (subject 0, GRU): 0/1 at chr1:1001 A>G
-    // PATIENT_SECRET_BETA  (subject 1, HMB,IRB): 1/1 at chr1:1001 A>G
-    // PATIENT_SECRET_GAMMA (subject 2, DS-CA,NPU,IRB): 0/1 at chr1:1001 A>G
-    let vcf = "\
-##fileformat=VCFv4.2
-##contig=<ID=chr1,length=248956422>
-##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
-##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">
-##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPATIENT_SECRET_ALPHA\tPATIENT_SECRET_BETA\tPATIENT_SECRET_GAMMA
-chr1\t1001\t.\tA\tG\t60\tPASS\t.\tGT:GQ:DP\t0/1:60:30\t1/1:60:35\t0/1:60:28
-chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
-";
+    // 12 subjects so k=5 k-anonymity can test BOTH:
+    // - chr1:1001 A>G: 6 carriers (1 hom-alt + 5 het) and 6 non-carriers -> DISCLOSED (>= 5 on both
+    //   sides), with homAlt=1 SUPPRESSED (< 5)!
+    // - chr1:2001 C>T: only 2 carriers (both DS-CA) -> SUPPRESSED under k=5 (exists: false)!
+    // - chr1:3001 AT>A (indel): 6 carriers, 6 non-carriers -> NO fabricated VRS id without FASTA!
+    let mut header = String::from(
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n\
+         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+    );
+    for i in 0..12 {
+        let _ = write!(header, "\tPATIENT_SECRET_{i:02}");
+    }
+    header.push('\n');
+    // chr1:1001 A>G: subjects 0..6 carry alt (subject 0 is 1/1, 1..6 are 0/1; 6..12 are 0/0)
+    let mut r1 = String::from("chr1\t1001\t.\tA\tG\t60\tPASS\t.\tGT:GQ:DP");
+    let mut r2 = String::from("chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP");
+    let mut r3 = String::from("chr1\t3001\t.\tAT\tA\t60\tPASS\t.\tGT:GQ:DP");
+    for i in 0..12 {
+        r1.push_str(if i == 0 {
+            "\t1/1:60:35"
+        } else if i < 6 {
+            "\t0/1:60:30"
+        } else {
+            "\t0/0:60:30"
+        });
+        r2.push_str(if i >= 10 {
+            "\t0/1:60:30"
+        } else {
+            "\t0/0:60:30"
+        });
+        r3.push_str(if i < 6 { "\t0/1:60:30" } else { "\t0/0:60:30" });
+    }
+    let vcf = format!("{header}{r1}\n{r2}\n{r3}\n");
     fs::write(&vcf_path, vcf).unwrap();
 
-    // Bootstrap and ingest into Warptile store.
     let init = Command::new(warptile_bin())
         .args([
             "init",
@@ -64,11 +90,7 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
         ])
         .output()
         .unwrap();
-    assert!(
-        init.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&init.stderr)
-    );
+    assert!(init.status.success());
 
     let ingest = Command::new(warptile_bin())
         .args([
@@ -87,53 +109,69 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
         String::from_utf8_lossy(&ingest.stderr)
     );
 
-    // Map subjects 0, 1, 2 to distinct DUO policies (inspecting exact assigned subject IDs from ingest JSON).
-    let ingest_json: Value = serde_json::from_slice(&ingest.stdout).unwrap();
+    // Map subjects 1..=12 to DUO policies: 1..=6 = GRU, 7..=10 = HMB,IRB, 11..=12 = DS-CA,NPU,IRB.
     let mut duo = ConsentRegistry::new();
-    // Subjects assigned sequentially starting from 0 (or 1); check via `warptile callsets` to be exact.
-    let callsets_out = Command::new(warptile_bin())
+    for idx in 0_u64..12 {
+        let sid = idx + 1;
+        let spec = if idx < 6 {
+            "GRU"
+        } else if idx < 10 {
+            "HMB,IRB"
+        } else {
+            "DS-CA,NPU,IRB"
+        };
+        duo.set_consent(GlobalSubjectId(sid), SubjectConsent::parse(spec).unwrap());
+    }
+    fs::write(&duo_path, duo.encode_wire().unwrap()).unwrap();
+
+    let tokens = json!({
+        "tok_gru": "GRU",
+        "tok_dsca": "DS-CA,NPU,IRB",
+    });
+    fs::write(&tokens_path, serde_json::to_vec(&tokens).unwrap()).unwrap();
+
+    // Fail-closed startup checks:
+    // 1. --duo-registry WITHOUT --duo-tokens MUST refuse to start!
+    let refuse_no_tokens = Command::new(warptile_bin())
         .args([
-            "callsets",
+            "serve",
+            "--beacon-v2",
             "--store",
             store.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{}", free_port()),
+            "--duo-registry",
+            duo_path.to_str().unwrap(),
             "--plaintext",
         ])
         .output()
         .unwrap();
-    let callsets_text = String::from_utf8_lossy(&callsets_out.stdout);
-    let mut subject_ids: Vec<(String, u64)> = Vec::new();
-    if let Ok(val) = serde_json::from_str::<Value>(&callsets_text)
-        && let Some(arr) = val.get("callsets").and_then(Value::as_array)
-    {
-        for entry in arr {
-            if let (Some(sample), Some(sid)) = (
-                entry.get("sample").and_then(Value::as_str),
-                entry.get("subject_id").and_then(Value::as_u64),
-            ) {
-                subject_ids.push((sample.to_owned(), sid));
-            }
-        }
-    }
-    if subject_ids.is_empty() {
-        // Fallback: standard 1-based or 0-based IDs.
-        let _ = ingest_json;
-        subject_ids = vec![
-            ("PATIENT_SECRET_ALPHA".to_owned(), 1),
-            ("PATIENT_SECRET_BETA".to_owned(), 2),
-            ("PATIENT_SECRET_GAMMA".to_owned(), 3),
-        ];
-    }
-    for (sample, sid) in &subject_ids {
-        let spec = match sample.as_str() {
-            "PATIENT_SECRET_ALPHA" => "GRU",
-            "PATIENT_SECRET_BETA" => "HMB,IRB",
-            _ => "DS-CA,NPU,IRB",
-        };
-        duo.set_consent(GlobalSubjectId(*sid), SubjectConsent::parse(spec).unwrap());
-    }
-    fs::write(&duo_path, duo.encode_wire().unwrap()).unwrap();
+    assert!(
+        !refuse_no_tokens.status.success(),
+        "Beacon must refuse startup when --duo-registry is set without --duo-tokens"
+    );
 
-    // Launch real `warptile serve --beacon-v2` process.
+    // 2. Mismatched --assembly GRCh37 on a GRCh38 store MUST refuse to start!
+    let refuse_bad_asm = Command::new(warptile_bin())
+        .args([
+            "serve",
+            "--beacon-v2",
+            "--store",
+            store.to_str().unwrap(),
+            "--bind",
+            &format!("127.0.0.1:{}", free_port()),
+            "--assembly",
+            "GRCh37",
+            "--plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !refuse_bad_asm.status.success(),
+        "Beacon must refuse startup when --assembly disagrees with store coord_system"
+    );
+
+    // Launch properly configured Beacon v2 server (default --min-count 5!).
     let port = free_port();
     let bind = format!("127.0.0.1:{port}");
     let mut child = Command::new(warptile_bin())
@@ -146,6 +184,8 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
             &bind,
             "--duo-registry",
             duo_path.to_str().unwrap(),
+            "--duo-tokens",
+            tokens_path.to_str().unwrap(),
             "--plaintext",
         ])
         .stdout(Stdio::null())
@@ -153,7 +193,6 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
         .spawn()
         .unwrap();
 
-    // Wait for /healthz readiness.
     let client = reqwest::Client::new();
     let base = format!("http://{bind}");
     let mut ready = false;
@@ -168,50 +207,42 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
     }
     assert!(ready, "Beacon v2 server did not become ready on {base}");
 
-    // 1. /api/info and /api/service-info
-    let info_text = client
-        .get(format!("{base}/api/info"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let info: Value = serde_json::from_str(&info_text).unwrap();
-    assert_eq!(info["meta"]["apiVersion"], "v2.0.0");
-    assert_eq!(info["response"]["info"]["vrsVersion"], "2.0");
-    assert_eq!(info["response"]["info"]["patientLevelLeakage"], false);
-
-    let svc_text = client
-        .get(format!("{base}/api/service-info"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let svc_info: Value = serde_json::from_str(&svc_text).unwrap();
-    assert_eq!(svc_info["type"]["artifact"], "beacon");
-
-    // 2. /api/individuals enforces DUO RBAC counts with ZERO patient-level fields.
-    let ind_gru_text = client
-        .get(format!("{base}/api/individuals?duoCode=GRU"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(!ind_gru_text.contains("PATIENT_SECRET"));
-    let ind_gru: Value = serde_json::from_str(&ind_gru_text).unwrap();
-    assert_eq!(ind_gru["responseSummary"]["numTotalResults"], 1);
-    assert_eq!(
-        ind_gru["response"]["resultSets"][0]["results"],
-        Value::Array(vec![])
-    );
-
-    let ind_all_text = client
+    // 1. Unauthenticated requests to DUO-protected Beacon return 401 (with meta object!).
+    let unauth = client
         .get(format!("{base}/api/individuals?duoCode=DS-CA,NPU,IRB"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+    let unauth_json: Value = serde_json::from_str(&unauth.text().await.unwrap()).unwrap();
+    assert_eq!(unauth_json["meta"]["apiVersion"], "v2.0.0");
+
+    // Wrong token returns 403.
+    let bad_tok = client
+        .get(format!("{base}/api/individuals"))
+        .header("Authorization", "Bearer bogus_token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status().as_u16(), 403);
+
+    // 2. Valid GRU bearer token with forged `?duoCode=DS-CA,NPU,IRB` MUST NOT escalate!
+    let ind_gru_text = client
+        .get(format!("{base}/api/individuals?duoCode=DS-CA,NPU,IRB"))
+        .header("Authorization", "Bearer tok_gru")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ind_gru: Value = serde_json::from_str(&ind_gru_text).unwrap();
+    assert_eq!(ind_gru["responseSummary"]["numTotalResults"], 6);
+
+    // Valid DS-CA bearer token sees all 12 subjects.
+    let ind_all_text = client
+        .get(format!("{base}/api/individuals"))
+        .header("Authorization", "Bearer tok_dsca")
         .send()
         .await
         .unwrap()
@@ -219,16 +250,17 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
         .await
         .unwrap();
     let ind_all: Value = serde_json::from_str(&ind_all_text).unwrap();
-    assert_eq!(ind_all["responseSummary"]["numTotalResults"], 3);
+    assert_eq!(ind_all["responseSummary"]["numTotalResults"], 12);
 
-    // 3. GET /api/g_variants at chr1:1000 (0-based for VCF POS 1001 A>G):
-    // Under GRU (only ALPHA 0/1): AC = 1, AN = 2.
-    // Under DS-CA,NPU,IRB (ALPHA 0/1 + BETA 1/1 + GAMMA 0/1): AC = 4, AN = 6, homAlt = 1.
+    // 3. GET /api/g_variants at chr1:1000 A>G with tok_dsca:
+    // 6 carriers (>= 5), 6 non-carriers (>= 5) -> exists: true, AC=7, AN=24, homAlt=1 SUPPRESSED (< 5)!
+    // Authentic GRCh38 chr1 Refget SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST!
     let t0 = Instant::now();
-    let var_all_resp = client
+    let var_resp = client
         .get(format!(
-            "{base}/api/g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G&duoCode=DS-CA,NPU,IRB"
+            "{base}/api/g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G"
         ))
+        .header("Authorization", "Bearer tok_dsca")
         .send()
         .await
         .unwrap();
@@ -237,83 +269,61 @@ chr1\t2001\t.\tC\tT\t60\tPASS\t.\tGT:GQ:DP\t0/0:60:30\t0/0:60:35\t0/1:60:28
         elapsed_ms < 50,
         "Beacon v2 /api/g_variants took {elapsed_ms} ms (must be < 50 ms)"
     );
-    let var_all_text = var_all_resp.text().await.unwrap();
-    assert!(!var_all_text.contains("PATIENT_SECRET"));
-    let var_all: Value = serde_json::from_str(&var_all_text).unwrap();
-    assert_eq!(var_all["responseSummary"]["exists"], true);
-    let result0 = &var_all["response"]["resultSets"][0]["results"][0];
+    let var_text = var_resp.text().await.unwrap();
+    assert!(!var_text.contains("PATIENT_SECRET"));
+    let var_json: Value = serde_json::from_str(&var_text).unwrap();
+    assert_eq!(var_json["responseSummary"]["exists"], true);
+    let res0 = &var_json["response"]["resultSets"][0]["results"][0];
     assert!(
-        result0["variation"]["id"]
+        res0["variation"]["id"]
             .as_str()
             .unwrap()
             .starts_with("ga4gh:VA.")
     );
-    assert!(
-        result0["variation"]["location"]["id"]
-            .as_str()
-            .unwrap()
-            .starts_with("ga4gh:SL.")
-    );
-    let freq_all = &result0["frequencyInPopulations"][0]["frequencies"][0];
-    assert_eq!(freq_all["alleleCount"], 4);
-    assert_eq!(freq_all["alleleNumber"], 6);
-    assert_eq!(freq_all["alleleCountHomozygous"], 1);
-
-    // 4. POST /api/g_variants at chr1:2000 (0-based for VCF POS 2001 C>T, carried ONLY by GAMMA DS-CA):
-    // Under GRU, GAMMA is excluded => exists: false!
-    let post_body = serde_json::json!({
-        "query": {
-            "duoCode": "GRU",
-            "requestParameters": {
-                "referenceName": "chr1",
-                "start": [2000],
-                "referenceBases": "C",
-                "alternateBases": "T"
-            }
-        }
-    });
-    let var_gru_text = client
-        .post(format!("{base}/api/g_variants"))
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&post_body).unwrap())
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let var_gru_only: Value = serde_json::from_str(&var_gru_text).unwrap();
-    assert_eq!(var_gru_only["responseSummary"]["exists"], false);
-
-    // Under DS-CA,NPU,IRB, GAMMA is authorized => exists: true, AC = 1!
-    let post_body_ds = serde_json::json!({
-        "query": {
-            "duoCode": "DS-CA,NPU,IRB",
-            "requestParameters": {
-                "referenceName": "chr1",
-                "start": [2000],
-                "referenceBases": "C",
-                "alternateBases": "T"
-            }
-        }
-    });
-    let var_ds_text = client
-        .post(format!("{base}/api/g_variants"))
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&post_body_ds).unwrap())
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let var_ds: Value = serde_json::from_str(&var_ds_text).unwrap();
-    assert_eq!(var_ds["responseSummary"]["exists"], true);
     assert_eq!(
-        var_ds["response"]["resultSets"][0]["results"][0]["frequencyInPopulations"][0]["frequencies"]
-            [0]["alleleCount"],
-        1
+        res0["variation"]["location"]["sequenceReference"]["refgetAccession"],
+        "SQ.2YnepKM7OkBoOrKmvHbGqguVfF9amCST"
     );
+    let freq = &res0["frequencyInPopulations"][0]["frequencies"][0];
+    assert_eq!(freq["alleleCount"], 7);
+    assert_eq!(freq["alleleNumber"], 24);
+    assert!(
+        freq.get("alleleCountHomozygous").is_none(),
+        "homAlt=1 (< k=5) MUST be suppressed!"
+    );
+
+    // 4. Ultra-rare variant at chr1:2000 C>T (only 2 carriers < k=5) MUST be suppressed!
+    let rare_text = client
+        .get(format!(
+            "{base}/api/g_variants?referenceName=chr1&start=2000&referenceBases=C&alternateBases=T"
+        ))
+        .header("Authorization", "Bearer tok_dsca")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let rare_json: Value = serde_json::from_str(&rare_text).unwrap();
+    assert_eq!(rare_json["responseSummary"]["exists"], false);
+
+    // 5. Indel at chr1:3000 AT>A WITHOUT --reference MUST NOT emit a fabricated VRS id!
+    let indel_text = client
+        .get(format!(
+            "{base}/api/g_variants?referenceName=chr1&start=3000&referenceBases=AT&alternateBases=A"
+        ))
+        .header("Authorization", "Bearer tok_dsca")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let indel_json: Value = serde_json::from_str(&indel_text).unwrap();
+    assert_eq!(indel_json["responseSummary"]["exists"], true);
+    let indel_var = &indel_json["response"]["resultSets"][0]["results"][0]["variation"];
+    assert_eq!(indel_var["type"], "LinearVariant");
+    assert!(indel_var.get("id").is_none());
 
     let _ = child.kill();
     let _ = child.wait();

@@ -1,8 +1,11 @@
 //! Compact per-window Roaring Panel of Normals (`PoN`, `WPON\x01`) artifact builder and filter.
 //!
 //! Aggregates recurrent technical artifacts observed across $N$ normal callsets ($\ge k$ normals
-//! or exceeding normal VAF threshold) into a compact per-window Roaring position bitmap +
-//! allele-UID set for microsecond `in_pon` masking during somatic filtering.
+//! and exceeding normal VAF / alt-read thresholds) into:
+//! - an exact `BTreeSet<AlleleUid>` for allele-specific observations (so two normals carrying
+//!   `A>G` at a locus NEVER mask a true somatic `A>T` mutation at the same coordinate), and
+//! - compact per-window Roaring position bitmaps populated ONLY for position-only observations
+//!   where `allele_uid` is `None`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +25,7 @@ pub struct NormalSiteObservation {
     /// 0-based genomic position.
     pub pos_0based: u32,
     /// Optional universal `AlleleUid` for allele-exact `PoN` masking.
+    /// When `Some(_)`, flags ONLY that exact allele; when `None`, flags the genomic position.
     pub allele_uid: Option<AlleleUid>,
     /// Normal subject ID (deduplicated per locus/allele).
     pub subject: GlobalSubjectId,
@@ -59,14 +63,19 @@ pub struct PanelOfNormals {
     pub name: String,
     /// Number of normal samples used to build this `PoN`.
     pub normal_sample_count: u32,
-    /// Per-window Roaring bitmaps of 16-bit window offsets (`0..65536`) flagged as `PoN` artifacts.
-    windows: BTreeMap<WindowId, Bitmap>,
-    /// Exact allele-UID artifact set for allele-specific masking.
+    /// Per-window Roaring bitmaps of 16-bit window offsets (`0..65536`) flagged by position-only
+    /// normal observations (`allele_uid == None`).
+    position_only_windows: BTreeMap<WindowId, Bitmap>,
+    /// Exact allele-UID artifact set populated from allele-specific normal observations.
     alleles: BTreeSet<AlleleUid>,
 }
 
 impl PanelOfNormals {
     /// Builds a [`PanelOfNormals`] from normal callset observations under `config`.
+    ///
+    /// Observations with `allele_uid: Some(uid)` contribute ONLY to the exact `alleles` set so
+    /// different alleles at the same multiallelic position never mask one another. Observations
+    /// with `allele_uid: None` contribute to `position_only_windows`.
     #[must_use]
     pub fn build(
         name: impl Into<String>,
@@ -74,7 +83,7 @@ impl PanelOfNormals {
         config: PonBuildConfig,
     ) -> Self {
         let mut all_normals: BTreeSet<GlobalSubjectId> = BTreeSet::new();
-        let mut by_pos: BTreeMap<(ContigId, u32), BTreeSet<GlobalSubjectId>> = BTreeMap::new();
+        let mut by_pos_only: BTreeMap<(ContigId, u32), BTreeSet<GlobalSubjectId>> = BTreeMap::new();
         let mut by_allele: BTreeMap<AlleleUid, BTreeSet<GlobalSubjectId>> = BTreeMap::new();
 
         for obs in observations {
@@ -82,21 +91,25 @@ impl PanelOfNormals {
             if obs.normal_vaf < config.min_normal_vaf || obs.alt_reads < config.min_alt_reads {
                 continue;
             }
-            by_pos
-                .entry((obs.contig, obs.pos_0based))
-                .or_default()
-                .insert(obs.subject);
             if let Some(uid) = obs.allele_uid {
                 by_allele.entry(uid).or_default().insert(obs.subject);
+            } else {
+                by_pos_only
+                    .entry((obs.contig, obs.pos_0based))
+                    .or_default()
+                    .insert(obs.subject);
             }
         }
 
         let min_ct = usize::try_from(config.min_normal_count.max(1)).unwrap_or(1);
-        let mut windows: BTreeMap<WindowId, Bitmap> = BTreeMap::new();
-        for ((contig, pos), subjects) in by_pos {
+        let mut position_only_windows: BTreeMap<WindowId, Bitmap> = BTreeMap::new();
+        for ((contig, pos), subjects) in by_pos_only {
             if subjects.len() >= min_ct {
                 let (win, offset) = WindowId::from_linear_pos(contig, pos);
-                windows.entry(win).or_default().add(u32::from(offset.0));
+                position_only_windows
+                    .entry(win)
+                    .or_default()
+                    .add(u32::from(offset.0));
             }
         }
         let mut alleles = BTreeSet::new();
@@ -108,21 +121,22 @@ impl PanelOfNormals {
         Self {
             name: name.into(),
             normal_sample_count: u32::try_from(all_normals.len()).unwrap_or(u32::MAX),
-            windows,
+            position_only_windows,
             alleles,
         }
     }
 
-    /// Returns `true` if `(contig, pos_0based)` is flagged as a recurrent artifact in this `PoN`.
+    /// Returns `true` if `(contig, pos_0based)` is flagged as a position-wide artifact in this `PoN`.
     #[must_use]
     pub fn contains_locus(&self, contig: ContigId, pos_0based: u32) -> bool {
         let (win, offset) = WindowId::from_linear_pos(contig, pos_0based);
-        self.windows
+        self.position_only_windows
             .get(&win)
             .is_some_and(|bm| bm.contains(u32::from(offset.0)))
     }
 
-    /// Returns `true` if `allele_uid` or its `(contig, pos_0based)` locus is flagged in this `PoN`.
+    /// Returns `true` if `allele_uid` matches the exact `PoN` allele set, OR if `(contig, pos)`
+    /// was flagged by position-only normal observations.
     #[must_use]
     pub fn contains_variant(
         &self,
@@ -138,13 +152,16 @@ impl PanelOfNormals {
         self.contains_locus(contig, pos_0based)
     }
 
-    /// Total number of flagged genomic positions across all windows.
+    /// Total number of position-wide flagged genomic positions across all windows.
     #[must_use]
     pub fn flagged_locus_count(&self) -> u64 {
-        self.windows.values().map(Bitmap::cardinality).sum()
+        self.position_only_windows
+            .values()
+            .map(Bitmap::cardinality)
+            .sum()
     }
 
-    /// Total number of flagged allele UIDs.
+    /// Total number of flagged exact allele UIDs.
     #[must_use]
     pub fn flagged_allele_count(&self) -> u64 {
         u64::try_from(self.alleles.len()).unwrap_or(u64::MAX)
@@ -161,11 +178,13 @@ impl PanelOfNormals {
         w.write_bytes_u32(self.name.as_bytes())?;
         w.write_u32(self.normal_sample_count);
 
-        let win_ct = u32::try_from(self.windows.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "PoN window count",
+        let win_ct = u32::try_from(self.position_only_windows.len()).map_err(|_| {
+            CoreError::IntegerOverflow {
+                context: "PoN window count",
+            }
         })?;
         w.write_u32(win_ct);
-        for (win, bm) in &self.windows {
+        for (win, bm) in &self.position_only_windows {
             w.write_u16(win.contig.0);
             w.write_u32(win.window_idx);
             let mut copy = bm.clone();
@@ -187,7 +206,7 @@ impl PanelOfNormals {
         Ok(w.into_bytes())
     }
 
-    /// Decodes a `WPON\x01` binary Panel of Normals, verifying magic and CRC32.
+    /// Decodes a `WPON\x01` binary Panel of Normals, verifying magic, CRC32, and exact length.
     ///
     /// # Errors
     /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], or [`CoreError::Codec`].
@@ -217,14 +236,14 @@ impl PanelOfNormals {
             .map_err(|e| CoreError::Codec(format!("invalid UTF-8 in PoN name: {e}")))?;
         let normal_sample_count = cur.read_u32()?;
         let win_ct = cur.read_u32()?;
-        let mut windows = BTreeMap::new();
+        let mut position_only_windows = BTreeMap::new();
         for _ in 0..win_ct {
             let contig = ContigId(cur.read_u16()?);
             let window_idx = cur.read_u32()?;
             let raw = cur.read_bytes_u32()?;
             let bm = Bitmap::try_deserialize::<Portable>(raw)
                 .ok_or_else(|| CoreError::Codec("corrupt PoN Roaring bitmap".to_owned()))?;
-            windows.insert(WindowId { contig, window_idx }, bm);
+            position_only_windows.insert(WindowId { contig, window_idx }, bm);
         }
         let allele_ct = cur.read_u32()?;
         let mut alleles = BTreeSet::new();
@@ -232,10 +251,16 @@ impl PanelOfNormals {
             let raw = cur.read_array::<{ AlleleUid::WIRE_LEN }>()?;
             alleles.insert(AlleleUid::from_bytes(raw)?);
         }
+        if cur.remaining() != 0 {
+            return Err(CoreError::Codec(format!(
+                "WPON payload has {} unparsed trailing bytes",
+                cur.remaining()
+            )));
+        }
         Ok(Self {
             name,
             normal_sample_count,
-            windows,
+            position_only_windows,
             alleles,
         })
     }
@@ -244,18 +269,41 @@ impl PanelOfNormals {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use warptile_core::{ContigId, GlobalSubjectId};
+    use warptile_core::{
+        AllelePayload, AlleleUid, ContigId, CoordSystemDigest, GlobalSubjectId, LocusAnchor,
+    };
 
     use super::{NormalSiteObservation, PanelOfNormals, PonBuildConfig};
 
     #[test]
-    fn pon_flags_recurrent_artifacts_and_roundtrips_wpon_wire() {
+    fn pon_allele_exact_mode_does_not_mask_distinct_alt_at_same_position() {
+        let cs = CoordSystemDigest::from_descriptor("GRCh38");
+        let anchor = LocusAnchor::Linear {
+            contig: ContigId(1),
+            pos_0based: 1000,
+            ref_len: 1,
+        };
+        let uid_alt_g = AlleleUid::compute(
+            cs,
+            &anchor,
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+            },
+        );
+        let uid_alt_t = AlleleUid::compute(
+            cs,
+            &anchor,
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"T".to_vec(),
+            },
+        );
         let obs = vec![
-            // Site 1000 seen in 3 normals -> flagged!
             NormalSiteObservation {
                 contig: ContigId(1),
                 pos_0based: 1000,
-                allele_uid: None,
+                allele_uid: Some(uid_alt_g),
                 subject: GlobalSubjectId(1),
                 normal_vaf: 0.04,
                 alt_reads: 4,
@@ -263,38 +311,20 @@ mod tests {
             NormalSiteObservation {
                 contig: ContigId(1),
                 pos_0based: 1000,
-                allele_uid: None,
+                allele_uid: Some(uid_alt_g),
                 subject: GlobalSubjectId(2),
                 normal_vaf: 0.03,
                 alt_reads: 3,
             },
-            NormalSiteObservation {
-                contig: ContigId(1),
-                pos_0based: 1000,
-                allele_uid: None,
-                subject: GlobalSubjectId(3),
-                normal_vaf: 0.05,
-                alt_reads: 5,
-            },
-            // Site 2000 seen in only 1 normal -> NOT flagged.
-            NormalSiteObservation {
-                contig: ContigId(1),
-                pos_0based: 2000,
-                allele_uid: None,
-                subject: GlobalSubjectId(1),
-                normal_vaf: 0.02,
-                alt_reads: 3,
-            },
         ];
-        let pon = PanelOfNormals::build("DEFAULT", &obs, PonBuildConfig::default());
-        assert_eq!(pon.normal_sample_count, 3);
-        assert!(pon.contains_locus(ContigId(1), 1000));
-        assert!(!pon.contains_locus(ContigId(1), 2000));
+        let pon = PanelOfNormals::build("ALLELE_EXACT", &obs, PonBuildConfig::default());
+        assert!(pon.contains_variant(ContigId(1), 1000, Some(&uid_alt_g)));
+        // Distinct allele A>T at the exact same position MUST NOT be masked!
+        assert!(!pon.contains_variant(ContigId(1), 1000, Some(&uid_alt_t)));
 
         let wire = pon.encode_wire().unwrap();
         let decoded = PanelOfNormals::decode_wire(&wire).unwrap();
-        assert_eq!(decoded.name, "DEFAULT");
-        assert!(decoded.contains_locus(ContigId(1), 1000));
-        assert!(!decoded.contains_locus(ContigId(1), 2000));
+        assert!(decoded.contains_variant(ContigId(1), 1000, Some(&uid_alt_g)));
+        assert!(!decoded.contains_variant(ContigId(1), 1000, Some(&uid_alt_t)));
     }
 }

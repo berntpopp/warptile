@@ -19,7 +19,7 @@ pub use self::gaf::{
     GafWalkRecord, NOVEL_PREVIEW_MAX_BP, ingest_gaf_reader, ingest_gaf_walks,
     novel_assembly_record, parse_gaf_line, parse_gaf_path,
 };
-use self::snarl::{detect_graph_snarls, extract_snarl_subwalk};
+use self::snarl::{detect_graph_snarls, detect_graph_snarls_checked, extract_snarl_subwalk};
 
 /// Maximum single line length (`64 MiB`) permitted while streaming `rGFA` or `GAF` files.
 pub const MAX_RGFA_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -90,6 +90,9 @@ pub struct SnarlSite {
 pub struct RgfaGraph {
     /// `pggname` coordinate-system digest identifying this graph.
     pub coord_system: CoordSystemDigest,
+    /// Reference sample names declared via GFA v1.1 header `H\t...\tRS:Z:<samples>`.
+    #[serde(default)]
+    pub reference_samples: Vec<String>,
     /// Segments keyed by collision-free numeric node ID.
     pub segments: BTreeMap<u64, RgfaSegment>,
     /// Collision-free segment name lookup table (`"s1"`, `"S1"`, `"1"` map to distinct IDs).
@@ -101,13 +104,14 @@ pub struct RgfaGraph {
 }
 
 impl RgfaGraph {
-    /// Streams and parses an `rGFA` [`BufRead`] containing `S`, `L`, `P`, and `W` lines.
+    /// Streams and parses an `rGFA` [`BufRead`] containing `H`, `S`, `L`, `P`, and `W` lines.
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] on I/O or malformed `rGFA` records.
     pub fn parse<R: BufRead>(mut reader: R, graph_descriptor: &str) -> Result<Self, CoreError> {
         let mut graph = Self {
             coord_system: CoordSystemDigest::from_descriptor(graph_descriptor),
+            reference_samples: Vec::new(),
             segments: BTreeMap::new(),
             name_to_id: BTreeMap::new(),
             links: Vec::new(),
@@ -126,6 +130,20 @@ impl RgfaGraph {
             let cols: Vec<&str> = trimmed.split('\t').collect();
             let rec_type = cols.first().copied().unwrap_or_default();
             match rec_type {
+                "H" => {
+                    for &tag in cols.iter().skip(1) {
+                        if let Some(rs) = tag.strip_prefix("RS:Z:") {
+                            for sample in rs
+                                .split(|c: char| c.is_whitespace() || c == ',')
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !graph.reference_samples.iter().any(|x| x == sample) {
+                                    graph.reference_samples.push(sample.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
                 "S" => graph.parse_segment(&cols, &mut allocated_ids)?,
                 "L" => raw_links.push(cols.into_iter().map(str::to_owned).collect()),
                 "P" => raw_walks.push(('P', cols.into_iter().map(str::to_owned).collect())),
@@ -184,11 +202,33 @@ impl RgfaGraph {
         self.name_to_id.get(name).copied()
     }
 
-    /// Decomposes snarl bubbles separately per `SN:Z:` contig on the bidirected `(node, orient)`
-    /// graph, preserving reverse-orientation inversion edges, nested snarls, and cyclic walks.
+    /// Decomposes snarl bubbles separately per `SN:Z:` contig (or globally selected HPRC `W`-line
+    /// reference spine) on the bidirected `(node, orient)` graph, preserving reverse-orientation
+    /// inversion edges, nested snarls, and cyclic walks.
     #[must_use]
     pub fn detect_snarls(&self) -> Vec<SnarlSite> {
-        detect_graph_snarls(self)
+        detect_graph_snarls(self, None)
+    }
+
+    /// Like [`Self::detect_snarls`], allowing an explicit preferred reference sample name and
+    /// returning an error if neither `SR:i:0` segments nor a valid reference walk exist.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if no reference spine can be determined.
+    pub fn detect_snarls_for_reference(
+        &self,
+        preferred_sample: Option<&str>,
+    ) -> Result<Vec<SnarlSite>, CoreError> {
+        detect_graph_snarls_checked(self, preferred_sample)
+    }
+
+    /// Like [`Self::detect_snarls`], returning an error if no `SR:i:0` spine or recognized
+    /// reference sample exists.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if no reference spine can be determined.
+    pub fn detect_snarls_checked(&self) -> Result<Vec<SnarlSite>, CoreError> {
+        detect_graph_snarls_checked(self, None)
     }
 
     /// Builds a [`CapsuleVariantRecord`] carrying [`AllelePayload::GraphWalk`].

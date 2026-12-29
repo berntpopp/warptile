@@ -36,18 +36,28 @@ pub struct ServeArgs {
     /// Optional human-readable Beacon name.
     #[arg(long, default_value = "Warptile Stateless Beacon v2")]
     pub name: String,
-    /// Reference genome assembly identifier.
-    #[arg(long, default_value = "GRCh38")]
-    pub assembly: String,
+    /// Reference genome assembly identifier (derived from the store if omitted; startup refuses
+    /// mismatched explicit values).
+    #[arg(long)]
+    pub assembly: Option<String>,
+    /// Optional reference FASTA file for exact GA4GH Refget `SQ.*` accessions and VRS 2.0 indel
+    /// repeat justification.
+    #[arg(long)]
+    pub reference: Option<PathBuf>,
     /// Maximum response granularity (strictly non-individual-level).
     #[arg(long, value_enum, default_value_t = BeaconGranularityArg::Aggregated)]
     pub granularity: BeaconGranularityArg,
-    /// Optional k-anonymity floor (suppress allele counts `< min_count`).
-    #[arg(long, default_value_t = 0)]
+    /// k-anonymity suppression floor (default `5`; requires both carriers and non-carriers >= k).
+    #[arg(long, default_value_t = 5)]
     pub min_count: u64,
     /// Optional path to a `WCON\x01` or JSON DUO [`warptile_core::duo::ConsentRegistry`].
+    /// Requires `--duo-tokens` (fail-closed).
     #[arg(long)]
     pub duo_registry: Option<PathBuf>,
+    /// Path to a JSON map `{ "<bearer_token>": <AccessRequest | "DUO,CODE,LIST"> }` for
+    /// authenticating `Authorization: Bearer` tokens against `--duo-registry`.
+    #[arg(long)]
+    pub duo_tokens: Option<PathBuf>,
     /// Optional local `NVMe` disk cache directory for remote cloud stores.
     #[arg(long)]
     pub disk_cache_dir: Option<PathBuf>,

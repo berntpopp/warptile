@@ -84,6 +84,7 @@ mod analytics_tr;
 mod analytics_trios;
 mod analytics_upd;
 pub mod beacon;
+mod beacon_types;
 pub mod blob_pack;
 mod blob_pack_manager;
 mod blob_pack_rewrite;
@@ -100,6 +101,7 @@ pub mod compactor;
 mod conditional_put;
 pub mod deletion_vectors;
 pub mod disk_cache;
+mod disk_cache_index;
 pub mod engine;
 mod engine_admin;
 mod engine_batch;
@@ -175,6 +177,7 @@ mod slot_swaps;
 mod store_lease;
 pub mod store_uri;
 pub mod store_uri_s3;
+mod store_uri_s3_wire;
 mod stored_facts;
 mod subject_facts;
 mod tile_assembled;
@@ -218,9 +221,10 @@ pub use analytics_cna::{
     CnaCallerConfig, CnaMarkerBin, CnaReport, CnaSegment, CnaState, call_cna_segments,
 };
 pub use analytics_cosmic::{
-    CosmicDecompositionReport, CosmicSignature, SBS6_CLASSES, SBS96_CHANNELS, SignatureExposure,
-    builtin_cosmic_sbs96, decompose_sbs96_nnls, sbs96_channel_index, sbs96_channel_label,
-    tally_sbs96_spectrum,
+    COSMIC_GENOME_BUILD, COSMIC_TABLE_SHA256, COSMIC_VERSION, CosmicDecompositionReport,
+    CosmicSignature, SBS6_CLASSES, SBS96_CHANNELS, SignatureExposure, builtin_cosmic_sbs96,
+    decompose_sbs96_nnls, parse_cosmic_sbs96_tsv, parse_sbs96_label, sbs96_channel_index,
+    sbs96_channel_label, tally_sbs96_spectrum,
 };
 pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
@@ -289,6 +293,7 @@ pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};
 pub use beacon::{
     BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery,
+    DEFAULT_BEACON_MIN_COUNT,
 };
 pub use blob_pack::{
     BlobPackBuilder, BlobPackDescriptor, BlobPackManager, BlobPackReader, BlobSlotEntry,
@@ -365,7 +370,8 @@ pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
 pub use shard_staging::{
-    BatchCommitReceipt, StagedShardReceipt, commit_batch, random_blob_pack_id, stage_shard,
+    BatchCommitReceipt, StagedShardReceipt, commit_batch, commit_batch_with_manifest,
+    random_blob_pack_id, stage_shard,
 };
 pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};
 pub use store_lease::{LeaseTimes, StoreLease};

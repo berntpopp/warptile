@@ -126,22 +126,47 @@ impl StoreUri {
         !matches!(self, Self::Local(_))
     }
 
-    /// Returns a deterministic 16-hex-character fingerprint of this store URI (used to derive
-    /// collision-free local cache/state directories for remote stores).
+    /// Returns a deterministic 16-hex-character fingerprint of this store URI (incorporating any
+    /// endpoint/region/account environment defaults) to isolate cache/state directories and KMS AAD.
     #[must_use]
     pub fn fingerprint_hex(&self) -> String {
+        self.fingerprint_hex_with_options(&StoreUriOptions::default())
+    }
+
+    /// Returns a deterministic 16-hex-character fingerprint incorporating explicit [`StoreUriOptions`]
+    /// (`endpoint`, `region`) and cloud environment defaults so distinct endpoints/accounts hosting
+    /// the same bucket name never collide in cache namespaces or KMS AAD.
+    #[must_use]
+    pub fn fingerprint_hex_with_options(&self, opts: &StoreUriOptions) -> String {
         let canonical = match self {
             Self::Local(p) => format!("local:{}", p.display()),
             Self::Gcs { bucket, prefix } => format!("gs://{bucket}/{prefix}"),
-            Self::S3 { bucket, prefix } => format!("s3://{bucket}/{prefix}"),
+            Self::S3 { bucket, prefix } => {
+                let ep = opts
+                    .endpoint
+                    .clone()
+                    .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
+                    .unwrap_or_default();
+                let reg = opts
+                    .region
+                    .clone()
+                    .or_else(|| std::env::var("AWS_REGION").ok())
+                    .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                    .unwrap_or_default();
+                format!("s3://{bucket}/{prefix}|ep={ep}|reg={reg}")
+            }
             Self::Azure {
                 container,
                 account,
                 prefix,
-            } => match account {
-                Some(acct) => format!("abfss://{container}@{acct}/{prefix}"),
-                None => format!("az://{container}/{prefix}"),
-            },
+            } => {
+                let acct = account
+                    .clone()
+                    .or_else(|| std::env::var("AZURE_STORAGE_ACCOUNT").ok())
+                    .unwrap_or_default();
+                let ep = opts.endpoint.clone().unwrap_or_default();
+                format!("az://{container}@{acct}/{prefix}|ep={ep}")
+            }
             Self::Http { base_url, prefix } => format!("{base_url}/{prefix}"),
         };
         let digest = Sha256::digest(canonical.as_bytes());
@@ -239,10 +264,19 @@ impl StoreUri {
                 (wrap_prefix(az, prefix), CasStrategy::ConditionalUpdate)
             }
             Self::Http { base_url, prefix } => {
-                let http = HttpBuilder::new()
-                    .with_url(base_url)
-                    .build()
-                    .map_err(|e| store_err(&e))?;
+                let is_plain_http = base_url.starts_with("http://");
+                if is_plain_http && opts.allow_http != Some(true) {
+                    return Err(CoreError::Storage(
+                        "plaintext http:// store URI requires allow_http=true".to_owned(),
+                    ));
+                }
+                let mut builder = HttpBuilder::new().with_url(base_url);
+                if opts.allow_http == Some(true) {
+                    builder = builder.with_client_options(
+                        object_store::ClientOptions::new().with_allow_http(true),
+                    );
+                }
+                let http = builder.build().map_err(|e| store_err(&e))?;
                 (wrap_prefix(http, prefix), CasStrategy::VersionedCreate)
             }
         };
@@ -250,7 +284,7 @@ impl StoreUri {
         let store = if let Some(cache_cfg) = &opts.disk_cache {
             let mut cfg = cache_cfg.clone();
             if cfg.namespace == "default" {
-                cfg.namespace = self.fingerprint_hex();
+                cfg.namespace = self.fingerprint_hex_with_options(opts);
             }
             Arc::new(DiskCacheObjectStore::new(raw_store, cfg).map_err(|e| store_err(&e))?)
                 as Arc<dyn ObjectStore>

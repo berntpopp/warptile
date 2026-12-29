@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
-use warptile_core::wire::{WireCursor, WireWriter};
+use warptile_core::wire::{MAGIC_WTL_V1, WireCursor, WireWriter};
 use warptile_core::{CoreError, ModalitySlot, SubjectStripeId};
 use warptile_stripe::{
     CascadeConfig, CascadeCounts, LocusQuery as StripeLocusQuery, PrefixParseOutcome,
@@ -160,9 +160,11 @@ pub fn encode_hoisted_tile(raw_wtl: &[u8]) -> Result<Vec<u8>, CoreError> {
     let body_len = u32::try_from(body_bytes.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "WHMD body length",
     })?;
-    let mut out = WireWriter::with_capacity(12 + body_bytes.len() + raw_wtl.len());
+    let body_crc32 = crc32fast::hash(&body_bytes);
+    let mut out = WireWriter::with_capacity(16 + body_bytes.len() + raw_wtl.len());
     out.write_raw(&MAGIC_HOISTED_META_V1);
     out.write_u32(body_len);
+    out.write_u32(body_crc32);
     out.write_raw(&body_bytes);
     out.write_raw(raw_wtl);
     Ok(out.into_bytes())
@@ -205,13 +207,15 @@ fn slice_range<'a>(buf: &'a [u8], range: &Range<u64>) -> Result<&'a [u8], CoreEr
 /// # Errors
 /// Returns [`CoreError::InvalidMagic`] or [`CoreError::Codec`] on corrupt data.
 pub fn parse_hoisted_meta(bytes: &[u8]) -> Result<Result<HoistedTileMeta, u64>, CoreError> {
-    if bytes.len() < 12 {
-        return Ok(Err(12));
+    if bytes.len() < 16 {
+        return Ok(Err(16));
     }
-    let mut cur = WireCursor::new(bytes);
-    cur.expect_magic(MAGIC_HOISTED_META_V1)?;
-    let body_len = u64::from(cur.read_u32()?);
-    let total_meta_len = 12_u64
+    let mut outer = WireCursor::new(bytes);
+    outer.expect_magic(MAGIC_HOISTED_META_V1)?;
+    let body_len_u32 = outer.read_u32()?;
+    let body_len = u64::from(body_len_u32);
+    let expected_crc32 = outer.read_u32()?;
+    let total_meta_len = 16_u64
         .checked_add(body_len)
         .ok_or(CoreError::IntegerOverflow {
             context: "WHMD total header length",
@@ -220,6 +224,17 @@ pub fn parse_hoisted_meta(bytes: &[u8]) -> Result<Result<HoistedTileMeta, u64>, 
     if available < total_meta_len {
         return Ok(Err(total_meta_len));
     }
+    let body_usize = to_usize(body_len, "WHMD body length")?;
+    let body_slice = outer.read_slice(body_usize)?;
+    let actual_crc32 = crc32fast::hash(body_slice);
+    if actual_crc32 != expected_crc32 {
+        return Err(CoreError::ChecksumMismatch {
+            expected: expected_crc32,
+            actual: actual_crc32,
+        });
+    }
+
+    let mut cur = WireCursor::new(body_slice);
     let wtl_byte_len = cur.read_u64()?;
     let prefix_len = to_usize(u64::from(cur.read_u32()?), "WHMD prefix len")?;
     let prefix_bytes = cur.read_slice(prefix_len)?;
@@ -229,6 +244,13 @@ pub fn parse_hoisted_meta(bytes: &[u8]) -> Result<Result<HoistedTileMeta, u64>, 
         ));
     };
     let sec_count = to_usize(u64::from(cur.read_u32()?), "WHMD section count")?;
+    // Minimum encoded size per section record: 4 (stripe) + 1 (mod) + 4 (off) + 32 (subtoc) + 3*4 (lens) = 53 bytes.
+    let max_possible_sections = cur.remaining() / 53;
+    if sec_count > max_possible_sections {
+        return Err(CoreError::Codec(format!(
+            "WHMD section count {sec_count} exceeds bounded maximum {max_possible_sections}"
+        )));
+    }
     let mut sections = Vec::with_capacity(sec_count);
     for _ in 0..sec_count {
         let stripe = SubjectStripeId(cur.read_u32()?);
@@ -248,6 +270,12 @@ pub fn parse_hoisted_meta(bytes: &[u8]) -> Result<Result<HoistedTileMeta, u64>, 
             wstp_dir,
             tail,
         });
+    }
+    if cur.remaining() != 0 {
+        return Err(CoreError::Codec(format!(
+            "WHMD body has {} unparsed trailing bytes",
+            cur.remaining()
+        )));
     }
     Ok(Ok(HoistedTileMeta {
         wtl_base_offset: total_meta_len,
@@ -293,13 +321,34 @@ impl HoistedRangeReader {
         query: &StripeLocusQuery<'_>,
         config: &CascadeConfig,
     ) -> Result<Option<CascadeCounts>, CoreError> {
-        // === RTT 1: Single prefix + hoisted metadata fetch ===
+        // === RTT 1: Single prefix + hoisted metadata fetch (with v0.3.0 plain .wtl fallback) ===
         let initial_end = self.prefetch_bytes.min(object_total_bytes);
         let first = self
             .store
             .get_range(object_path, 0..initial_end)
             .await
             .map_err(|e| store_err(&e))?;
+        if first.starts_with(&MAGIC_WTL_V1) {
+            // Backward-compatible fallback for plain v0.3.0 .wtl Super-Tiles without WHMD header.
+            let full_wtl = if initial_end >= object_total_bytes {
+                first
+            } else {
+                let rest = self
+                    .store
+                    .get_range(object_path, initial_end..object_total_bytes)
+                    .await
+                    .map_err(|e| store_err(&e))?;
+                let mut combined = Vec::with_capacity(first.len().saturating_add(rest.len()));
+                combined.extend_from_slice(&first);
+                combined.extend_from_slice(&rest);
+                Bytes::from(combined)
+            };
+            let view = SuperTileView::open(full_wtl)?;
+            if view.allele_index(&query.allele_uid).is_none() {
+                return Ok(None);
+            }
+            return Ok(Some(view.query_locus_counts(query, config)?));
+        }
         let meta = match parse_hoisted_meta(&first)? {
             Ok(m) => m,
             Err(required) => {
@@ -321,6 +370,12 @@ impl HoistedRangeReader {
                 }
             }
         };
+        if meta.wtl_base_offset.checked_add(meta.wtl_byte_len) != Some(object_total_bytes) {
+            return Err(CoreError::Codec(format!(
+                "WHMD size mismatch: base({}) + wtl({}) != object_total_bytes({object_total_bytes})",
+                meta.wtl_base_offset, meta.wtl_byte_len
+            )));
+        }
 
         // Fast 1-RTT short-circuit when the queried allele is absent from this tile!
         let Some(allele_idx) = meta.prefix.allele_index(&query.allele_uid) else {
@@ -399,39 +454,46 @@ impl HoistedRangeReader {
                 .map_err(|e| store_err(&e))?
         };
 
-        let slice_of = |orig_idx: usize| -> Bytes {
-            let Some(&(m_idx, rel, len)) = coalesced.mapping.get(orig_idx) else {
-                return Bytes::new();
-            };
-            fetched_merged
-                .get(m_idx)
-                .and_then(|buf| {
-                    let end = rel.saturating_add(len);
-                    (end <= buf.len()).then(|| buf.slice(rel..end))
-                })
-                .unwrap_or_default()
+        let slice_of = |orig_idx: usize| -> Result<Bytes, CoreError> {
+            let &(m_idx, rel, len) = coalesced.mapping.get(orig_idx).ok_or(CoreError::WireEof {
+                needed: orig_idx.saturating_add(1),
+                remaining: coalesced.mapping.len(),
+            })?;
+            let buf = fetched_merged.get(m_idx).ok_or(CoreError::WireEof {
+                needed: m_idx.saturating_add(1),
+                remaining: fetched_merged.len(),
+            })?;
+            let end = rel.checked_add(len).ok_or(CoreError::IntegerOverflow {
+                context: "coalesced leaf slice end",
+            })?;
+            if end > buf.len() {
+                return Err(CoreError::WireEof {
+                    needed: end,
+                    remaining: buf.len(),
+                });
+            }
+            Ok(buf.slice(rel..end))
         };
 
         let mut wbsi_bufs = Vec::with_capacity(stripe_sections.len());
         let mut site_bufs: Vec<Option<(SiteBlockKind, Bytes)>> =
             Vec::with_capacity(stripe_sections.len());
         for i in 0..stripe_sections.len() {
-            let wb = wbsi_slots
-                .get(i)
-                .and_then(|s| *s)
-                .map(slice_of)
-                .unwrap_or_default();
-            let mut sb = site_slots
-                .get(i)
-                .and_then(|s| *s)
-                .map(|(k, idx)| (k, slice_of(idx)));
+            let wb = match wbsi_slots.get(i).and_then(|s| *s) {
+                Some(idx) => slice_of(idx)?,
+                None => Bytes::new(),
+            };
+            let mut sb = match site_slots.get(i).and_then(|s| *s) {
+                Some((k, idx)) => Some((k, slice_of(idx)?)),
+                None => None,
+            };
             if let Some((SiteBlockKind::Common, ref bytes)) = sb
                 && !common_block_contains_allele(bytes, allele_idx)?
             {
-                sb = rare_backup_slots
-                    .get(i)
-                    .and_then(|s| *s)
-                    .map(|(k, idx)| (k, slice_of(idx)));
+                sb = match rare_backup_slots.get(i).and_then(|s| *s) {
+                    Some((k, idx)) => Some((k, slice_of(idx)?)),
+                    None => None,
+                };
             }
             wbsi_bufs.push(wb);
             site_bufs.push(sb);

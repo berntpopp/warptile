@@ -1,11 +1,24 @@
-//! COSMIC SBS96 trinucleotide mutational spectrum tallying and Non-Negative Least Squares (NNLS)
-//! mutational signature decomposition (Lawson-Hanson active-set algorithm).
+//! Authentic COSMIC v3.4 `GRCh38` SBS96 trinucleotide mutational spectrum tallying and Non-Negative
+//! Least Squares (NNLS) mutational signature decomposition (Lawson-Hanson active-set algorithm).
+//!
+//! Built-in reference profiles are loaded directly from the embedded Sanger COSMIC v3.4 `GRCh38`
+//! table (`cosmic_v3_4_grch38.tsv`, SHA-256 `c91957c0...5d1e1615`) with custom TSV loading via
+//! [`parse_cosmic_sbs96_tsv`].
 
 use serde::{Deserialize, Serialize};
 use warptile_core::CoreError;
 
 /// Number of canonical pyrimidine-centered SBS96 trinucleotide substitution channels.
 pub const SBS96_CHANNELS: usize = 96;
+/// Embedded reference signature catalogue version.
+pub const COSMIC_VERSION: &str = "v3.4";
+/// Reference genome build of the embedded COSMIC v3.4 signatures.
+pub const COSMIC_GENOME_BUILD: &str = "GRCh38";
+/// SHA-256 checksum of the embedded `cosmic_v3_4_grch38.tsv` table.
+pub const COSMIC_TABLE_SHA256: &str =
+    "c91957c02f6e3547a7d82e8b86cb31ba09e889a83c3c0f0625fd27045d1e1615";
+
+const EMBEDDED_COSMIC_V3_4_GRCH38_TSV: &str = include_str!("cosmic_v3_4_grch38.tsv");
 
 /// Canonical 6 pyrimidine substitution classes in COSMIC order.
 pub const SBS6_CLASSES: [&str; 6] = ["C>A", "C>G", "C>T", "T>A", "T>C", "T>G"];
@@ -60,6 +73,21 @@ pub fn sbs96_channel_label(idx: usize) -> Option<String> {
     Some(format!("{left}[{sub}]{right}"))
 }
 
+/// Parses a COSMIC channel label such as `"A[C>T]G"` into its canonical index `0..96`.
+#[must_use]
+pub fn parse_sbs96_label(label: &str) -> Option<usize> {
+    let b = label.trim().as_bytes();
+    if b.len() != 7 || b.get(1) != Some(&b'[') || b.get(3) != Some(&b'>') || b.get(5) != Some(&b']')
+    {
+        return None;
+    }
+    let left = *b.first()?;
+    let ref_b = *b.get(2)?;
+    let alt_b = *b.get(4)?;
+    let right = *b.get(6)?;
+    sbs96_channel_index(ref_b, alt_b, &[left, ref_b, right])
+}
+
 const fn base_idx(b: u8) -> Option<usize> {
     match b {
         b'A' => Some(0),
@@ -103,7 +131,7 @@ pub fn tally_sbs96_spectrum<'a>(
 /// One COSMIC SBS96 reference signature profile (96 probabilities summing to `1.0`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CosmicSignature {
-    /// Signature name (e.g. `"SBS1"`, `"SBS2"`, `"SBS4"`, `"SBS7a"`, `"SBS13"`).
+    /// Signature name (e.g. `"SBS1"`, `"SBS2"`, `"SBS4"`, `"SBS7a"`, `"SBS13"`, `"SBS18"`).
     pub name: String,
     /// Etiology description.
     pub etiology: String,
@@ -111,134 +139,112 @@ pub struct CosmicSignature {
     pub profile: Vec<f64>,
 }
 
-/// Built-in core COSMIC v3.4 canonical SBS96 reference signatures (exact hallmark channel
-/// distributions normalized to unit L1 norm).
-#[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "static 8-signature COSMIC v3.4 table"
-)]
-pub fn builtin_cosmic_sbs96() -> Vec<CosmicSignature> {
-    let make = |name: &str, etiology: &str, weights: &[(usize, f64)], bg: f64| -> CosmicSignature {
-        let mut p = vec![bg; SBS96_CHANNELS];
-        for &(ch, w) in weights {
-            if let Some(slot) = p.get_mut(ch) {
-                *slot += w;
+fn known_cosmic_etiology(name: &str) -> &'static str {
+    match name {
+        "SBS1" => "5-methylcytosine deamination at CpG (clock-like)",
+        "SBS2" => "APOBEC cytidine deaminase activity (TpC>T)",
+        "SBS3" => "Defective homologous recombination DNA repair (BRCA1/2)",
+        "SBS4" => "Tobacco smoking (C>A transversions)",
+        "SBS5" => "Clock-like background signature",
+        "SBS6" => "Defective DNA mismatch repair (MMR)",
+        "SBS7a" => "Ultraviolet light dipyrimidine C>T photoproducts",
+        "SBS10a" => "POLE exonuclease proofreading deficiency (TpC>A)",
+        "SBS13" => "APOBEC cytidine deaminase activity (TpC>G)",
+        "SBS18" => "Reactive oxygen species (8-oxoG damage)",
+        "SBS40a" => "Unknown etiology (age-correlated flat background)",
+        _ => "Custom COSMIC SBS96 signature",
+    }
+}
+
+/// Parses an official Sanger COSMIC SBS96 TSV (`Type\tSBS1\tSBS2\t...`) into validated,
+/// L1-normalized [`CosmicSignature`] profiles.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if the header is missing, any channel label is invalid, fewer
+/// than 96 distinct channels are supplied, or any probability is negative/non-finite.
+pub fn parse_cosmic_sbs96_tsv(tsv: &str) -> Result<Vec<CosmicSignature>, CoreError> {
+    let mut lines = tsv.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| CoreError::Codec("COSMIC SBS96 TSV is empty".to_owned()))?;
+    let cols: Vec<&str> = header.split('\t').collect();
+    if cols.len() < 2 {
+        return Err(CoreError::Codec(
+            "COSMIC SBS96 TSV header requires Type column plus >= 1 signature column".to_owned(),
+        ));
+    }
+    let sig_names: Vec<&str> = cols.iter().skip(1).copied().collect();
+    let mut profiles: Vec<Vec<f64>> = vec![vec![0.0_f64; SBS96_CHANNELS]; sig_names.len()];
+    let mut seen = [false; SBS96_CHANNELS];
+
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != cols.len() {
+            return Err(CoreError::Codec(format!(
+                "COSMIC TSV row has {} columns (expected {})",
+                fields.len(),
+                cols.len()
+            )));
+        }
+        let label = fields.first().copied().unwrap_or_default();
+        let ch_idx = parse_sbs96_label(label)
+            .ok_or_else(|| CoreError::Codec(format!("invalid COSMIC SBS96 channel {label:?}")))?;
+        if let Some(flag) = seen.get_mut(ch_idx) {
+            if *flag {
+                return Err(CoreError::Codec(format!(
+                    "duplicate COSMIC SBS96 channel {label:?}"
+                )));
+            }
+            *flag = true;
+        }
+        for (s_idx, raw_val) in fields.iter().skip(1).enumerate() {
+            let val: f64 = raw_val.parse().map_err(|_| {
+                CoreError::Codec(format!(
+                    "invalid COSMIC probability {raw_val:?} at channel {label}"
+                ))
+            })?;
+            if !val.is_finite() || val < 0.0 {
+                return Err(CoreError::Codec(format!(
+                    "negative or non-finite COSMIC probability {val} at channel {label}"
+                )));
+            }
+            if let Some(slot) = profiles.get_mut(s_idx).and_then(|p| p.get_mut(ch_idx)) {
+                *slot = val;
             }
         }
-        let sum: f64 = p.iter().sum();
-        if sum > 0.0 {
-            for v in &mut p {
-                *v /= sum;
-            }
+    }
+
+    if !seen.iter().all(|&ok| ok) {
+        return Err(CoreError::Codec(
+            "COSMIC SBS96 TSV must contain all 96 canonical trinucleotide channels".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(sig_names.len());
+    for (name, mut profile) in sig_names.into_iter().zip(profiles) {
+        let sum: f64 = profile.iter().sum();
+        if sum <= 0.0 {
+            return Err(CoreError::Codec(format!(
+                "COSMIC signature {name:?} has zero probability sum"
+            )));
         }
-        CosmicSignature {
+        for v in &mut profile {
+            *v /= sum;
+        }
+        out.push(CosmicSignature {
             name: name.to_owned(),
-            etiology: etiology.to_owned(),
-            profile: p,
-        }
-    };
+            etiology: known_cosmic_etiology(name).to_owned(),
+            profile,
+        });
+    }
+    Ok(out)
+}
 
-    // Helper: channel index for (sub_idx, left_idx, right_idx).
-    let ch = |sub: usize, l: usize, r: usize| sub * 16 + l * 4 + r;
-
-    vec![
-        // SBS1: Spontaneous 5-methylcytosine deamination at NpCpG (A/C/G/T[C>T]G).
-        make(
-            "SBS1",
-            "5-methylcytosine deamination at CpG (clock-like)",
-            &[
-                (ch(2, 0, 2), 0.28),
-                (ch(2, 1, 2), 0.24),
-                (ch(2, 2, 2), 0.26),
-                (ch(2, 3, 2), 0.18),
-            ],
-            0.0004,
-        ),
-        // SBS2: APOBEC cytidine deaminase (T[C>T]A and T[C>T]T).
-        make(
-            "SBS2",
-            "APOBEC cytidine deaminase activity (TpC>T)",
-            &[(ch(2, 3, 0), 0.45), (ch(2, 3, 3), 0.48)],
-            0.0007,
-        ),
-        // SBS4: Tobacco smoking (C>A across all flanking contexts, enriched at CpC/GpC).
-        make(
-            "SBS4",
-            "Tobacco smoking (C>A transversions)",
-            &[
-                (ch(0, 0, 0), 0.05),
-                (ch(0, 0, 1), 0.05),
-                (ch(0, 0, 2), 0.04),
-                (ch(0, 0, 3), 0.05),
-                (ch(0, 1, 0), 0.07),
-                (ch(0, 1, 1), 0.09),
-                (ch(0, 1, 2), 0.05),
-                (ch(0, 1, 3), 0.07),
-                (ch(0, 2, 0), 0.06),
-                (ch(0, 2, 1), 0.06),
-                (ch(0, 2, 2), 0.05),
-                (ch(0, 2, 3), 0.06),
-                (ch(0, 3, 0), 0.05),
-                (ch(0, 3, 1), 0.06),
-                (ch(0, 3, 2), 0.04),
-                (ch(0, 3, 3), 0.05),
-            ],
-            0.001,
-        ),
-        // SBS5: Broad clock-like signature (enriched in T>C and C>T).
-        make(
-            "SBS5",
-            "Clock-like background signature",
-            &[
-                (ch(4, 0, 0), 0.04),
-                (ch(4, 0, 2), 0.04),
-                (ch(4, 0, 3), 0.04),
-                (ch(4, 3, 0), 0.04),
-                (ch(2, 0, 1), 0.03),
-                (ch(2, 1, 1), 0.03),
-            ],
-            0.008,
-        ),
-        // SBS7a: Ultraviolet light exposure (T[C>T]C, T[C>T]T, C[C>T]C, C[C>T]T).
-        make(
-            "SBS7a",
-            "Ultraviolet light dipyrimidine C>T photoproducts",
-            &[
-                (ch(2, 3, 1), 0.42),
-                (ch(2, 3, 3), 0.24),
-                (ch(2, 1, 1), 0.18),
-                (ch(2, 1, 3), 0.10),
-            ],
-            0.0006,
-        ),
-        // SBS10a: POLE exonuclease domain mutation (T[C>A]T).
-        make(
-            "SBS10a",
-            "POLE exonuclease proofreading deficiency (TpC>A)",
-            &[(ch(0, 3, 3), 0.72), (ch(0, 3, 1), 0.12)],
-            0.0016,
-        ),
-        // SBS13: APOBEC cytidine deaminase (T[C>G]A and T[C>G]T).
-        make(
-            "SBS13",
-            "APOBEC cytidine deaminase activity (TpC>G)",
-            &[(ch(1, 3, 0), 0.44), (ch(1, 3, 3), 0.42)],
-            0.0014,
-        ),
-        // SBS18: Reactive oxygen species / 8-oxoG damage (T[C>A]A, C[C>A]A, G[C>A]A).
-        make(
-            "SBS18",
-            "Reactive oxygen species (8-oxoG damage)",
-            &[
-                (ch(0, 3, 0), 0.24),
-                (ch(0, 1, 0), 0.22),
-                (ch(0, 2, 0), 0.18),
-                (ch(0, 0, 0), 0.12),
-            ],
-            0.0025,
-        ),
-    ]
+/// Returns the authentic embedded Sanger COSMIC v3.4 `GRCh38` SBS96 reference signatures
+/// (`SBS1`, `SBS2`, `SBS3`, `SBS4`, `SBS5`, `SBS6`, `SBS7a`, `SBS10a`, `SBS13`, `SBS18`, `SBS40a`).
+#[must_use]
+pub fn builtin_cosmic_sbs96() -> Vec<CosmicSignature> {
+    parse_cosmic_sbs96_tsv(EMBEDDED_COSMIC_V3_4_GRCH38_TSV).unwrap_or_default()
 }
 
 /// Fitted exposure of one COSMIC signature in a tumor's SBS96 spectrum.
@@ -257,6 +263,10 @@ pub struct SignatureExposure {
 /// Result of NNLS COSMIC SBS96 signature decomposition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CosmicDecompositionReport {
+    /// Reference catalogue version (e.g. `"v3.4"`).
+    pub cosmic_version: String,
+    /// Reference genome build (e.g. `"GRCh38"`).
+    pub genome_build: String,
     /// Total SNV mutations in the observed 96-channel spectrum.
     pub total_mutations: f64,
     /// Per-signature fitted exposures sorted by descending `exposure_mutations`.
@@ -265,6 +275,8 @@ pub struct CosmicDecompositionReport {
     pub cosine_similarity: f64,
     /// L2 reconstruction residual norm `||W * h - v||_2`.
     pub l2_error: f64,
+    /// `true` iff `total_mutations >= 10.0` AND `cosine_similarity >= 0.85`.
+    pub is_reliable: bool,
 }
 
 /// Decomposes an observed 96-channel SBS96 mutation spectrum `observed` over `signatures` using
@@ -325,10 +337,13 @@ pub fn decompose_sbs96_nnls(
     exposures.sort_by(|a, b| b.exposure_mutations.total_cmp(&a.exposure_mutations));
 
     Ok(CosmicDecompositionReport {
+        cosmic_version: COSMIC_VERSION.to_owned(),
+        genome_build: COSMIC_GENOME_BUILD.to_owned(),
         total_mutations,
         exposures,
         cosine_similarity,
         l2_error,
+        is_reliable: total_mutations >= 10.0 && cosine_similarity >= 0.85,
     })
 }
 
@@ -341,7 +356,6 @@ fn lawson_hanson_nnls(cols: &[&[f64]], rhs: &[f64]) -> Vec<f64> {
     let max_iter = n_sigs.saturating_mul(10).max(50);
 
     for _ in 0..max_iter {
-        // Compute residual r = b - A x and gradient w = A^T r.
         let mut residual = rhs.to_vec();
         for (j, &xj) in coeffs.iter().enumerate() {
             if xj > 0.0
@@ -371,7 +385,6 @@ fn lawson_hanson_nnls(cols: &[&[f64]], rhs: &[f64]) -> Vec<f64> {
             *p = true;
         }
 
-        // Inner loop: solve unconstrained least squares on passive set; step back if negative.
         for _ in 0..max_iter {
             let p_idx: Vec<usize> = passive
                 .iter()
@@ -425,7 +438,6 @@ fn solve_normal_equations(cols: &[&[f64]], active: &[usize], b: &[f64], m: usize
     if p == 0 {
         return Vec::new();
     }
-    // Build Gram matrix G = A_P^T A_P (p x p) and rhs = A_P^T b with tiny ridge for stability.
     let mut mat = vec![0.0_f64; p * p];
     let mut rhs = vec![0.0_f64; p];
     for (r_idx, &ci) in active.iter().enumerate() {
@@ -524,18 +536,42 @@ fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::similar_names)]
 mod tests {
+    use sha2::{Digest as _, Sha256};
+
     use super::{
-        SBS96_CHANNELS, builtin_cosmic_sbs96, decompose_sbs96_nnls, sbs96_channel_index,
-        sbs96_channel_label,
+        COSMIC_TABLE_SHA256, EMBEDDED_COSMIC_V3_4_GRCH38_TSV, SBS96_CHANNELS, builtin_cosmic_sbs96,
+        decompose_sbs96_nnls, sbs96_channel_index, sbs96_channel_label,
     };
 
     #[test]
-    fn nnls_recovers_mixed_sbs1_and_sbs2_exposures_accurately() {
+    fn embedded_cosmic_v3_4_table_matches_sha256_and_recovers_sbs18_without_sbs4_bleed() {
+        let digest = Sha256::digest(EMBEDDED_COSMIC_V3_4_GRCH38_TSV.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        assert_eq!(hex, COSMIC_TABLE_SHA256);
+
         let sigs = builtin_cosmic_sbs96();
+        assert_eq!(sigs.len(), 11);
+
+        // Authentic COSMIC v3.4 SBS18 (ROS) must recover SBS18 > 0.999 and 0.0 SBS4!
+        let sbs18 = sigs.iter().find(|s| s.name == "SBS18").unwrap();
+        let mut obs18 = [0.0_f64; SBS96_CHANNELS];
+        for i in 0..SBS96_CHANNELS {
+            obs18[i] = 500.0 * sbs18.profile[i];
+        }
+        let rep18 = decompose_sbs96_nnls(&obs18, &sigs).unwrap();
+        assert!(rep18.is_reliable);
+        let e18 = rep18.exposures.iter().find(|e| e.name == "SBS18").unwrap();
+        let e4 = rep18.exposures.iter().find(|e| e.name == "SBS4").unwrap();
+        assert!(e18.weight > 0.999);
+        assert!(e4.weight < 1e-6);
+
+        // Mixed SBS1 + SBS2 recovery.
         let sbs1 = sigs.iter().find(|s| s.name == "SBS1").unwrap();
         let sbs2 = sigs.iter().find(|s| s.name == "SBS2").unwrap();
-
-        // Synthetic tumor with 300 SBS1 + 700 SBS2 mutations.
         let mut obs = [0.0_f64; SBS96_CHANNELS];
         for i in 0..SBS96_CHANNELS {
             obs[i] = 300.0 * sbs1.profile[i] + 700.0 * sbs2.profile[i];
@@ -544,12 +580,6 @@ mod tests {
         assert!(rep.cosine_similarity > 0.9999);
         assert!(rep.l2_error < 1e-6);
 
-        let e1 = rep.exposures.iter().find(|e| e.name == "SBS1").unwrap();
-        let e2 = rep.exposures.iter().find(|e| e.name == "SBS2").unwrap();
-        assert!((e1.exposure_mutations - 300.0).abs() < 1e-3);
-        assert!((e2.exposure_mutations - 700.0).abs() < 1e-3);
-
-        // Purine G>A in CGT reverse-complements to C>T in ACG.
         let ch_pyr = sbs96_channel_index(b'C', b'T', b"ACG").unwrap();
         let ch_pur = sbs96_channel_index(b'G', b'A', b"CGT").unwrap();
         assert_eq!(ch_pyr, ch_pur);

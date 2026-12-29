@@ -8,6 +8,7 @@ pub mod c4gh_primitives;
 pub mod consequence;
 pub mod crash;
 pub mod duo;
+mod duo_registry;
 pub mod error;
 pub mod hash;
 pub mod ids;

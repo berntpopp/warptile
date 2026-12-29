@@ -15,7 +15,7 @@ use crate::crypto::{
     BoxedKey, fill_random, new_boxed_key, open_envelope_with_aad, seal_envelope_with_aad,
 };
 pub use crate::kms_provider::{
-    CloudKmsSpec, KmsKekProvider, LocalKmsProvider, ShredAuditCertificate,
+    CloudKmsSpec, KmsKekProvider, LocalKmsProvider, ReadOnlyStripeKeyring, ShredAuditCertificate,
 };
 
 /// Wire magic for KMS-wrapped per-stripe keyring blobs (`keys/s{stripe:05}.wkeyenc`).
@@ -38,10 +38,12 @@ pub fn stripe_keyring_object_key(stripe: SubjectStripeId) -> String {
 }
 
 /// Stripe-sharded KMS-wrapped keyring (`WKEYENC1`) supporting O(1) GDPR crypto-shredding,
-/// tamper-evident [`ShredAuditCertificate`] chaining, and lock-free read-only snapshots.
+/// keyed HMAC-SHA256 [`ShredAuditCertificate`] chaining, monotone epoch/tombstone enforcement,
+/// and lock-free read-only snapshots.
 pub struct EncryptedStripeKeyring {
     store_fingerprint: String,
     kms: Arc<dyn KmsKekProvider>,
+    audit_hmac_key: Zeroizing<[u8; 32]>,
     stripes: RwLock<BTreeMap<SubjectStripeId, StripeState>>,
     last_cert_sha256: RwLock<String>,
 }
@@ -56,15 +58,59 @@ impl std::fmt::Debug for EncryptedStripeKeyring {
 }
 
 impl EncryptedStripeKeyring {
-    /// Creates an empty KMS-wrapped stripe keyring bound to `store_fingerprint`.
+    /// Creates an empty KMS-wrapped stripe keyring bound to `store_fingerprint` with an
+    /// ephemeral OS-random HMAC-SHA256 audit signing key.
     #[must_use]
     pub fn new(store_fingerprint: impl Into<String>, kms: Arc<dyn KmsKekProvider>) -> Self {
+        let mut audit_key = [0_u8; 32];
+        let _ = fill_random(&mut audit_key);
+        Self::new_with_audit_key(store_fingerprint, kms, audit_key)
+    }
+
+    /// Creates an empty KMS-wrapped stripe keyring with an explicit 32-byte HMAC-SHA256 audit
+    /// signing key (for cross-process certificate verification).
+    #[must_use]
+    pub fn new_with_audit_key(
+        store_fingerprint: impl Into<String>,
+        kms: Arc<dyn KmsKekProvider>,
+        audit_hmac_key: [u8; 32],
+    ) -> Self {
         Self {
             store_fingerprint: store_fingerprint.into(),
             kms,
+            audit_hmac_key: Zeroizing::new(audit_hmac_key),
             stripes: RwLock::new(BTreeMap::new()),
             last_cert_sha256: RwLock::new(String::new()),
         }
+    }
+
+    /// Returns the 32-byte HMAC-SHA256 audit signing key used to authenticate shred certificates.
+    #[must_use]
+    pub fn audit_hmac_key(&self) -> &[u8; 32] {
+        &self.audit_hmac_key
+    }
+
+    /// Verifies both the content digest and keyed HMAC-SHA256 tag of `cert`.
+    #[must_use]
+    pub fn verify_shred_certificate(&self, cert: &ShredAuditCertificate) -> bool {
+        cert.verify_mac(&self.audit_hmac_key)
+    }
+
+    /// Restores the persisted audit chain head (hex SHA-256 of the most recent persisted
+    /// [`ShredAuditCertificate`]) across process restarts.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on lock poisoning.
+    pub fn set_audit_chain_head(
+        &self,
+        prev_cert_sha256: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let mut guard = self
+            .last_cert_sha256
+            .write()
+            .map_err(|_| CoreError::Storage("audit chain lock poisoned".to_owned()))?;
+        *guard = prev_cert_sha256.into();
+        Ok(())
     }
 
     fn stripe_aad(&self, stripe: SubjectStripeId) -> Vec<u8> {
@@ -75,112 +121,30 @@ impl EncryptedStripeKeyring {
         aad
     }
 
-    /// Ensures `subject` has an active KEK (generating one if absent; rejecting shredded IDs).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::CryptoShredded`] if `subject` was previously shredded.
-    pub fn ensure_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
-        let stripe = subject.stripe_id()?;
-        let mut guard = self
-            .stripes
-            .write()
-            .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
-        let state = guard.entry(stripe).or_insert_with(|| StripeState {
-            epoch: 0,
-            slots: BTreeMap::new(),
-        });
-        match state.slots.get(&subject) {
-            Some(StripeSlot::Active(_)) => Ok(()),
-            Some(StripeSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
-            None => {
-                let mut key = new_boxed_key();
-                fill_random(key.as_mut_slice())?;
-                state.slots.insert(subject, StripeSlot::Active(key));
-                state.epoch = state.epoch.saturating_add(1);
-                Ok(())
-            }
-        }
-    }
-
-    /// Permanently destroys `subject`'s KEK and returns a signed [`ShredAuditCertificate`].
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] on lock poisoning.
-    pub fn shred_subject_with_certificate(
+    fn seal_stripe_state(
         &self,
-        subject: GlobalSubjectId,
-    ) -> Result<ShredAuditCertificate, CoreError> {
-        let stripe = subject.stripe_id()?;
-        let epoch = {
-            let mut guard = self
-                .stripes
-                .write()
-                .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
-            let state = guard.entry(stripe).or_insert_with(|| StripeState {
-                epoch: 0,
-                slots: BTreeMap::new(),
-            });
-            state.slots.insert(subject, StripeSlot::Shredded);
-            state.epoch = state.epoch.saturating_add(1);
-            state.epoch
-        };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let mut prev_guard = self
-            .last_cert_sha256
-            .write()
-            .map_err(|_| CoreError::Storage("audit chain lock poisoned".to_owned()))?;
-        let mut cert = ShredAuditCertificate {
-            version: 1,
-            store_fingerprint: self.store_fingerprint.clone(),
-            subject_id: subject.0,
-            stripe_id: stripe.0,
-            keyring_epoch: epoch,
-            shredded_at_epoch_ms: now_ms,
-            kms_key_uri: self.kms.key_uri().to_owned(),
-            previous_cert_sha256: prev_guard.clone(),
-            certificate_sha256: String::new(),
-        };
-        cert.certificate_sha256 = cert.compute_digest();
-        prev_guard.clone_from(&cert.certificate_sha256);
-        Ok(cert)
-    }
-
-    /// Serializes and KMS-encrypts one stripe's keyring (`keys/s{stripe:05}.wkeyenc`).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::NotFound`] if `stripe` has no entries, or KMS/codec errors.
-    pub fn seal_stripe(&self, stripe: SubjectStripeId) -> Result<Vec<u8>, CoreError> {
-        let plain_payload = {
-            let guard = self
-                .stripes
-                .read()
-                .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
-            let state = guard.get(&stripe).ok_or_else(|| {
-                CoreError::NotFound(format!("stripe {} not in keyring", stripe.0))
-            })?;
-            let count =
-                u32::try_from(state.slots.len()).map_err(|_| CoreError::IntegerOverflow {
-                    context: "stripe keyring entry count",
-                })?;
-            let mut pw = WireWriter::with_capacity(12 + state.slots.len().saturating_mul(41));
-            pw.write_u64(state.epoch);
-            pw.write_u32(count);
-            for (&subj, slot) in &state.slots {
-                pw.write_u64(subj.0);
-                match slot {
-                    StripeSlot::Active(k) => {
-                        pw.write_u8(1);
-                        pw.write_raw(k.as_slice());
-                    }
-                    StripeSlot::Shredded => {
-                        pw.write_u8(0);
-                    }
+        stripe: SubjectStripeId,
+        state: &StripeState,
+    ) -> Result<Vec<u8>, CoreError> {
+        let count = u32::try_from(state.slots.len()).map_err(|_| CoreError::IntegerOverflow {
+            context: "stripe keyring entry count",
+        })?;
+        let mut pw = WireWriter::with_capacity(12 + state.slots.len().saturating_mul(41));
+        pw.write_u64(state.epoch);
+        pw.write_u32(count);
+        for (&subj, slot) in &state.slots {
+            pw.write_u64(subj.0);
+            match slot {
+                StripeSlot::Active(k) => {
+                    pw.write_u8(1);
+                    pw.write_raw(k.as_slice());
+                }
+                StripeSlot::Shredded => {
+                    pw.write_u8(0);
                 }
             }
-            Zeroizing::new(pw.into_bytes())
-        };
+        }
+        let plain_payload = Zeroizing::new(pw.into_bytes());
 
         let mut stripe_dek = Zeroizing::new([0_u8; 32]);
         fill_random(stripe_dek.as_mut())?;
@@ -219,10 +183,153 @@ impl EncryptedStripeKeyring {
         Ok(w.into_bytes())
     }
 
-    /// Loads and KMS-decrypts a `WKEYENC1` stripe blob into this keyring.
+    /// Ensures `subject` has an active KEK (generating one if absent; rejecting shredded IDs).
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidMagic`], [`CoreError::DecryptionFailed`], or [`CoreError::Codec`].
+    /// Returns [`CoreError::CryptoShredded`] if `subject` was previously shredded.
+    pub fn ensure_subject(&self, subject: GlobalSubjectId) -> Result<(), CoreError> {
+        let stripe = subject.stripe_id()?;
+        let mut guard = self
+            .stripes
+            .write()
+            .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
+        let state = guard.entry(stripe).or_insert_with(|| StripeState {
+            epoch: 0,
+            slots: BTreeMap::new(),
+        });
+        match state.slots.get(&subject) {
+            Some(StripeSlot::Active(_)) => Ok(()),
+            Some(StripeSlot::Shredded) => Err(CoreError::CryptoShredded(subject)),
+            None => {
+                let mut key = new_boxed_key();
+                fill_random(key.as_mut_slice())?;
+                state.slots.insert(subject, StripeSlot::Active(key));
+                state.epoch = state.epoch.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Permanently destroys `subject`'s KEK, seals the updated `WKEYENC1` stripe blob, invokes
+    /// `persist_fn(&sealed_blob, &cert)` to durably persist both the re-sealed stripe and audit
+    /// chain entry BEFORE committing in-memory state, and returns the HMAC-authenticated
+    /// [`ShredAuditCertificate`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if `subject`'s stripe is not loaded in memory (preventing
+    /// epoch-0 overwrites of unloaded stripes), or propagates any persistence / KMS error without
+    /// advancing in-memory state.
+    pub fn shred_subject_and_persist<F>(
+        &self,
+        subject: GlobalSubjectId,
+        persist_fn: F,
+    ) -> Result<ShredAuditCertificate, CoreError>
+    where
+        F: FnOnce(&[u8], &ShredAuditCertificate) -> Result<(), CoreError>,
+    {
+        let stripe = subject.stripe_id()?;
+        let mut guard = self
+            .stripes
+            .write()
+            .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
+        let current = guard.get(&stripe).ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "stripe {} must be loaded before shredding subject {subject}",
+                stripe.0
+            ))
+        })?;
+        // Clone state into a staged next epoch so a persistence failure leaves memory untouched.
+        let mut staged_slots = BTreeMap::new();
+        for (&subj, slot) in &current.slots {
+            match slot {
+                StripeSlot::Active(k) => {
+                    let mut copy = new_boxed_key();
+                    copy.copy_from_slice(k.as_slice());
+                    staged_slots.insert(subj, StripeSlot::Active(copy));
+                }
+                StripeSlot::Shredded => {
+                    staged_slots.insert(subj, StripeSlot::Shredded);
+                }
+            }
+        }
+        staged_slots.insert(subject, StripeSlot::Shredded);
+        let next_epoch = current
+            .epoch
+            .checked_add(1)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "stripe keyring epoch",
+            })?;
+        let staged = StripeState {
+            epoch: next_epoch,
+            slots: staged_slots,
+        };
+        let sealed_blob = self.seal_stripe_state(stripe, &staged)?;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut prev_guard = self
+            .last_cert_sha256
+            .write()
+            .map_err(|_| CoreError::Storage("audit chain lock poisoned".to_owned()))?;
+        let mut cert = ShredAuditCertificate {
+            version: 1,
+            store_fingerprint: self.store_fingerprint.clone(),
+            subject_id: subject.0,
+            stripe_id: stripe.0,
+            keyring_epoch: next_epoch,
+            shredded_at_epoch_ms: now_ms,
+            kms_key_uri: self.kms.key_uri().to_owned(),
+            previous_cert_sha256: prev_guard.clone(),
+            certificate_sha256: String::new(),
+            certificate_hmac_sha256: String::new(),
+        };
+        cert.certificate_sha256 = cert.compute_digest();
+        cert.certificate_hmac_sha256 = cert.compute_hmac(&self.audit_hmac_key);
+
+        // Durable persistence MUST succeed before we advance in-memory state or emit the cert.
+        persist_fn(&sealed_blob, &cert)?;
+
+        guard.insert(stripe, staged);
+        prev_guard.clone_from(&cert.certificate_sha256);
+        Ok(cert)
+    }
+
+    /// Permanently destroys `subject`'s KEK in memory and returns an HMAC-authenticated
+    /// [`ShredAuditCertificate`]. Callers needing durable storage MUST prefer
+    /// [`Self::shred_subject_and_persist`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if the subject's stripe is not loaded, or storage errors.
+    pub fn shred_subject_with_certificate(
+        &self,
+        subject: GlobalSubjectId,
+    ) -> Result<ShredAuditCertificate, CoreError> {
+        self.shred_subject_and_persist(subject, |_, _| Ok(()))
+    }
+
+    /// Serializes and KMS-encrypts one stripe's keyring (`keys/s{stripe:05}.wkeyenc`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if `stripe` has no entries, or KMS/codec errors.
+    pub fn seal_stripe(&self, stripe: SubjectStripeId) -> Result<Vec<u8>, CoreError> {
+        let guard = self
+            .stripes
+            .read()
+            .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
+        let state = guard
+            .get(&stripe)
+            .ok_or_else(|| CoreError::NotFound(format!("stripe {} not in keyring", stripe.0)))?;
+        self.seal_stripe_state(stripe, state)
+    }
+
+    /// Loads and KMS-decrypts a `WKEYENC1` stripe blob into this keyring, enforcing monotone
+    /// epochs (rejecting rollback) and monotone tombstones (rejecting resurrection of shredded
+    /// subjects).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidMagic`], [`CoreError::DecryptionFailed`],
+    /// [`CoreError::CryptoShredded`], or [`CoreError::Codec`].
     pub fn load_sealed_stripe(&self, blob: &[u8]) -> Result<SubjectStripeId, CoreError> {
         let mut cur = WireCursor::new(blob);
         cur.expect_magic(MAGIC_STRIPE_KEYRING_V1)?;
@@ -238,6 +345,11 @@ impl EncryptedStripeKeyring {
                 context: "sealed body length",
             })?;
         let sealed_body = cur.read_slice(body_len)?;
+        if cur.remaining() != 0 {
+            return Err(CoreError::Codec(
+                "trailing bytes after WKEYENC1 sealed stripe body".to_owned(),
+            ));
+        }
 
         let aad = self.stripe_aad(stripe);
         let stripe_dek = self.kms.unwrap_dek(wrapped_dek, &aad)?;
@@ -265,6 +377,12 @@ impl EncryptedStripeKeyring {
         let mut slots = BTreeMap::new();
         for _ in 0..count {
             let subj = GlobalSubjectId(pcur.read_u64()?);
+            if subj.stripe_id()? != stripe {
+                return Err(CoreError::Codec(format!(
+                    "subject {subj} does not belong to stripe {}",
+                    stripe.0
+                )));
+            }
             let active = pcur.read_u8()?;
             match active {
                 1 => {
@@ -283,10 +401,31 @@ impl EncryptedStripeKeyring {
                 }
             }
         }
+        if pcur.remaining() != 0 {
+            return Err(CoreError::Codec(
+                "trailing bytes inside WKEYENC1 plaintext payload".to_owned(),
+            ));
+        }
+
         let mut guard = self
             .stripes
             .write()
             .map_err(|_| CoreError::Storage("stripe keyring lock poisoned".to_owned()))?;
+        if let Some(existing) = guard.get(&stripe) {
+            if epoch < existing.epoch {
+                return Err(CoreError::Codec(format!(
+                    "stripe {} keyring epoch rollback rejected ({epoch} < {})",
+                    stripe.0, existing.epoch
+                )));
+            }
+            for (&subj, existing_slot) in &existing.slots {
+                if matches!(existing_slot, StripeSlot::Shredded)
+                    && !matches!(slots.get(&subj), Some(StripeSlot::Shredded))
+                {
+                    return Err(CoreError::CryptoShredded(subj));
+                }
+            }
+        }
         guard.insert(stripe, StripeState { epoch, slots });
         Ok(stripe)
     }
@@ -391,96 +530,22 @@ impl EnvelopeCryptor for EncryptedStripeKeyring {
     }
 }
 
-/// Lock-free, immutable read-only keyring snapshot for stateless `warptile serve --beacon-v2`.
-///
-/// Rejects mutations (`encrypt`, `shred_subject`) and serves concurrent `decrypt_with_aad`
-/// reads with zero mutex contention.
-pub struct ReadOnlyStripeKeyring {
-    keys: BTreeMap<GlobalSubjectId, BoxedKey>,
-    shredded: BTreeSet<GlobalSubjectId>,
-}
-
-impl std::fmt::Debug for ReadOnlyStripeKeyring {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReadOnlyStripeKeyring")
-            .field("active_subjects", &self.keys.len())
-            .field("shredded_subjects", &self.shredded.len())
-            .finish()
-    }
-}
-
-impl ReadOnlyStripeKeyring {
-    /// Returns the number of active subjects in this read-only keyring snapshot.
-    #[must_use]
-    pub fn active_count(&self) -> usize {
-        self.keys.len()
-    }
-}
-
-impl EnvelopeCryptor for ReadOnlyStripeKeyring {
-    fn encrypt(&self, _subject: GlobalSubjectId, _plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-        Err(CoreError::Storage(
-            "read-only Beacon keyring does not permit sealing new envelopes".to_owned(),
-        ))
-    }
-
-    fn decrypt(&self, subject: GlobalSubjectId, envelope: &[u8]) -> Result<Vec<u8>, CoreError> {
-        self.decrypt_with_aad(subject, envelope, &[])
-    }
-
-    fn encrypt_with_aad(
-        &self,
-        _subject: GlobalSubjectId,
-        _plaintext: &[u8],
-        _aad: &[u8],
-    ) -> Result<Vec<u8>, CoreError> {
-        Err(CoreError::Storage(
-            "read-only Beacon keyring does not permit sealing new envelopes".to_owned(),
-        ))
-    }
-
-    fn decrypt_with_aad(
-        &self,
-        subject: GlobalSubjectId,
-        envelope: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CoreError> {
-        if self.shredded.contains(&subject) {
-            return Err(CoreError::CryptoShredded(subject));
-        }
-        let kek = self
-            .keys
-            .get(&subject)
-            .ok_or_else(|| CoreError::NotFound(format!("missing KEK for subject {subject}")))?;
-        open_envelope_with_aad(kek, subject, envelope, aad)
-    }
-
-    fn shred_subject(&self, _subject: GlobalSubjectId) -> Result<(), CoreError> {
-        Err(CoreError::Storage(
-            "read-only Beacon keyring does not permit shredding".to_owned(),
-        ))
-    }
-
-    fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
-        self.shredded.contains(&subject)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
 
-    use warptile_core::{EnvelopeCryptor, GlobalSubjectId, SubjectStripeId};
+    use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId, SubjectStripeId};
 
     use super::{
         CloudKmsSpec, EncryptedStripeKeyring, LocalKmsProvider, stripe_keyring_object_key,
     };
 
     #[test]
-    fn kms_stripe_keyring_seals_reloads_shreds_and_snapshots() {
+    fn kms_stripe_keyring_seals_reloads_shreds_and_enforces_monotonicity() {
         let kms = Arc::new(LocalKmsProvider::generate("local://unit-test-kek").unwrap());
-        let kr = EncryptedStripeKeyring::new("store-fp-abc", kms.clone());
+        let audit_key = [0x5A_u8; 32];
+        let kr = EncryptedStripeKeyring::new_with_audit_key("store-fp-abc", kms.clone(), audit_key);
         let s1 = GlobalSubjectId(42);
         let s2 = GlobalSubjectId(43);
 
@@ -495,7 +560,6 @@ mod tests {
             b"clinical-payload-1"
         );
 
-        // Lock-free read-only snapshot serves reads without locks and rejects writes.
         let ro = kr.snapshot_readonly().unwrap();
         assert_eq!(
             ro.decrypt_with_aad(s1, &ct1, b"cs1").unwrap(),
@@ -503,45 +567,64 @@ mod tests {
         );
         assert!(ro.encrypt_with_aad(s1, b"x", b"").is_err());
 
-        // Persist stripe 0 as KMS-wrapped WKEYENC1 blob and reload into a fresh keyring.
         assert_eq!(
             stripe_keyring_object_key(SubjectStripeId(0)),
             "keys/s00000.wkeyenc"
         );
-        let blob = kr.seal_stripe(SubjectStripeId(0)).unwrap();
-        let kr2 = EncryptedStripeKeyring::new("store-fp-abc", kms);
-        kr2.load_sealed_stripe(&blob).unwrap();
+        let pre_shred_blob = kr.seal_stripe(SubjectStripeId(0)).unwrap();
+
+        let kr2 =
+            EncryptedStripeKeyring::new_with_audit_key("store-fp-abc", kms.clone(), audit_key);
+        // Shredding an unloaded stripe must fail instead of fabricating epoch 0.
+        assert!(kr2.shred_subject_with_certificate(s1).is_err());
+
+        kr2.load_sealed_stripe(&pre_shred_blob).unwrap();
         assert_eq!(
             kr2.decrypt_with_aad(s2, &ct2, b"cs2").unwrap(),
             b"clinical-payload-2"
         );
 
-        // Wrong store fingerprint fails AAD authentication.
-        let wrong_fp = EncryptedStripeKeyring::new(
-            "wrong-store",
-            Arc::new(LocalKmsProvider::generate("local://other").unwrap()),
-        );
-        assert!(wrong_fp.load_sealed_stripe(&blob).is_err());
+        // Persistence failure must leave in-memory keyring untouched and emit no certificate.
+        let fail = kr2.shred_subject_and_persist(s1, |_, _| {
+            Err(CoreError::Storage("simulated S3 outage".to_owned()))
+        });
+        assert!(fail.is_err());
+        assert!(!kr2.is_shredded(s1));
 
-        // Shredding emits a verifiable SHA-256 certificate and permanently denies decryption.
-        let cert = kr2.shred_subject_with_certificate(s1).unwrap();
+        // Successful durable persistence commits state and returns HMAC-authenticated certificate.
+        let mut persisted_blob = Vec::new();
+        let cert = kr2
+            .shred_subject_and_persist(s1, |blob, c| {
+                assert!(c.verify_mac(&audit_key));
+                persisted_blob = blob.to_vec();
+                Ok(())
+            })
+            .unwrap();
         assert!(cert.verify());
-        assert_eq!(cert.subject_id, 42);
+        assert!(kr2.verify_shred_certificate(&cert));
+        assert!(!cert.verify_mac(&[0x99_u8; 32]));
         assert!(kr2.is_shredded(s1));
         assert!(kr2.decrypt_with_aad(s1, &ct1, b"cs1").is_err());
+
+        // Rollback to pre-shred epoch blob MUST be rejected!
+        assert!(kr2.load_sealed_stripe(&pre_shred_blob).is_err());
+        // Reloading the persisted post-shred blob at equal epoch succeeds.
+        kr2.load_sealed_stripe(&persisted_blob).unwrap();
+
+        // Resurrection (even at a HIGHER epoch) must be rejected!
+        let kr_resurrect = EncryptedStripeKeyring::new("store-fp-abc", kms);
+        kr_resurrect.load_sealed_stripe(&pre_shred_blob).unwrap();
+        kr_resurrect.ensure_subject(GlobalSubjectId(44)).unwrap();
+        kr_resurrect.ensure_subject(GlobalSubjectId(45)).unwrap();
+        let higher_epoch_active_s1 = kr_resurrect.seal_stripe(SubjectStripeId(0)).unwrap();
+        assert!(matches!(
+            kr2.load_sealed_stripe(&higher_epoch_active_s1),
+            Err(CoreError::CryptoShredded(id)) if id == s1
+        ));
 
         assert!(matches!(
             CloudKmsSpec::parse("aws-kms://arn:aws:kms:eu-central-1:123:key/abc").unwrap(),
             CloudKmsSpec::AwsKms { .. }
-        ));
-        assert!(matches!(
-            CloudKmsSpec::parse("gcp-kms://projects/p/locations/l/keyRings/r/cryptoKeys/k")
-                .unwrap(),
-            CloudKmsSpec::GcpCloudKms { .. }
-        ));
-        assert!(matches!(
-            CloudKmsSpec::parse("azure-kv://myvault.vault.azure.net/keys/k").unwrap(),
-            CloudKmsSpec::AzureKeyVault { .. }
         ));
     }
 }

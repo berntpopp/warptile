@@ -3,14 +3,24 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use warptile_core::{LocusAnchor, OrientedNodeStep};
+use warptile_core::{CoreError, LocusAnchor, OrientedNodeStep};
 
-use super::{RgfaGraph, RgfaLink, RgfaSegment, SnarlSite};
+use super::{RgfaGraph, RgfaLink, RgfaSegment, RgfaWalk, SnarlSite};
 
-pub(super) fn detect_graph_snarls(graph: &RgfaGraph) -> Vec<SnarlSite> {
+pub(super) fn detect_graph_snarls(
+    graph: &RgfaGraph,
+    preferred_sample: Option<&str>,
+) -> Vec<SnarlSite> {
+    detect_graph_snarls_checked(graph, preferred_sample).unwrap_or_default()
+}
+
+pub(super) fn detect_graph_snarls_checked(
+    graph: &RgfaGraph,
+    preferred_sample: Option<&str>,
+) -> Result<Vec<SnarlSite>, CoreError> {
     let adj = build_bidirected_adjacency(&graph.links);
 
-    let mut by_contig: BTreeMap<Option<&str>, Vec<OrientedNodeStep>> = BTreeMap::new();
+    let mut spines: Vec<Vec<OrientedNodeStep>> = Vec::new();
     let mut sr0_by_contig: BTreeMap<Option<&str>, Vec<&RgfaSegment>> = BTreeMap::new();
     for seg in graph.segments.values() {
         if seg.stable_rank == Some(0) {
@@ -22,27 +32,31 @@ pub(super) fn detect_graph_snarls(graph: &RgfaGraph) -> Vec<SnarlSite> {
     }
 
     if sr0_by_contig.is_empty() {
-        // HPRC GFA v1.1 fallback: select reference spine per `seq_id` from `W`/`P` walks using
-        // priority `GRCh38` > `CHM13` / `T2T` > primary/first walk.
-        let mut walks_by_seq: BTreeMap<&str, Vec<&super::RgfaWalk>> = BTreeMap::new();
+        // HPRC GFA v1.1 mode: select reference sample(s) GLOBALLY once across the entire graph.
+        // Never promote arbitrary sample contigs (e.g. `JAHKSE...`) into reference spines!
+        let ref_samples = select_global_reference_samples(graph, preferred_sample)?;
+        let mut by_fragment_group: BTreeMap<(&str, u8, &str), Vec<&RgfaWalk>> = BTreeMap::new();
         for walk in &graph.walks {
-            if !walk.steps.is_empty() {
-                walks_by_seq
-                    .entry(walk.seq_id.as_str())
+            if !walk.steps.is_empty() && ref_samples.contains(walk.sample.as_str()) {
+                by_fragment_group
+                    .entry((walk.sample.as_str(), walk.hap_index, walk.seq_id.as_str()))
                     .or_default()
                     .push(walk);
             }
         }
-        for (seq_id, walks) in walks_by_seq {
-            if let Some(best) = walks
-                .into_iter()
-                .min_by_key(|w| reference_walk_priority(&w.sample))
-            {
-                by_contig.insert(Some(seq_id), best.steps.clone());
+        if by_fragment_group.is_empty() {
+            return Err(CoreError::Codec(
+                "selected reference sample(s) have no non-empty walks".to_owned(),
+            ));
+        }
+        for mut frags in by_fragment_group.into_values() {
+            frags.sort_by_key(|w| w.seq_start.unwrap_or(0));
+            for frag in frags {
+                spines.push(frag.steps.clone());
             }
         }
     } else {
-        for (contig, mut spine) in sr0_by_contig {
+        for mut spine in sr0_by_contig.into_values() {
             spine.sort_by(|a, b| {
                 a.stable_offset
                     .cmp(&b.stable_offset)
@@ -55,28 +69,106 @@ pub(super) fn detect_graph_snarls(graph: &RgfaGraph) -> Vec<SnarlSite> {
                     reverse: false,
                 })
                 .collect();
-            by_contig.insert(contig, steps);
+            spines.push(steps);
         }
     }
 
     let mut snarls = Vec::new();
     let mut seen_anchors: BTreeSet<LocusAnchor> = BTreeSet::new();
-    for spine in by_contig.into_values() {
-        detect_contig_spine_snarls(&spine, &adj, &mut seen_anchors, &mut snarls);
+    for spine in &spines {
+        detect_contig_spine_snarls(spine, &adj, &mut seen_anchors, &mut snarls);
     }
-    snarls
+    Ok(snarls)
 }
 
-fn reference_walk_priority(sample: &str) -> u8 {
+fn select_global_reference_samples<'a>(
+    graph: &'a RgfaGraph,
+    preferred_sample: Option<&'a str>,
+) -> Result<BTreeSet<&'a str>, CoreError> {
+    let available: BTreeSet<&str> = graph
+        .walks
+        .iter()
+        .filter(|w| !w.steps.is_empty())
+        .map(|w| w.sample.as_str())
+        .collect();
+    if available.is_empty() {
+        return Err(CoreError::Codec(
+            "no SR:i:0 segments and no W/P walks found in graph".to_owned(),
+        ));
+    }
+
+    if let Some(pref) = preferred_sample {
+        let mut chosen = BTreeSet::new();
+        for &s in &available {
+            if s.eq_ignore_ascii_case(pref) {
+                chosen.insert(s);
+            }
+        }
+        if !chosen.is_empty() {
+            return Ok(chosen);
+        }
+        return Err(CoreError::Codec(format!(
+            "preferred reference sample {pref:?} not found in graph walks"
+        )));
+    }
+
+    // 1. Respect GFA v1.1 `H ... RS:Z:<samples>` header declarations first.
+    if !graph.reference_samples.is_empty() {
+        let mut chosen = BTreeSet::new();
+        for declared in &graph.reference_samples {
+            for &s in &available {
+                if s.eq_ignore_ascii_case(declared) {
+                    chosen.insert(s);
+                }
+            }
+        }
+        if !chosen.is_empty() {
+            return Ok(chosen);
+        }
+    }
+
+    // 2. Otherwise select the highest-priority known human reference assembly sample globally.
+    let mut best_tier: Option<u8> = None;
+    for &sample in &available {
+        if let Some(tier) = known_reference_tier(sample) {
+            best_tier = Some(best_tier.map_or(tier, |b| b.min(tier)));
+        }
+    }
+    if let Some(tier) = best_tier {
+        let chosen: BTreeSet<&str> = available
+            .into_iter()
+            .filter(|&s| known_reference_tier(s) == Some(tier))
+            .collect();
+        return Ok(chosen);
+    }
+
+    Err(CoreError::Codec(
+        "no reference spine found (no SR:i:0 segments, no RS:Z: header, and no GRCh38/CHM13/GRCh37 reference walk); pass preferred reference sample explicitly".to_owned(),
+    ))
+}
+
+fn known_reference_tier(sample: &str) -> Option<u8> {
     let upper = sample.to_ascii_uppercase();
-    if upper.contains("GRCH38") || upper.contains("HG38") {
-        0
-    } else if upper.contains("CHM13") || upper.contains("T2T") {
-        1
-    } else if upper.contains("GRCH37") || upper.contains("HG19") {
-        2
+    if upper == "GRCH38"
+        || upper.starts_with("GRCH38#")
+        || upper.starts_with("GRCH38.")
+        || upper == "HG38"
+    {
+        Some(0)
+    } else if upper == "CHM13"
+        || upper.starts_with("CHM13#")
+        || upper.starts_with("CHM13.")
+        || upper.starts_with("T2T")
+    {
+        Some(1)
+    } else if upper == "GRCH37"
+        || upper.starts_with("GRCH37#")
+        || upper.starts_with("GRCH37.")
+        || upper == "HG19"
+    {
+        Some(2)
     } else {
-        3
+        None
     }
 }
 

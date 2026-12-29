@@ -1,14 +1,16 @@
 //! Cloud & local KMS key-wrapping provider abstraction (`KmsKekProvider`) and tamper-evident
 //! SHA-256 GDPR [`ShredAuditCertificate`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use warptile_core::CoreError;
+use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
 use zeroize::Zeroizing;
 
-use crate::crypto::fill_random;
+use crate::crypto::{BoxedKey, fill_random, open_envelope_with_aad};
 
 /// Cloud or local KMS key-wrapping provider abstraction.
 ///
@@ -169,7 +171,8 @@ impl KmsKekProvider for LocalKmsProvider {
     }
 }
 
-/// Tamper-evident SHA-256 audit certificate emitted upon GDPR cryptographic erasure.
+/// Tamper-evident, HMAC-SHA256 authenticated audit certificate emitted upon GDPR cryptographic
+/// erasure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShredAuditCertificate {
     /// Certificate schema version (`1`).
@@ -188,34 +191,110 @@ pub struct ShredAuditCertificate {
     pub kms_key_uri: String,
     /// Hex-encoded SHA-256 digest of the previous audit certificate (hash chain; empty for genesis).
     pub previous_cert_sha256: String,
-    /// Hex-encoded SHA-256 digest binding all certificate fields above.
+    /// Hex-encoded SHA-256 content digest binding all certificate fields above.
     pub certificate_sha256: String,
+    /// Hex-encoded keyed HMAC-SHA256 authenticating this certificate under the audit signing key.
+    #[serde(default)]
+    pub certificate_hmac_sha256: String,
 }
 
 impl ShredAuditCertificate {
-    /// Computes the deterministic SHA-256 digest of all certificate fields.
-    #[must_use]
-    pub fn compute_digest(&self) -> String {
-        let mut h = Sha256::new();
-        h.update(b"WARPTILE-SHRED-CERT-V1\n");
-        h.update(self.version.to_le_bytes());
-        h.update(self.store_fingerprint.as_bytes());
-        h.update(b"\n");
-        h.update(self.subject_id.to_le_bytes());
-        h.update(self.stripe_id.to_le_bytes());
-        h.update(self.keyring_epoch.to_le_bytes());
-        h.update(self.shredded_at_epoch_ms.to_le_bytes());
-        h.update(self.kms_key_uri.as_bytes());
-        h.update(b"\n");
-        h.update(self.previous_cert_sha256.as_bytes());
-        hex_lower(&h.finalize())
+    fn canonical_payload(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + self.store_fingerprint.len()
+                + self.kms_key_uri.len()
+                + self.previous_cert_sha256.len(),
+        );
+        out.extend_from_slice(b"WARPTILE-SHRED-CERT-V1\n");
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(self.store_fingerprint.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(&self.subject_id.to_le_bytes());
+        out.extend_from_slice(&self.stripe_id.to_le_bytes());
+        out.extend_from_slice(&self.keyring_epoch.to_le_bytes());
+        out.extend_from_slice(&self.shredded_at_epoch_ms.to_le_bytes());
+        out.extend_from_slice(self.kms_key_uri.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(self.previous_cert_sha256.as_bytes());
+        out
     }
 
-    /// Returns `true` iff `certificate_sha256` matches the recomputed SHA-256 digest.
+    /// Computes the deterministic SHA-256 content digest of all certificate fields.
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let payload = self.canonical_payload();
+        hex_lower(&Sha256::digest(&payload))
+    }
+
+    /// Computes the keyed RFC 2104 HMAC-SHA256 tag over the canonical certificate payload.
+    #[must_use]
+    pub fn compute_hmac(&self, audit_key: &[u8; 32]) -> String {
+        let payload = self.canonical_payload();
+        hex_lower(&hmac_sha256(audit_key, &payload))
+    }
+
+    /// Returns `true` iff `certificate_sha256` matches the recomputed SHA-256 content digest.
+    ///
+    /// Note: this checks content integrity only; use [`Self::verify_mac`] to verify authenticity
+    /// against the audit signing key.
     #[must_use]
     pub fn verify(&self) -> bool {
-        self.certificate_sha256 == self.compute_digest()
+        ct_eq(
+            self.certificate_sha256.as_bytes(),
+            self.compute_digest().as_bytes(),
+        )
     }
+
+    /// Returns `true` iff BOTH the content digest and keyed HMAC-SHA256 authenticate under
+    /// `audit_key`.
+    #[must_use]
+    pub fn verify_mac(&self, audit_key: &[u8; 32]) -> bool {
+        self.verify()
+            && !self.certificate_hmac_sha256.is_empty()
+            && ct_eq(
+                self.certificate_hmac_sha256.as_bytes(),
+                self.compute_hmac(audit_key).as_bytes(),
+            )
+    }
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 with zeroized key pad buffers (`#![forbid(unsafe_code)]`).
+#[must_use]
+pub fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    let mut ipad = Zeroizing::new([0x36_u8; 64]);
+    let mut opad = Zeroizing::new([0x5c_u8; 64]);
+    for (idx, &kb) in key.iter().enumerate() {
+        if let Some(b) = ipad.get_mut(idx) {
+            *b ^= kb;
+        }
+        if let Some(b) = opad.get_mut(idx) {
+            *b ^= kb;
+        }
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad.as_slice());
+    inner.update(message);
+    let mut inner_hash = Zeroizing::new([0_u8; 32]);
+    inner_hash.copy_from_slice(inner.finalize().as_slice());
+
+    let mut outer = Sha256::new();
+    outer.update(opad.as_slice());
+    outer.update(inner_hash.as_slice());
+    let digest = outer.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -225,4 +304,79 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Lock-free, immutable read-only keyring snapshot for stateless `warptile serve --beacon-v2`.
+///
+/// Rejects mutations (`encrypt`, `shred_subject`) and serves concurrent `decrypt_with_aad`
+/// reads with zero mutex contention.
+pub struct ReadOnlyStripeKeyring {
+    pub(crate) keys: BTreeMap<GlobalSubjectId, BoxedKey>,
+    pub(crate) shredded: BTreeSet<GlobalSubjectId>,
+}
+
+impl std::fmt::Debug for ReadOnlyStripeKeyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnlyStripeKeyring")
+            .field("active_subjects", &self.keys.len())
+            .field("shredded_subjects", &self.shredded.len())
+            .finish()
+    }
+}
+
+impl ReadOnlyStripeKeyring {
+    /// Returns the number of active subjects in this read-only keyring snapshot.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+impl EnvelopeCryptor for ReadOnlyStripeKeyring {
+    fn encrypt(&self, _subject: GlobalSubjectId, _plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
+        Err(CoreError::Storage(
+            "read-only Beacon keyring does not permit sealing new envelopes".to_owned(),
+        ))
+    }
+
+    fn decrypt(&self, subject: GlobalSubjectId, envelope: &[u8]) -> Result<Vec<u8>, CoreError> {
+        self.decrypt_with_aad(subject, envelope, &[])
+    }
+
+    fn encrypt_with_aad(
+        &self,
+        _subject: GlobalSubjectId,
+        _plaintext: &[u8],
+        _aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        Err(CoreError::Storage(
+            "read-only Beacon keyring does not permit sealing new envelopes".to_owned(),
+        ))
+    }
+
+    fn decrypt_with_aad(
+        &self,
+        subject: GlobalSubjectId,
+        envelope: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        if self.shredded.contains(&subject) {
+            return Err(CoreError::CryptoShredded(subject));
+        }
+        let kek = self
+            .keys
+            .get(&subject)
+            .ok_or_else(|| CoreError::NotFound(format!("missing KEK for subject {subject}")))?;
+        open_envelope_with_aad(kek, subject, envelope, aad)
+    }
+
+    fn shred_subject(&self, _subject: GlobalSubjectId) -> Result<(), CoreError> {
+        Err(CoreError::Storage(
+            "read-only Beacon keyring does not permit shredding".to_owned(),
+        ))
+    }
+
+    fn is_shredded(&self, subject: GlobalSubjectId) -> bool {
+        self.shredded.contains(&subject)
+    }
 }

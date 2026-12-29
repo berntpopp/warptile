@@ -1,7 +1,9 @@
 //! End-to-end integration tests for #33 / #6:
-//! - HPRC GFA v1.1 `W`-line snarl decomposition (parity with `SR:i:0`-tagged `rGFA`)
-//! - Binary `.gbz` v1 encoding/decoding + `warptile gbz encode|inspect|svqtl`
-//! - Dark-gene SV-QTL association query & phased-haplotype graph multi-trait parity
+//! - HPRC GFA v1.1 `W`-line snarl decomposition (parity with `SR:i:0`-tagged `rGFA`), global
+//!   reference selection ignoring sample-private contigs (`JAHKSE...`), and `RS:Z:` header support
+//! - Warptile `WGBZ\x01` encoding/decoding, explicit rejection of native VG `.gbz` (`0x205A4247`),
+//!   full 64-bit hashed node ID preservation, and `warptile gbz encode|inspect|svqtl`
+//! - Dark-gene SV-QTL exact Student's t p-value & `PhasedHaplotypeGraph` multi-trait parity
 
 #![allow(
     clippy::unwrap_used,
@@ -16,21 +18,22 @@ use std::process::Command;
 use serde_json::{Value, json};
 use warptile_catalog::PhasedHaplotypeGraph;
 use warptile_core::{AllelePayload, AlleleUid, CoordSystemDigest, LocusAnchor, OrientedNodeStep};
-use warptile_io::{GbzGraph, RgfaGraph};
+use warptile_io::{GbzGraph, MAGIC_WARP_GBZ_V1, RgfaGraph, VG_GBZ_MAGIC_U32};
 
 fn warptile_bin() -> &'static str {
     env!("CARGO_BIN_EXE_warptile")
 }
 
 #[test]
-fn hprc_wline_snarls_match_sr0_rgfa_and_roundtrip_via_gbz_cli() {
+fn hprc_wline_snarls_match_sr0_rgfa_ignore_sample_contigs_and_roundtrip_via_wgbz() {
     let dir = tempfile::tempdir().unwrap();
     let wline_gfa_path = dir.path().join("hprc_wline.gfa");
     let gbz_path = dir.path().join("hprc.gbz");
 
-    // 1. Standard HPRC Minigraph-Cactus GFA v1.1 (W-lines, ZERO SR:i:0 tags).
+    // 1. Standard HPRC Minigraph-Cactus GFA v1.1 with `H ... RS:Z:GRCh38` and a sample-private
+    // contig `JAHKSE010000001.1` on HG002 that MUST NOT be promoted to a reference spine!
     let wline_gfa = "\
-H\tVN:Z:1.1
+H\tVN:Z:1.1\tRS:Z:GRCh38
 S\t1\tACGTACGT
 S\t2\tTTTTTTTT
 S\t3\tCCCCCCCC
@@ -38,6 +41,7 @@ S\t4\tGGGGGGGG
 S\t5\tATATATAT
 S\t6\tGCGCGCGC
 S\t7\tACACACAC
+S\t8\tAAAACCCC
 L\t1\t+\t2\t+\t0M
 L\t1\t+\t3\t+\t0M
 L\t2\t+\t4\t+\t0M
@@ -46,9 +50,10 @@ L\t4\t+\t5\t+\t0M
 L\t4\t+\t6\t+\t0M
 L\t5\t+\t7\t+\t0M
 L\t6\t+\t7\t+\t0M
+L\t7\t+\t8\t+\t0M
 W\tGRCh38\t0\tchr22\t0\t32\t>1>2>4>5>7
 W\tCHM13\t0\tchr22\t0\t32\t>1>3>4>5>7
-W\tHG002\t1\tchr22\t0\t32\t>1>3>4>6>7
+W\tHG002\t1\tJAHKSE010000001.1\t0\t32\t>1>3>4>6>7
 ";
 
     // 2. Equivalent SR:i:0-tagged rGFA graph.
@@ -61,6 +66,7 @@ S\t4\tGGGGGGGG\tSN:Z:chr22\tSO:i:16\tSR:i:0
 S\t5\tATATATAT\tSN:Z:chr22\tSO:i:24\tSR:i:0
 S\t6\tGCGCGCGC\tSN:Z:alt2\tSO:i:0\tSR:i:1
 S\t7\tACACACAC\tSN:Z:chr22\tSO:i:32\tSR:i:0
+S\t8\tAAAACCCC\tSN:Z:alt3\tSO:i:0\tSR:i:1
 L\t1\t+\t2\t+\t0M
 L\t1\t+\t3\t+\t0M
 L\t2\t+\t4\t+\t0M
@@ -69,15 +75,30 @@ L\t4\t+\t5\t+\t0M
 L\t4\t+\t6\t+\t0M
 L\t5\t+\t7\t+\t0M
 L\t6\t+\t7\t+\t0M
-W\tHG002\t1\tchr22\t0\t32\t>1>3>4>6>7
+L\t7\t+\t8\t+\t0M
+W\tHG002\t1\tJAHKSE010000001.1\t0\t32\t>1>3>4>6>7
 ";
 
     let g_wline = RgfaGraph::parse_str(wline_gfa, "HPRC-v1.1").unwrap();
     let g_sr0 = RgfaGraph::parse_str(sr0_rgfa, "HPRC-v1.1").unwrap();
-    let snarls_wline = g_wline.detect_snarls();
-    let snarls_sr0 = g_sr0.detect_snarls();
+    let snarls_wline = g_wline.detect_snarls_checked().unwrap();
+    let snarls_sr0 = g_sr0.detect_snarls_checked().unwrap();
     assert_eq!(snarls_wline.len(), 2);
     assert_eq!(snarls_wline, snarls_sr0);
+
+    // Graph with ONLY non-reference sample walks must fail detect_snarls_checked cleanly!
+    let no_ref = RgfaGraph::parse_str(
+        "H\tVN:Z:1.1\nS\t1\tACGT\nS\t2\tGGGG\nL\t1\t+\t2\t+\t0M\nW\tHG002\t1\tJAHKSE\t0\t8\t>1>2\n",
+        "HPRC-v1.1",
+    )
+    .unwrap();
+    assert!(no_ref.detect_snarls_checked().is_err());
+
+    // Native VG .gbz magic (0x205A4247) is explicitly diagnosed!
+    let mut vg_bytes = Vec::from(VG_GBZ_MAGIC_U32.to_le_bytes());
+    vg_bytes.extend_from_slice(&[0_u8; 64]);
+    let vg_err = GbzGraph::decode(&vg_bytes).unwrap_err();
+    assert!(vg_err.to_string().contains("vg view -g"));
 
     // 3. CLI `warptile gbz encode` & `warptile gbz inspect`
     fs::write(&wline_gfa_path, wline_gfa).unwrap();
@@ -99,6 +120,8 @@ W\tHG002\t1\tchr22\t0\t32\t>1>3>4>6>7
         "gbz encode failed: {}",
         String::from_utf8_lossy(&enc.stderr)
     );
+    let raw_wgbz = fs::read(&gbz_path).unwrap();
+    assert!(raw_wgbz.starts_with(&MAGIC_WARP_GBZ_V1));
 
     let insp = Command::new(warptile_bin())
         .args(["gbz", "inspect", "--input", gbz_path.to_str().unwrap()])
@@ -110,10 +133,9 @@ W\tHG002\t1\tchr22\t0\t32\t>1>3>4>6>7
         String::from_utf8_lossy(&insp.stderr)
     );
     let insp_json: Value = serde_json::from_slice(&insp.stdout).unwrap();
-    assert_eq!(insp_json["nodes"], 7);
+    assert_eq!(insp_json["nodes"], 8);
     assert_eq!(insp_json["walks"], 3);
     assert_eq!(insp_json["snarls"], 2);
-    // CHM13 differs at bubble 1; HG002 differs at bubble 1 & bubble 2 -> 3 variant records!
     assert_eq!(insp_json["variant_records"], 3);
 
     let gbz = GbzGraph::from_path(&gbz_path).unwrap();
@@ -225,11 +247,16 @@ fn dark_gene_svqtl_cli_and_phased_haplotype_graph_work_end_to_end() {
     assert!(lead["p_value"].as_f64().unwrap() < 1e-10);
     assert_eq!(report["bubbles"][0]["gene"], "SMN1");
 
-    // Verify kodama-style PhasedHaplotypeGraph exact multi-trait product parity (#6).
-    let variants = vec![vec![(0, 1.0), (3, 1.0), (7, 2.0)], vec![(0, 1.0), (3, 1.0)]];
-    let graph = PhasedHaplotypeGraph::build(10, &variants);
+    // Verify kodama-style PhasedHaplotypeGraph exact multi-trait product parity (#6) + duplicate summing.
+    let variants = vec![
+        vec![(0, 1.0), (3, 1.0), (7, 2.0)],
+        vec![(0, 1.0), (3, 1.0)],
+        vec![(3, 1.0), (3, 1.0)],
+    ];
+    let graph = PhasedHaplotypeGraph::build(10, &variants).unwrap();
     let traits = vec![(0..10).map(f64::from).collect::<Vec<_>>()];
     let prod = graph.multiply_traits(&traits).unwrap();
     assert!((prod[0][0] - (0.0 + 3.0 + 14.0)).abs() < 1e-12);
     assert!((prod[1][0] - (0.0 + 3.0)).abs() < 1e-12);
+    assert!((prod[2][0] - 6.0).abs() < 1e-12);
 }

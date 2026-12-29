@@ -195,7 +195,9 @@ pub fn run_dark_gene_svqtl(
         let sigma2 = (rss / df).max(1e-30);
         let se = (sigma2 / sum_gg).sqrt();
         let t_stat = beta / se;
-        let p_value = two_sided_normal_p(t_stat);
+        let p_value = crate::analytics_stats::StudentT::new(df)
+            .two_sided_p(t_stat)
+            .clamp(1e-300, 1.0);
         let r_squared = (1.0 - (rss / total_ss)).clamp(0.0, 1.0);
 
         let bubble_key = format!("{:?}", allele.anchor);
@@ -263,30 +265,68 @@ pub struct PhasedHaplotypeGraph {
 
 impl PhasedHaplotypeGraph {
     /// Builds a compressed phased-haplotype graph from `variant_genotypes` (each variant is a
-    /// slice of `(sample_idx, dosage)` for phased hard-call carriers `dosage in {1.0, 2.0}`).
-    #[must_use]
-    pub fn build(n_samples: usize, variant_genotypes: &[Vec<(u32, f64)>]) -> Self {
+    /// slice of `(sample_idx, dosage)` with `sample_idx < n_samples` and finite dosage in
+    /// `{0.0, 1.0, 2.0}`). Duplicate entries for the same sample are summed rather than dropped.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if any sample index is out of bounds (`>= n_samples`), if any
+    /// dosage is non-finite or not in `{0.0, 1.0, 2.0}`, or if a sample's summed dosage exceeds
+    /// `2.0`.
+    pub fn build(
+        n_samples: usize,
+        variant_genotypes: &[Vec<(u32, f64)>],
+    ) -> Result<Self, CoreError> {
         let mut clade_index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
         let mut clades: Vec<Vec<u32>> = Vec::new();
         let mut variant_postings = Vec::with_capacity(variant_genotypes.len());
 
-        for entries in variant_genotypes {
-            // Split het (1.0) and hom-alt (2.0) carrier sets to deduplicate shared haplotypes.
-            let mut by_weight: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+        for (v_idx, entries) in variant_genotypes.iter().enumerate() {
+            let mut per_sample: BTreeMap<u32, u8> = BTreeMap::new();
             for &(sample, dos) in entries {
-                let w = if (dos - 2.0).abs() < 1e-9 {
-                    2_u8
+                let s_usize = usize::try_from(sample).map_err(|_| {
+                    CoreError::Codec(format!("sample index {sample} overflows usize"))
+                })?;
+                if s_usize >= n_samples {
+                    return Err(CoreError::Codec(format!(
+                        "variant {v_idx}: sample index {sample} out of bounds (n_samples={n_samples})"
+                    )));
+                }
+                if !dos.is_finite() {
+                    return Err(CoreError::Codec(format!(
+                        "variant {v_idx}: non-finite dosage for sample {sample}"
+                    )));
+                }
+                let add_w = if dos.abs() < 1e-9 {
+                    0_u8
                 } else if (dos - 1.0).abs() < 1e-9 {
                     1_u8
+                } else if (dos - 2.0).abs() < 1e-9 {
+                    2_u8
                 } else {
-                    continue;
+                    return Err(CoreError::Codec(format!(
+                        "variant {v_idx}: unsupported non-integer dosage {dos} for sample {sample} (expected 0, 1, or 2)"
+                    )));
                 };
-                by_weight.entry(w).or_default().push(sample);
+                if add_w > 0 {
+                    let slot = per_sample.entry(sample).or_insert(0);
+                    *slot = slot.saturating_add(add_w);
+                    if *slot > 2 {
+                        return Err(CoreError::Codec(format!(
+                            "variant {v_idx}: summed dosage {} for sample {sample} exceeds diploid max 2",
+                            *slot
+                        )));
+                    }
+                }
+            }
+
+            let mut by_weight: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+            for (sample, w) in per_sample {
+                if w > 0 {
+                    by_weight.entry(w).or_default().push(sample);
+                }
             }
             let mut refs = Vec::new();
-            for (w, mut members) in by_weight {
-                members.sort_unstable();
-                members.dedup();
+            for (w, members) in by_weight {
                 if members.is_empty() {
                     continue;
                 }
@@ -302,11 +342,11 @@ impl PhasedHaplotypeGraph {
             }
             variant_postings.push(refs);
         }
-        Self {
+        Ok(Self {
             n_samples,
             clades,
             variant_postings,
-        }
+        })
     }
 
     /// Number of unique deduplicated haplotype clades stored in the graph.
@@ -362,6 +402,7 @@ impl PhasedHaplotypeGraph {
     }
 }
 
+/// Modified Gram-Schmidt QR with 2-pass re-orthogonalization and relative scale tolerance.
 fn orthonormal_covariate_basis(n: usize, covariates: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let mut cols: Vec<Vec<f64>> = Vec::with_capacity(1 + covariates.len());
     cols.push(vec![1.0_f64; n]);
@@ -370,14 +411,22 @@ fn orthonormal_covariate_basis(n: usize, covariates: &[Vec<f64>]) -> Vec<Vec<f64
     }
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
     for mut v in cols {
-        for q in &basis {
-            let dot: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
-            for (vi, &qi) in v.iter_mut().zip(q.iter()) {
-                *vi -= dot * qi;
+        let orig_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if orig_norm <= 1e-15 {
+            continue;
+        }
+        // Two passes of modified Gram-Schmidt eliminate catastrophic cancellation on collinear
+        // or large-magnitude covariates (e.g. timestamps, PCs, PEER factors).
+        for _ in 0..2 {
+            for q in &basis {
+                let dot: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+                for (vi, &qi) in v.iter_mut().zip(q.iter()) {
+                    *vi -= dot * qi;
+                }
             }
         }
         let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-10 {
+        if norm > 1e-8 * orig_norm {
             for vi in &mut v {
                 *vi /= norm;
             }
@@ -424,21 +473,6 @@ fn apply_bh_fdr(hits: &mut [SvQtlHit]) {
             hit.q_value = min_q;
         }
     }
-}
-
-/// Two-sided standard-normal tail p-value via Abramowitz-Stegun `erfc` approximation.
-fn two_sided_normal_p(z: f64) -> f64 {
-    let x = z.abs() / std::f64::consts::SQRT_2;
-    erfc_approx(x).clamp(1e-300, 1.0)
-}
-
-fn erfc_approx(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    (poly * (-x * x).exp()).clamp(0.0, 2.0)
 }
 
 fn encode_uid_hex(uid: &AlleleUid) -> String {
@@ -527,8 +561,17 @@ mod tests {
             vec![(0, 1.0), (2, 1.0)], // shares clade [0, 2] with variant 0!
             vec![(1, 2.0), (5, 2.0)],
         ];
-        let graph = PhasedHaplotypeGraph::build(8, &variants);
+        let graph = PhasedHaplotypeGraph::build(8, &variants).unwrap();
         assert!(graph.clade_count() <= 3);
+
+        // Duplicate entries for the same sample sum cleanly (1.0 + 1.0 == 2.0) and out-of-bounds fails.
+        let dup = PhasedHaplotypeGraph::build(8, &[vec![(3, 1.0), (3, 1.0)]]).unwrap();
+        let sum_dup = dup
+            .multiply_traits(&[vec![0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0]])
+            .unwrap();
+        assert!((sum_dup[0][0] - 14.0).abs() < 1e-12);
+        assert!(PhasedHaplotypeGraph::build(4, &[vec![(9, 1.0)]]).is_err());
+        assert!(PhasedHaplotypeGraph::build(4, &[vec![(1, 0.5)]]).is_err());
 
         let traits = vec![
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],

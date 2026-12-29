@@ -1,17 +1,16 @@
 //! GA4GH Data Use Ontology (`DUO`) / dbGaP Consent RBAC registry (`WCON\x01`).
 //!
-//! Compiles per-subject DUO consent codes (`GRU`, `HMB`, `DS-*`, `POA`, `NPU`, `IRB`, `GSO`,
-//! `COL`, `PUB`, `GS-*`) directly into per-stripe subject masks so Axis-3 `AN`/`AC` queries and
-//! stateless Beacon v2 endpoints enforce strict deny-by-default data-use compliance without
-//! patient-level leakage.
+//! Compiles per-subject DUO consent codes (`GRU`, `HMB`, `DS-*`, `POA`, `NPU`, `NCU`, `NPUNCU`,
+//! `IRB`, `GSO`, `MOR`, `COL`, `PUB`, `GS-*`) directly into per-stripe subject masks so Axis-3
+//! `AN`/`AC` queries and stateless Beacon v2 endpoints enforce strict deny-by-default data-use
+//! compliance without patient-level leakage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::duo_registry::{ConsentMask, ConsentRegistry};
 use crate::error::CoreError;
-use crate::ids::{GlobalSubjectId, LocalSubjectId, SubjectStripeId};
-use crate::wire::{WireCursor, WireWriter};
 
 /// Binary magic header for serialized [`ConsentRegistry`] blobs (`WCON\x01`).
 pub const MAGIC_CONSENT_V1: [u8; 8] = *b"WCON\x01\x00\x00\x00";
@@ -28,12 +27,18 @@ pub enum DuoCode {
     Ds(String),
     /// `DUO:0000011` — Population Origins or Ancestry Research Only (`POA`).
     Poa,
-    /// `DUO:0000018` — Not-for-Profit Use Only (`NPU`).
+    /// `DUO:0000045` — Not-for-Profit Organization Use Only (`NPU`).
     Npu,
+    /// `DUO:0000046` — Non-Commercial Use Only (`NCU`).
+    Ncu,
+    /// `DUO:0000018` — Not-for-Profit, Non-Commercial Use Only (`NPUNCU`).
+    NpuNcu,
     /// `DUO:0000021` — Ethics Approval Required (`IRB`).
     Irb,
-    /// `DUO:0000024` — Genetic Studies Only (`GSO`).
+    /// `DUO:0000016` — Genetic Studies Only (`GSO`).
     Gso,
+    /// `DUO:0000024` — Publication Moratorium (`MOR`, fail-closed unless explicitly lifted).
+    Mor,
     /// `DUO:0000020` — Collaboration Required (`COL`).
     Col,
     /// `DUO:0000019` — Publication Required (`PUB`).
@@ -43,8 +48,8 @@ pub enum DuoCode {
 }
 
 impl DuoCode {
-    /// Parses a short DUO/dbGaP code string (e.g. `"GRU"`, `"HMB"`, `"DS-CA"`, `"NPU"`, `"IRB"`,
-    /// `"DUO:0000042"`, `"GS-EU"`).
+    /// Parses a single DUO/dbGaP code token (`GRU`, `HMB`, `DS-CA`, `NPU`, `NCU`, `NPUNCU`,
+    /// `IRB`, `GSO`, `MOR`, `COL`, `PUB`, `GS-EU`, or official `DUO:0000xxx` CURIEs).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if the code string is unrecognized or missing its qualifier.
@@ -55,9 +60,12 @@ impl DuoCode {
             "GRU" | "DUO:0000042" => Ok(Self::Gru),
             "HMB" | "DUO:0000006" => Ok(Self::Hmb),
             "POA" | "DUO:0000011" => Ok(Self::Poa),
-            "NPU" | "DUO:0000018" => Ok(Self::Npu),
+            "NPU" | "DUO:0000045" => Ok(Self::Npu),
+            "NCU" | "DUO:0000046" => Ok(Self::Ncu),
+            "NPUNCU" | "DUO:0000018" => Ok(Self::NpuNcu),
             "IRB" | "DUO:0000021" => Ok(Self::Irb),
-            "GSO" | "DUO:0000024" => Ok(Self::Gso),
+            "GSO" | "DUO:0000016" => Ok(Self::Gso),
+            "MOR" | "DUO:0000024" => Ok(Self::Mor),
             "COL" | "DUO:0000020" => Ok(Self::Col),
             "PUB" | "DUO:0000019" => Ok(Self::Pub),
             _ => {
@@ -80,7 +88,7 @@ impl DuoCode {
         }
     }
 
-    /// Returns the canonical short DUO representation (e.g. `"GRU"`, `"DS-CA"`, `"NPU"`).
+    /// Returns the canonical short DUO representation (e.g. `"GRU"`, `"DS-CA"`, `"NPUNCU"`).
     #[must_use]
     pub fn canonical_label(&self) -> String {
         match self {
@@ -89,8 +97,11 @@ impl DuoCode {
             Self::Ds(d) => format!("DS-{d}"),
             Self::Poa => "POA".to_owned(),
             Self::Npu => "NPU".to_owned(),
+            Self::Ncu => "NCU".to_owned(),
+            Self::NpuNcu => "NPUNCU".to_owned(),
             Self::Irb => "IRB".to_owned(),
             Self::Gso => "GSO".to_owned(),
+            Self::Mor => "MOR".to_owned(),
             Self::Col => "COL".to_owned(),
             Self::Pub => "PUB".to_owned(),
             Self::Gs(g) => format!("GS-{g}"),
@@ -105,9 +116,12 @@ impl DuoCode {
             Self::Hmb => "DUO:0000006",
             Self::Ds(_) => "DUO:0000007",
             Self::Poa => "DUO:0000011",
-            Self::Npu => "DUO:0000018",
+            Self::Npu => "DUO:0000045",
+            Self::Ncu => "DUO:0000046",
+            Self::NpuNcu => "DUO:0000018",
             Self::Irb => "DUO:0000021",
-            Self::Gso => "DUO:0000024",
+            Self::Gso => "DUO:0000016",
+            Self::Mor => "DUO:0000024",
             Self::Col => "DUO:0000020",
             Self::Pub => "DUO:0000019",
             Self::Gs(_) => "DUO:0000022",
@@ -121,30 +135,98 @@ impl DuoCode {
     }
 }
 
+/// Splits comma/plus/semicolon/whitespace-separated tokens AND dbGaP hyphen-chained modifier
+/// suffixes such as `"HMB-IRB-NPU"` or `"DS-CA-IRB-NPU"` into individual [`DuoCode`]s.
+fn parse_duo_spec_tokens(spec: &str) -> Result<Vec<DuoCode>, CoreError> {
+    let mut codes = Vec::new();
+    for raw_tok in spec
+        .split([',', '+', ';', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let upper = raw_tok.to_ascii_uppercase();
+        if let Ok(single) = DuoCode::parse(&upper) {
+            // Check if a hyphenated `DS-...` or `GS-...` actually carries trailing dbGaP modifiers
+            // like `DS-CA-IRB-NPU` or `HMB-IRB-NPU`.
+            if let Some(expanded) = try_expand_dbgap_chain(&upper)? {
+                codes.extend(expanded);
+            } else {
+                codes.push(single);
+            }
+            continue;
+        }
+        if let Some(expanded) = try_expand_dbgap_chain(&upper)? {
+            codes.extend(expanded);
+        } else {
+            return Err(CoreError::Codec(format!(
+                "unrecognized DUO code token {raw_tok:?}"
+            )));
+        }
+    }
+    Ok(codes)
+}
+
+fn is_known_suffix_modifier(tok: &str) -> bool {
+    matches!(
+        tok,
+        "NPU" | "NCU" | "NPUNCU" | "IRB" | "GSO" | "MOR" | "COL" | "PUB"
+    )
+}
+
+fn try_expand_dbgap_chain(upper: &str) -> Result<Option<Vec<DuoCode>>, CoreError> {
+    if !upper.contains('-') {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = upper.split('-').collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    // Peel known trailing modifier segments (`-IRB`, `-NPU`, `-NCU`, `-NPUNCU`, `-GSO`, `-MOR`, `-COL`, `-PUB`, `-GS-<reg>`).
+    let mut mods = Vec::new();
+    let mut end = parts.len();
+    while end > 1 {
+        let last = parts.get(end - 1).copied().unwrap_or_default();
+        if is_known_suffix_modifier(last) {
+            mods.push(DuoCode::parse(last)?);
+            end -= 1;
+        } else if end > 2 && parts.get(end - 2).copied() == Some("GS") && !last.is_empty() {
+            mods.push(DuoCode::Gs(last.to_owned()));
+            end -= 2;
+        } else {
+            break;
+        }
+    }
+    if mods.is_empty() {
+        return Ok(None);
+    }
+    let head = parts.get(..end).unwrap_or_default().join("-");
+    let primary = DuoCode::parse(&head)?;
+    mods.reverse();
+    let mut out = Vec::with_capacity(1 + mods.len());
+    out.push(primary);
+    out.extend(mods);
+    Ok(Some(out))
+}
+
 /// Consent policy attached to one subject (one primary scope + zero or more mandatory modifiers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubjectConsent {
     /// Primary research-use category (`GRU`, `HMB`, `DS-*`, or `POA`).
     pub primary: DuoCode,
-    /// Mandatory modifiers (`NPU`, `IRB`, `GSO`, `COL`, `PUB`, `GS-*`).
+    /// Mandatory modifiers (`NPU`, `NCU`, `NPUNCU`, `IRB`, `GSO`, `MOR`, `COL`, `PUB`, `GS-*`).
     pub modifiers: BTreeSet<DuoCode>,
 }
 
 impl SubjectConsent {
-    /// Parses a comma- or plus-separated DUO consent group string such as `"GRU"`,
-    /// `"HMB-IRB-NPU"`, or `"DS-CA,IRB,NPU"`.
+    /// Parses a DUO / dbGaP consent group string (`"GRU"`, `"HMB-IRB-NPU"`, `"DS-CA-IRB-NPU"`,
+    /// `"DS-CA,NPUNCU,IRB"`).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] if no valid primary DUO code is present or any token is invalid.
     pub fn parse(spec: &str) -> Result<Self, CoreError> {
         let mut primary: Option<DuoCode> = None;
         let mut modifiers = BTreeSet::new();
-        for token in spec
-            .split([',', '+', ';', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let code = DuoCode::parse(token)?;
+        for code in parse_duo_spec_tokens(spec)? {
             if code.is_primary() {
                 if primary.is_some() {
                     return Err(CoreError::Codec(format!(
@@ -161,10 +243,48 @@ impl SubjectConsent {
                 "missing primary DUO code (GRU/HMB/DS-*/POA) in {spec:?}"
             ))
         })?;
-        Ok(Self { primary, modifiers })
+        let consent = Self { primary, modifiers };
+        consent.validate()?;
+        Ok(consent)
     }
 
-    /// Evaluates whether `request` is authorized to include this subject.
+    /// Validates structural invariants (primary must be primary; modifiers must not contain
+    /// primary codes or empty qualifiers).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] on invalid consent policy structure.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !self.primary.is_primary() {
+            return Err(CoreError::Codec(format!(
+                "consent primary {:?} is not a primary DUO scope",
+                self.primary
+            )));
+        }
+        if let DuoCode::Ds(ref d) = self.primary
+            && d.trim().is_empty()
+        {
+            return Err(CoreError::Codec(
+                "empty disease qualifier in DS consent".to_owned(),
+            ));
+        }
+        for m in &self.modifiers {
+            if m.is_primary() {
+                return Err(CoreError::Codec(format!(
+                    "primary DUO code {m:?} is not permitted in modifiers"
+                )));
+            }
+            if let DuoCode::Gs(g) = m
+                && g.trim().is_empty()
+            {
+                return Err(CoreError::Codec(
+                    "empty geography qualifier in GS modifier".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates whether `request` is authorized to include this subject (strict fail-closed).
     #[must_use]
     pub fn permits(&self, request: &AccessRequest) -> bool {
         let primary_ok = match &self.primary {
@@ -189,15 +309,19 @@ impl SubjectConsent {
         for modifier in &self.modifiers {
             let ok = match modifier {
                 DuoCode::Npu => request.non_profit,
+                DuoCode::Ncu => request.non_commercial,
+                DuoCode::NpuNcu => request.non_profit && request.non_commercial,
                 DuoCode::Irb => request.irb_approved,
                 DuoCode::Gso => request.genetic_studies_only,
+                DuoCode::Mor => request.moratorium_lifted,
                 DuoCode::Col => request.collaboration_approved,
                 DuoCode::Pub => request.publication_agreed,
                 DuoCode::Gs(region) => request
                     .geography
                     .as_deref()
                     .is_some_and(|g| g.eq_ignore_ascii_case(region)),
-                _ => true,
+                // Fail closed on any unexpected/primary code inside modifiers!
+                DuoCode::Gru | DuoCode::Hmb | DuoCode::Ds(_) | DuoCode::Poa => false,
             };
             if !ok {
                 return false;
@@ -222,30 +346,38 @@ pub enum ResearchPurpose {
 }
 
 /// Caller's attested DUO access claims evaluated against [`ConsentRegistry`].
+///
+/// All privilege/attestation booleans default strictly to `false` (fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent GA4GH DUO modifier attestations"
 )]
 pub struct AccessRequest {
-    /// Caller's research purpose.
+    /// Caller's verified research purpose.
     pub purpose: ResearchPurpose,
     /// Approved disease codes (e.g. `["CA", "MONDO:0005015"]`) for `DS-*` access.
     #[serde(default)]
     pub disease_codes: BTreeSet<String>,
-    /// Caller is a non-profit organization (`NPU`).
+    /// Caller is a not-for-profit organization (`NPU`, `DUO:0000045`).
     #[serde(default)]
     pub non_profit: bool,
-    /// Caller holds valid IRB / ethics committee approval (`IRB`).
+    /// Caller's use is strictly non-commercial (`NCU`, `DUO:0000046`; `NPUNCU` requires both).
+    #[serde(default)]
+    pub non_commercial: bool,
+    /// Caller holds valid IRB / ethics committee approval (`IRB`, `DUO:0000021`).
     #[serde(default)]
     pub irb_approved: bool,
-    /// Study is restricted to genetic research (`GSO`).
-    #[serde(default = "default_true")]
+    /// Study is restricted to genetic research (`GSO`, `DUO:0000016`, defaults `false`).
+    #[serde(default)]
     pub genetic_studies_only: bool,
-    /// Data-generator collaboration approved (`COL`).
+    /// Publication moratorium (`MOR`, `DUO:0000024`) has expired or been explicitly waived.
+    #[serde(default)]
+    pub moratorium_lifted: bool,
+    /// Data-generator collaboration approved (`COL`, `DUO:0000020`).
     #[serde(default)]
     pub collaboration_approved: bool,
-    /// Caller agrees to make results publicly available (`PUB`).
+    /// Caller agrees to make results publicly available (`PUB`, `DUO:0000019`).
     #[serde(default)]
     pub publication_agreed: bool,
     /// Caller's jurisdiction / region code (e.g. `"EU"`, `"DE"`) for `GS-*`.
@@ -253,38 +385,32 @@ pub struct AccessRequest {
     pub geography: Option<String>,
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 impl AccessRequest {
-    /// General-research request with no extra attestations (lowest privilege: `GRU` only).
+    /// General-research request with zero extra attestations (lowest privilege: `GRU` only).
     #[must_use]
-    pub fn general() -> Self {
+    pub const fn general() -> Self {
         Self {
             purpose: ResearchPurpose::General,
             disease_codes: BTreeSet::new(),
             non_profit: false,
+            non_commercial: false,
             irb_approved: false,
-            genetic_studies_only: true,
+            genetic_studies_only: false,
+            moratorium_lifted: false,
             collaboration_approved: false,
             publication_agreed: false,
             geography: None,
         }
     }
 
-    /// Parses a compact DUO claim header/flag string like `"HMB,IRB,NPU"` or `"DS-CA,IRB"`.
+    /// Parses a DUO/dbGaP claim string (`"HMB-IRB-NPU"`, `"DS-CA,NPUNCU,IRB"`).
     ///
     /// # Errors
     /// Returns [`CoreError::Codec`] on unrecognized DUO tokens.
     pub fn from_duo_codes(spec: &str) -> Result<Self, CoreError> {
         let mut req = Self::general();
-        for token in spec
-            .split([',', '+', ';', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            match DuoCode::parse(token)? {
+        for code in parse_duo_spec_tokens(spec)? {
+            match code {
                 DuoCode::Gru => req.purpose = ResearchPurpose::General,
                 DuoCode::Hmb => req.purpose = ResearchPurpose::HealthBiomedical,
                 DuoCode::Ds(d) => {
@@ -293,8 +419,14 @@ impl AccessRequest {
                 }
                 DuoCode::Poa => req.purpose = ResearchPurpose::PopulationAncestry,
                 DuoCode::Npu => req.non_profit = true,
+                DuoCode::Ncu => req.non_commercial = true,
+                DuoCode::NpuNcu => {
+                    req.non_profit = true;
+                    req.non_commercial = true;
+                }
                 DuoCode::Irb => req.irb_approved = true,
                 DuoCode::Gso => req.genetic_studies_only = true,
+                DuoCode::Mor => req.moratorium_lifted = true,
                 DuoCode::Col => req.collaboration_approved = true,
                 DuoCode::Pub => req.publication_agreed = true,
                 DuoCode::Gs(g) => req.geography = Some(g),
@@ -302,189 +434,53 @@ impl AccessRequest {
         }
         Ok(req)
     }
-}
 
-/// Compiled authorization verdict over a [`ConsentRegistry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsentMask {
-    /// Authorized local subjects grouped by stripe (ready to populate `CascadeConfig::cohort_mask`).
-    pub by_stripe: BTreeMap<SubjectStripeId, Vec<LocalSubjectId>>,
-    /// Total authorized subjects.
-    pub authorized_count: u64,
-    /// Total registered subjects in the registry.
-    pub total_registered: u64,
-    /// `true` whenever at least one registered subject is excluded (signals callers to bypass
-    /// precomputed whole-cohort `.wsum` summaries and evaluate the masked Axis-3 cascade!).
-    pub is_restricted: bool,
-}
-
-/// Per-store GA4GH DUO consent registry mapping subjects to [`SubjectConsent`].
-///
-/// Strict deny-by-default: any subject absent from the registry is excluded when DUO enforcement
-/// is enabled.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsentRegistry {
-    entries: BTreeMap<GlobalSubjectId, SubjectConsent>,
-}
-
-impl ConsentRegistry {
-    /// Creates an empty consent registry.
+    /// Returns the strict intersection of `self` (verified identity claims) with `requested`
+    /// (caller-supplied narrowing filter): can NEVER escalate purpose, add unverified disease
+    /// codes, or enable unverified boolean attestations.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
-    }
-
-    /// Registers or updates `subject`'s DUO consent policy.
-    pub fn set_consent(&mut self, subject: GlobalSubjectId, consent: SubjectConsent) {
-        self.entries.insert(subject, consent);
-    }
-
-    /// Revokes / removes `subject` from the registry (immediately denying future access).
-    pub fn revoke(&mut self, subject: GlobalSubjectId) -> bool {
-        self.entries.remove(&subject).is_some()
-    }
-
-    /// Returns `subject`'s consent policy, if registered.
-    #[must_use]
-    pub fn get(&self, subject: GlobalSubjectId) -> Option<&SubjectConsent> {
-        self.entries.get(&subject)
-    }
-
-    /// Total number of subjects with consent entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` when no subjects are registered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Evaluates `request` against all registered subjects and compiles a per-stripe
-    /// [`ConsentMask`].
-    #[must_use]
-    pub fn authorize(&self, request: &AccessRequest) -> ConsentMask {
-        let mut by_stripe: BTreeMap<SubjectStripeId, Vec<LocalSubjectId>> = BTreeMap::new();
-        let mut authorized_count = 0_u64;
-        for (&subject, consent) in &self.entries {
-            if consent.permits(request)
-                && let Ok(stripe) = subject.stripe_id()
-            {
-                let local = subject.local_id();
-                by_stripe.entry(stripe).or_default().push(local);
-                authorized_count = authorized_count.saturating_add(1);
+    pub fn narrow(&self, requested: &Self) -> Self {
+        let purpose = match (self.purpose, requested.purpose) {
+            (ResearchPurpose::PopulationAncestry, ResearchPurpose::PopulationAncestry) => {
+                ResearchPurpose::PopulationAncestry
             }
-        }
-        let total_registered = u64::try_from(self.entries.len()).unwrap_or(u64::MAX);
-        ConsentMask {
-            by_stripe,
-            authorized_count,
-            total_registered,
-            is_restricted: authorized_count < total_registered,
-        }
-    }
-
-    /// Encodes the registry in `WCON\x01` binary wire format (magic + u32 JSON length + UTF-8 JSON + CRC32).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] or [`CoreError::IntegerOverflow`] on serialization failure.
-    pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
-        let json = serde_json::to_vec(self)
-            .map_err(|e| CoreError::Codec(format!("encode WCON consent registry: {e}")))?;
-        let json_len = u32::try_from(json.len()).map_err(|_| CoreError::IntegerOverflow {
-            context: "WCON consent payload length",
-        })?;
-        let mut w = WireWriter::with_capacity(16 + json.len());
-        w.write_raw(&MAGIC_CONSENT_V1);
-        w.write_u32(json_len);
-        w.write_raw(&json);
-        let crc = w.crc32();
-        w.write_u32(crc);
-        Ok(w.into_bytes())
-    }
-
-    /// Decodes a `WCON\x01` binary consent registry, verifying magic and CRC32 checksum.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::InvalidMagic`], [`CoreError::ChecksumMismatch`], or [`CoreError::Codec`].
-    pub fn decode_wire(bytes: &[u8]) -> Result<Self, CoreError> {
-        if bytes.len() < 16 {
-            return Err(CoreError::WireEof {
-                needed: 16,
-                remaining: bytes.len(),
-            });
-        }
-        let body_len = bytes.len() - 4;
-        let (body, crc_slice) = bytes.split_at(body_len);
-        let expected_crc = {
-            let mut arr = [0_u8; 4];
-            arr.copy_from_slice(crc_slice);
-            u32::from_le_bytes(arr)
+            (ResearchPurpose::General | ResearchPurpose::PopulationAncestry, _)
+            | (_, ResearchPurpose::General | ResearchPurpose::PopulationAncestry) => {
+                ResearchPurpose::General
+            }
+            (ResearchPurpose::HealthBiomedical, _) | (_, ResearchPurpose::HealthBiomedical) => {
+                ResearchPurpose::HealthBiomedical
+            }
+            (ResearchPurpose::DiseaseSpecific, ResearchPurpose::DiseaseSpecific) => {
+                ResearchPurpose::DiseaseSpecific
+            }
         };
-        let actual_crc = crc32fast::hash(body);
-        if actual_crc != expected_crc {
-            return Err(CoreError::ChecksumMismatch {
-                expected: expected_crc,
-                actual: actual_crc,
-            });
+        let disease_codes = self
+            .disease_codes
+            .iter()
+            .filter(|d| {
+                requested
+                    .disease_codes
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(d))
+            })
+            .cloned()
+            .collect();
+        let geography = match (&self.geography, &requested.geography) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Some(a.clone()),
+            _ => None,
+        };
+        Self {
+            purpose,
+            disease_codes,
+            non_profit: self.non_profit && requested.non_profit,
+            non_commercial: self.non_commercial && requested.non_commercial,
+            irb_approved: self.irb_approved && requested.irb_approved,
+            genetic_studies_only: self.genetic_studies_only && requested.genetic_studies_only,
+            moratorium_lifted: self.moratorium_lifted && requested.moratorium_lifted,
+            collaboration_approved: self.collaboration_approved && requested.collaboration_approved,
+            publication_agreed: self.publication_agreed && requested.publication_agreed,
+            geography,
         }
-        let mut cur = WireCursor::new(body);
-        cur.expect_magic(MAGIC_CONSENT_V1)?;
-        let json_len =
-            usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
-                context: "WCON JSON length",
-            })?;
-        let json = cur.read_slice(json_len)?;
-        serde_json::from_slice(json)
-            .map_err(|e| CoreError::Codec(format!("decode WCON consent registry: {e}")))
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duo_rbac_enforces_primary_and_modifier_codes() {
-        let mut reg = ConsentRegistry::new();
-        reg.set_consent(GlobalSubjectId(1), SubjectConsent::parse("GRU").unwrap());
-        reg.set_consent(
-            GlobalSubjectId(2),
-            SubjectConsent::parse("HMB,IRB").unwrap(),
-        );
-        reg.set_consent(
-            GlobalSubjectId(3),
-            SubjectConsent::parse("DS-CA,NPU,IRB,GS-EU").unwrap(),
-        );
-
-        // Unprivileged general researcher gets only subject 1 (GRU).
-        let gru_mask = reg.authorize(&AccessRequest::general());
-        assert_eq!(gru_mask.authorized_count, 1);
-        assert!(gru_mask.is_restricted);
-
-        // HMB + IRB gets subjects 1 & 2, still excludes DS-CA subject 3.
-        let hmb_req = AccessRequest::from_duo_codes("HMB,IRB").unwrap();
-        let hmb_mask = reg.authorize(&hmb_req);
-        assert_eq!(hmb_mask.authorized_count, 2);
-        assert!(hmb_mask.is_restricted);
-
-        // Disease-specific CA + NPU + IRB + EU gets all 3 subjects.
-        let ds_req = AccessRequest::from_duo_codes("DS-CA,NPU,IRB,GS-EU").unwrap();
-        let ds_mask = reg.authorize(&ds_req);
-        assert_eq!(ds_mask.authorized_count, 3);
-        assert!(!ds_mask.is_restricted);
-
-        // Wrong geography (US) excludes subject 3.
-        let wrong_geo = AccessRequest::from_duo_codes("DS-CA,NPU,IRB,GS-US").unwrap();
-        assert_eq!(reg.authorize(&wrong_geo).authorized_count, 2);
-
-        // WCON\x01 wire round-trip.
-        let wire = reg.encode_wire().unwrap();
-        assert_eq!(ConsentRegistry::decode_wire(&wire).unwrap(), reg);
     }
 }

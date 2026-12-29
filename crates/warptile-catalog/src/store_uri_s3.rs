@@ -1,92 +1,58 @@
 //! Pure-Rust `#![forbid(unsafe_code)]` AWS S3 / `MinIO` / Ceph RGW / Cloudflare R2
-//! [`ObjectStore`] implementation with `SigV4` signing, conditional CAS (`If-None-Match: *` /
-//! `If-Match`), and parallel `get_ranges`.
+//! [`ObjectStore`] implementation with RFC 3986 `SigV4` signing, paginated `ListObjectsV2`,
+//! HTTP 206 `Content-Range` verification, conditional CAS (`If-None-Match: *` / `If-Match`),
+//! redacted credentials, no-redirect client policy, bounded retries, and parallel `get_ranges`.
 
 use std::fmt;
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use aws_lc_rs::hmac;
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, BoxStream};
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result as OsResult, UpdateVersion,
+    Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, Result as OsResult, UpdateVersion,
 };
-use reqwest::header::{AUTHORIZATION, ETAG, HOST, IF_MATCH, IF_NONE_MATCH, RANGE};
-use sha2::{Digest as _, Sha256};
+use reqwest::StatusCode;
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HOST, IF_MATCH, IF_NONE_MATCH,
+    LAST_MODIFIED, RANGE,
+};
 use url::Url;
 
-/// Configuration for [`S3ObjectStore`] (AWS S3, `MinIO`, Ceph RGW, Cloudflare R2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct S3StoreConfig {
-    /// Target bucket name.
-    pub bucket: String,
-    /// Optional custom endpoint URL (e.g. `http://127.0.0.1:9000` for `MinIO` or R2 endpoint).
-    pub endpoint: Option<String>,
-    /// AWS region (defaults to `"us-east-1"` or `AWS_REGION`).
-    pub region: String,
-    /// Whether plaintext `http://` endpoints are permitted (required for local `MinIO` / mocks).
-    pub allow_http: bool,
-    /// Optional AWS access key ID (if omitted, requests are unsigned / anonymous).
-    pub access_key_id: Option<String>,
-    /// Optional AWS secret access key.
-    pub secret_access_key: Option<String>,
-    /// Optional temporary STS session token.
-    pub session_token: Option<String>,
-}
+pub use crate::store_uri_s3_wire::S3StoreConfig;
+use crate::store_uri_s3_wire::{
+    ListV2Page, compute_sigv4_authorization, encode_canonical_query, parse_content_range,
+    parse_http_last_modified, parse_list_v2_xml, s3_err, sha256_hex, sigv4_uri_encode,
+    utc_amz_timestamps, verify_bounded_content_range,
+};
 
-impl S3StoreConfig {
-    /// Builds an [`S3StoreConfig`] for `bucket`, populating credentials/endpoint/region from
-    /// standard environment variables (`AWS_ENDPOINT_URL`, `AWS_REGION`, `AWS_ALLOW_HTTP`,
-    /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) with explicit overrides.
-    #[must_use]
-    pub fn from_env(
-        bucket: impl Into<String>,
-        endpoint: Option<String>,
-        region: Option<String>,
-        allow_http: Option<bool>,
-    ) -> Self {
-        let env_endpoint = std::env::var("AWS_ENDPOINT_URL")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let env_region = std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .ok()
-            .filter(|s| !s.is_empty());
-        let env_allow_http = std::env::var("AWS_ALLOW_HTTP")
-            .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-        Self {
-            bucket: bucket.into(),
-            endpoint: endpoint.or(env_endpoint),
-            region: region
-                .or(env_region)
-                .unwrap_or_else(|| "us-east-1".to_owned()),
-            allow_http: allow_http.unwrap_or(env_allow_http),
-            access_key_id: std::env::var("AWS_ACCESS_KEY_ID")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            secret_access_key: std::env::var("AWS_SECRET_ACCESS_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            session_token: std::env::var("AWS_SESSION_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
-        }
-    }
-}
+const MAX_RETRIES: u32 = 3;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// S3-compatible [`ObjectStore`] supporting AWS S3, `MinIO`, Ceph RGW, and Cloudflare R2.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct S3ObjectStore {
     client: reqwest::Client,
     config: S3StoreConfig,
     base_url: Url,
     path_style: bool,
+}
+
+impl fmt::Debug for S3ObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3ObjectStore")
+            .field("config", &self.config)
+            .field("base_url", &self.base_url.as_str())
+            .field("path_style", &self.path_style)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Display for S3ObjectStore {
@@ -123,7 +89,11 @@ impl S3ObjectStore {
                 "HTTP S3 endpoint requires allow_http=true (or AWS_ALLOW_HTTP=1)",
             ));
         }
+        // Disable redirects so SigV4 Authorization headers are never leaked across redirects.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| s3_err(format!("build S3 HTTP client: {e}")))?;
         Ok(Self {
@@ -134,28 +104,38 @@ impl S3ObjectStore {
         })
     }
 
-    fn object_url(&self, location: &ObjPath) -> Url {
+    fn build_url(&self, raw_path: &str, query_pairs: &[(&str, &str)]) -> (Url, String, String) {
+        let canonical_uri = sigv4_uri_encode(raw_path, false);
+        let canonical_query = encode_canonical_query(query_pairs);
         let mut url = self.base_url.clone();
+        url.set_path(&canonical_uri);
+        if canonical_query.is_empty() {
+            url.set_query(None);
+        } else {
+            url.set_query(Some(&canonical_query));
+        }
+        (url, canonical_uri, canonical_query)
+    }
+
+    fn object_url(&self, location: &ObjPath) -> (Url, String, String) {
         let key = location.as_ref().trim_start_matches('/');
-        let path = if self.path_style {
-            let base = url.path().trim_end_matches('/');
+        let raw_path = if self.path_style {
+            let base = self.base_url.path().trim_end_matches('/');
             format!("{base}/{}/{key}", self.config.bucket)
         } else {
             format!("/{key}")
         };
-        url.set_path(&path);
-        url
+        self.build_url(&raw_path, &[])
     }
 
-    fn bucket_url(&self) -> Url {
-        let mut url = self.base_url.clone();
-        if self.path_style {
-            let base = url.path().trim_end_matches('/');
-            url.set_path(&format!("{base}/{}", self.config.bucket));
+    fn bucket_url(&self, query_pairs: &[(&str, &str)]) -> (Url, String, String) {
+        let raw_path = if self.path_style {
+            let base = self.base_url.path().trim_end_matches('/');
+            format!("{base}/{}", self.config.bucket)
         } else {
-            url.set_path("/");
-        }
-        url
+            "/".to_owned()
+        };
+        self.build_url(&raw_path, query_pairs)
     }
 
     fn sign_request(
@@ -163,6 +143,8 @@ impl S3ObjectStore {
         mut req: reqwest::RequestBuilder,
         method: &str,
         url: &Url,
+        canonical_uri: &str,
+        canonical_query: &str,
         payload_bytes: &[u8],
     ) -> reqwest::RequestBuilder {
         let host = match url.port() {
@@ -182,53 +164,68 @@ impl S3ObjectStore {
         };
         let (amz_date, date_stamp) = utc_amz_timestamps();
         req = req.header("x-amz-date", &amz_date);
-        let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
-        let mut canonical_headers =
-            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
         if let Some(token) = self.config.session_token.as_deref() {
-            use std::fmt::Write as _;
             req = req.header("x-amz-security-token", token);
-            signed_headers.push_str(";x-amz-security-token");
-            let _ = writeln!(canonical_headers, "x-amz-security-token:{token}");
         }
-
-        let canonical_uri = url.path();
-        let canonical_query = canonical_query_string(url);
-        let canonical_request = format!(
-            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-        );
-        let scope = format!("{date_stamp}/{}/s3/aws4_request", self.config.region);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-            sha256_hex(canonical_request.as_bytes())
-        );
-
-        let k_date = hmac_sha256(format!("AWS4{sk}").as_bytes(), date_stamp.as_bytes());
-        let k_region = hmac_sha256(&k_date, self.config.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        let auth = compute_sigv4_authorization(
+            method,
+            canonical_uri,
+            canonical_query,
+            &host,
+            &payload_hash,
+            &amz_date,
+            &date_stamp,
+            &self.config.region,
+            ak,
+            sk,
+            self.config.session_token.as_deref(),
         );
         req.header(AUTHORIZATION, auth)
+    }
+
+    async fn send_with_retry<F>(&self, label: &str, mut build_req: F) -> OsResult<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        for attempt in 0..=MAX_RETRIES {
+            let resp = build_req()
+                .send()
+                .await
+                .map_err(|e| s3_err(format!("{label}: {e}")))?;
+            let status = resp.status();
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE;
+            if retryable && attempt < MAX_RETRIES {
+                let backoff = Duration::from_millis(100_u64.saturating_mul(1_u64 << attempt));
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(s3_err(format!("{label}: exhausted retries")))
     }
 
     async fn get_single_range(&self, location: &ObjPath, range: Range<u64>) -> OsResult<Bytes> {
         if range.start >= range.end {
             return Ok(Bytes::new());
         }
-        let url = self.object_url(location);
+        let (url, c_uri, c_query) = self.object_url(location);
         let range_hdr = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
-        let req = self
-            .sign_request(self.client.get(url.clone()), "GET", &url, &[])
-            .header(RANGE, range_hdr);
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| s3_err(format!("S3 GET range {location}: {e}")))?;
+        let resp = self
+            .send_with_retry(&format!("S3 GET range {location}"), || {
+                self.sign_request(
+                    self.client.get(url.clone()),
+                    "GET",
+                    &url,
+                    &c_uri,
+                    &c_query,
+                    &[],
+                )
+                .header(RANGE, &range_hdr)
+            })
+            .await?;
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == StatusCode::NOT_FOUND {
             return Err(object_store::Error::NotFound {
                 path: location.to_string(),
                 source: Box::new(std::io::Error::new(
@@ -237,12 +234,105 @@ impl S3ObjectStore {
                 )),
             });
         }
-        if !status.is_success() {
-            return Err(s3_err(format!("S3 GET range {location}: HTTP {status}")));
+        if status != StatusCode::PARTIAL_CONTENT {
+            return Err(s3_err(format!(
+                "S3 GET range {location}: expected HTTP 206 Partial Content, got HTTP {status}"
+            )));
         }
-        resp.bytes()
+        let cr_hdr = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_err(format!(
+                    "S3 GET range {location}: missing Content-Range header on HTTP 206"
+                ))
+            })?;
+        let cr = parse_content_range(cr_hdr)?;
+        let body = resp
+            .bytes()
             .await
-            .map_err(|e| s3_err(format!("S3 read body {location}: {e}")))
+            .map_err(|e| s3_err(format!("S3 read body {location}: {e}")))?;
+        verify_bounded_content_range(cr, &range, body.len())?;
+        Ok(body)
+    }
+
+    async fn list_page(
+        &self,
+        prefix: Option<&str>,
+        delimiter: Option<&str>,
+        continuation_token: Option<&str>,
+    ) -> OsResult<ListV2Page> {
+        let mut params: Vec<(&str, &str)> = vec![("list-type", "2")];
+        if let Some(p) = prefix.filter(|s| !s.is_empty()) {
+            params.push(("prefix", p));
+        }
+        if let Some(d) = delimiter {
+            params.push(("delimiter", d));
+        }
+        if let Some(tok) = continuation_token {
+            params.push(("continuation-token", tok));
+        }
+        let (url, c_uri, c_query) = self.bucket_url(&params);
+        let resp = self
+            .send_with_retry("S3 LIST", || {
+                self.sign_request(
+                    self.client.get(url.clone()),
+                    "GET",
+                    &url,
+                    &c_uri,
+                    &c_query,
+                    &[],
+                )
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(s3_err(format!("S3 LIST: HTTP {}", resp.status())));
+        }
+        let xml = resp
+            .text()
+            .await
+            .map_err(|e| s3_err(format!("S3 LIST body: {e}")))?;
+        parse_list_v2_xml(&xml)
+    }
+
+    async fn list_all_pages(
+        &self,
+        prefix: Option<&ObjPath>,
+        delimiter: Option<&str>,
+    ) -> OsResult<(Vec<ObjectMeta>, Vec<ObjPath>)> {
+        let raw_prefix: Option<String> = prefix.and_then(|p| {
+            let trimmed = p.as_ref().trim_matches('/');
+            if trimmed.is_empty() {
+                None
+            } else if delimiter.is_some() {
+                Some(format!("{trimmed}/"))
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        let mut objects = Vec::new();
+        let mut common_prefixes = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let page = self
+                .list_page(raw_prefix.as_deref(), delimiter, token.as_deref())
+                .await?;
+            for meta in page.objects {
+                if let Some(p) = prefix
+                    && !meta.location.prefix_matches(p)
+                {
+                    continue;
+                }
+                objects.push(meta);
+            }
+            common_prefixes.extend(page.common_prefixes);
+            if !page.is_truncated {
+                break;
+            }
+            token = page.next_continuation_token;
+        }
+        Ok((objects, common_prefixes))
     }
 }
 
@@ -254,29 +344,38 @@ impl ObjectStore for S3ObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OsResult<PutResult> {
-        let url = self.object_url(location);
+        let (url, c_uri, c_query) = self.object_url(location);
         let body: Bytes = payload.into();
-        let mut req = self.sign_request(self.client.put(url.clone()), "PUT", &url, &body);
-        match opts.mode {
-            PutMode::Overwrite => {}
-            PutMode::Create => {
-                req = req.header(IF_NONE_MATCH, "*");
-            }
+        let mode_hdr: Option<(reqwest::header::HeaderName, String)> = match opts.mode {
+            PutMode::Overwrite => None,
+            PutMode::Create => Some((IF_NONE_MATCH, "*".to_owned())),
             PutMode::Update(UpdateVersion { ref e_tag, .. }) => {
-                if let Some(tag) = e_tag {
-                    req = req.header(IF_MATCH, tag.as_str());
-                }
+                let tag = e_tag.as_ref().ok_or_else(|| {
+                    s3_err(format!(
+                        "S3 conditional PUT update for {location} requires an ETag"
+                    ))
+                })?;
+                Some((IF_MATCH, tag.clone()))
             }
-        }
-        let resp = req
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| s3_err(format!("S3 PUT {location}: {e}")))?;
+        };
+        let resp = self
+            .send_with_retry(&format!("S3 PUT {location}"), || {
+                let mut req = self.sign_request(
+                    self.client.put(url.clone()),
+                    "PUT",
+                    &url,
+                    &c_uri,
+                    &c_query,
+                    &body,
+                );
+                if let Some((ref name, ref val)) = mode_hdr {
+                    req = req.header(name.clone(), val.as_str());
+                }
+                req.body(body.clone())
+            })
+            .await?;
         let status = resp.status();
-        if status == reqwest::StatusCode::PRECONDITION_FAILED
-            || status == reqwest::StatusCode::CONFLICT
-        {
+        if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
             return match opts.mode {
                 PutMode::Create => Err(object_store::Error::AlreadyExists {
                     path: location.to_string(),
@@ -317,45 +416,43 @@ impl ObjectStore for S3ObjectStore {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "S3 GET/HEAD with strict HTTP 206 Content-Range and Last-Modified verification"
+    )]
     async fn get_opts(&self, location: &ObjPath, options: GetOptions) -> OsResult<GetResult> {
-        let url = self.object_url(location);
+        let (url, c_uri, c_query) = self.object_url(location);
         let method = if options.head { "HEAD" } else { "GET" };
-        let builder = if options.head {
-            self.client.head(url.clone())
-        } else {
-            self.client.get(url.clone())
-        };
-        let mut req = self.sign_request(builder, method, &url, &[]);
-        let requested_range = match &options.range {
+        let range_hdr = match &options.range {
             Some(GetRange::Bounded(r)) => {
-                req = req.header(
-                    RANGE,
-                    format!("bytes={}-{}", r.start, r.end.saturating_sub(1)),
-                );
-                Some(r.clone())
+                Some(format!("bytes={}-{}", r.start, r.end.saturating_sub(1)))
             }
-            Some(GetRange::Offset(off)) => {
-                req = req.header(RANGE, format!("bytes={off}-"));
-                None
-            }
-            Some(GetRange::Suffix(n)) => {
-                req = req.header(RANGE, format!("bytes=-{n}"));
-                None
-            }
+            Some(GetRange::Offset(off)) => Some(format!("bytes={off}-")),
+            Some(GetRange::Suffix(n)) => Some(format!("bytes=-{n}")),
             None => None,
         };
-        if let Some(tag) = &options.if_match {
-            req = req.header(IF_MATCH, tag);
-        }
-        if let Some(tag) = &options.if_none_match {
-            req = req.header(IF_NONE_MATCH, tag);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| s3_err(format!("S3 {method} {location}: {e}")))?;
+        let resp = self
+            .send_with_retry(&format!("S3 {method} {location}"), || {
+                let builder = if options.head {
+                    self.client.head(url.clone())
+                } else {
+                    self.client.get(url.clone())
+                };
+                let mut req = self.sign_request(builder, method, &url, &c_uri, &c_query, &[]);
+                if let Some(ref rh) = range_hdr {
+                    req = req.header(RANGE, rh.as_str());
+                }
+                if let Some(ref tag) = options.if_match {
+                    req = req.header(IF_MATCH, tag.as_str());
+                }
+                if let Some(ref tag) = options.if_none_match {
+                    req = req.header(IF_NONE_MATCH, tag.as_str());
+                }
+                req
+            })
+            .await?;
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if status == StatusCode::NOT_FOUND {
             return Err(object_store::Error::NotFound {
                 path: location.to_string(),
                 source: Box::new(std::io::Error::new(
@@ -364,25 +461,56 @@ impl ObjectStore for S3ObjectStore {
                 )),
             });
         }
-        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        if status == StatusCode::PRECONDITION_FAILED {
             return Err(object_store::Error::Precondition {
                 path: location.to_string(),
                 source: Box::new(std::io::Error::other("S3 precondition failed")),
             });
         }
+        if options.range.is_some() && !options.head && status != StatusCode::PARTIAL_CONTENT {
+            return Err(s3_err(format!(
+                "S3 ranged GET {location}: expected HTTP 206 Partial Content, got HTTP {status}"
+            )));
+        }
         if !status.is_success() {
             return Err(s3_err(format!("S3 {method} {location}: HTTP {status}")));
         }
+
         let e_tag = resp
             .headers()
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let lm_raw = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_err(format!(
+                    "S3 {method} {location}: missing Last-Modified header"
+                ))
+            })?;
+        let last_modified = parse_http_last_modified(lm_raw)?;
         let content_len = resp
             .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
+            .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
+        let parsed_cr = if options.range.is_some() && !options.head {
+            let cr_hdr = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    s3_err(format!(
+                        "S3 ranged GET {location}: missing Content-Range header on HTTP 206"
+                    ))
+                })?;
+            Some(parse_content_range(cr_hdr)?)
+        } else {
+            None
+        };
+
         let body = if options.head {
             Bytes::new()
         } else {
@@ -390,16 +518,29 @@ impl ObjectStore for S3ObjectStore {
                 .await
                 .map_err(|e| s3_err(format!("S3 read {location}: {e}")))?
         };
+        if let Some(cr) = parsed_cr {
+            if let Some(GetRange::Bounded(ref req_r)) = options.range {
+                verify_bounded_content_range(cr, req_r, body.len())?;
+            } else {
+                let body_u64 = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                if body_u64 != cr.len() {
+                    return Err(s3_err(format!(
+                        "S3 ranged GET {location}: body length {body_u64} != Content-Range {}",
+                        cr.len()
+                    )));
+                }
+            }
+        }
         let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        let size = content_len.unwrap_or(body_len);
-        let range = requested_range.unwrap_or(0..size);
-        #[expect(
-            clippy::default_trait_access,
-            reason = "chrono DateTime type re-exported via ObjectMeta"
-        )]
+        let (size, range) = if let Some(cr) = parsed_cr {
+            (cr.total_size, cr.start..cr.end_inclusive.saturating_add(1))
+        } else {
+            let sz = content_len.unwrap_or(body_len);
+            (sz, 0..sz)
+        };
         let meta = ObjectMeta {
             location: location.clone(),
-            last_modified: Default::default(),
+            last_modified,
             size,
             e_tag,
             version: None,
@@ -425,27 +566,26 @@ impl ObjectStore for S3ObjectStore {
         &self,
         locations: BoxStream<'static, OsResult<ObjPath>>,
     ) -> BoxStream<'static, OsResult<ObjPath>> {
-        let client = self.client.clone();
-        let config = self.config.clone();
-        let base_url = self.base_url.clone();
-        let path_style = self.path_style;
+        let s3 = self.clone();
         Box::pin(locations.then(move |res| {
-            let s3 = Self {
-                client: client.clone(),
-                config: config.clone(),
-                base_url: base_url.clone(),
-                path_style,
-            };
+            let s3 = s3.clone();
             async move {
                 let loc = res?;
-                let url = s3.object_url(&loc);
+                let (url, c_uri, c_query) = s3.object_url(&loc);
                 let resp = s3
-                    .sign_request(s3.client.delete(url.clone()), "DELETE", &url, &[])
-                    .send()
-                    .await
-                    .map_err(|e| s3_err(format!("S3 DELETE {loc}: {e}")))?;
+                    .send_with_retry(&format!("S3 DELETE {loc}"), || {
+                        s3.sign_request(
+                            s3.client.delete(url.clone()),
+                            "DELETE",
+                            &url,
+                            &c_uri,
+                            &c_query,
+                            &[],
+                        )
+                    })
+                    .await?;
                 let status = resp.status();
-                if status == reqwest::StatusCode::NOT_FOUND || status.is_success() {
+                if status == StatusCode::NOT_FOUND || status.is_success() {
                     Ok(loc)
                 } else {
                     Err(s3_err(format!("S3 DELETE {loc}: HTTP {status}")))
@@ -455,31 +595,14 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn list(&self, prefix: Option<&ObjPath>) -> BoxStream<'static, OsResult<ObjectMeta>> {
-        let mut url = self.bucket_url();
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("list-type", "2");
-            if let Some(p) = prefix {
-                pairs.append_pair("prefix", p.as_ref());
-            }
-        }
-        let req = self.sign_request(self.client.get(url.clone()), "GET", &url, &[]);
+        let s3 = self.clone();
+        let owned_prefix = prefix.cloned();
         Box::pin(
             stream::once(async move {
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| s3_err(format!("S3 LIST: {e}")))?;
-                if !resp.status().is_success() {
-                    return Err(s3_err(format!("S3 LIST: HTTP {}", resp.status())));
-                }
-                let xml = resp
-                    .text()
-                    .await
-                    .map_err(|e| s3_err(format!("S3 LIST body: {e}")))?;
-                Ok(parse_list_v2_xml(&xml))
+                let (objs, _) = s3.list_all_pages(owned_prefix.as_ref(), None).await?;
+                Ok(objs)
             })
-            .flat_map_unordered(None, |res| match res {
+            .flat_map_unordered(None, |res: OsResult<Vec<ObjectMeta>>| match res {
                 Ok(items) => Box::pin(stream::iter(items.into_iter().map(Ok)))
                     as BoxStream<'static, OsResult<ObjectMeta>>,
                 Err(e) => Box::pin(stream::once(async move { Err(e) })),
@@ -488,136 +611,34 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OsResult<ListResult> {
-        use futures_util::TryStreamExt as _;
-        let objects: Vec<ObjectMeta> = self.list(prefix).try_collect().await?;
+        let (objects, common_prefixes) = self.list_all_pages(prefix, Some("/")).await?;
         Ok(ListResult {
-            common_prefixes: Vec::new(),
+            common_prefixes,
             objects,
             extensions: http::Extensions::default(),
         })
     }
 
-    async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, _options: CopyOptions) -> OsResult<()> {
+    async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OsResult<()> {
         let bytes = self
             .get_opts(from, GetOptions::default())
             .await?
             .bytes()
             .await?;
+        let put_mode = match options.mode {
+            CopyMode::Overwrite => PutMode::Overwrite,
+            CopyMode::Create => PutMode::Create,
+        };
         let _ = self
-            .put_opts(to, PutPayload::from_bytes(bytes), PutOptions::default())
+            .put_opts(
+                to,
+                PutPayload::from_bytes(bytes),
+                PutOptions {
+                    mode: put_mode,
+                    ..PutOptions::default()
+                },
+            )
             .await?;
         Ok(())
     }
-}
-
-use futures_util::StreamExt as _;
-
-fn parse_list_v2_xml(xml: &str) -> Vec<ObjectMeta> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<Contents>") {
-        let after = rest.get(start + 10..).unwrap_or_default();
-        let Some(end) = after.find("</Contents>") else {
-            break;
-        };
-        let block = after.get(..end).unwrap_or_default();
-        let key = xml_tag(block, "Key");
-        let size = xml_tag(block, "Size")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let e_tag = xml_tag(block, "ETag").map(str::to_owned);
-        if let Some(k) = key {
-            #[expect(
-                clippy::default_trait_access,
-                reason = "chrono DateTime type re-exported via ObjectMeta"
-            )]
-            out.push(ObjectMeta {
-                location: ObjPath::from(k),
-                last_modified: Default::default(),
-                size,
-                e_tag,
-                version: None,
-            });
-        }
-        rest = after.get(end + 11..).unwrap_or_default();
-    }
-    out
-}
-
-fn xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = block.find(&open)?.saturating_add(open.len());
-    let tail = block.get(start..)?;
-    let end = tail.find(&close)?;
-    tail.get(..end)
-}
-
-fn s3_err(msg: impl Into<String>) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "S3ObjectStore",
-        source: Box::new(std::io::Error::other(msg.into())),
-    }
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let tag = hmac::sign(&k, data);
-    let mut out = [0_u8; 32];
-    if let Some(src) = tag.as_ref().get(..32) {
-        out.copy_from_slice(src);
-    }
-    out
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex_lower(&Sha256::digest(data))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn canonical_query_string(url: &Url) -> String {
-    let mut pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Returns `(YYYYMMDDTHHMMSSZ, YYYYMMDD)` UTC timestamps without external date dependencies.
-fn utc_amz_timestamps() -> (String, String) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u64, |d| d.as_secs());
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    // Howard Hinnant civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    let date_stamp = format!("{year:04}{m:02}{d:02}");
-    let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
-    (amz_date, date_stamp)
 }

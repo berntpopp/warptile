@@ -14,9 +14,11 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use warptile_core::{BlobPackId, CoreError, SubjectStripeId};
+use warptile_core::{BlobPackId, CoreError, SnapshotSeq, SubjectStripeId};
 
 use crate::frame::store_err;
+use crate::kv::CatalogKvStore;
+use crate::manifest::{ManifestManager, ManifestSnapshot};
 
 /// Receipt written atomically by one stateless worker to `stage/{batch_id}/{shard_id}.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,8 @@ impl StagedShardReceipt {
 pub struct BatchCommitReceipt {
     /// Committed batch identifier.
     pub batch_id: String,
+    /// Sorted list of exact worker shard IDs verified and committed in this batch.
+    pub committed_shards: Vec<String>,
     /// Number of worker shards committed.
     pub shard_count: u32,
     /// Total distinct stripes covered across all shards.
@@ -94,6 +98,9 @@ pub struct BatchCommitReceipt {
     pub total_bytes: u64,
     /// Object-store key of the atomically created commit marker (`stage/{batch_id}/COMMITTED.json`).
     pub commit_marker_key: String,
+    /// Optional catalog manifest snapshot sequence if committed via [`commit_batch_with_manifest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_seq: Option<u64>,
 }
 
 /// Generates a collision-free random 64-bit [`BlobPackId`] (guaranteed non-zero) for lock-free
@@ -131,6 +138,13 @@ pub async fn stage_shard(
         return Err(CoreError::Codec(
             "staged shard must declare at least one SubjectStripeId".to_owned(),
         ));
+    }
+    // Reject late-arriving shards after the batch has already been committed.
+    let committed_path = ObjPath::from(format!("stage/{batch_id}/COMMITTED.json"));
+    if store.head(&committed_path).await.is_ok() {
+        return Err(CoreError::Storage(format!(
+            "batch {batch_id:?} is already committed; late shard {shard_id:?} rejected"
+        )));
     }
 
     let mut object_keys = Vec::with_capacity(objects.len());
@@ -186,12 +200,14 @@ pub async fn stage_shard(
 }
 
 /// Phase 2 (coordinator): discovers all staged receipts under `stage/{batch_id}/`, validates
-/// checksums, verifies **zero stripe overlap** and **zero `BlobPackId` collision**, and commits
-/// the batch atomically via `PutMode::Create` on `stage/{batch_id}/COMMITTED.json`.
+/// that the discovered shard set matches `expected_shards` EXACTLY (no silent partial commits on
+/// crashed workers or unexpected late shards), verifies checksums, **zero stripe overlap**, and
+/// **zero `BlobPackId` collision**, and commits atomically via `PutMode::Create` on
+/// `stage/{batch_id}/COMMITTED.json`.
 ///
 /// # Errors
-/// Returns [`CoreError::NotFound`] if no shards exist, [`CoreError::Codec`] on checksum mismatch
-/// or overlapping stripes/pack IDs, or [`CoreError::Storage`] if already committed (CAS failure).
+/// Returns [`CoreError::Codec`] if `expected_shards` is empty, missing/unexpected shards exist,
+/// checksums fail, or stripes/pack IDs overlap; [`CoreError::Storage`] if already committed.
 #[expect(
     clippy::too_many_lines,
     reason = "atomic phase-2 verification and CAS commit"
@@ -199,8 +215,24 @@ pub async fn stage_shard(
 pub async fn commit_batch(
     store: &Arc<dyn ObjectStore>,
     batch_id: &str,
+    expected_shards: &[&str],
 ) -> Result<BatchCommitReceipt, CoreError> {
     validate_stage_token(batch_id, "batch_id")?;
+    if expected_shards.is_empty() {
+        return Err(CoreError::Codec(
+            "commit_batch requires a non-empty expected_shards list".to_owned(),
+        ));
+    }
+    let mut expected_set = BTreeSet::new();
+    for &s in expected_shards {
+        validate_stage_token(s, "expected_shard")?;
+        if !expected_set.insert(s.to_owned()) {
+            return Err(CoreError::Codec(format!(
+                "duplicate expected shard {s:?} in commit_batch"
+            )));
+        }
+    }
+
     let prefix = ObjPath::from(format!("stage/{batch_id}"));
     let metas: Vec<_> = store
         .list(Some(&prefix))
@@ -209,6 +241,7 @@ pub async fn commit_batch(
         .map_err(|e| store_err(&e))?;
 
     let mut receipts = Vec::new();
+    let mut found_shards = BTreeSet::new();
     for meta in metas {
         let key = meta.location.as_ref();
         if key.ends_with("/COMMITTED.json") {
@@ -238,12 +271,15 @@ pub async fn commit_batch(
                 "staged shard receipt {key} batch_id mismatch"
             )));
         }
+        found_shards.insert(receipt.shard_id.clone());
         receipts.push(receipt);
     }
 
-    if receipts.is_empty() {
-        return Err(CoreError::NotFound(format!(
-            "no staged shard receipts found for batch {batch_id:?}"
+    if found_shards != expected_set {
+        let missing: Vec<&String> = expected_set.difference(&found_shards).collect();
+        let unexpected: Vec<&String> = found_shards.difference(&expected_set).collect();
+        return Err(CoreError::Codec(format!(
+            "batch {batch_id:?} shard set mismatch: missing={missing:?}, unexpected={unexpected:?}"
         )));
     }
 
@@ -270,7 +306,6 @@ pub async fn commit_batch(
                 )));
             }
         }
-        // Verify every referenced object exists before committing.
         for key in &r.object_keys {
             let path = ObjPath::from(key.as_str());
             let _ = store.head(&path).await.map_err(|e| store_err(&e))?;
@@ -282,14 +317,17 @@ pub async fn commit_batch(
     }
 
     let commit_marker_key = format!("stage/{batch_id}/COMMITTED.json");
+    let committed_shards: Vec<String> = expected_set.into_iter().collect();
     let summary = BatchCommitReceipt {
         batch_id: batch_id.to_owned(),
+        committed_shards,
         shard_count: u32::try_from(receipts.len()).unwrap_or(u32::MAX),
         total_stripes: u32::try_from(stripe_owners.len()).unwrap_or(u32::MAX),
         total_callsets,
         total_objects,
         total_bytes,
         commit_marker_key: commit_marker_key.clone(),
+        manifest_seq: None,
     };
     let marker_json = serde_json::to_vec(&summary)
         .map_err(|e| CoreError::Codec(format!("serialize batch commit marker: {e}")))?;
@@ -305,6 +343,35 @@ pub async fn commit_batch(
         .await
         .map_err(|e| store_err(&e))?;
     Ok(summary)
+}
+
+/// Phase 2 + Manifest CAS: validates and seals `stage/{batch_id}/COMMITTED.json` via
+/// [`commit_batch`], then atomically advances the live [`ManifestManager`] snapshot using
+/// `apply_to_snapshot` under optimistic concurrency control (`commit_with_retry`).
+///
+/// # Errors
+/// Propagates validation errors from [`commit_batch`] or CAS errors from [`ManifestManager`].
+pub async fn commit_batch_with_manifest<K, F>(
+    store: &Arc<dyn ObjectStore>,
+    manifest_mgr: &ManifestManager<K>,
+    batch_id: &str,
+    expected_shards: &[&str],
+    apply_to_snapshot: F,
+) -> Result<(BatchCommitReceipt, SnapshotSeq), CoreError>
+where
+    K: CatalogKvStore,
+    F: Fn(&mut ManifestSnapshot, &BatchCommitReceipt) -> Result<(), CoreError> + Send + Sync,
+{
+    let mut receipt = commit_batch(store, batch_id, expected_shards).await?;
+    let committed = manifest_mgr
+        .commit_with_retry(8, |snap| {
+            let mut next = snap.clone();
+            apply_to_snapshot(&mut next, &receipt)?;
+            Ok(next)
+        })
+        .await?;
+    receipt.manifest_seq = Some(committed.seq.0);
+    Ok((receipt, committed.seq))
 }
 
 fn validate_stage_token(token: &str, label: &str) -> Result<(), CoreError> {
@@ -367,14 +434,42 @@ mod tests {
         assert!(r0.unwrap().verify_checksum());
         assert!(r1.unwrap().verify_checksum());
 
-        let committed = commit_batch(&store, "wave2_batch").await.unwrap();
+        // Missing expected shard is rejected!
+        assert!(
+            commit_batch(&store, "wave2_batch", &["worker_0", "worker_1", "worker_2"])
+                .await
+                .is_err()
+        );
+
+        let committed = commit_batch(&store, "wave2_batch", &["worker_0", "worker_1"])
+            .await
+            .unwrap();
         assert_eq!(committed.shard_count, 2);
         assert_eq!(committed.total_stripes, 4);
         assert_eq!(committed.total_callsets, 384);
         assert_eq!(committed.total_objects, 2);
 
         // Second commit of the same batch is rejected by atomic PutMode::Create CAS.
-        assert!(commit_batch(&store, "wave2_batch").await.is_err());
+        assert!(
+            commit_batch(&store, "wave2_batch", &["worker_0", "worker_1"])
+                .await
+                .is_err()
+        );
+
+        // Late-arriving shard after commit is rejected!
+        assert!(
+            stage_shard(
+                &store,
+                "wave2_batch",
+                "worker_late",
+                vec![SubjectStripeId(9)],
+                vec![random_blob_pack_id().unwrap()],
+                vec![],
+                1,
+            )
+            .await
+            .is_err()
+        );
 
         // Overlapping stripe batch is rejected cleanly.
         let _ = stage_shard(
@@ -399,6 +494,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(commit_batch(&store, "overlap_batch").await.is_err());
+        assert!(
+            commit_batch(&store, "overlap_batch", &["w_a", "w_b"])
+                .await
+                .is_err()
+        );
     }
 }

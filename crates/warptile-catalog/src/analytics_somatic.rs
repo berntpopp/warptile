@@ -2,11 +2,13 @@
 //! Tumor Mutational Burden (`TMB`, mutations/Mb).
 //!
 //! Filters somatic calls in the physically disjoint Somatic partition using:
-//! - Tumor Log-Odds (`TLOD`) and Normal Log-Odds (`NLOD`) (computed from binomial likelihoods when
-//!   not explicitly provided),
-//! - Read-orientation bias (`F1R2`/`F2R1` `OxoG` `G>T`/`C>A` and FFPE `C>T`/`G>A` deamination),
+//! - Tumor Log-Odds (`TLOD`, clamped to `0.0` when observed VAF `<=` base error rate) and
+//!   Tumor-in-Normal (`TiN`)-aware Normal Log-Odds (`NLOD`),
+//! - Chemistry-specific one-sided binomial read-orientation bias (`F2R1` for `G>T`/`C>T`,
+//!   `F1R2` for `C>A`/`G>A` `OxoG`/FFPE damage),
 //! - Symmetric Odds Ratio (`SOR`) strand bias,
-//! - In-store Roaring [`PanelOfNormals`] artifact masking,
+//! - Tumor/normal VAF ratio (`min_tumor_normal_vaf_ratio`) & max normal VAF,
+//! - Allele-exact in-store Roaring [`PanelOfNormals`] artifact masking,
 //! - Ultra-deep ctDNA/MRD precision (`vaf` as `f64`, supporting `0.01%–0.1%` duplex calls).
 
 use serde::{Deserialize, Serialize};
@@ -52,9 +54,9 @@ pub struct SomaticCallEvidence {
     pub contig: ContigId,
     /// 0-based position.
     pub pos_0based: u32,
-    /// Reference bases (uppercase).
+    /// Reference bases (case-insensitive; normalized internally).
     pub ref_bases: String,
-    /// Alternate bases (uppercase).
+    /// Alternate bases (case-insensitive; normalized internally).
     pub alt_bases: String,
     /// Optional trinucleotide context (`5'-REF-3'`, e.g. `"ACG"`).
     #[serde(default)]
@@ -76,9 +78,9 @@ pub struct SomaticCallEvidence {
     /// Optional precomputed normal log-odds (`NLOD`); calculated from read counts if `None`.
     #[serde(default)]
     pub nlod: Option<f64>,
-    /// `F1R2` read-pair orientation alternate read count (detects OxoG/FFPE).
+    /// `F1R2` read-pair orientation alternate read count (detects `OxoG` `C>A` / FFPE `G>A`).
     pub f1r2_alt: u32,
-    /// `F2R1` read-pair orientation alternate read count (detects OxoG/FFPE).
+    /// `F2R1` read-pair orientation alternate read count (detects `OxoG` `G>T` / FFPE `C>T`).
     pub f2r1_alt: u32,
     /// Forward-strand reference read count (for strand bias `SOR`).
     pub fwd_ref: u32,
@@ -88,13 +90,10 @@ pub struct SomaticCallEvidence {
     pub fwd_alt: u32,
     /// Reverse-strand alternate read count.
     pub rev_alt: u32,
-    /// Whether the variant lies within a coding/CDS target region for coding TMB.
-    #[serde(default = "default_true")]
+    /// Whether the variant lies within a coding/CDS target region for coding TMB (default `false`
+    /// so unannotated intergenic calls are never silently inflated into coding TMB).
+    #[serde(default)]
     pub in_coding_territory: bool,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl SomaticCallEvidence {
@@ -133,7 +132,8 @@ impl SomaticCallEvidence {
     }
 
     /// Computes or returns `TLOD` (log10 likelihood ratio of somatic variant at observed VAF vs.
-    /// base sequencing error rate `err_rate`, default `0.001`).
+    /// base sequencing error rate `err_rate`). Clamps to `0.0` when `f_hat <= e` so sub-error
+    /// observations never yield positive somatic evidence.
     #[must_use]
     pub fn effective_tlod(&self, err_rate: f64) -> f64 {
         if let Some(t) = self.tlod {
@@ -145,16 +145,19 @@ impl SomaticCallEvidence {
         if dp <= 0.0 || k <= 0.0 {
             return 0.0;
         }
-        let f_hat = (k / dp).clamp(1e-6, 1.0 - 1e-6);
         let e = err_rate.clamp(1e-6, 0.25);
-        // log10( P(k | p=f_hat) / P(k | p=e) )
-        k * (f_hat / e).log10() + r * ((1.0 - f_hat) / (1.0 - e)).log10()
+        let f_hat = (k / dp).clamp(1e-6, 1.0 - 1e-6);
+        if f_hat <= e {
+            return 0.0;
+        }
+        (k * (f_hat / e).log10() + r * ((1.0 - f_hat) / (1.0 - e)).log10()).max(0.0)
     }
 
-    /// Computes or returns `NLOD` (log10 likelihood ratio of homozygous reference in matched normal
-    /// vs. heterozygous germline variant at `p = 0.5`).
+    /// Computes or returns `NLOD` (log10 likelihood ratio of somatic/error model vs. heterozygous
+    /// germline variant at `p = 0.5`), optionally accounting for Tumor-in-Normal (`TiN`)
+    /// contamination `max_tin_fraction` (e.g. `0.0` for pure normal, `0.02` for 2% `TiN`).
     #[must_use]
-    pub fn effective_nlod(&self, err_rate: f64) -> f64 {
+    pub fn effective_nlod_with_tin(&self, err_rate: f64, max_tin_fraction: f64) -> f64 {
         if let Some(n) = self.nlod {
             return n;
         }
@@ -163,9 +166,15 @@ impl SomaticCallEvidence {
         if k + r <= 0.0 {
             return 0.0;
         }
-        let e = err_rate.clamp(1e-6, 0.25);
-        // log10( P(k,r | p=e) / P(k,r | p=0.5) )
-        k * (e / 0.5).log10() + r * ((1.0 - e) / 0.5).log10()
+        let tin = max_tin_fraction.clamp(0.0, 0.25);
+        let p_somatic = (err_rate + tin * self.tumor_vaf()).clamp(1e-6, 0.45);
+        k * (p_somatic / 0.5).log10() + r * ((1.0 - p_somatic) / 0.5).log10()
+    }
+
+    /// Computes or returns `NLOD` assuming zero Tumor-in-Normal contamination.
+    #[must_use]
+    pub fn effective_nlod(&self, err_rate: f64) -> f64 {
+        self.effective_nlod_with_tin(err_rate, 0.0)
     }
 
     /// Computes Symmetric Odds Ratio (`SOR`) strand-bias statistic (GATK/Mutect2 standard).
@@ -182,26 +191,87 @@ impl SomaticCallEvidence {
         (sym_ratio * (ref_ratio / alt_ratio)).max(1.0).ln()
     }
 
-    /// Returns `true` if this SNV is susceptible to `OxoG` (`G>T`/`C>A`) or FFPE (`C>T`/`G>A`)
-    /// read-orientation damage.
+    /// Returns the expected artifact read count `(k_artifact, total)` for chemistry-specific
+    /// `OxoG` (`G>T` -> `F2R1`, `C>A` -> `F1R2`) and FFPE deamination (`C>T` -> `F2R1`, `G>A` ->
+    /// `F1R2`) orientation damage, or `None` for non-artifact substitution classes.
     #[must_use]
-    pub fn is_orientation_artifact_class(&self) -> bool {
-        matches!(
-            (self.ref_bases.as_str(), self.alt_bases.as_str()),
-            ("C" | "G", "A" | "T")
-        )
+    pub fn artifact_orientation_counts(&self) -> Option<(u32, u32)> {
+        let r = self.ref_bases.trim().to_ascii_uppercase();
+        let a = self.alt_bases.trim().to_ascii_uppercase();
+        let total = self.f1r2_alt.saturating_add(self.f2r1_alt);
+        match (r.as_str(), a.as_str()) {
+            // OxoG G>T and FFPE C>T damage manifest specifically on F2R1 read pairs.
+            ("G" | "C", "T") => Some((self.f2r1_alt, total)),
+            // Complementary strand OxoG C>A and FFPE G>A manifest specifically on F1R2 read pairs.
+            ("C" | "G", "A") => Some((self.f1r2_alt, total)),
+            _ => None,
+        }
     }
 
-    /// Computes read-orientation skew fraction `max(f1r2, f2r1) / (f1r2 + f2r1)`.
+    /// Returns `true` if this SNV is susceptible to `OxoG` (`G>T`/`C>A`) or FFPE (`C>T`/`G>A`)
+    /// read-orientation damage (case-insensitive).
+    #[must_use]
+    pub fn is_orientation_artifact_class(&self) -> bool {
+        self.artifact_orientation_counts().is_some()
+    }
+
+    /// Exact one-sided binomial tail probability `P(Binomial(n, 0.5) >= k_artifact)` testing for
+    /// enrichment strictly in the chemistry-expected artifact read orientation.
+    ///
+    /// Returns `1.0` for non-artifact substitution classes or when `f1r2 + f2r1 == 0`.
+    #[must_use]
+    pub fn orientation_artifact_p_value(&self) -> f64 {
+        let Some((k_art, n)) = self.artifact_orientation_counts() else {
+            return 1.0;
+        };
+        if n == 0 {
+            return 1.0;
+        }
+        binomial_upper_tail_half(n, k_art)
+    }
+
+    /// Computes read-orientation skew fraction in the artifact orientation (`k_art / (f1r2+f2r1)`),
+    /// or `0.5` when not an artifact class or total is zero.
     #[must_use]
     pub fn orientation_bias_fraction(&self) -> f64 {
-        let total = self.f1r2_alt.saturating_add(self.f2r1_alt);
+        let Some((k_art, total)) = self.artifact_orientation_counts() else {
+            return 0.5;
+        };
         if total == 0 {
             return 0.5;
         }
-        let major = self.f1r2_alt.max(self.f2r1_alt);
-        f64::from(major) / f64::from(total)
+        f64::from(k_art) / f64::from(total)
     }
+}
+
+/// Exact one-sided `P(Binomial(n, 0.5) >= k)` via log-gamma binomial coefficients.
+fn binomial_upper_tail_half(n: u32, k: u32) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if k > n {
+        return 0.0;
+    }
+    let n_f = f64::from(n);
+    let ln_n_fact = ln_factorial(n);
+    let ln_half_n = -n_f * std::f64::consts::LN_2;
+    let mut sum = 0.0_f64;
+    for i in k..=n {
+        let log_pmf = ln_n_fact - ln_factorial(i) - ln_factorial(n - i) + ln_half_n;
+        sum += log_pmf.exp();
+    }
+    sum.clamp(0.0, 1.0)
+}
+
+fn ln_factorial(n: u32) -> f64 {
+    if n <= 1 {
+        return 0.0;
+    }
+    let mut acc = 0.0_f64;
+    for i in 2..=n {
+        acc += f64::from(i).ln();
+    }
+    acc
 }
 
 /// Reason a somatic candidate was filtered out.
@@ -222,9 +292,9 @@ pub enum SomaticFilterFlag {
     LowAltReads,
     /// Tumor VAF below `min_tumor_vaf`.
     LowVaf,
-    /// Normal VAF exceeds `max_normal_vaf` or tumor/normal VAF ratio too low.
+    /// Normal VAF exceeds `max_normal_vaf` or tumor/normal VAF ratio below `min_tumor_normal_vaf_ratio`.
     NormalArtifact,
-    /// `F1R2`/`F2R1` OxoG/FFPE read-orientation bias artifact.
+    /// `F1R2`/`F2R1` OxoG/FFPE read-orientation bias artifact (one-sided binomial test).
     OrientationBias,
     /// Strand bias (`SOR` exceeds `max_sor`).
     StrandBias,
@@ -247,8 +317,13 @@ pub struct SomaticFilterConfig {
     pub min_tumor_vaf: f64,
     /// Maximum tolerated normal VAF (default `0.02`).
     pub max_normal_vaf: f64,
-    /// Maximum tolerated `F1R2`/`F2R1` skew for OxoG/FFPE SNVs when `f1r2+f2r1 >= 4` (default `0.90`).
-    pub max_orientation_bias: f64,
+    /// Minimum tumor-to-normal VAF enrichment ratio when normal has `>= 1` alt read (default `5.0`).
+    pub min_tumor_normal_vaf_ratio: f64,
+    /// Expected Tumor-in-Normal (`TiN`) contamination fraction for NLOD adjustment (default `0.0`).
+    pub max_tin_fraction: f64,
+    /// One-sided binomial p-value threshold for chemistry-specific OxoG/FFPE orientation bias
+    /// (default `0.005`, so unbiased 4/0 reads at `p = 0.0625` are NOT falsely rejected).
+    pub max_orientation_p: f64,
     /// Maximum tolerated Symmetric Odds Ratio `SOR` (default `3.0`).
     pub max_sor: f64,
     /// Assumed base sequencing error rate for TLOD/NLOD calculation (default `0.001`).
@@ -267,7 +342,9 @@ impl Default for SomaticFilterConfig {
             min_tumor_alt_reads: 3,
             min_tumor_vaf: 0.01,
             max_normal_vaf: 0.02,
-            max_orientation_bias: 0.90,
+            min_tumor_normal_vaf_ratio: 5.0,
+            max_tin_fraction: 0.0,
+            max_orientation_p: 0.005,
             max_sor: 3.0,
             base_error_rate: 0.001,
             matched_normal_mode: true,
@@ -287,7 +364,9 @@ impl SomaticFilterConfig {
             min_tumor_alt_reads: 2,
             min_tumor_vaf: 0.0005,
             max_normal_vaf: 0.005,
-            max_orientation_bias: 0.88,
+            min_tumor_normal_vaf_ratio: 5.0,
+            max_tin_fraction: 0.0,
+            max_orientation_p: 0.005,
             max_sor: 3.0,
             base_error_rate: 1e-5,
             matched_normal_mode: true,
@@ -306,8 +385,10 @@ pub struct FilteredSomaticCall {
     pub nlod: f64,
     /// Computed `SOR` strand bias.
     pub sor: f64,
-    /// Computed `F1R2`/`F2R1` orientation skew fraction.
+    /// Computed orientation fraction in the chemistry-specific artifact orientation.
     pub orientation_bias: f64,
+    /// Exact one-sided binomial p-value for chemistry-specific orientation damage.
+    pub orientation_p_value: f64,
     /// Filter failure flags (empty => `PASS`).
     pub filters: Vec<SomaticFilterFlag>,
 }
@@ -330,9 +411,10 @@ pub fn filter_somatic_calls(
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
         let tlod = call.effective_tlod(config.base_error_rate);
-        let nlod = call.effective_nlod(config.base_error_rate);
+        let nlod = call.effective_nlod_with_tin(config.base_error_rate, config.max_tin_fraction);
         let sor = call.strand_odds_ratio();
         let ob = call.orientation_bias_fraction();
+        let ob_p = call.orientation_artifact_p_value();
         let mut filters = Vec::new();
 
         if let Some(p) = pon
@@ -359,15 +441,14 @@ pub fn filter_somatic_calls(
             if nlod < config.min_nlod {
                 filters.push(SomaticFilterFlag::GermlineRisk);
             }
-            if call.normal_vaf() > config.max_normal_vaf {
+            let n_vaf = call.normal_vaf();
+            let ratio_fail = call.normal_alt_reads > 0
+                && call.tumor_vaf() < config.min_tumor_normal_vaf_ratio * n_vaf;
+            if n_vaf > config.max_normal_vaf || ratio_fail {
                 filters.push(SomaticFilterFlag::NormalArtifact);
             }
         }
-        let ob_total = call.f1r2_alt.saturating_add(call.f2r1_alt);
-        if call.is_orientation_artifact_class()
-            && ob_total >= 4
-            && ob >= config.max_orientation_bias
-        {
+        if call.is_orientation_artifact_class() && ob_p <= config.max_orientation_p {
             filters.push(SomaticFilterFlag::OrientationBias);
         }
         let strand_total = call
@@ -385,6 +466,7 @@ pub fn filter_somatic_calls(
             nlod,
             sor,
             orientation_bias: ob,
+            orientation_p_value: ob_p,
             filters,
         });
     }
@@ -404,13 +486,13 @@ pub struct TmbReport {
     pub callable_territory_bp: u64,
     /// Callable territory in megabases (`callable_territory_bp / 1_000_000.0`).
     pub callable_territory_mb: f64,
-    /// Exact Tumor Mutational Burden (`pass_coding_mutations / callable_territory_mb`).
-    pub tmb_mut_per_mb: f64,
+    /// Exact Tumor Mutational Burden (`pass_coding_mutations / callable_territory_mb`), or `None`
+    /// when `callable_territory_bp == 0` (never silently reports `0.0` on missing denominator).
+    pub tmb_mut_per_mb: Option<f64>,
 }
 
 /// Computes exact `TMB` (`mutations/Mb`) from filtered somatic calls and Axis-3 callable territory
-/// (`callable_territory_bp`, intersected across tumor & matched-normal `.wtl`/`.wcov` callability
-/// and target coding BED intervals).
+/// (`callable_territory_bp`). Returns `tmb_mut_per_mb: None` when `callable_territory_bp == 0`.
 #[must_use]
 pub fn compute_tmb(filtered: &[FilteredSomaticCall], callable_territory_bp: u64) -> TmbReport {
     let total_candidates = u64::try_from(filtered.len()).unwrap_or(u64::MAX);
@@ -426,13 +508,13 @@ pub fn compute_tmb(filtered: &[FilteredSomaticCall], callable_territory_bp: u64)
     }
     #[allow(clippy::cast_precision_loss)]
     let mb = (callable_territory_bp as f64) / 1_000_000.0;
-    let tmb = if mb > 0.0 {
+    let tmb = if callable_territory_bp > 0 {
         #[allow(clippy::cast_precision_loss)]
         {
-            (pass_coding as f64) / mb
+            Some((pass_coding as f64) / mb)
         }
     } else {
-        0.0
+        None
     };
     TmbReport {
         pass_coding_mutations: pass_coding,
@@ -453,7 +535,7 @@ mod tests {
     use crate::analytics_pon::{NormalSiteObservation, PanelOfNormals, PonBuildConfig};
 
     #[test]
-    fn somatic_filter_rejects_pon_oxog_germline_and_computes_tmb() {
+    fn somatic_filter_uses_directional_binomial_orientation_and_exact_tmb() {
         let pon = PanelOfNormals::build(
             "TEST_PON",
             &[
@@ -498,12 +580,21 @@ mod tests {
             rev_alt: 10,
             in_coding_territory: true,
         };
+        // True OxoG G>T artifact: 19 F2R1 vs 1 F1R2 -> p = 21 / 2^20 < 0.005 -> FILTERED!
         let mut oxog_artifact = clean_call.clone();
         oxog_artifact.pos_0based = 200;
-        oxog_artifact.ref_bases = "G".to_owned();
-        oxog_artifact.alt_bases = "T".to_owned();
-        oxog_artifact.f1r2_alt = 19;
-        oxog_artifact.f2r1_alt = 1;
+        oxog_artifact.ref_bases = "g".to_owned();
+        oxog_artifact.alt_bases = "t".to_owned();
+        oxog_artifact.f1r2_alt = 1;
+        oxog_artifact.f2r1_alt = 19;
+
+        // Low-count 4/0 reads on G>T -> P(Bin(4, 0.5) >= 4) = 0.0625 > 0.005 -> NOT falsely filtered!
+        let mut small_4_0 = clean_call.clone();
+        small_4_0.pos_0based = 250;
+        small_4_0.ref_bases = "G".to_owned();
+        small_4_0.alt_bases = "T".to_owned();
+        small_4_0.f1r2_alt = 0;
+        small_4_0.f2r1_alt = 4;
 
         let mut pon_artifact = clean_call.clone();
         pon_artifact.pos_0based = 500;
@@ -514,18 +605,26 @@ mod tests {
         germline_call.normal_alt_reads = 25;
 
         let res = filter_somatic_calls(
-            &[clean_call, oxog_artifact, pon_artifact, germline_call],
+            &[
+                clean_call,
+                oxog_artifact,
+                small_4_0,
+                pon_artifact,
+                germline_call,
+            ],
             Some(&pon),
             &SomaticFilterConfig::default(),
         );
         assert!(res[0].is_pass());
         assert!(res[1].filters.contains(&SomaticFilterFlag::OrientationBias));
-        assert!(res[2].filters.contains(&SomaticFilterFlag::PanelOfNormals));
-        assert!(res[3].filters.contains(&SomaticFilterFlag::GermlineRisk));
+        assert!(res[2].is_pass());
+        assert!(res[3].filters.contains(&SomaticFilterFlag::PanelOfNormals));
+        assert!(res[4].filters.contains(&SomaticFilterFlag::GermlineRisk));
 
-        // 1 PASS coding mutation over 2.0 Mb callable territory -> TMB = 0.5 mut/Mb.
+        // 2 PASS coding mutations over 2.0 Mb -> TMB = 1.0 mut/Mb; 0 bp -> None!
         let tmb = compute_tmb(&res, 2_000_000);
-        assert_eq!(tmb.pass_coding_mutations, 1);
-        assert!((tmb.tmb_mut_per_mb - 0.5).abs() < 1e-9);
+        assert_eq!(tmb.pass_coding_mutations, 2);
+        assert!((tmb.tmb_mut_per_mb.unwrap() - 1.0).abs() < 1e-9);
+        assert!(compute_tmb(&res, 0).tmb_mut_per_mb.is_none());
     }
 }

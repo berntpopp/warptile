@@ -1,137 +1,35 @@
-//! Stateless read-only GA4GH Beacon v2 query service engine with VRS 2.0 allele objects,
-//! DUO RBAC authorization, lock-free read-only keyring support, and `< 50 ms` Axis-3 `AN`
-//! frequency queries.
+//! Stateless read-only GA4GH Beacon v2 query service engine with authentic VRS 2.0 allele
+//! objects, authenticated DUO RBAC authorization, k-anonymity + small-cell suppression, lock-free
+//! read-only keyring support, and `< 50 ms` Axis-3 `AN` frequency queries.
 //!
 //! Privacy & Zero-Leakage Contract:
 //! - Strictly exposes ONLY aggregate statistics (`exists`, `count`, `ac`, `an`, `an_non_star`,
 //!   `af`, `hom_alt`, `star_ac`) and VRS 2.0 allele representations.
 //! - NEVER emits `GlobalSubjectId`, sample names, carrier lists, genotypes, or raw capsules.
+//! - Fail-closed authentication: whenever a DUO `ConsentRegistry` is attached, requests MUST
+//!   authenticate with a valid `Authorization: Bearer <token>` registered in `bearer_tokens`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use croaring::Bitmap;
+use serde_json::{Map, Value, json};
 use warptile_capsule::ReadOnlyStripeKeyring;
-use warptile_core::duo::{AccessRequest, ConsentRegistry};
-use warptile_core::vrs::{VrsAllele, refget_accession, vrs2_allele_from_linear};
+use warptile_core::duo::AccessRequest;
+use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
-    SubjectStripeId, VariantClass, normalize_linear_allele,
+    ModalitySlot, SubjectStripeId, VariantClass, normalize_linear_allele,
 };
 use warptile_stripe::StripeBitset;
 
+pub use crate::beacon_types::{
+    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconVariantQuery,
+    DEFAULT_BEACON_MIN_COUNT,
+};
 use crate::engine::WarptileEngine;
 use crate::model::LocusQuery;
-
-/// Beacon v2 response granularity ceiling (strictly non-individual-level).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BeaconGranularity {
-    /// Boolean existence only (`exists: true|false`).
-    Boolean,
-    /// Existence plus total variant/individual count (`exists`, `numTotalResults`).
-    Count,
-    /// Existence, count, VRS 2.0 variation object, and aggregate Axis-3 `AC`/`AN`/`AF`/`homAlt`.
-    Aggregated,
-}
-
-/// Static metadata and security policy for a stateless [`BeaconService`].
-#[derive(Debug, Clone)]
-pub struct BeaconConfig {
-    /// Reverse-domain Beacon identifier (e.g. `"org.warptile.beacon"`).
-    pub beacon_id: String,
-    /// Human-readable Beacon display name.
-    pub name: String,
-    /// Operating organization ID & name.
-    pub organization_id: String,
-    /// Operating organization display name.
-    pub organization_name: String,
-    /// Genome assembly identifier (e.g. `"GRCh38"`).
-    pub assembly_id: String,
-    /// Maximum allowed response granularity.
-    pub max_granularity: BeaconGranularity,
-    /// Optional k-anonymity suppression threshold: aggregate allele counts with `0 < ac < k`
-    /// report `exists: false` / suppressed counts to protect ultra-rare carriers.
-    pub min_count_threshold: u64,
-    /// Optional DUO consent registry enforcing per-request RBAC masking.
-    pub consent_registry: Option<ConsentRegistry>,
-    /// Optional map of bearer API tokens to verified [`AccessRequest`] DUO claims.
-    pub bearer_tokens: BTreeMap<String, AccessRequest>,
-    /// Contig name -> `(ContigId, refget_accession)` index for fast zero-I/O locus lookup.
-    pub contigs: BTreeMap<String, (ContigId, String)>,
-}
-
-impl BeaconConfig {
-    /// Builds a default Beacon v2 configuration for `assembly_id` with standard human contigs.
-    #[must_use]
-    pub fn default_human(assembly_id: impl Into<String>) -> Self {
-        let asm = assembly_id.into();
-        let mut contigs = BTreeMap::new();
-        for n in 1_u16..=22 {
-            let acc = refget_accession(format!("{asm}:chr{n}").as_bytes());
-            contigs.insert(format!("chr{n}"), (ContigId(n), acc.clone()));
-            contigs.insert(format!("{n}"), (ContigId(n), acc));
-        }
-        let acc_x = refget_accession(format!("{asm}:chrX").as_bytes());
-        contigs.insert("chrX".to_owned(), (ContigId(23), acc_x.clone()));
-        contigs.insert("X".to_owned(), (ContigId(23), acc_x));
-        let acc_y = refget_accession(format!("{asm}:chrY").as_bytes());
-        contigs.insert("chrY".to_owned(), (ContigId(24), acc_y.clone()));
-        contigs.insert("Y".to_owned(), (ContigId(24), acc_y));
-        let acc_m = refget_accession(format!("{asm}:chrM").as_bytes());
-        contigs.insert("chrM".to_owned(), (ContigId(25), acc_m.clone()));
-        contigs.insert("MT".to_owned(), (ContigId(25), acc_m));
-
-        Self {
-            beacon_id: "org.warptile.beacon".to_owned(),
-            name: "Warptile Stateless Beacon v2".to_owned(),
-            organization_id: "org.warptile".to_owned(),
-            organization_name: "Warptile Genomics".to_owned(),
-            assembly_id: asm,
-            max_granularity: BeaconGranularity::Aggregated,
-            min_count_threshold: 0,
-            consent_registry: None,
-            bearer_tokens: BTreeMap::new(),
-            contigs,
-        }
-    }
-}
-
-/// Request parameters for `/api/g_variants`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BeaconVariantQuery {
-    /// Chromosome / contig name (e.g. `"chr1"` or `"1"`).
-    pub reference_name: String,
-    /// 0-based start coordinate (Beacon v2 `start` array or scalar).
-    pub start: u32,
-    /// Reference allele bases.
-    pub reference_bases: String,
-    /// Alternate allele bases.
-    pub alternate_bases: String,
-    /// Optional genome assembly check (e.g. `"GRCh38"`).
-    #[serde(default)]
-    pub assembly_id: Option<String>,
-    /// Optional requested granularity (`boolean`, `count`, `aggregated`).
-    #[serde(default)]
-    pub requested_granularity: Option<BeaconGranularity>,
-    /// Optional DUO claim string (e.g. `"HMB,IRB"`) when not supplied via bearer token.
-    #[serde(default)]
-    pub duo_codes: Option<String>,
-}
-
-/// HTTP-agnostic response tuple `(http_status, json_body)`.
-#[derive(Debug, Clone)]
-pub struct BeaconHttpResponse {
-    /// HTTP status code (`200`, `400`, `401`, `403`, `404`).
-    pub status: u16,
-    /// JSON response body.
-    pub body: Value,
-    /// Server-side Axis-3 query latency in microseconds.
-    pub latency_us: u64,
-}
 
 /// Stateless, read-only GA4GH Beacon v2 service backed by [`WarptileEngine`].
 pub struct BeaconService {
@@ -179,30 +77,76 @@ impl BeaconService {
         self.readonly_keyring.is_some()
     }
 
-    /// Resolves caller DUO [`AccessRequest`] from an optional `Authorization: Bearer <token>`
-    /// header and/or explicit `duo_codes` parameter.
+    /// Returns the Beacon identifier configured on this service.
+    #[must_use]
+    pub fn beacon_id(&self) -> &str {
+        &self.config.beacon_id
+    }
+
+    fn err_response(&self, status: u16, message: &str) -> BeaconHttpResponse {
+        BeaconHttpResponse {
+            status,
+            body: json!({
+                "meta": {
+                    "beaconId": self.config.beacon_id,
+                    "apiVersion": "v2.0.0",
+                },
+                "error": {
+                    "errorCode": status,
+                    "errorMessage": message,
+                }
+            }),
+            latency_us: 0,
+        }
+    }
+
+    /// Resolves verified DUO [`AccessRequest`] claims.
+    ///
+    /// Fail-closed security contract:
+    /// - Whenever a `consent_registry` or `bearer_tokens` map is configured, requests MUST supply
+    ///   a valid `Authorization: Bearer <token>` present in `bearer_tokens` (HTTP 401 if missing,
+    ///   HTTP 403 if invalid or if `bearer_tokens` is empty).
+    /// - Unauthenticated `duo_codes` query parameters or headers are NEVER trusted to escalate
+    ///   permissions. When `min_count_threshold > 0`, ad-hoc `duo_codes` narrowing is also ignored
+    ///   to block cohort-subtraction attacks; when `min_count_threshold == 0`, an authenticated
+    ///   caller may strictly narrow (never widen) their token claims via `AccessRequest::narrow`.
     fn resolve_access(
         &self,
         bearer_token: Option<&str>,
         duo_codes: Option<&str>,
     ) -> Result<AccessRequest, BeaconHttpResponse> {
-        if !self.config.bearer_tokens.is_empty() {
+        let auth_required =
+            self.config.consent_registry.is_some() || !self.config.bearer_tokens.is_empty();
+        if auth_required {
+            if self.config.bearer_tokens.is_empty() {
+                return Err(self.err_response(
+                    403,
+                    "DUO-protected Beacon has no registered bearer tokens (fail-closed)",
+                ));
+            }
             let Some(tok) = bearer_token else {
-                return Err(err_response(
+                return Err(self.err_response(
                     401,
                     "missing Authorization: Bearer token for DUO-protected Beacon",
                 ));
             };
             let Some(claims) = self.config.bearer_tokens.get(tok) else {
-                return Err(err_response(403, "unauthorized Beacon bearer token"));
+                return Err(self.err_response(403, "unauthorized Beacon bearer token"));
             };
+            // Under k-anonymity (min_count > 0), keep the authorized cohort strictly fixed to the
+            // authenticated token's claims so attackers cannot subtract subsets via ad-hoc filters.
+            if self.config.min_count_threshold > 0 {
+                return Ok(claims.clone());
+            }
+            if let Some(spec) = duo_codes.filter(|s| !s.trim().is_empty()) {
+                let req = AccessRequest::from_duo_codes(spec).map_err(|e| {
+                    self.err_response(400, &format!("invalid DUO code filter: {e}"))
+                })?;
+                return Ok(claims.narrow(&req));
+            }
             return Ok(claims.clone());
         }
-        match duo_codes {
-            Some(spec) if !spec.trim().is_empty() => AccessRequest::from_duo_codes(spec)
-                .map_err(|e| err_response(400, &format!("invalid DUO code claim: {e}"))),
-            _ => Ok(AccessRequest::general()),
-        }
+        Ok(AccessRequest::general())
     }
 
     fn effective_granularity(&self, requested: Option<BeaconGranularity>) -> BeaconGranularity {
@@ -218,6 +162,21 @@ impl BeaconService {
                 BeaconGranularity::Aggregated
             }
         }
+    }
+
+    /// Counts distinct active subjects across all stripes and modalities in the engine.
+    fn total_active_subjects(&self) -> u64 {
+        let mut total = 0_u64;
+        for stripe in self.engine.known_stripes() {
+            if let Some(vec) = self.engine.stripe_vector(stripe) {
+                let mut union = Bitmap::new();
+                for slot in ModalitySlot::ALL {
+                    union.or_inplace(&vec.effective_active(slot));
+                }
+                total = total.saturating_add(union.cardinality());
+            }
+        }
+        total
     }
 
     /// Handles `GET /api/info` (`beaconInfoResponse` v2.0).
@@ -246,6 +205,7 @@ impl BeaconService {
                     "assemblyId": self.config.assembly_id,
                     "vrsVersion": "2.0",
                     "duoEnforced": self.config.consent_registry.is_some(),
+                    "minCountThreshold": self.config.min_count_threshold,
                     "maxGranularity": self.config.max_granularity,
                     "patientLevelLeakage": false,
                 }
@@ -301,40 +261,39 @@ impl BeaconService {
         let gran = self.effective_granularity(requested_granularity);
         let authorized_subjects = match &self.config.consent_registry {
             Some(reg) => reg.authorize(&access).authorized_count,
-            None => self.engine.inspect_summary().active_callsets,
+            None => self.total_active_subjects(),
         };
         let exists =
             authorized_subjects > 0 && authorized_subjects >= self.config.min_count_threshold;
-        let mut response_summary = json!({
-            "exists": exists,
-        });
-        if gran != BeaconGranularity::Boolean
-            && let Some(obj) = response_summary.as_object_mut()
-        {
-            obj.insert(
+        let mut response_summary = Map::new();
+        response_summary.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            response_summary.insert(
                 "numTotalResults".to_owned(),
                 json!(if exists { authorized_subjects } else { 0 }),
             );
         }
+        let mut result_set = Map::new();
+        result_set.insert("id".to_owned(), json!("warptile-cohort"));
+        result_set.insert("setType".to_owned(), json!("dataset"));
+        result_set.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            result_set.insert(
+                "resultsCount".to_owned(),
+                json!(if exists { authorized_subjects } else { 0 }),
+            );
+        }
+        result_set.insert("results".to_owned(), json!([]));
+
         let body = json!({
             "meta": {
                 "beaconId": self.config.beacon_id,
                 "apiVersion": "v2.0.0",
                 "returnedGranularity": gran,
             },
-            "responseSummary": response_summary,
+            "responseSummary": Value::Object(response_summary),
             "response": {
-                "resultSets": [{
-                    "id": "warptile-cohort",
-                    "setType": "dataset",
-                    "exists": exists,
-                    "resultsCount": if gran == BeaconGranularity::Boolean {
-                        Value::Null
-                    } else {
-                        json!(if exists { authorized_subjects } else { 0 })
-                    },
-                    "results": []
-                }]
+                "resultSets": [Value::Object(result_set)]
             }
         });
         BeaconHttpResponse {
@@ -345,7 +304,8 @@ impl BeaconService {
     }
 
     /// Handles `GET` / `POST /api/g_variants` evaluating Axis-3 `AN`/`AC`/`AF`/`homAlt` with
-    /// DUO RBAC cohort masking and returning a GA4GH VRS 2.0 `Allele` object.
+    /// authenticated DUO RBAC cohort masking, k-anonymity + complement/small-cell protection, and
+    /// authentic GA4GH VRS 2.0 allele representations.
     #[must_use]
     #[expect(
         clippy::too_many_lines,
@@ -364,7 +324,7 @@ impl BeaconService {
         if let Some(ref asm) = query.assembly_id
             && !asm.eq_ignore_ascii_case(&self.config.assembly_id)
         {
-            return err_response(
+            return self.err_response(
                 400,
                 &format!(
                     "assembly mismatch: requested {asm}, beacon serves {}",
@@ -372,8 +332,8 @@ impl BeaconService {
                 ),
             );
         }
-        let Some((contig, accession)) = self.config.contigs.get(&query.reference_name) else {
-            return err_response(
+        let Some((contig, accession_opt)) = self.config.contigs.get(&query.reference_name) else {
+            return self.err_response(
                 400,
                 &format!("unknown referenceName {:?}", query.reference_name),
             );
@@ -381,7 +341,7 @@ impl BeaconService {
         let ref_upper = query.reference_bases.trim().to_ascii_uppercase();
         let alt_upper = query.alternate_bases.trim().to_ascii_uppercase();
         if ref_upper.is_empty() || alt_upper.is_empty() {
-            return err_response(400, "referenceBases and alternateBases must be non-empty");
+            return self.err_response(400, "referenceBases and alternateBases must be non-empty");
         }
 
         let (norm_pos, norm_ref, norm_alt) =
@@ -398,7 +358,6 @@ impl BeaconService {
         };
         let allele_uid = AlleleUid::compute(self.coord_digest, &anchor, &payload);
 
-        // Compile DUO RBAC cohort mask (strict deny-by-default when registry is attached).
         let (cohort_masks, duo_restricted) = match &self.config.consent_registry {
             Some(reg) => {
                 let mask = reg.authorize(&access);
@@ -418,128 +377,182 @@ impl BeaconService {
         let locus_query =
             LocusQuery::at(*contig, norm_pos, VariantClass::Snv).with_allele(allele_uid);
 
-        let (ac, an, an_non_star, hom_alt, star_ac) = match &cohort_masks {
+        let counts = match &cohort_masks {
             None => match self.engine.query_locus_an(&locus_query) {
-                Ok(r) => (
-                    r.ac,
-                    r.an.an_total_with_star,
-                    r.an.an_non_star,
-                    r.hom_alt_subjects,
-                    r.an.star_ac,
-                ),
-                Err(CoreError::NotFound(_)) => (0, 0, 0, 0, 0),
-                Err(e) => return err_response(500, &format!("Axis-3 query error: {e}")),
+                Ok(r) => VariantTallies {
+                    ac: r.ac,
+                    an: r.an.an_total_with_star,
+                    an_non_star: r.an.an_non_star,
+                    hom_alt: r.hom_alt_subjects,
+                    star_ac: r.an.star_ac,
+                    distinct_carriers: r.carrier_subjects,
+                    evaluated_subjects: r.an.callable_subjects,
+                },
+                Err(CoreError::NotFound(_)) => VariantTallies::default(),
+                Err(e) => {
+                    tracing::error!(error = %e, "Beacon Axis-3 locus query failed");
+                    return self.err_response(500, "internal query error");
+                }
             },
-            Some(masks) if masks.is_empty() => (0, 0, 0, 0, 0),
-            Some(masks) => {
-                // DUO RBAC active: bypass whole-cohort summaries and evaluate strictly over
-                // authorized subjects in the Axis-3 resolution!
-                match self.engine.query_context().resolve(&locus_query) {
-                    Ok(res) => {
-                        let mut ac = 0_u64;
-                        let mut an = 0_u64;
-                        let mut an_non_star = 0_u64;
-                        let mut hom_alt = 0_u64;
-                        let mut star_ac = 0_u64;
-                        for subj in res.resolved {
-                            let allowed = subj
-                                .subject
-                                .stripe_id()
-                                .ok()
-                                .and_then(|st| masks.get(&st))
-                                .is_some_and(|bs| bs.contains(subj.subject.local_id()));
-                            if !allowed {
-                                continue;
-                            }
-                            let ploidy = u64::from(subj.ploidy);
-                            let star = u64::from(subj.star);
-                            an = an.saturating_add(ploidy);
-                            star_ac = star_ac.saturating_add(star);
-                            an_non_star = an_non_star.saturating_add(ploidy.saturating_sub(star));
-                            if let Some((call, dosage)) = subj.call {
-                                ac = ac.saturating_add(u64::from(dosage));
-                                if call.hom && dosage > 0 {
-                                    hom_alt = hom_alt.saturating_add(1);
-                                }
+            Some(masks) if masks.is_empty() => VariantTallies::default(),
+            Some(masks) => match self.engine.query_context().resolve(&locus_query) {
+                Ok(res) => {
+                    let mut t = VariantTallies::default();
+                    for subj in res.resolved {
+                        let allowed = subj
+                            .subject
+                            .stripe_id()
+                            .ok()
+                            .and_then(|st| masks.get(&st))
+                            .is_some_and(|bs| bs.contains(subj.subject.local_id()));
+                        if !allowed {
+                            continue;
+                        }
+                        t.evaluated_subjects = t.evaluated_subjects.saturating_add(1);
+                        let ploidy = u64::from(subj.ploidy);
+                        let star = u64::from(subj.star);
+                        t.an = t.an.saturating_add(ploidy);
+                        t.star_ac = t.star_ac.saturating_add(star);
+                        t.an_non_star = t.an_non_star.saturating_add(ploidy.saturating_sub(star));
+                        if let Some((call, dosage)) = subj.call
+                            && dosage > 0
+                        {
+                            t.ac = t.ac.saturating_add(u64::from(dosage));
+                            t.distinct_carriers = t.distinct_carriers.saturating_add(1);
+                            if call.hom {
+                                t.hom_alt = t.hom_alt.saturating_add(1);
                             }
                         }
-                        (ac, an, an_non_star, hom_alt, star_ac)
                     }
-                    Err(CoreError::NotFound(_)) => (0, 0, 0, 0, 0),
-                    Err(e) => return err_response(500, &format!("Axis-3 query error: {e}")),
+                    t
                 }
-            }
+                Err(CoreError::NotFound(_)) => VariantTallies::default(),
+                Err(e) => {
+                    tracing::error!(error = %e, "Beacon DUO-masked Axis-3 query failed");
+                    return self.err_response(500, "internal query error");
+                }
+            },
         };
 
-        let vrs_allele = vrs2_allele_from_linear(norm_pos, &norm_ref, &norm_alt);
-        self.build_variant_response(
+        let variation_json = self.build_variation_json(
             query,
-            accession,
-            &vrs_allele,
-            ac,
-            an,
-            an_non_star,
-            hom_alt,
-            star_ac,
-            duo_restricted,
-            t0,
-        )
+            *contig,
+            accession_opt.as_deref(),
+            norm_pos,
+            &norm_ref,
+            &norm_alt,
+        );
+        self.build_variant_response(query, &variation_json, counts, duo_restricted, t0)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn build_variation_json(
+        &self,
+        query: &BeaconVariantQuery,
+        contig: ContigId,
+        accession_opt: Option<&str>,
+        norm_pos: u32,
+        norm_ref: &[u8],
+        norm_alt: &[u8],
+    ) -> Value {
+        if let Some(acc) = accession_opt {
+            if let Some(seq) = self.config.reference_sequences.get(&contig)
+                && let Ok(start_usize) = usize::try_from(norm_pos)
+                && let Some(vrs) = VrsAllele::new(seq.as_slice(), start_usize, norm_ref, norm_alt)
+            {
+                return vrs.to_vrs2_json(acc);
+            }
+            if let Some(vrs) = vrs2_substitution_from_linear(norm_pos, norm_ref, norm_alt) {
+                return vrs.to_vrs2_json(acc);
+            }
+        }
+        // Honest linear fallback without fabricated VRS ID or Refget accession.
+        json!({
+            "type": "LinearVariant",
+            "referenceName": query.reference_name,
+            "start": norm_pos,
+            "referenceBases": String::from_utf8_lossy(norm_ref),
+            "alternateBases": String::from_utf8_lossy(norm_alt),
+        })
+    }
+
     fn build_variant_response(
         &self,
         query: &BeaconVariantQuery,
-        accession: &str,
-        vrs_allele: &VrsAllele,
-        ac: u64,
-        an: u64,
-        an_non_star: u64,
-        hom_alt: u64,
-        star_ac: u64,
+        variation_json: &Value,
+        counts: VariantTallies,
         duo_restricted: bool,
         t0: Instant,
     ) -> BeaconHttpResponse {
         let gran = self.effective_granularity(query.requested_granularity);
-        let suppressed = ac > 0 && ac < self.config.min_count_threshold;
-        let exists = ac > 0 && !suppressed;
-        let vrs_json = vrs_allele.to_vrs2_json(accession);
-        let af = if an_non_star > 0 && !suppressed {
+        let k = self.config.min_count_threshold;
+        let non_carriers = counts
+            .evaluated_subjects
+            .saturating_sub(counts.distinct_carriers);
+        // k-anonymity requires BOTH carrier cell AND complement non-carrier cell >= k, plus
+        // evaluated cohort size >= k.
+        let suppressed = k > 0
+            && (counts.evaluated_subjects < k || counts.distinct_carriers < k || non_carriers < k);
+        let exists = counts.ac > 0 && !suppressed;
+        let af = if counts.an_non_star > 0 && exists {
             #[allow(clippy::cast_precision_loss)]
             {
-                (ac as f64) / (an_non_star as f64)
+                (counts.ac as f64) / (counts.an_non_star as f64)
             }
         } else {
             0.0
         };
 
-        let mut summary = json!({ "exists": exists });
-        if gran != BeaconGranularity::Boolean
-            && let Some(obj) = summary.as_object_mut()
-        {
-            obj.insert("numTotalResults".to_owned(), json!(u64::from(exists)));
+        let mut summary = Map::new();
+        summary.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            summary.insert("numTotalResults".to_owned(), json!(u64::from(exists)));
         }
 
         let results = if gran == BeaconGranularity::Aggregated && exists {
+            let mut freq = Map::new();
+            freq.insert(
+                "population".to_owned(),
+                json!(if duo_restricted {
+                    "DUO-authorized-subset"
+                } else {
+                    "cohort"
+                }),
+            );
+            freq.insert("alleleCount".to_owned(), json!(counts.ac));
+            freq.insert("alleleNumber".to_owned(), json!(counts.an));
+            freq.insert("alleleNumberNonStar".to_owned(), json!(counts.an_non_star));
+            freq.insert("alleleFrequency".to_owned(), json!(af));
+            let hom_small = k > 0
+                && counts.hom_alt > 0
+                && (counts.hom_alt < k
+                    || counts.evaluated_subjects.saturating_sub(counts.hom_alt) < k);
+            if !hom_small {
+                freq.insert("alleleCountHomozygous".to_owned(), json!(counts.hom_alt));
+            }
+            let star_small = k > 0 && counts.star_ac > 0 && counts.star_ac < k;
+            if !star_small {
+                freq.insert("spanningDeletionCount".to_owned(), json!(counts.star_ac));
+            }
             vec![json!({
-                "variation": vrs_json,
+                "variation": variation_json,
                 "frequencyInPopulations": [{
                     "source": self.config.beacon_id,
                     "sourceReference": "Axis-3-AN",
-                    "frequencies": [{
-                        "population": if duo_restricted { "DUO-authorized-subset" } else { "cohort" },
-                        "alleleCount": ac,
-                        "alleleNumber": an,
-                        "alleleNumberNonStar": an_non_star,
-                        "alleleFrequency": af,
-                        "alleleCountHomozygous": hom_alt,
-                        "spanningDeletionCount": star_ac,
-                    }]
+                    "frequencies": [Value::Object(freq)]
                 }]
             })]
         } else {
             Vec::new()
         };
+
+        let mut result_set = Map::new();
+        result_set.insert("id".to_owned(), json!("warptile-axis3"));
+        result_set.insert("setType".to_owned(), json!("dataset"));
+        result_set.insert("exists".to_owned(), json!(exists));
+        if gran != BeaconGranularity::Boolean {
+            result_set.insert("resultsCount".to_owned(), json!(u64::from(exists)));
+        }
+        result_set.insert("results".to_owned(), Value::Array(results));
 
         let latency_us = elapsed_us(t0);
         let body = json!({
@@ -550,22 +563,14 @@ impl BeaconService {
                 "receivedRequestSummary": {
                     "referenceName": query.reference_name,
                     "start": [query.start],
+                    "referenceBases": query.reference_bases,
+                    "alternateBases": query.alternate_bases,
                     "assemblyId": self.config.assembly_id,
                 }
             },
-            "responseSummary": summary,
+            "responseSummary": Value::Object(summary),
             "response": {
-                "resultSets": [{
-                    "id": "warptile-axis3",
-                    "setType": "dataset",
-                    "exists": exists,
-                    "resultsCount": if gran == BeaconGranularity::Boolean {
-                        Value::Null
-                    } else {
-                        json!(u64::from(exists))
-                    },
-                    "results": results,
-                }]
+                "resultSets": [Value::Object(result_set)]
             }
         });
 
@@ -576,8 +581,7 @@ impl BeaconService {
         }
     }
 
-    /// Helper to register all active subjects of a test/cohort store into a [`ConsentRegistry`]
-    /// quickly by `(GlobalSubjectId, &str)`.
+    /// Helper to register subjects into a per-stripe mask map.
     #[must_use]
     pub fn build_subject_mask(
         subjects: &[GlobalSubjectId],
@@ -592,17 +596,15 @@ impl BeaconService {
     }
 }
 
-fn err_response(status: u16, message: &str) -> BeaconHttpResponse {
-    BeaconHttpResponse {
-        status,
-        body: json!({
-            "error": {
-                "errorCode": status,
-                "errorMessage": message,
-            }
-        }),
-        latency_us: 0,
-    }
+#[derive(Debug, Clone, Copy, Default)]
+struct VariantTallies {
+    ac: u64,
+    an: u64,
+    an_non_star: u64,
+    hom_alt: u64,
+    star_ac: u64,
+    distinct_carriers: u64,
+    evaluated_subjects: u64,
 }
 
 fn elapsed_us(t0: Instant) -> u64 {

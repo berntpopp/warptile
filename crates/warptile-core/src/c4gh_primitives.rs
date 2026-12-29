@@ -279,38 +279,44 @@ pub fn x25519(scalar: &[u8; 32], u_coord: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     }
 
     let x1 = Fe::from_bytes(u_coord);
-    let mut x2 = Fe::ONE;
-    let mut z2 = Fe::ZERO;
-    let mut x3 = x1;
-    let mut z3 = Fe::ONE;
+    let mut x2 = Zeroizing::new(Fe::ONE.0);
+    let mut z2 = Zeroizing::new(Fe::ZERO.0);
+    let mut x3 = Zeroizing::new(x1.0);
+    let mut z3 = Zeroizing::new(Fe::ONE.0);
     let mut swap = 0_u8;
 
     for bit_idx in (0_usize..255).rev() {
         let byte = clamped.get(bit_idx / 8).copied().unwrap_or(0);
         let kt = (byte >> (bit_idx % 8)) & 1;
         swap ^= kt;
-        Fe::cswap(&mut x2, &mut x3, swap);
-        Fe::cswap(&mut z2, &mut z3, swap);
+        let (mut fx2, mut fx3) = (Fe(*x2), Fe(*x3));
+        let (mut fz2, mut fz3) = (Fe(*z2), Fe(*z3));
+        Fe::cswap(&mut fx2, &mut fx3, swap);
+        Fe::cswap(&mut fz2, &mut fz3, swap);
         swap = kt;
 
-        let sum_a = x2.add(z2);
+        let sum_a = fx2.add(fz2);
         let sq_a = sum_a.sq();
-        let diff_b = x2.sub(z2);
+        let diff_b = fx2.sub(fz2);
         let sq_b = diff_b.sq();
         let delta_e = sq_a.sub(sq_b);
-        let sum_c = x3.add(z3);
-        let diff_d = x3.sub(z3);
+        let sum_c = fx3.add(fz3);
+        let diff_d = fx3.sub(fz3);
         let da = diff_d.mul(sum_a);
         let cb = sum_c.mul(diff_b);
-        x3 = da.add(cb).sq();
-        z3 = x1.mul(da.sub(cb).sq());
-        x2 = sq_a.mul(sq_b);
-        z2 = delta_e.mul(sq_a.add(delta_e.mul_a24()));
+        *x3 = da.add(cb).sq().0;
+        *z3 = x1.mul(da.sub(cb).sq()).0;
+        *x2 = sq_a.mul(sq_b).0;
+        *z2 = delta_e.mul(sq_a.add(delta_e.mul_a24())).0;
     }
-    Fe::cswap(&mut x2, &mut x3, swap);
-    Fe::cswap(&mut z2, &mut z3, swap);
+    let (mut fx2, mut fx3) = (Fe(*x2), Fe(*x3));
+    let (mut fz2, mut fz3) = (Fe(*z2), Fe(*z3));
+    Fe::cswap(&mut fx2, &mut fx3, swap);
+    Fe::cswap(&mut fz2, &mut fz3, swap);
+    *x2 = fx2.0;
+    *z2 = fz2.0;
 
-    Zeroizing::new(x2.mul(z2.invert()).to_bytes())
+    Zeroizing::new(Fe(*x2).mul(Fe(*z2).invert()).to_bytes())
 }
 
 /// Derives the 32-byte `X25519` public key for `secret_key`.
@@ -373,19 +379,27 @@ fn blake2b_g(state: &mut [u64; 16], ia: usize, ib: usize, ic: usize, id: usize, 
 }
 
 fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
-    let mut m = [0_u64; 16];
+    let mut m = Zeroizing::new([0_u64; 16]);
     for (slot, chunk) in m.iter_mut().zip(block.as_chunks::<8>().0) {
         *slot = u64::from_le_bytes(*chunk);
     }
-    let mut v = [0_u64; 16];
-    v[0..8].copy_from_slice(h);
-    v[8..16].copy_from_slice(&BLAKE2B_IV);
+    let mut v = Zeroizing::new([0_u64; 16]);
+    if let Some(dst) = v.get_mut(0..8) {
+        dst.copy_from_slice(h);
+    }
+    if let Some(dst) = v.get_mut(8..16) {
+        dst.copy_from_slice(&BLAKE2B_IV);
+    }
     let t_lo = u64::try_from(counter & u128::from(u64::MAX)).unwrap_or(0);
     let t_hi = u64::try_from((counter >> 64) & u128::from(u64::MAX)).unwrap_or(0);
-    v[12] ^= t_lo;
-    v[13] ^= t_hi;
-    if last {
-        v[14] = !v[14];
+    if let Some(v12) = v.get_mut(12) {
+        *v12 ^= t_lo;
+    }
+    if let Some(v13) = v.get_mut(13) {
+        *v13 ^= t_hi;
+    }
+    if last && let Some(v14) = v.get_mut(14) {
+        *v14 = !*v14;
     }
     for s in &BLAKE2B_SIGMA {
         let g = |idx: usize| m.get(idx).copied().unwrap_or(0);
@@ -408,14 +422,16 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bo
 /// RFC 7693 `BLAKE2b-512` unkeyed hash returning 64 digest bytes.
 #[must_use]
 pub fn blake2b_512(input: &[u8]) -> Zeroizing<[u8; 64]> {
-    let mut h = BLAKE2B_IV;
+    let mut h = Zeroizing::new(BLAKE2B_IV);
     // Parameter block XOR: digest_len = 64 (0x40), fanout = 1, depth = 1 -> 0x0101_0040.
-    h[0] ^= 0x0101_0040;
+    if let Some(h0) = h.get_mut(0) {
+        *h0 ^= 0x0101_0040;
+    }
 
     let mut offset = 0_usize;
     let mut counter = 0_u128;
+    let mut block = Zeroizing::new([0_u8; 128]);
     while input.len().saturating_sub(offset) > 128 {
-        let mut block = [0_u8; 128];
         if let Some(slice) = input.get(offset..offset.saturating_add(128)) {
             block.copy_from_slice(slice);
         }
@@ -424,7 +440,7 @@ pub fn blake2b_512(input: &[u8]) -> Zeroizing<[u8; 64]> {
         offset = offset.saturating_add(128);
     }
     let rem = input.get(offset..).unwrap_or_default();
-    let mut last_block = [0_u8; 128];
+    let mut last_block = Zeroizing::new([0_u8; 128]);
     if let Some(dst) = last_block.get_mut(..rem.len()) {
         dst.copy_from_slice(rem);
     }

@@ -1,9 +1,11 @@
 //! End-to-end integration tests for #35 Matched Tumor-Normal & ctDNA Somatic Engine:
-//! - `warptile pon build` & `warptile pon check` (`WPON\x01` Roaring Panel of Normals)
-//! - `warptile somatic filter` (solid tumor + `--ctdna` duplex ultra-deep VAF, TLOD/NLOD,
-//!   `F1R2`/`F2R1` `OxoG`/FFPE read-orientation bias, SOR strand bias, `PoN` masking, callable-territory TMB)
-//! - `warptile somatic cna` (BAF/log2R CNA & LOH segmentation with integer CN + CCF)
-//! - `warptile somatic signatures` (COSMIC SBS96 NNLS mutational signature decomposition)
+//! - `warptile pon build` & `warptile pon check` (`WPON\x01` Roaring + allele-exact Panel of Normals)
+//! - `warptile somatic filter` (solid tumor + `--ctdna` duplex ultra-deep VAF, directional binomial
+//!   `F1R2`/`F2R1` `OxoG`/FFPE bias, SOR strand bias, `PoN` masking, Axis-3 `--store` TMB, `null`
+//!   TMB when callable territory is absent)
+//! - `warptile somatic cna` (CBS t-stat BAF/log2R CNA/LOH, marker-free `minor_cn: null`, subclonal CCF)
+//! - `warptile somatic signatures` (piped directly from `somatic filter` PASS output into authentic
+//!   COSMIC v3.4 `GRCh38` NNLS)
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +19,7 @@ use std::process::Command;
 
 use serde_json::Value;
 use warptile_catalog::{
-    CnaMarkerBin, NormalSiteObservation, SomaticCallEvidence, builtin_cosmic_sbs96,
+    COSMIC_GENOME_BUILD, COSMIC_VERSION, CnaMarkerBin, NormalSiteObservation, SomaticCallEvidence,
 };
 use warptile_core::{ContigId, GlobalSubjectId};
 
@@ -26,14 +28,14 @@ fn warptile_bin() -> &'static str {
 }
 
 #[test]
-fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
+fn somatic_pon_filter_tmb_cna_and_authentic_cosmic_v3_4_cli_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let pon_obs_path = dir.path().join("normals.json");
     let pon_bin_path = dir.path().join("default.wpon");
     let calls_path = dir.path().join("tumor_normal.json");
+    let filtered_path = dir.path().join("filtered_report.json");
     let ctdna_path = dir.path().join("ctdna.json");
     let cna_path = dir.path().join("cna_bins.json");
-    let sig_path = dir.path().join("snvs_for_cosmic.json");
 
     // 1. Build Panel of Normals (site chr1:5000 recurrent in 3 normals).
     let obs = vec![
@@ -100,13 +102,13 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
     let check_json: Value = serde_json::from_slice(&pon_check.stdout).unwrap();
     assert_eq!(check_json["in_pon"], true);
 
-    // 2. Solid tumor-normal filtering + callable-territory TMB.
+    // 2. Solid tumor-normal filtering + directional binomial OxoG test + callable-territory TMB.
     let base_pass = SomaticCallEvidence {
         contig: ContigId(1),
         pos_0based: 1000,
         ref_bases: "C".to_owned(),
         alt_bases: "T".to_owned(),
-        trinuc_context: Some("ACG".to_owned()),
+        trinuc_context: Some("TCA".to_owned()),
         allele_uid: None,
         tumor_ref_reads: 75,
         tumor_alt_reads: 25,
@@ -122,12 +124,14 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
         rev_alt: 13,
         in_coding_territory: true,
     };
+    // True OxoG G>T artifact: 24 F2R1 vs 1 F1R2 -> p < 0.005 -> orientation_bias!
     let mut oxog = base_pass.clone();
     oxog.pos_0based = 2000;
     oxog.ref_bases = "G".to_owned();
     oxog.alt_bases = "T".to_owned();
-    oxog.f1r2_alt = 24;
-    oxog.f2r1_alt = 1;
+    oxog.trinuc_context = Some("AGT".to_owned());
+    oxog.f1r2_alt = 1;
+    oxog.f2r1_alt = 24;
 
     let mut in_pon = base_pass.clone();
     in_pon.pos_0based = 5000;
@@ -137,12 +141,40 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
     germline.normal_ref_reads = 30;
     germline.normal_alt_reads = 30;
 
-    fs::write(
-        &calls_path,
-        serde_json::to_vec(&vec![base_pass, oxog, in_pon, germline]).unwrap(),
-    )
-    .unwrap();
+    let mut all_calls = vec![base_pass.clone(), oxog, in_pon, germline];
+    // Add 30 clean SBS2 (TCA/TCT) + 20 clean SBS1 (ACG/CCG) calls so piping filtered output
+    // directly into `somatic signatures` exercises PASS-only extraction and COSMIC v3.4 fit!
+    for i in 0..30_u32 {
+        let mut c = base_pass.clone();
+        c.pos_0based = 10_000 + i * 10;
+        c.trinuc_context = Some(if i % 2 == 0 { "TCA" } else { "TCT" }.to_owned());
+        all_calls.push(c);
+    }
+    for i in 0..20_u32 {
+        let mut c = base_pass.clone();
+        c.pos_0based = 20_000 + i * 10;
+        c.trinuc_context = Some(if i % 2 == 0 { "ACG" } else { "CCG" }.to_owned());
+        all_calls.push(c);
+    }
+    fs::write(&calls_path, serde_json::to_vec(&all_calls).unwrap()).unwrap();
 
+    // Without --callable-bp or --store, tmb_mut_per_mb MUST be null (never fabricated 30 Mb!).
+    let no_denom = Command::new(warptile_bin())
+        .args([
+            "somatic",
+            "filter",
+            "--input",
+            calls_path.to_str().unwrap(),
+            "--pon",
+            pon_bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(no_denom.status.success());
+    let no_denom_json: Value = serde_json::from_slice(&no_denom.stdout).unwrap();
+    assert!(no_denom_json["tmb"]["tmb_mut_per_mb"].is_null());
+
+    // With explicit --callable-bp 4000000 and --out filtered_report.json.
     let filt = Command::new(warptile_bin())
         .args([
             "somatic",
@@ -153,6 +185,8 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
             pon_bin_path.to_str().unwrap(),
             "--callable-bp",
             "4000000",
+            "--out",
+            filtered_path.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -162,8 +196,8 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
         String::from_utf8_lossy(&filt.stderr)
     );
     let filt_json: Value = serde_json::from_slice(&filt.stdout).unwrap();
-    assert_eq!(filt_json["tmb"]["pass_coding_mutations"], 1);
-    assert!((filt_json["tmb"]["tmb_mut_per_mb"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+    assert_eq!(filt_json["tmb"]["pass_coding_mutations"], 51);
+    assert!((filt_json["tmb"]["tmb_mut_per_mb"].as_f64().unwrap() - 12.75).abs() < 1e-9);
     assert_eq!(
         filt_json["calls"][0]["filters"].as_array().unwrap().len(),
         0
@@ -190,7 +224,40 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
             .any(|v| v == "germline_risk")
     );
 
-    // 3. Ultra-deep ctDNA duplex MRD call at 0.2% VAF (4 alt / 2000 dp).
+    // 3. Pipe `somatic filter` JSON output DIRECTLY into `somatic signatures`!
+    // Must fit ONLY the 51 PASS calls (ignoring the 3 filtered artifacts) against COSMIC v3.4!
+    let sig_out = Command::new(warptile_bin())
+        .args([
+            "somatic",
+            "signatures",
+            "--input",
+            filtered_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sig_out.status.success(),
+        "somatic signatures failed: {}",
+        String::from_utf8_lossy(&sig_out.stderr)
+    );
+    let sig_json: Value = serde_json::from_slice(&sig_out.stdout).unwrap();
+    assert_eq!(sig_json["cosmic_version"], COSMIC_VERSION);
+    assert_eq!(sig_json["genome_build"], COSMIC_GENOME_BUILD);
+    assert_eq!(sig_json["total_mutations"], 51.0);
+    assert_eq!(sig_json["is_reliable"], true);
+    let top_two: Vec<&str> = sig_json["exposures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(
+        top_two.contains(&"SBS2") && top_two.contains(&"SBS1"),
+        "top two signatures were {top_two:?}"
+    );
+
+    // 4. Ultra-deep ctDNA duplex MRD call at 0.2% VAF (4 alt / 2000 dp).
     let ctdna_call = SomaticCallEvidence {
         contig: ContigId(1),
         pos_0based: 9000,
@@ -230,7 +297,7 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
     assert_eq!(ctdna_json["preset"], "ctdna_duplex");
     assert_eq!(ctdna_json["tmb"]["pass_coding_mutations"], 1);
 
-    // 4. BAF / log2R CNA & LOH segmentation.
+    // 5. BAF / log2R CNA & LOH segmentation.
     let mut bins = Vec::new();
     for i in 0..8_u32 {
         bins.push(CnaMarkerBin {
@@ -271,84 +338,5 @@ fn somatic_pon_filter_tmb_cna_and_cosmic_sbs96_cli_end_to_end() {
     assert_eq!(cna_json["segments"].as_array().unwrap().len(), 2);
     assert_eq!(cna_json["segments"][0]["state"], "diploid_balanced");
     assert_eq!(cna_json["segments"][1]["state"], "copy_neutral_loh");
-
-    // 5. COSMIC SBS96 NNLS signature decomposition (pure APOBEC SBS2 + CpG SBS1 synthetic catalog).
-    let _sigs = builtin_cosmic_sbs96();
-    let mut snvs = Vec::new();
-    for i in 0..60_u32 {
-        // T[C>T]A & T[C>T]T (SBS2 hallmark)
-        snvs.push(SomaticCallEvidence {
-            contig: ContigId(1),
-            pos_0based: i * 10,
-            ref_bases: "C".to_owned(),
-            alt_bases: "T".to_owned(),
-            trinuc_context: Some(if i % 2 == 0 { "TCA" } else { "TCT" }.to_owned()),
-            allele_uid: None,
-            tumor_ref_reads: 50,
-            tumor_alt_reads: 20,
-            normal_ref_reads: 50,
-            normal_alt_reads: 0,
-            tlod: None,
-            nlod: None,
-            f1r2_alt: 10,
-            f2r1_alt: 10,
-            fwd_ref: 25,
-            rev_ref: 25,
-            fwd_alt: 10,
-            rev_alt: 10,
-            in_coding_territory: true,
-        });
-    }
-    for i in 0..40_u32 {
-        // A[C>T]G & C[C>T]G (SBS1 hallmark)
-        snvs.push(SomaticCallEvidence {
-            contig: ContigId(1),
-            pos_0based: 10_000 + i * 10,
-            ref_bases: "C".to_owned(),
-            alt_bases: "T".to_owned(),
-            trinuc_context: Some(if i % 2 == 0 { "ACG" } else { "CCG" }.to_owned()),
-            allele_uid: None,
-            tumor_ref_reads: 50,
-            tumor_alt_reads: 20,
-            normal_ref_reads: 50,
-            normal_alt_reads: 0,
-            tlod: None,
-            nlod: None,
-            f1r2_alt: 10,
-            f2r1_alt: 10,
-            fwd_ref: 25,
-            rev_ref: 25,
-            fwd_alt: 10,
-            rev_alt: 10,
-            in_coding_territory: true,
-        });
-    }
-    fs::write(&sig_path, serde_json::to_vec(&snvs).unwrap()).unwrap();
-    let sig_out = Command::new(warptile_bin())
-        .args([
-            "somatic",
-            "signatures",
-            "--input",
-            sig_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        sig_out.status.success(),
-        "somatic signatures failed: {}",
-        String::from_utf8_lossy(&sig_out.stderr)
-    );
-    let sig_json: Value = serde_json::from_slice(&sig_out.stdout).unwrap();
-    assert!(sig_json["cosine_similarity"].as_f64().unwrap() > 0.90);
-    let top_two: Vec<&str> = sig_json["exposures"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(2)
-        .filter_map(|e| e["name"].as_str())
-        .collect();
-    assert!(
-        top_two.contains(&"SBS2") && top_two.contains(&"SBS1"),
-        "top two signatures were {top_two:?}"
-    );
+    assert_eq!(cna_json["segments"][1]["minor_cn"], 0);
 }

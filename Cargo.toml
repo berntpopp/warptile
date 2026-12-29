@@ -56,6 +56,7 @@ bitflags = { version = "2.13", features = ["serde"] }
 crc32fast = "1.5"
 flate2 = "1.1"
 bytes = "1.12"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util", "time", "net"] }
 object_store = { version = "0.14.3", features = ["fs", "gcp", "azure", "http"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }

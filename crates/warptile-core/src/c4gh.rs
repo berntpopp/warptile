@@ -486,6 +486,13 @@ fn apply_edit_list(plain: &[u8], edits: &[u64]) -> Result<Zeroizing<Vec<u8>>, Co
         }
         pos = end;
     }
+    // Per GA4GH Crypt4GH spec Section 3.2.2, an odd-length edit list ends on a discard entry and
+    // keeps all remaining plaintext bytes through EOF.
+    if edits.len() % 2 == 1
+        && let Some(tail) = plain.get(pos..)
+    {
+        out.extend_from_slice(tail);
+    }
     Ok(out)
 }
 
@@ -532,5 +539,16 @@ mod tests {
 
         let sealed = encrypt_c4gh(b"", &[*kp.public_key()], None).unwrap();
         assert_eq!(*decrypt_c4gh(&sealed, &kp).unwrap(), b"");
+    }
+
+    #[test]
+    fn c4gh_odd_length_edit_list_keeps_trailing_bytes() {
+        let plain = b"0123456789abcdef";
+        // Discard 2 ("01"), keep 3 ("234"), discard 4 ("5678"), keep remainder ("9abcdef").
+        let out = apply_edit_list(plain, &[2, 3, 4]).unwrap();
+        assert_eq!(&*out, b"2349abcdef");
+        // Even length: discard 2 ("01"), keep 3 ("234"), stop.
+        let out_even = apply_edit_list(plain, &[2, 3]).unwrap();
+        assert_eq!(&*out_even, b"234");
     }
 }

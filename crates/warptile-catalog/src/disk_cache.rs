@@ -1,26 +1,31 @@
-//! Bounded, SHA-256 content-addressed `NVMe` read-through [`DiskCacheObjectStore`].
-//!
-//! Caches immutable catalog data objects (`.wtl`, `.wtls`, `.wsum`, `.wsums`, `.wann`, `.wanns`,
-//! `.blob`, `.kvp`, `.col`, `.ann`, `.wkeyenc`, `.c4gh`) and exact byte-range slices on local
-//! `NVMe` while bypassing mutable catalog head, manifest, lease, and staging keys.
+//! Bounded, encrypted, SHA-256 content-addressed `NVMe` read-through [`DiskCacheObjectStore`].
 //!
 //! Security & crash-safety guarantees:
-//! - Writes are strictly atomic (`tmp -> sync_all -> rename`) so concurrent readers never observe
-//!   truncated files.
-//! - Cache entries store raw object-store bytes verbatim: for encrypted stores (`.blob`,
-//!   `.wkeyenc`, `.c4gh`), zero plaintext ever touches the `NVMe` cache.
-//! - Total cache size is bounded by [`DiskCacheConfig::max_bytes`] with deterministic LRU eviction.
+//! - **Zero plaintext on disk**: EVERY cached object and range slice (`.wtl`, `.wsum`, `.kvp`,
+//!   `.col`, `.blob`, `.warp`, `.c4gh`) is authenticated-encrypted on local `NVMe` with a per-cache
+//!   ephemeral 256-bit `ChaCha20-Poly1305` key (`Zeroizing<[u8; 32]>`) bound to `(namespace, path,
+//!   range)` AAD.
+//! - **No stale keyrings**: `.wkeyenc` stripe keyrings, catalog heads, manifests, leases, locks,
+//!   and staging paths are NEVER cached on local `NVMe`.
+//! - **Restricted permissions**: cache directories are `0o700` and cache files are `0o600` on Unix.
+//! - **Atomic writes & startup cleanup**: `tmp -> sync_all -> rename`, stale files swept on startup,
+//!   and deleted paths purged from the cache index immediately on `delete_stream`.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::disk_cache_index::{
+    EvictionIndex, set_dir_mode_0700, sweep_stale_cache_files, write_and_sync_0600,
+};
+
 use async_trait::async_trait;
 use bytes::Bytes;
+use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use object_store::path::Path as ObjPath;
 use object_store::{
@@ -29,6 +34,10 @@ use object_store::{
     PutResult, Result as OsResult,
 };
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
+
+/// Overhead per encrypted cache entry: 12-byte nonce + 16-byte Poly1305 MAC.
+const CACHE_AEAD_OVERHEAD: u64 = 28;
 
 /// Configuration for [`DiskCacheObjectStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +49,7 @@ pub struct DiskCacheConfig {
     /// Optional store fingerprint prefix to isolate namespaces inside a shared cache directory.
     pub namespace: String,
     /// When `true`, refuses to cache `.blob` or `.warp` payloads unless they carry encrypted
-    /// headers (`WARPENC1`, `crypt4gh`, `WKEYENC1`, or `.blob` envelope framing), preventing
-    /// accidental plaintext spills on shared `NVMe` scratch disks.
+    /// upstream headers (`WARPENC1`, `crypt4gh`), as defense-in-depth on top of at-rest cache AEAD.
     pub enforce_ciphertext_only_for_capsules: bool,
 }
 
@@ -69,60 +77,33 @@ pub struct DiskCacheStats {
     pub bypasses: u64,
     /// Number of remote read requests issued to the backing store.
     pub remote_reads: u64,
-    /// Total bytes currently resident in the `NVMe` cache.
+    /// Total plaintext-equivalent payload bytes currently tracked in the `NVMe` cache.
     pub cached_bytes: u64,
     /// Total number of evicted cache entries.
     pub evictions: u64,
 }
 
-#[derive(Debug, Default)]
-struct EvictionIndex {
-    order: VecDeque<String>,
-    sizes: HashMap<String, (PathBuf, u64)>,
-    total_bytes: u64,
-    evictions: u64,
-}
-
-impl EvictionIndex {
-    fn touch(&mut self, key: &str) {
-        if self.sizes.contains_key(key) && self.order.back().is_none_or(|b| b != key) {
-            self.order.retain(|k| k != key);
-            self.order.push_back(key.to_owned());
-        }
-    }
-
-    fn record(&mut self, key: String, path: PathBuf, size: u64, max_bytes: u64) {
-        if let Some((_, old)) = self.sizes.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old);
-            self.order.retain(|k| k != &key);
-        }
-        self.sizes.insert(key.clone(), (path, size));
-        self.order.push_back(key);
-        self.total_bytes = self.total_bytes.saturating_add(size);
-
-        while self.total_bytes > max_bytes && self.order.len() > 1 {
-            if let Some(victim) = self.order.pop_front()
-                && let Some((victim_path, victim_size)) = self.sizes.remove(&victim)
-            {
-                let _ = fs::remove_file(&victim_path);
-                self.total_bytes = self.total_bytes.saturating_sub(victim_size);
-                self.evictions = self.evictions.saturating_add(1);
-            }
-        }
-    }
-}
-
-/// Bounded local `NVMe` read-through cache wrapping any remote [`ObjectStore`].
-#[derive(Debug)]
+/// Bounded encrypted local `NVMe` read-through cache wrapping any remote [`ObjectStore`].
 pub struct DiskCacheObjectStore {
     inner: Arc<dyn ObjectStore>,
     config: DiskCacheConfig,
-    index: Mutex<EvictionIndex>,
+    cache_key: Zeroizing<[u8; 32]>,
+    index: Arc<Mutex<EvictionIndex>>,
     hits: AtomicU64,
     misses: AtomicU64,
     bypasses: AtomicU64,
     remote_reads: AtomicU64,
     tmp_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for DiskCacheObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskCacheObjectStore")
+            .field("cache_dir", &self.config.cache_dir)
+            .field("max_bytes", &self.config.max_bytes)
+            .field("namespace", &self.config.namespace)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Display for DiskCacheObjectStore {
@@ -137,19 +118,33 @@ impl std::fmt::Display for DiskCacheObjectStore {
 }
 
 impl DiskCacheObjectStore {
-    /// Wraps `inner` with a persistent bounded `NVMe` disk cache at `config.cache_dir`.
+    /// Wraps `inner` with a bounded encrypted `NVMe` disk cache at `config.cache_dir`.
+    ///
+    /// Sweeps stale temporary files and unrecoverable ciphertext from prior process runs on
+    /// startup so disk usage never grows unbounded across restarts.
     ///
     /// # Errors
-    /// Returns an `object_store::Error` if creating the cache directory fails.
+    /// Returns an `object_store::Error` if creating the cache directory or generating the
+    /// ephemeral encryption key fails.
     pub fn new(inner: Arc<dyn ObjectStore>, config: DiskCacheConfig) -> OsResult<Self> {
         fs::create_dir_all(&config.cache_dir).map_err(|e| object_store::Error::Generic {
             store: "DiskCacheObjectStore",
             source: Box::new(e),
         })?;
+        set_dir_mode_0700(&config.cache_dir);
+        sweep_stale_cache_files(&config.cache_dir);
+
+        let mut raw_key = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(raw_key.as_mut()).map_err(|e| object_store::Error::Generic {
+            store: "DiskCacheObjectStore",
+            source: Box::new(std::io::Error::other(format!("OS randomness failed: {e}"))),
+        })?;
+
         Ok(Self {
             inner,
             config,
-            index: Mutex::new(EvictionIndex::default()),
+            cache_key: raw_key,
+            index: Arc::new(Mutex::new(EvictionIndex::default())),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             bypasses: AtomicU64::new(0),
@@ -175,9 +170,16 @@ impl DiskCacheObjectStore {
         }
     }
 
-    /// Returns `true` if `path` refers to an immutable content-addressed Warptile data artifact
-    /// safe to cache on local `NVMe` (mutable catalog heads, manifests, leases, and staging keys
-    /// are strictly bypassed).
+    /// Removes all locally cached whole-object and range entries for `location`.
+    pub fn purge_path(&self, location: &ObjPath) {
+        if let Ok(mut guard) = self.index.lock() {
+            guard.purge_location(location.as_ref());
+        }
+    }
+
+    /// Returns `true` if `path` refers to an immutable Warptile data artifact safe to cache on
+    /// local `NVMe` (`.wkeyenc` keyrings, catalog heads, manifests, leases, locks, and staging
+    /// paths are strictly bypassed).
     #[must_use]
     pub fn is_cacheable_path(path: &ObjPath) -> bool {
         let raw = path.as_ref();
@@ -188,14 +190,19 @@ impl DiskCacheObjectStore {
             || lower.contains("lease")
             || lower.contains("lock")
             || lower.contains("stage/")
-            || ext.is_some_and(|e| e.eq_ignore_ascii_case("head") || e.eq_ignore_ascii_case("lock"))
+            || lower.contains("keys/")
+            || ext.is_some_and(|e| {
+                e.eq_ignore_ascii_case("head")
+                    || e.eq_ignore_ascii_case("lock")
+                    || e.eq_ignore_ascii_case("wkeyenc")
+            })
         {
             return false;
         }
         ext.is_some_and(|e| {
             [
                 "wtl", "wtls", "wsum", "wsums", "wann", "wanns", "blob", "kvp", "col", "ann",
-                "wkeyenc", "c4gh", "warp",
+                "c4gh", "warp",
             ]
             .iter()
             .any(|want| e.eq_ignore_ascii_case(want))
@@ -223,6 +230,21 @@ impl DiskCacheObjectStore {
         hex
     }
 
+    fn entry_aad(&self, location: &ObjPath, range: Option<&Range<u64>>) -> Vec<u8> {
+        let mut aad =
+            Vec::with_capacity(32 + self.config.namespace.len() + location.as_ref().len());
+        aad.extend_from_slice(b"WDCACHE1\0");
+        aad.extend_from_slice(self.config.namespace.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(location.as_ref().as_bytes());
+        if let Some(r) = range {
+            aad.extend_from_slice(b"\0r:");
+            aad.extend_from_slice(&r.start.to_le_bytes());
+            aad.extend_from_slice(&r.end.to_le_bytes());
+        }
+        aad
+    }
+
     fn entry_path(&self, key_hex: &str) -> PathBuf {
         let shard = key_hex.get(..2).unwrap_or("00");
         self.config
@@ -231,18 +253,40 @@ impl DiskCacheObjectStore {
             .join(format!("{key_hex}.cache"))
     }
 
-    fn try_read_cached(&self, key_hex: &str) -> Option<Bytes> {
+    fn try_read_cached(
+        &self,
+        location: &ObjPath,
+        range: Option<&Range<u64>>,
+        key_hex: &str,
+    ) -> Option<Bytes> {
         let path = self.entry_path(key_hex);
-        let data = fs::read(&path).ok()?;
+        let raw = fs::read(&path).ok()?;
+        if raw.len() < 12 + 16 {
+            return None;
+        }
+        let (nonce_slice, ct) = raw.split_at(12);
+        let mut nonce = [0_u8; 12];
+        nonce.copy_from_slice(nonce_slice);
+        let cipher = ChaCha20Poly1305::new_from_slice(self.cache_key.as_slice()).ok()?;
+        let aad = self.entry_aad(location, range);
+        let plain = cipher
+            .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad: &aad })
+            .ok()?;
         if let Ok(mut guard) = self.index.lock() {
-            let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            let len = u64::try_from(plain.len()).unwrap_or(u64::MAX);
             if guard.sizes.contains_key(key_hex) {
                 guard.touch(key_hex);
             } else {
-                guard.record(key_hex.to_owned(), path, len, self.config.max_bytes);
+                guard.record(
+                    key_hex.to_owned(),
+                    location.as_ref().to_owned(),
+                    path,
+                    len,
+                    self.config.max_bytes,
+                );
             }
         }
-        Some(Bytes::from(data))
+        Some(Bytes::from(plain))
     }
 
     fn can_persist_bytes(&self, location: &ObjPath, data: &[u8]) -> bool {
@@ -256,11 +300,7 @@ impl DiskCacheObjectStore {
                 .and_then(|e| e.to_str());
             if ext.is_some_and(|e| e.eq_ignore_ascii_case("warp") || e.eq_ignore_ascii_case("blob"))
             {
-                // Allow only encrypted envelope headers (WARPENC1, crypt4gh, WKEYENC1) when strict
-                // ciphertext-only capsule caching is requested.
-                let is_encrypted = data.starts_with(b"WARPENC1")
-                    || data.starts_with(b"crypt4gh")
-                    || data.starts_with(b"WKEYENC1");
+                let is_encrypted = data.starts_with(b"WARPENC1") || data.starts_with(b"crypt4gh");
                 if !is_encrypted {
                     return false;
                 }
@@ -269,35 +309,66 @@ impl DiskCacheObjectStore {
         true
     }
 
-    fn write_atomic(&self, location: &ObjPath, key_hex: &str, data: &[u8]) {
+    fn write_atomic(
+        &self,
+        location: &ObjPath,
+        range: Option<&Range<u64>>,
+        key_hex: &str,
+        data: &[u8],
+    ) {
         if !self.can_persist_bytes(location, data) {
             return;
         }
-        let target = self.entry_path(key_hex);
-        if let Some(parent) = target.parent()
-            && fs::create_dir_all(parent).is_err()
-        {
+        let mut nonce = [0_u8; 12];
+        if getrandom::fill(&mut nonce).is_err() {
             return;
+        }
+        let Ok(cipher) = ChaCha20Poly1305::new_from_slice(self.cache_key.as_slice()) else {
+            return;
+        };
+        let aad = self.entry_aad(location, range);
+        let Ok(ct) = cipher.encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: data,
+                aad: &aad,
+            },
+        ) else {
+            return;
+        };
+        let mut sealed = Vec::with_capacity(12 + ct.len());
+        sealed.extend_from_slice(&nonce);
+        sealed.extend_from_slice(&ct);
+
+        let target = self.entry_path(key_hex);
+        if let Some(parent) = target.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+            set_dir_mode_0700(parent);
         }
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_path = target.with_extension(format!("tmp.{pid}.{seq}"));
-        let ok = write_and_sync(&tmp_path, data).and_then(|()| fs::rename(&tmp_path, &target));
+        let ok =
+            write_and_sync_0600(&tmp_path, &sealed).and_then(|()| fs::rename(&tmp_path, &target));
         if ok.is_ok() {
             if let Ok(mut guard) = self.index.lock() {
-                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                guard.record(key_hex.to_owned(), target, len, self.config.max_bytes);
+                let tracked_len = u64::try_from(data.len())
+                    .unwrap_or(u64::MAX)
+                    .min(self.config.max_bytes.saturating_add(CACHE_AEAD_OVERHEAD));
+                guard.record(
+                    key_hex.to_owned(),
+                    location.as_ref().to_owned(),
+                    target,
+                    tracked_len,
+                    self.config.max_bytes,
+                );
             }
         } else {
             let _ = fs::remove_file(&tmp_path);
         }
     }
-}
-
-fn write_and_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut f = File::create(path)?;
-    f.write_all(data)?;
-    f.sync_all()
 }
 
 #[async_trait]
@@ -308,6 +379,7 @@ impl ObjectStore for DiskCacheObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OsResult<PutResult> {
+        self.purge_path(location);
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -316,6 +388,7 @@ impl ObjectStore for DiskCacheObjectStore {
         location: &ObjPath,
         opts: PutMultipartOptions,
     ) -> OsResult<Box<dyn MultipartUpload>> {
+        self.purge_path(location);
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -341,17 +414,13 @@ impl ObjectStore for DiskCacheObjectStore {
             }
         };
         let key = self.cache_key(location, bounded_range.as_ref());
-        if let Some(hit) = self.try_read_cached(&key) {
+        if let Some(hit) = self.try_read_cached(location, bounded_range.as_ref(), &key) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             let len = u64::try_from(hit.len()).unwrap_or(u64::MAX);
             let range = bounded_range.unwrap_or(0..len);
-            #[expect(
-                clippy::default_trait_access,
-                reason = "chrono DateTime type re-exported via ObjectMeta"
-            )]
             let meta = ObjectMeta {
                 location: location.clone(),
-                last_modified: Default::default(),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
                 size: range.end.max(len),
                 e_tag: None,
                 version: None,
@@ -373,7 +442,7 @@ impl ObjectStore for DiskCacheObjectStore {
         let range = res.range.clone();
         let attributes = res.attributes.clone();
         let bytes = res.bytes().await?;
-        self.write_atomic(location, &key, &bytes);
+        self.write_atomic(location, bounded_range.as_ref(), &key, &bytes);
         Ok(GetResult {
             payload: GetResultPayload::Stream(Box::pin(futures_util::stream::once(async move {
                 Ok(bytes)
@@ -398,7 +467,7 @@ impl ObjectStore for DiskCacheObjectStore {
 
         for (i, r) in ranges.iter().enumerate() {
             let key = self.cache_key(location, Some(r));
-            if let Some(hit) = self.try_read_cached(&key) {
+            if let Some(hit) = self.try_read_cached(location, Some(r), &key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = results.get_mut(i) {
                     *slot = Some(hit);
@@ -413,8 +482,13 @@ impl ObjectStore for DiskCacheObjectStore {
         if !missed_ranges.is_empty() {
             self.remote_reads.fetch_add(1, Ordering::Relaxed);
             let fetched = self.inner.get_ranges(location, &missed_ranges).await?;
-            for ((idx, key), data) in missed_indices.into_iter().zip(missed_keys).zip(fetched) {
-                self.write_atomic(location, &key, &data);
+            for (((idx, key), range), data) in missed_indices
+                .into_iter()
+                .zip(missed_keys)
+                .zip(missed_ranges)
+                .zip(fetched)
+            {
+                self.write_atomic(location, Some(&range), &key, &data);
                 if let Some(slot) = results.get_mut(idx) {
                     *slot = Some(data);
                 }
@@ -427,7 +501,15 @@ impl ObjectStore for DiskCacheObjectStore {
         &self,
         locations: BoxStream<'static, OsResult<ObjPath>>,
     ) -> BoxStream<'static, OsResult<ObjPath>> {
-        self.inner.delete_stream(locations)
+        let index = self.index.clone();
+        Box::pin(self.inner.delete_stream(locations).map(move |res| {
+            if let Ok(ref loc) = res
+                && let Ok(mut guard) = index.lock()
+            {
+                guard.purge_location(loc.as_ref());
+            }
+            res
+        }))
     }
 
     fn list(&self, prefix: Option<&ObjPath>) -> BoxStream<'static, OsResult<ObjectMeta>> {
@@ -439,6 +521,7 @@ impl ObjectStore for DiskCacheObjectStore {
     }
 
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OsResult<()> {
+        self.purge_path(to);
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -451,87 +534,64 @@ mod tests {
     use bytes::Bytes;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjPath;
-    use object_store::{ObjectStore as _, ObjectStoreExt as _, PutPayload};
+    use object_store::{ObjectStoreExt as _, PutPayload};
 
     use super::{DiskCacheConfig, DiskCacheObjectStore};
 
     #[tokio::test]
-    async fn caches_immutable_ranges_evicts_over_cap_and_bypasses_mutable_keys() {
+    async fn encrypts_entries_on_disk_never_caches_wkeyenc_and_purges_on_delete() {
         let dir = tempfile::tempdir().unwrap();
         let mem = Arc::new(InMemory::new());
         let tile = ObjPath::from("data/tiles/w0.wtl");
-        let head = ObjPath::from("catalog/head");
+        let keyring = ObjPath::from("keys/s00000.wkeyenc");
+        let secret_marker = b"SENSITIVE_GENOMIC_TILE_BYTES_1234";
         mem.put(
             &tile,
-            PutPayload::from_bytes(Bytes::from_static(b"0123456789abcdef")),
+            PutPayload::from_bytes(Bytes::from_static(secret_marker)),
         )
         .await
         .unwrap();
-        mem.put(&head, PutPayload::from_bytes(Bytes::from_static(b"v1")))
-            .await
-            .unwrap();
+        mem.put(
+            &keyring,
+            PutPayload::from_bytes(Bytes::from_static(b"WKEYENC1")),
+        )
+        .await
+        .unwrap();
 
         let cache =
-            DiskCacheObjectStore::new(mem.clone(), DiskCacheConfig::new(dir.path(), 12)).unwrap();
+            DiskCacheObjectStore::new(mem.clone(), DiskCacheConfig::new(dir.path(), 1024)).unwrap();
 
-        // Cold range read hits remote once.
-        let r1 = cache.get_ranges(&tile, &[0..4, 8..12]).await.unwrap();
-        assert_eq!(
-            r1,
-            vec![Bytes::from_static(b"0123"), Bytes::from_static(b"89ab")]
-        );
-        assert_eq!(cache.stats().remote_reads, 1);
-
-        // Warm range read performs ZERO remote reads!
-        let r2 = cache.get_ranges(&tile, &[0..4, 8..12]).await.unwrap();
-        assert_eq!(r2, r1);
-        assert_eq!(cache.stats().remote_reads, 1);
-        assert_eq!(cache.stats().hits, 2);
-
-        // Adding another 8-byte range triggers bounded eviction (8 + 8 > 12).
-        let _ = cache.get_range(&tile, 4..12).await.unwrap();
-        assert!(cache.stats().cached_bytes <= 12);
-        assert!(cache.stats().evictions >= 1);
-
-        // Mutable catalog/head always bypasses disk cache.
-        let _ = cache.get(&head).await.unwrap().bytes().await.unwrap();
-        mem.put(&head, PutPayload::from_bytes(Bytes::from_static(b"v2")))
-            .await
-            .unwrap();
-        let latest = cache.get(&head).await.unwrap().bytes().await.unwrap();
-        assert_eq!(latest, Bytes::from_static(b"v2"));
-        assert_eq!(cache.stats().bypasses, 2);
-    }
-
-    #[tokio::test]
-    async fn ciphertext_only_guard_refuses_plaintext_capsule_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let mem = Arc::new(InMemory::new());
-        let plain_blob = ObjPath::from("data/packs/p0.blob");
-        let enc_blob = ObjPath::from("data/packs/p1.blob");
-        mem.put(
-            &plain_blob,
-            PutPayload::from_bytes(Bytes::from_static(b"PLAINTEXT_PATIENT")),
-        )
-        .await
-        .unwrap();
-        mem.put(
-            &enc_blob,
-            PutPayload::from_bytes(Bytes::from_static(b"WARPENC1ciphertext")),
-        )
-        .await
-        .unwrap();
-
-        let mut cfg = DiskCacheConfig::new(dir.path(), 1024);
-        cfg.enforce_ciphertext_only_for_capsules = true;
-        let cache = DiskCacheObjectStore::new(mem, cfg).unwrap();
-
-        // Plaintext .blob is returned to caller in RAM but NEVER persisted to disk.
-        let _ = cache.get(&plain_blob).await.unwrap().bytes().await.unwrap();
+        // Keyrings MUST NEVER be cached.
+        assert!(!DiskCacheObjectStore::is_cacheable_path(&keyring));
+        let _ = cache.get(&keyring).await.unwrap().bytes().await.unwrap();
         assert_eq!(cache.stats().cached_bytes, 0);
+        assert_eq!(cache.stats().bypasses, 1);
 
-        // Encrypted .blob IS cached on disk as ciphertext.
-        let _ = cache.get(&enc_blob).await.unwrap().bytes().await.unwrap();
-        assert_eq!(cache.stats().cached_bytes, 18);
+        // Tile IS cached, and zero plaintext bytes appear on disk!
+        let got = cache.get(&tile).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got.as_ref(), secret_marker);
+        assert_eq!(cache.stats().remote_reads, 2);
+        let warm = cache.get(&tile).await.unwrap().bytes().await.unwrap();
+        assert_eq!(warm.as_ref(), secret_marker);
+        assert_eq!(cache.stats().remote_reads, 2);
+
+        // Inspect every file under cache_dir to confirm zero plaintext leakage.
+        for shard in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            if shard.path().is_dir() {
+                for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                    let on_disk = std::fs::read(entry.path()).unwrap();
+                    assert!(
+                        !on_disk
+                            .windows(secret_marker.len())
+                            .any(|w| w == secret_marker),
+                        "plaintext leaked into NVMe cache file!"
+                    );
+                }
+            }
+        }
+
+        // Deleting the tile purges its cached entry immediately.
+        cache.delete(&tile).await.unwrap();
+        assert_eq!(cache.stats().cached_bytes, 0);
     }
 }

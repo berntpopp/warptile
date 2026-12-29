@@ -1,40 +1,84 @@
 //! Stateless read-only GA4GH Beacon v2 HTTP JSON server (`warptile serve --beacon-v2`).
 //!
 //! Serves `/api/info`, `/api/service-info`, `/api/g_variants`, `/api/individuals`, and `/healthz`
-//! directly over `tokio::net::TcpListener` with zero patient-level leakage, GA4GH VRS 2.0 allele
-//! objects, DUO RBAC cohort masking, and `< 50 ms` Axis-3 `AN` queries.
+//! directly over `tokio::net::TcpListener` with bounded concurrency (`Semaphore`), per-connection
+//! I/O timeouts, fail-closed bearer-token DUO RBAC, k-anonymity, authentic GA4GH VRS 2.0 allele
+//! objects, optional `--reference` FASTA support, optional `NVMe` [`DiskCacheConfig`] for remote
+//! cloud stores, and `< 50 ms` Axis-3 `AN` queries.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead as _, BufReader};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use warptile_catalog::{
     BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery,
+    DiskCacheConfig, EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
 };
-use warptile_core::CoreError;
-use warptile_core::duo::ConsentRegistry;
+use warptile_core::duo::{AccessRequest, ConsentRegistry};
+use warptile_core::vrs::{grch38_refget_accession, refget_accession};
+use warptile_core::{CoreError, assembly_names};
 
 use crate::args_serve::{BeaconGranularityArg, ServeArgs};
 use crate::store_open::open_store_for_query;
 
 /// Hard cap on incoming HTTP request bytes (`64 KiB`) to prevent OOM `DoS`.
 const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
+/// Maximum concurrent client sockets served simultaneously (protects file descriptors & RAM).
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Maximum wall-clock time allowed for reading a request or writing a response (blocks slowloris).
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Runs `warptile serve --beacon-v2`, binding `args.bind` and serving until Ctrl-C / shutdown.
+/// Runs `warptile serve --beacon-v2`, binding `args.bind` and serving until shutdown.
 ///
 /// # Errors
-/// Returns [`CoreError`] if opening the store, loading the DUO registry, or binding the TCP socket fails.
+/// Returns [`CoreError`] on misconfiguration (e.g. `--duo-registry` without `--duo-tokens`,
+/// mismatched `--assembly`), store/FASTA load failure, or socket bind failure.
 pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     if !args.beacon_v2 {
         return Err(CoreError::Codec(
             "warptile serve currently requires --beacon-v2".to_owned(),
         ));
     }
-    let (engine, meta, _keyring) = open_store_for_query(&args.access).await?;
-    let mut cfg = BeaconConfig::default_human(&args.assembly);
+    if args.duo_registry.is_some() && args.duo_tokens.is_none() {
+        return Err(CoreError::Codec(
+            "--duo-registry requires --duo-tokens (fail-closed: unauthenticated DUO claims are not permitted)".to_owned(),
+        ));
+    }
+
+    let uri = StoreUri::parse(&args.access.store)?;
+    let (engine, store_contigs) = if uri.is_remote() && args.disk_cache_dir.is_some() {
+        let cache_dir = args
+            .disk_cache_dir
+            .clone()
+            .ok_or_else(|| CoreError::Codec("missing disk_cache_dir".to_owned()))?;
+        let opts = StoreUriOptions {
+            disk_cache: Some(DiskCacheConfig::new(cache_dir, args.disk_cache_max_bytes)),
+            ..StoreUriOptions::default()
+        };
+        let (store, kv) = uri.build_existing_with_options(&opts)?;
+        let eng = WarptileEngine::open_existing_with(store, kv, EngineConfig::default()).await?;
+        (eng, Vec::new())
+    } else {
+        let (eng, meta, _keyring) = open_store_for_query(&args.access).await?;
+        let contigs: Vec<(warptile_core::ContigId, String)> = meta
+            .contigs
+            .iter()
+            .map(|(id, n)| (id, n.to_owned()))
+            .collect();
+        (eng, contigs)
+    };
+
+    let assembly = resolve_beacon_assembly(engine.coord_system(), args.assembly.as_deref())?;
+    let is_grch38 =
+        assembly.eq_ignore_ascii_case("GRCh38") || assembly.eq_ignore_ascii_case("hg38");
+    let mut cfg = BeaconConfig::default_human(&assembly);
     cfg.beacon_id.clone_from(&args.beacon_id);
     cfg.name.clone_from(&args.name);
     cfg.min_count_threshold = args.min_count;
@@ -43,11 +87,15 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
         BeaconGranularityArg::Count => BeaconGranularity::Count,
         BeaconGranularityArg::Aggregated => BeaconGranularity::Aggregated,
     };
-    // Overlay store contigs onto the Beacon contig registry.
-    for (id, name) in meta.contigs.iter() {
-        let acc =
-            warptile_core::vrs::refget_accession(format!("{}:{name}", args.assembly).as_bytes());
-        cfg.contigs.insert(name.to_owned(), (id, acc));
+
+    for (id, name) in store_contigs {
+        let acc = is_grch38
+            .then(|| grch38_refget_accession(&name).map(str::to_owned))
+            .flatten();
+        cfg.contigs.insert(name, (id, acc));
+    }
+    if let Some(ref fasta_path) = args.reference {
+        load_reference_fasta_into_config(fasta_path, &mut cfg)?;
     }
     if let Some(ref duo_path) = args.duo_registry {
         let raw = fs::read(duo_path).map_err(|e| {
@@ -56,10 +104,18 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
         let reg = if raw.starts_with(&warptile_core::duo::MAGIC_CONSENT_V1) {
             ConsentRegistry::decode_wire(&raw)?
         } else {
-            serde_json::from_slice(&raw)
-                .map_err(|e| CoreError::Codec(format!("parse DUO registry JSON: {e}")))?
+            ConsentRegistry::from_json_slice(&raw)?
         };
         cfg.consent_registry = Some(reg);
+    }
+    if let Some(ref tokens_path) = args.duo_tokens {
+        let tokens = load_duo_tokens(tokens_path)?;
+        if tokens.is_empty() && cfg.consent_registry.is_some() {
+            return Err(CoreError::Codec(
+                "--duo-tokens map cannot be empty when --duo-registry is enabled".to_owned(),
+            ));
+        }
+        cfg.bearer_tokens = tokens;
     }
 
     let service = Arc::new(BeaconService::new(Arc::new(engine), cfg, None));
@@ -69,33 +125,164 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     let local_addr = listener
         .local_addr()
         .map_err(|e| CoreError::Storage(format!("local_addr: {e}")))?;
-    tracing::info!(addr = %local_addr, "warptile Beacon v2 server listening");
+    tracing::info!(addr = %local_addr, assembly = %assembly, "warptile Beacon v2 server listening");
 
     serve_listener(listener, service).await?;
     Ok(json!({ "status": "stopped", "bind": local_addr.to_string() }))
 }
 
-/// Runs the HTTP accept loop over an already-bound [`TcpListener`] until the process terminates.
+/// Validates and resolves the Beacon genome assembly against the store's recorded coordinate system.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] on fatal accept errors.
+/// Returns [`CoreError::Codec`] if an explicit `--assembly` disagrees with the store's coordinate
+/// system.
+pub fn resolve_beacon_assembly(
+    store_coord_system: Option<&str>,
+    requested: Option<&str>,
+) -> Result<String, CoreError> {
+    match (store_coord_system, requested) {
+        (Some(store_cs), Some(req)) => {
+            let alias_match = store_cs.eq_ignore_ascii_case(req)
+                || assembly_names(store_cs)
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(req));
+            if !alias_match {
+                return Err(CoreError::Codec(format!(
+                    "Beacon --assembly {req:?} disagrees with store coordinate system {store_cs:?}"
+                )));
+            }
+            Ok(store_cs.to_owned())
+        }
+        (Some(store_cs), None) => Ok(store_cs.to_owned()),
+        (None, Some(req)) => Ok(req.to_owned()),
+        (None, None) => Ok("GRCh38".to_owned()),
+    }
+}
+
+/// Loads bearer token -> DUO [`AccessRequest`] mappings from a JSON object file.
+///
+/// Accepts either full `AccessRequest` JSON objects or compact DUO code strings (`"HMB,IRB"`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on read or parse failure.
+pub fn load_duo_tokens(path: &Path) -> Result<BTreeMap<String, AccessRequest>, CoreError> {
+    let raw = fs::read(path)
+        .map_err(|e| CoreError::Storage(format!("read DUO tokens {}: {e}", path.display())))?;
+    let obj: BTreeMap<String, Value> = serde_json::from_slice(&raw)
+        .map_err(|e| CoreError::Codec(format!("parse DUO tokens JSON: {e}")))?;
+    let mut out = BTreeMap::new();
+    for (token, val) in obj {
+        if token.trim().is_empty() {
+            return Err(CoreError::Codec(
+                "DUO bearer token key cannot be empty".to_owned(),
+            ));
+        }
+        let req = match val {
+            Value::String(s) => AccessRequest::from_duo_codes(&s)?,
+            other => serde_json::from_value::<AccessRequest>(other).map_err(|e| {
+                CoreError::Codec(format!("invalid AccessRequest in DUO tokens: {e}"))
+            })?,
+        };
+        out.insert(token, req);
+    }
+    Ok(out)
+}
+
+/// Loads reference FASTA sequences to compute authentic Refget `SQ.*` digests and enable exact
+/// VRS 2.0 indel repeat justification.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on FASTA I/O or format errors.
+pub fn load_reference_fasta_into_config(
+    fasta_path: &Path,
+    cfg: &mut BeaconConfig,
+) -> Result<(), CoreError> {
+    let file = File::open(fasta_path)
+        .map_err(|e| CoreError::Storage(format!("open FASTA {}: {e}", fasta_path.display())))?;
+    let reader = BufReader::new(file);
+    let mut current_name: Option<String> = None;
+    let mut current_seq: Vec<u8> = Vec::new();
+    let flush = |name: &str, seq: &[u8], cfg: &mut BeaconConfig| {
+        if seq.is_empty() {
+            return;
+        }
+        let acc = refget_accession(seq);
+        let shared = Arc::new(seq.to_vec());
+        if let Some((cid, existing_acc)) = cfg.contigs.get_mut(name) {
+            *existing_acc = Some(acc.clone());
+            cfg.reference_sequences.insert(*cid, Arc::clone(&shared));
+            let target_cid = *cid;
+            for (other_cid, other_acc) in cfg.contigs.values_mut() {
+                if *other_cid == target_cid {
+                    *other_acc = Some(acc.clone());
+                }
+            }
+        }
+    };
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| CoreError::Storage(format!("read FASTA line: {e}")))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(header) = trimmed.strip_prefix('>') {
+            if let Some(prev) = current_name.take() {
+                flush(&prev, &current_seq, cfg);
+                current_seq.clear();
+            }
+            let name = header.split_whitespace().next().unwrap_or_default();
+            if !name.is_empty() {
+                current_name = Some(name.to_owned());
+            }
+        } else if current_name.is_some() {
+            current_seq.extend(trimmed.bytes().map(|b| b.to_ascii_uppercase()));
+        }
+    }
+    if let Some(prev) = current_name {
+        flush(&prev, &current_seq, cfg);
+    }
+    Ok(())
+}
+
+/// Runs the bounded HTTP accept loop over an already-bound [`TcpListener`].
+///
+/// Transient accept errors (e.g. `EMFILE`/`ECONNRESET`) are logged with backoff instead of
+/// terminating the server, and active connections are bounded by [`MAX_CONCURRENT_CONNECTIONS`].
+///
+/// # Errors
+/// Never returns under normal operation unless the runtime shuts down.
 pub async fn serve_listener(
     listener: TcpListener,
     service: Arc<BeaconService>,
 ) -> Result<(), CoreError> {
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| CoreError::Storage(format!("accept connection: {e}")))?;
+        let Ok(permit) = Arc::clone(&limiter).acquire_owned().await else {
+            return Ok(());
+        };
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                drop(permit);
+                tracing::warn!(error = %e, "transient Beacon accept error; backing off 50ms");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let svc = Arc::clone(&service);
         tokio::spawn(async move {
-            let _ = handle_connection(stream, svc).await;
+            let _permit = permit;
+            if let Err(e) = handle_connection(stream, svc).await {
+                tracing::debug!(error = %e, "Beacon connection closed with error");
+            }
         });
     }
 }
 
-/// Handles one HTTP/1.1 request on `stream` and writes a JSON response.
+/// Handles one HTTP/1.1 request on `stream` with strict I/O timeouts and writes a JSON response.
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on timeout or socket I/O error.
 pub async fn handle_connection(
     mut stream: TcpStream,
     service: Arc<BeaconService>,
@@ -104,9 +291,9 @@ pub async fn handle_connection(
     let mut chunk = [0_u8; 4096];
     let header_end;
     loop {
-        let n = stream
-            .read(&mut chunk)
+        let n = tokio::time::timeout(CONNECTION_IO_TIMEOUT, stream.read(&mut chunk))
             .await
+            .map_err(|_| CoreError::Storage("HTTP request header read timed out".to_owned()))?
             .map_err(|e| CoreError::Storage(format!("read HTTP request: {e}")))?;
         if n == 0 {
             return Ok(());
@@ -115,7 +302,10 @@ pub async fn handle_connection(
             write_http_json(
                 &mut stream,
                 413,
-                &json!({"error": {"errorCode": 413, "errorMessage": "request body too large"}}),
+                &json!({
+                    "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
+                    "error": {"errorCode": 413, "errorMessage": "request body too large"}
+                }),
                 0,
             )
             .await?;
@@ -152,16 +342,19 @@ pub async fn handle_connection(
         write_http_json(
             &mut stream,
             413,
-            &json!({"error": {"errorCode": 413, "errorMessage": "request body too large"}}),
+            &json!({
+                "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
+                "error": {"errorCode": 413, "errorMessage": "request body too large"}
+            }),
             0,
         )
         .await?;
         return Ok(());
     }
     while buf.len() < header_end.saturating_add(content_len) {
-        let n = stream
-            .read(&mut chunk)
+        let n = tokio::time::timeout(CONNECTION_IO_TIMEOUT, stream.read(&mut chunk))
             .await
+            .map_err(|_| CoreError::Storage("HTTP request body read timed out".to_owned()))?
             .map_err(|e| CoreError::Storage(format!("read HTTP body: {e}")))?;
         if n == 0 {
             break;
@@ -232,25 +425,28 @@ fn dispatch_http(
         }
         ("GET", "/api/g_variants") => match parse_variant_query_params(params, header_duo) {
             Ok(q) => service.handle_g_variants(&q, bearer),
-            Err(msg) => BeaconHttpResponse {
-                status: 400,
-                body: json!({"error": {"errorCode": 400, "errorMessage": msg}}),
-                latency_us: 0,
-            },
+            Err(msg) => http_err(service.beacon_id(), 400, &msg),
         },
         ("POST", "/api/g_variants") => match parse_variant_query_body(body, header_duo) {
             Ok(q) => service.handle_g_variants(&q, bearer),
-            Err(msg) => BeaconHttpResponse {
-                status: 400,
-                body: json!({"error": {"errorCode": 400, "errorMessage": msg}}),
-                latency_us: 0,
-            },
+            Err(msg) => http_err(service.beacon_id(), 400, &msg),
         },
-        _ => BeaconHttpResponse {
-            status: 404,
-            body: json!({"error": {"errorCode": 404, "errorMessage": format!("unknown endpoint {method} {path}")}}),
-            latency_us: 0,
-        },
+        _ => http_err(
+            service.beacon_id(),
+            404,
+            &format!("unknown endpoint {method} {path}"),
+        ),
+    }
+}
+
+fn http_err(beacon_id: &str, status: u16, msg: &str) -> BeaconHttpResponse {
+    BeaconHttpResponse {
+        status,
+        body: json!({
+            "meta": {"beaconId": beacon_id, "apiVersion": "v2.0.0"},
+            "error": {"errorCode": status, "errorMessage": msg}
+        }),
+        latency_us: 0,
     }
 }
 
@@ -303,7 +499,6 @@ fn parse_variant_query_body(
 ) -> Result<BeaconVariantQuery, String> {
     let root: Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid JSON request body: {e}"))?;
-    // Support both Beacon v2 nested `{ "query": { "requestParameters": { ... } } }` and flat JSON.
     let rp = root.pointer("/query/requestParameters").unwrap_or(&root);
     let reference_name = rp
         .get("referenceName")
@@ -424,17 +619,12 @@ async fn write_http_json(
          Connection: close\r\n\r\n",
         payload.len()
     );
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| CoreError::Storage(format!("write HTTP header: {e}")))?;
-    stream
-        .write_all(&payload)
-        .await
-        .map_err(|e| CoreError::Storage(format!("write HTTP body: {e}")))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| CoreError::Storage(format!("flush HTTP response: {e}")))?;
-    Ok(())
+    tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| CoreError::Storage("HTTP response write timed out".to_owned()))?
+    .map_err(|e| CoreError::Storage(format!("write HTTP response: {e}")))
 }
