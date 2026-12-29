@@ -40,7 +40,11 @@ impl RefEvidence {
             band: normalize_band_for_profile(band, options.storage_profile),
             min_dp: dp.unwrap_or(0),
             min_gq: gq.unwrap_or(0),
-            missing: MissingQuality::of(gq, dp),
+            missing: if options.storage_profile.is_gt_only() {
+                MissingQuality::of(None, None)
+            } else {
+                MissingQuality::of(gq, dp)
+            },
             ploidy,
             phased: false,
             called_first: false,
