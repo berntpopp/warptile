@@ -31,7 +31,7 @@ const LOCATIONS: [&str; 5] = [
     "run_record",
 ];
 /// Options that name what is written.
-const OUTPUTS: [&str; 13] = [
+const OUTPUTS: [&str; 14] = [
     "out",
     "output",
     "unrelated",
@@ -45,13 +45,17 @@ const OUTPUTS: [&str; 13] = [
     "trio_out",
     "export_matrix",
     "export_summary",
+    "backup_manifest",
 ];
 /// Parts of a status that hold paths.
-const PATH_KEYS: [&str; 14] = [
+const PATH_KEYS: [&str; 17] = [
     "out",
     "output",
     "output_prefix",
+    "index",
     "store",
+    "local_state_dir",
+    "backup_manifest",
     "input",
     "path",
     "refresh_with",
@@ -63,8 +67,10 @@ const PATH_KEYS: [&str; 14] = [
     "export_matrix",
     "save_loco",
 ];
-/// Suffixes of prefix-based outputs (`pgen` fileset and `gene-test --export-summary`).
-const PREFIX_EXTENSIONS: [&str; 5] = ["pgen", "pvar", "psam", "sumstats.tsv", "cov.tsv"];
+/// Files of a `pgen` export, which is given as a prefix.
+const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
+/// Files of `gene-test --export-summary`, which is given as a prefix.
+const SUMMARY_EXPORT: [&str; 2] = ["sumstats.tsv", "cov.tsv"];
 
 /// Groups and `--samples` that the command used, if a record is wanted. A process runs one command.
 static USED: Mutex<Option<BTreeMap<&'static str, Map<String, Value>>>> = Mutex::new(None);
@@ -100,7 +106,7 @@ pub struct RunRecord {
     started: SystemTime,
     options: Vec<(String, String)>,
     inputs: Vec<Value>,
-    outputs: Vec<PathBuf>,
+    outputs: Vec<(String, PathBuf)>,
 }
 
 /// Name of a file without its directory.
@@ -208,7 +214,7 @@ impl RunRecord {
                 let path = PathBuf::from(value);
                 shown.push(name_of(&path));
                 if OUTPUTS.contains(&id) {
-                    out.outputs.push(path);
+                    out.outputs.push((id.to_owned(), path));
                 } else {
                     out.inputs.extend(describe(&path)?);
                 }
@@ -222,10 +228,15 @@ impl RunRecord {
     /// The output files. A prefix stands for multi-file outputs (PLINK 2 or `--export-summary`).
     fn describe_outputs(&self) -> Result<Vec<Value>, CoreError> {
         let mut outputs = Vec::new();
-        for path in self.outputs.iter().filter(|p| !is_stdout(p)) {
+        for (option_id, path) in self.outputs.iter().filter(|(_, p)| !is_stdout(p)) {
             let found = describe(path)?;
             if found.is_none() {
-                for extension in PREFIX_EXTENSIONS {
+                let extensions: &[&str] = if option_id == "export_summary" {
+                    &SUMMARY_EXPORT
+                } else {
+                    &PGEN
+                };
+                for extension in extensions {
                     let mut file = path.clone().into_os_string();
                     file.push(format!(".{extension}"));
                     outputs.extend(describe(Path::new(&file))?);
@@ -401,8 +412,27 @@ mod tests {
 
     #[test]
     fn paths_are_left_out() {
-        let status = json!({ "out": "/home/x/a", "n": 1, "a": { "store": "/y", "b": 2 } });
-        assert_eq!(without_paths(&status), json!({ "n": 1, "a": { "b": 2 } }));
+        let status = json!({
+            "out": "/home/x/a",
+            "index": "/home/x/a.vcf.gz.tbi",
+            "local_state_dir": "/home/x/state",
+            "backup_manifest": "/home/x/backup.json",
+            "loadings": "/home/x/loadings.tsv",
+            "output_prefix": "/home/x/out",
+            "site_out": "/home/x/sites.tsv",
+            "trio_out": "/home/x/trios.tsv",
+            "export_summary": {
+                "sumstats": "/home/x/c.sumstats.tsv",
+                "covariance": "/home/x/c.cov.tsv",
+                "blocks": 3
+            },
+            "n": 1,
+            "a": { "store": "/y", "b": 2 }
+        });
+        assert_eq!(
+            without_paths(&status),
+            json!({ "export_summary": { "blocks": 3 }, "n": 1, "a": { "b": 2 } })
+        );
         let status = json!([{ "file": "a", "path": "/home/x/a" }]);
         assert_eq!(without_paths(&status), json!([{ "file": "a" }]));
     }
