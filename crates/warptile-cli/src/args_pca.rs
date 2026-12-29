@@ -242,4 +242,7 @@ pub struct PcaArgs {
     /// restricting default PCA to primary autosomes (`1..=22`).
     #[arg(long, default_value_t = false, conflicts_with = "project")]
     pub all_contigs: bool,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: crate::args_filter::AssumeHomRefArgs,
 }

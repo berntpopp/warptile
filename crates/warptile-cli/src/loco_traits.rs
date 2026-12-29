@@ -44,7 +44,7 @@ impl<'a> LocoTraits<'a> {
                 memory: args.loco_memory.map(bytes),
                 ..LocoOptions::default()
             };
-            let extra_tag = build_loco_extra_tag(traits.kind, args)?;
+            let extra_tag = build_loco_extra_tag(traits.kind, args, engine.assume_hom_ref())?;
             let context_digest = LocoPrediction::context_digest(
                 engine,
                 &traits.names,
@@ -132,7 +132,11 @@ fn bytes(gigabytes: f64) -> u64 {
 /// Encodes trait kind, exact `--min-depth` + coverage sidecar digest, `--genotypes` expression,
 /// `--define` entries, and `--definitions` file contents verbatim per `docs/spec/wloc-v1.md`
 /// (`H2`, `M-1`).
-fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, CoreError> {
+fn build_loco_extra_tag(
+    kind: TraitKind,
+    args: &LocoArgs,
+    assume_hom_ref: Option<&warptile_catalog::AssumeHomRef>,
+) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     out.push(match kind {
         TraitKind::Quantitative => 0_u8,
@@ -173,6 +177,23 @@ fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, Cor
         })?;
         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(&bytes);
+    }
+    if let Some(mode) = assume_hom_ref {
+        out.extend_from_slice(b"assume-hom-ref-v1");
+        if let Some(targets) = mode.targets() {
+            out.push(2_u8);
+            out.extend_from_slice(&(targets.len() as u64).to_le_bytes());
+            for (contig, spans) in targets {
+                out.extend_from_slice(&contig.0.to_le_bytes());
+                out.extend_from_slice(&(spans.len() as u64).to_le_bytes());
+                for &(start, end) in spans {
+                    out.extend_from_slice(&start.to_le_bytes());
+                    out.extend_from_slice(&end.to_le_bytes());
+                }
+            }
+        } else {
+            out.push(1_u8);
+        }
     }
     Ok(out)
 }

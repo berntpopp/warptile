@@ -316,6 +316,11 @@ fn flagger_qv_intervals_annotate_calls_and_become_reference_blocks() {
         ]
     );
     assert!(blocks.iter().all(|b| b.contig == ContigId(1)));
+    assert!(
+        blocks
+            .iter()
+            .all(|b| b.attrs.ploidy == Some(PloidyException::Haploid))
+    );
 
     // Projected assembly data round-trips through a lossless `.warp` capsule.
     let mut data = empty_capsule(CapsuleMode::LosslessClinical);

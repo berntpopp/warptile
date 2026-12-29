@@ -24,7 +24,7 @@ use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
 use crate::selection::{ChosenCounts, Selection, chosen_samples};
 use crate::store_meta::StoreMeta;
-use crate::store_open::open_store_for_region;
+use crate::store_open::{apply_assume_hom_ref, open_store_for_region};
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
 
 /// The mode of a query, after a check that its options belong to it.
@@ -103,6 +103,12 @@ pub async fn run_query(args: &QueryArgs) -> Result<serde_json::Value, CoreError>
         }
     };
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
+    )?;
     let summary = mode == QueryModeArg::Summary;
     if summary {
         warn_about_basis(&engine, args.min_gq.is_some());
@@ -187,6 +193,12 @@ pub async fn run_an(args: &AnArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring, used_v9_lazy) =
         open_an_region_lazy(&args.access, &args.contig, args.pos).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
+    )?;
     warn_about_basis(&engine, args.min_gq.is_some());
     apply_ad_hoc_an_qc(&mut engine, &mut meta.contigs, args)?;
     let contig = resolve_an_contig(&engine, &meta, &args.contig).await?;

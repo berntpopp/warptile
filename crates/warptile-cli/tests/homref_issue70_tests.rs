@@ -348,8 +348,9 @@ async fn variant_only_store_warns_and_assume_hom_ref_restores_all_cohort_analyti
         "all 40 samples must be classified under --assume-hom-ref"
     );
 
-    // 7. B3: CLI `--assume-hom-ref-bed` on wired `relatedness` & `sex-check`, while unwired
-    //    commands (e.g. `gwas`) reject `--assume-hom-ref` instead of silently ignoring it!
+    // 7. CLI `--assume-hom-ref` / `--assume-hom-ref-bed` on all wired commands (`query`, `an`,
+    //    `gwas`, `gene-test`, `pca`, `relatedness`, `sex-check`), while unwired commands (e.g.
+    //    `prs`) reject `--assume-hom-ref` instead of silently ignoring it!
     let rel_bed = store.write("rel_targets.bed", "chr1\t9000\t40000\n");
     let rel_bed_out = store.path("rel_bed.tsv");
     let (rel_bed_status, _) = store.run(
@@ -383,10 +384,154 @@ async fn variant_only_store_warns_and_assume_hom_ref_restores_all_cohort_analyti
     assert_eq!(sex_bed_status["assume_hom_ref"], true);
     assert_eq!(sex_bed_status["assume_hom_ref_scoped"], true);
 
-    let (gwas_accepted, _, gwas_err) = store.run_raw("gwas", &["--plaintext", "--assume-hom-ref"]);
+    // 7a. CLI `query --mode summary --assume-hom-ref` & `--assume-hom-ref-bed`:
+    let q_out = store.path("query_homref.tsv");
+    let (q_status, q_stderr) = store.run(
+        "query",
+        &[
+            "--plaintext",
+            "--mode",
+            "summary",
+            "--contig",
+            "chr1",
+            "--assume-hom-ref",
+            "--out",
+            &q_out,
+        ],
+    );
+    assert!(!q_stderr.contains("total_ref_blocks == 0"));
+    assert_eq!(q_status["assume_hom_ref"], true);
+    let q_rows = read_tsv(&q_out);
+    let q_single = q_rows.iter().find(|r| r["POS"] == "50000").unwrap();
+    assert_eq!(q_single["AC"], "1");
+    assert_eq!(q_single["AN"], "80");
+
+    // 7b. CLI `an --assume-hom-ref` at singleton pos 49_999 (0-based):
+    let (an_status, an_stderr) = store.run(
+        "an",
+        &[
+            "--plaintext",
+            "--contig",
+            "chr1",
+            "--pos",
+            "49999",
+            "--assume-hom-ref",
+        ],
+    );
+    assert!(!an_stderr.contains("total_ref_blocks == 0"));
+    assert_eq!(an_status["assume_hom_ref"], true);
+    assert_eq!(an_status["ac"], 1);
+    assert_eq!(an_status["an_non_star"], 80);
+
+    // 7c. CLI `pca --assume-hom-ref` recovers population separation on PC1:
+    let pca_out = store.path("pca_homref.tsv");
+    let (pca_status, pca_stderr) = store.run(
+        "pca",
+        &[
+            "--plaintext",
+            "--components",
+            "2",
+            "--indep-pairwise",
+            "1000kb",
+            "1",
+            "0.99",
+            "--assume-hom-ref",
+            "--out",
+            &pca_out,
+        ],
+    );
+    assert!(!pca_stderr.contains("total_ref_blocks == 0"));
+    assert_eq!(pca_status["assume_hom_ref"], true);
+    let pca_rows = read_tsv(&pca_out);
+    assert_eq!(pca_rows.len(), 40);
+    let cli_mean0: f64 = pca_rows
+        .iter()
+        .filter(|r| r["SAMPLE"][1..].parse::<usize>().unwrap() < 20)
+        .map(|r| r["PC1"].parse::<f64>().unwrap())
+        .sum::<f64>()
+        / 20.0;
+    let cli_mean1: f64 = pca_rows
+        .iter()
+        .filter(|r| r["SAMPLE"][1..].parse::<usize>().unwrap() >= 20)
+        .map(|r| r["PC1"].parse::<f64>().unwrap())
+        .sum::<f64>()
+        / 20.0;
     assert!(
-        !gwas_accepted && gwas_err.contains("--assume-hom-ref"),
-        "B3: unwired `gwas` must reject --assume-hom-ref, got ok={gwas_accepted}: {gwas_err}"
+        (cli_mean0 - cli_mean1).abs() > 0.15,
+        "CLI pca --assume-hom-ref PC1 must separate populations: {cli_mean0:.3} vs {cli_mean1:.3}"
+    );
+
+    // 7d. CLI `gwas --assume-hom-ref` tests all 40 subjects at causal sites 60_000..60_200:
+    let mut pheno_txt = String::from("SAMPLE\tY\n");
+    for s in 0..40_usize {
+        let val = if s < 6 { 5.0 } else { 0.0 } + (s % 5) as f64 * 0.05;
+        let _ = writeln!(pheno_txt, "S{s:02}\t{val:.4}");
+    }
+    let pheno_path = store.write("pheno.tsv", &pheno_txt);
+    let gwas_out = store.path("gwas_homref.tsv");
+    let (gwas_status, gwas_stderr) = store.run(
+        "gwas",
+        &[
+            "--plaintext",
+            "--phenotypes",
+            &pheno_path,
+            "--contig",
+            "chr1",
+            "--start",
+            "59000",
+            "--end",
+            "61000",
+            "--assume-hom-ref",
+            "--out",
+            &gwas_out,
+        ],
+    );
+    assert!(!gwas_stderr.contains("total_ref_blocks == 0"));
+    assert_eq!(gwas_status["assume_hom_ref"], true);
+    let gwas_rows = read_tsv(&gwas_out);
+    assert_eq!(gwas_rows.len(), 3);
+    for row in &gwas_rows {
+        assert_eq!(row["N"], "40", "CLI gwas must evaluate all 40 subjects");
+        let beta: f64 = row["BETA"].parse().unwrap();
+        assert!(beta > 3.0, "expected strong positive beta, got {beta}");
+    }
+
+    // 7e. CLI `gene-test --assume-hom-ref-bed` tests all 3 rare causal variants in region BED:
+    let gene_bed = store.write("gene_regions.bed", "chr1\t59000\t61000\tCAUSAL_GENE\n");
+    let gt_out = store.path("gene_test_homref.tsv");
+    let (gt_status, gt_stderr) = store.run(
+        "gene-test",
+        &[
+            "--plaintext",
+            "--phenotypes",
+            &pheno_path,
+            "--regions",
+            &gene_bed,
+            "--max-af",
+            "0.25",
+            "--assume-hom-ref-bed",
+            &gene_bed,
+            "--out",
+            &gt_out,
+        ],
+    );
+    assert!(!gt_stderr.contains("total_ref_blocks == 0"));
+    assert_eq!(gt_status["assume_hom_ref"], true);
+    assert_eq!(gt_status["assume_hom_ref_scoped"], true);
+    let gt_rows = read_tsv(&gt_out);
+    let causal_row = gt_rows
+        .iter()
+        .find(|r| r["GENE"] == "CAUSAL_GENE" && r["MASK"] != "ALL")
+        .expect("CAUSAL_GENE row must be present");
+    assert_eq!(causal_row["ALLELES"], "3");
+    let p_burden: f64 = causal_row["P_BURDEN"].parse().unwrap();
+    assert!(p_burden < 1e-6, "expected strong burden p, got {p_burden}");
+
+    // 7f. Unwired commands (e.g. `prs`) must still reject `--assume-hom-ref` (B3).
+    let (prs_accepted, _, prs_err) = store.run_raw("prs", &["--plaintext", "--assume-hom-ref"]);
+    assert!(
+        !prs_accepted && prs_err.contains("--assume-hom-ref"),
+        "B3: unwired `prs` must reject --assume-hom-ref, got ok={prs_accepted}: {prs_err}"
     );
 
     // Engine-level gene-test with target-BED `AssumeHomRef`:

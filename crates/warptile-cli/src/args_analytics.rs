@@ -298,6 +298,9 @@ pub struct GwasArgs {
     /// ends in `.gz` is compressed (`BGZF`), to about a quarter of the size.
     #[arg(long, visible_alias = "output")]
     pub out: Option<PathBuf>,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: crate::args_filter::AssumeHomRefArgs,
 }
 
 /// Arguments for `warptile gene-test` (tests of all rare alleles of a gene together).
@@ -420,6 +423,9 @@ pub struct GeneTestArgs {
     /// exporting summary statistics (`0` exports all variants individually).
     #[arg(long, default_value_t = 0, requires = "export_summary")]
     pub export_min_mac: u64,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: crate::args_filter::AssumeHomRefArgs,
 }
 
 /// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).

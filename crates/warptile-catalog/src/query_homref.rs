@@ -76,6 +76,12 @@ impl AssumeHomRef {
         self.targets.is_some()
     }
 
+    /// Returns the merged target BED intervals per contig, or `None` when genome-wide.
+    #[must_use]
+    pub const fn targets(&self) -> Option<&BTreeMap<ContigId, Vec<(u32, u32)>>> {
+        self.targets.as_ref()
+    }
+
     /// Returns `true` when `window` overlaps at least one target interval (always `true` if
     /// genome-wide).
     #[must_use]

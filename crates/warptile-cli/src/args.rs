@@ -336,6 +336,9 @@ pub struct QueryArgs {
     /// Minimum `GQ` (`0`, `20`, or `30`) for counting hom-ref calls (defaults to store policy).
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: crate::args_filter::AssumeHomRefArgs,
 }
 
 /// Arguments for `warptile an`.
@@ -368,6 +371,9 @@ pub struct AnArgs {
     /// Minimum `GQ` (`0`, `20`, or `30`) for counting hom-ref calls (defaults to store policy).
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` for variant-only stores (`#70`).
+    #[command(flatten)]
+    pub hom_ref: crate::args_filter::AssumeHomRefArgs,
 }
 
 /// Arguments for `warptile compact`.

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use warptile_codec::RoaringBitmap;
 use object_store::ObjectStore;
+use warptile_codec::RoaringBitmap;
 use warptile_core::{CoreError, ModalitySlot, SnapshotSeq, SubjectStripeId, WindowId};
 
 use crate::blob_pack::BlobPackManager;

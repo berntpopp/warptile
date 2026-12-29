@@ -75,8 +75,8 @@ pub fn warn_about_variant_only(engine: &WarptileEngine) {
              variant-only VCF ingest): non-carriers are stored as uncallable (./.), which corrupts \
              cohort AF, AN, HWE, call rate, and downstream cohort statistics. Re-ingest with gVCF \
              reference blocks, or pass --assume-hom-ref (optionally scoped with \
-             --assume-hom-ref-bed <BED>) on supported commands (`sex-check`, `relatedness`) to \
-             treat absent sites as 0/0"
+             --assume-hom-ref-bed <BED>) on supported commands (`query`, `an`, `gwas`, \
+             `gene-test`, `pca`, `relatedness`, `sex-check`) to treat absent sites as 0/0"
         );
     }
 }

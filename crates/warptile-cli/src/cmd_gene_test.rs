@@ -8,13 +8,15 @@ use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
 use warptile_analytics::{
-    GeneAllele, GenePlan, GeneTestOptions, GwasRegion, relatives_memory_budget,
+    GeneAllele, GenePlan, GeneTestOptions, GwasRegion, LocoOptions, relatives_memory_budget,
 };
 use warptile_catalog::{CallsetStatus, WarptileEngine};
-use warptile_core::{ContigId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, WindowId};
+use warptile_core::{
+    ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, WindowId,
+};
 
 use crate::args_analytics::GeneTestArgs;
-use crate::cmd_analytics::{finish, region, set};
+use crate::cmd_analytics::{finish, region, region_includes_chry, set};
 use crate::cmd_gene_extra::{SummaryExporter, peak_rss_mib};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_write::open_store_for_query;
@@ -27,7 +29,7 @@ use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
 use crate::selection::{describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
-use crate::store_open::open_store_for_read;
+use crate::store_open::{apply_assume_hom_ref, open_store_for_read};
 use crate::traits::Traits;
 
 /// Genotypes read so far of a gene.
@@ -55,6 +57,12 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
         open_store_for_query(&args.access).await?
     };
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
+    apply_assume_hom_ref(
+        &mut engine,
+        &meta,
+        args.hom_ref.assume_hom_ref,
+        args.hom_ref.assume_hom_ref_bed.as_deref(),
+    )?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);
@@ -77,7 +85,16 @@ pub async fn run_gene_test(args: &GeneTestArgs) -> Result<serde_json::Value, Cor
     let contig_wide_phase = options
         .recessive_compound_het
         .then(|| contig_wide_phased_subjects(&engine, &meta, modality));
-    let relatives_budget = relatives_memory_budget();
+    let has_chry = region_includes_chry(&engine, region)
+        && alleles.picks.iter().any(|(w, _)| {
+            engine.current_snapshot().contig_kind(w.contig) == ContigPloidyKind::ChrY
+        });
+    let relatives_budget = if traits.related.is_some() && has_chry {
+        let threads = rayon::current_num_threads().max(1);
+        LocoOptions::relatives_budget(relatives_memory_budget(), threads, true)
+    } else {
+        relatives_memory_budget()
+    };
     let mut first: Option<Described> = None;
     let mut plan = |contig: Option<ContigId>| {
         build_gene_plan(

@@ -235,7 +235,10 @@ impl PafGafAssemblyCapsule {
                 band: qv_interval_band(iv),
                 min_dp: 1,
                 min_gq: iv.merqury_qv,
-                attrs: warptile_core::RefBlockAttrs::default(),
+                attrs: warptile_core::RefBlockAttrs {
+                    ploidy: Some(PloidyException::Haploid),
+                    ..warptile_core::RefBlockAttrs::default()
+                },
             });
         }
         out.sort_by_key(|b| (b.contig, b.start_0based, b.end_0based_excl));
