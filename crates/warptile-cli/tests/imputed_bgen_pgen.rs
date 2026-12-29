@@ -579,8 +579,8 @@ fn sequential_chrom_append_refuses_to_orphan_stored_dosages() {
     // Sequential chr2 ingest without --dosages must fail rather than orphaning chr1's WDOS layer.
     let err = store.fail("ingest", &["--input", &chr2_gt, "--samples", &map]);
     assert!(
-        err.to_lowercase().contains("dosage"),
-        "expected dosage orphan guard error, got: {err}"
+        err.to_lowercase().contains("dosage") && err.contains("bcftools concat"),
+        "expected dosage orphan guard error advising bcftools concat, got: {err}"
     );
 
     // Verify chr1's imputed dosages remain intact (PRS reflects fractional DS=0.85/0.12/1.91).

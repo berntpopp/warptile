@@ -19,6 +19,7 @@ use crate::cmd_write::{
     apply_scope_and_sync, finish_sites_after_commit, next_callset_id, prepare_sites_for_commit,
     refresh_summaries_for_stripes, stripes_of, sync_contig_ploidy_kinds,
 };
+use crate::dosage_import;
 use crate::dosage_layer::{Dosages, Person};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, register_samples};
@@ -95,8 +96,9 @@ pub(crate) async fn try_append_disjoint_chromosomes(
             }) {
                 return Err(CoreError::Storage(format!(
                     "active callset {} for subject {} (sample {name}) has stored imputed dosages; \
-                     sequential per-chromosome append would orphan those dosages — pass all \
-                     chromosome files together via `--input` or `--input-list` instead",
+                     sequential per-chromosome append would orphan those dosages (and multi-file \
+                     ingest does not support dosages) — combine chromosomes into one file (e.g. \
+                     `bcftools concat`) and ingest with `--dosages` into a fresh store",
                     old_cid.0, subject.0
                 )));
             }
@@ -117,9 +119,10 @@ pub(crate) async fn try_append_disjoint_chromosomes(
     if let Some(map) = sample_map {
         map.check_matches(&new_planned)?;
     }
+    let new_cids: Vec<CallsetId> = new_planned.iter().map(|p| p.callset).collect();
+    dosage_import::prepare(meta, new_cids.iter().copied(), None)?;
     apply_scope_and_sync(engine, meta, args, params.modality)?;
     register_samples(engine, meta, sample_map, params.karyotype, &new_planned)?;
-    let new_cids: Vec<CallsetId> = new_planned.iter().map(|p| p.callset).collect();
     meta.index_sites(incoming_sites.to_vec());
     meta.import_log().add(engine, input.finish()?, new_cids)?;
     meta.save_without_sites()?;
