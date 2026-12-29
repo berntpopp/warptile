@@ -310,3 +310,99 @@ fn a_large_group_of_relatives_has_the_same_results() {
         assert!(tested >= 30, "{tested}");
     }
 }
+
+/// `#79`: `--spa` with missing genotypes hitting the Woodbury `Close` path must match exact
+/// `null_without(missing)` refit on Score, SPA, and Firth escalation WITHOUT allocating a `Null`.
+#[test]
+fn spa_with_missing_genotypes_uses_close_and_matches_exact_refit() {
+    let mut spa_model = model(TraitKind::CaseControl, MANY);
+    spa_model.firth = FirthAccuracy::Spa;
+    let t = &spa_model.traits[0];
+    let missing: Vec<u32> = (0..MANY)
+        .filter(|&s| s % 101 == 3 && t.y(s).is_some())
+        .take(40)
+        .collect();
+    let close = t.close(&missing).unwrap();
+    let exact_null = t.null_without(&missing).unwrap();
+
+    let (mut saw_score, mut saw_spa, mut saw_firth) = (0_usize, 0_usize, 0_usize);
+    for (seed, odds) in [
+        (1_u32, 1.0_f64),
+        (2, 1.35),
+        (3, 1.55),
+        (4, 1.9),
+        (5, 2.8),
+        (6, 3.5),
+    ] {
+        let mut carriers = Vec::new();
+        for s in 0..MANY {
+            if t.y(s).is_none() || missing.binary_search(&s).is_ok() {
+                continue;
+            }
+            let is_case = t.y(s).is_some_and(|y| y > 0.5);
+            let freq = if is_case { 0.015 * odds } else { 0.015 };
+            if noise(seed * 17_003 + s * 13 + 7) < freq {
+                carriers.push((usize::try_from(s).unwrap(), 1.0));
+            }
+        }
+        let coded = Coded {
+            common: 0.0,
+            others: Cow::Borrowed(&carriers),
+        };
+        let effort = t.effort(
+            [t.cases, t.controls],
+            u64::try_from(carriers.len()).unwrap(),
+        );
+        // Fast path via `Close`: `cache` MUST stay `None` (zero `Null` allocation!).
+        let mut fast_cache = None;
+        let (fast_kind, fast_est) = t
+            .regress_spa(
+                &coded,
+                &missing,
+                Some(&close),
+                effort,
+                None,
+                &mut fast_cache,
+                1e-4,
+            )
+            .unwrap();
+        assert!(
+            fast_cache.is_none(),
+            "regress_spa allocated Null on Close path (seed={seed}, test={fast_kind:?})"
+        );
+        // Exact refit baseline (passing `close = None`, forcing `exact_null`).
+        let mut ref_cache = Some((missing.clone(), Some(exact_null.clone())));
+        let (ref_kind, ref_est) = t
+            .regress_spa(&coded, &missing, None, effort, None, &mut ref_cache, 1e-4)
+            .unwrap();
+        assert_eq!(fast_kind, ref_kind, "seed={seed}");
+        assert!(
+            (fast_est.z - ref_est.z).abs() < 1e-5,
+            "seed={seed} {fast_kind:?}: fast_z={} vs ref_z={}",
+            fast_est.z,
+            ref_est.z
+        );
+        assert!(
+            (fast_est.beta - ref_est.beta).abs() < 1e-5 * ref_est.se.max(1.0),
+            "seed={seed}: fast_beta={} vs ref_beta={}",
+            fast_est.beta,
+            ref_est.beta
+        );
+        assert!(
+            (fast_est.se / ref_est.se - 1.0).abs() < 1e-5,
+            "seed={seed}: fast_se={} vs ref_se={}",
+            fast_est.se,
+            ref_est.se
+        );
+        match fast_kind {
+            CaseControlTest::Score => saw_score += 1,
+            CaseControlTest::Spa => saw_spa += 1,
+            CaseControlTest::Firth => saw_firth += 1,
+            CaseControlTest::ApproximateFirth | CaseControlTest::Undefined => {}
+        }
+    }
+    assert!(
+        saw_score >= 1 && saw_spa >= 1 && saw_firth >= 1,
+        "expected Score, SPA, and Firth coverage; got score={saw_score} spa={saw_spa} firth={saw_firth}"
+    );
+}

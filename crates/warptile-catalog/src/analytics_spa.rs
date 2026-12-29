@@ -147,6 +147,24 @@ pub(crate) fn logistic_spa(
     explained: &[f64],
     z_cutoff: f64,
 ) -> Option<SpaResult> {
+    logistic_spa_shifted(
+        null, rows, carriers, score, variance, explained, z_cutoff, None,
+    )
+}
+
+/// Like [`logistic_spa`], with an optional `(lower, eta_step)` from [`crate::analytics_close::Close`]
+/// so missing-genotype sites run `O(k)` SPA without allocating or refitting `null_without` (`#79`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn logistic_spa_shifted(
+    null: &Null,
+    rows: &[f64],
+    carriers: &[(usize, f64)],
+    score: f64,
+    variance: f64,
+    explained: &[f64],
+    z_cutoff: f64,
+    close_shift: Option<(&[Vec<f64>], &[f64])>,
+) -> Option<SpaResult> {
     if !score.is_finite() || !variance.is_finite() || variance <= 0.0 {
         return None;
     }
@@ -181,29 +199,37 @@ pub(crate) fn logistic_spa(
         let gamma = solve_lower_transposed(&null.lower, &ind.explained);
         (v_ind, score / ratio.sqrt(), gamma)
     } else {
-        let gamma = solve_lower_transposed(&null.lower, explained);
+        let lower = close_shift.map_or(null.lower.as_slice(), |(l, _)| l);
+        let gamma = solve_lower_transposed(lower, explained);
         (variance, score, gamma)
     };
 
     let width = null.coefficients.len();
+    let eta_step = close_shift.map(|(_, step)| step);
     let mut terms: Vec<(f64, f64, f64)> = Vec::with_capacity(carriers.len());
     let mut v1 = 0.0_f64;
     for &(s, dosage) in carriers {
-        let eta = *null.eta.get(s)?;
-        if eta.is_nan() {
-            continue;
-        }
-        let weight = *null.weight.get(s)?;
-        if weight <= 0.0 {
+        let eta_base = *null.eta.get(s)?;
+        if eta_base.is_nan() {
             continue;
         }
         let start = s.checked_mul(width)?;
         let row = rows.get(start..start.checked_add(width)?)?;
+        let (eta, mu, weight) = if let Some(step) = eta_step {
+            let e = eta_base + dot(row, step);
+            let m = logistic(e);
+            (e, m, m * (1.0 - m))
+        } else {
+            let w = *null.weight.get(s)?;
+            (eta_base, logistic(eta_base), w)
+        };
+        if weight <= 0.0 {
+            continue;
+        }
         let g_tilde = dosage - dot(row, &gamma);
         if g_tilde == 0.0 {
             continue;
         }
-        let mu = logistic(eta);
         v1 += weight * g_tilde * g_tilde;
         terms.push((eta, mu, g_tilde));
     }
@@ -501,19 +527,14 @@ mod tests {
 
     #[test]
     fn spa_matches_exact_bernoulli_tail_under_extreme_imbalance() {
-        // 1:100 case-control ratio (20 cases, 2000 controls), 15 carriers, 3 cases among carriers.
-        let n = 2_020_usize;
-        let cases = 20_usize;
+        // 1:100 ratio (20 cases, 2000 controls), 15 carriers, 3 cases -> exact binomial ~4.94e-4.
+        let (n, cases) = (2_020_usize, 20_usize);
         let mut y = vec![0.0_f64; n];
-        for slot in y.iter_mut().take(cases) {
-            *slot = 1.0;
-        }
+        y[..cases].fill(1.0);
         let rows = vec![1.0_f64; n];
-        let part = taking_part(&y, &[]);
-        let null = Null::fit(&y, &rows, None, &[0.0], &part).unwrap();
-        // Carriers: 3 cases (0..3) and 12 controls (cases..cases+12).
-        let mut carriers: Vec<(usize, f64)> = (0..3).map(|s| (s, 1.0)).collect();
-        carriers.extend((cases..cases + 12).map(|s| (s, 1.0)));
+        let null = Null::fit(&y, &rows, None, &[0.0], &taking_part(&y, &[])).unwrap();
+        let carriers: Vec<(usize, f64)> =
+            (0..3).chain(cases..cases + 12).map(|s| (s, 1.0)).collect();
         let proj = null.project(&carriers, &rows).unwrap();
         let var = proj.variance().unwrap();
         let spa = logistic_spa(
@@ -527,16 +548,10 @@ mod tests {
         )
         .unwrap();
         assert!(spa.used_spa);
-        // Normal score test is severely anti-conservative (~5e-11), while exact binomial(15, 20/2020)
-        // P(X >= 3) = 4.94e-4! SPA should be close to ~5e-4 (not 5e-11!).
-        let p_normal = chi_square_1_tail(proj.score * proj.score / var);
-        assert!(
-            p_normal < 1e-8,
-            "expected inflated normal p, got {p_normal:e}"
-        );
+        assert!(chi_square_1_tail(proj.score * proj.score / var) < 1e-8);
         assert!(
             spa.p_value > 1e-4 && spa.p_value < 2e-3,
-            "SPA p should match exact binomial tail ~5e-4, got {:e}",
+            "p={:e}",
             spa.p_value
         );
         assert!(spa.correction > 2.0, "correction={}", spa.correction);
@@ -544,11 +559,7 @@ mod tests {
 
     #[test]
     fn woodbury_downdate_matches_full_refit_to_machine_precision() {
-        // N = 200, K = 8 covariates (rank = 9), m = 3 missing subjects (< rank).
-        let n = 200_usize;
-        let k = 8_usize;
-        let rank = k + 1;
-        // Build orthonormal Q via Gram-Schmidt over N subjects.
+        let (n, k, rank) = (200_usize, 8_usize, 9_usize);
         let mut cols: Vec<Vec<f64>> = vec![vec![1.0 / (n as f64).sqrt(); n]];
         for c in 0..k {
             let mut v: Vec<f64> = (0..n)
@@ -556,36 +567,29 @@ mod tests {
                 .collect();
             for b in &cols {
                 let p = dot(&v, b);
-                for (vi, &bi) in v.iter_mut().zip(b) {
-                    *vi -= p * bi;
-                }
+                v.iter_mut().zip(b).for_each(|(vi, &bi)| *vi -= p * bi);
             }
             let norm = dot(&v, &v).sqrt();
-            for vi in &mut v {
-                *vi /= norm;
-            }
-            cols.push(v);
+            cols.push(v.into_iter().map(|vi| vi / norm).collect());
         }
-        // Build genotype geno (zero at missing indices) and trait residual resid orthogonal to Q.
         let missing = [7_usize, 53, 141];
-        let mut geno: Vec<f64> = (0..n).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
-        for &m in &missing {
-            geno[m] = 0.0;
-        }
+        let geno: Vec<f64> = (0..n)
+            .map(|i| f64::from(u8::from(i % 5 == 0 && !missing.contains(&i))))
+            .collect();
         let mut resid: Vec<f64> = (0..n)
             .map(|i| 0.5 * geno[i] + (((i * 19 + 3) as f64) * 0.777).cos())
             .collect();
         for b in &cols {
-            let proj = dot(&resid, b);
-            for (ei, &bi) in resid.iter_mut().zip(b) {
-                *ei -= proj * bi;
-            }
+            let p = dot(&resid, b);
+            resid.iter_mut().zip(b).for_each(|(ei, &bi)| *ei -= p * bi);
         }
         let onto_basis: Vec<f64> = cols.iter().map(|b| dot(b, &geno)).collect();
-        let xx = dot(&geno, &geno);
-        let x_sum: f64 = geno.iter().sum();
-        let yy = dot(&resid, &resid);
-        let xy = dot(&geno, &resid);
+        let (xx, x_sum, yy, xy) = (
+            dot(&geno, &geno),
+            geno.iter().sum(),
+            dot(&resid, &resid),
+            dot(&geno, &resid),
+        );
         let q_rows: Vec<Vec<f64>> = (0..n)
             .map(|i| (0..rank).map(|c| cols[c][i]).collect())
             .collect();
@@ -607,11 +611,7 @@ mod tests {
 
         // Compare against K x K Gram Cholesky downdate (exact reference).
         let mut gram: Vec<Vec<f64>> = (0..rank)
-            .map(|i| {
-                let mut row = vec![0.0; i];
-                row.push(1.0);
-                row
-            })
+            .map(|i| [vec![0.0; i], vec![1.0]].concat())
             .collect();
         for (q, _) in &removed {
             for (row, &a) in gram.iter_mut().zip(*q) {
@@ -622,8 +622,7 @@ mod tests {
         }
         let l_k = cholesky(&gram, 1e-6).unwrap();
         let u_k = solve_lower(&l_k, &onto_basis);
-        let mut along = vec![0.0; rank];
-        let mut left_y = yy;
+        let (mut along, mut left_y) = (vec![0.0; rank], yy);
         for (q, er) in &removed {
             left_y -= er[0] * er[0];
             for (a, &qi) in along.iter_mut().zip(*q) {
@@ -631,11 +630,16 @@ mod tests {
             }
         }
         let along_k = solve_lower(&l_k, &along);
-        left_y -= dot(&along_k, &along_k);
-        let left_g = xx - dot(&u_k, &u_k);
-        let ref_slope = slope_of(left_g, xy - dot(&along_k, &u_k), left_y, &t_dist);
-        assert!((fast.beta - ref_slope.beta).abs() < 1e-12);
-        assert!((fast.se - ref_slope.se).abs() < 1e-12);
-        assert!((fast.p - ref_slope.p).abs() < 1e-12);
+        let ref_slope = slope_of(
+            xx - dot(&u_k, &u_k),
+            xy - dot(&along_k, &u_k),
+            left_y - dot(&along_k, &along_k),
+            &t_dist,
+        );
+        assert!(
+            (fast.beta - ref_slope.beta).abs() < 1e-12
+                && (fast.se - ref_slope.se).abs() < 1e-12
+                && (fast.p - ref_slope.p).abs() < 1e-12
+        );
     }
 }
