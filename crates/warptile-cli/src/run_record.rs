@@ -31,7 +31,7 @@ const LOCATIONS: [&str; 5] = [
     "run_record",
 ];
 /// Options that name what is written.
-const OUTPUTS: [&str; 12] = [
+const OUTPUTS: [&str; 13] = [
     "out",
     "output",
     "unrelated",
@@ -39,6 +39,7 @@ const OUTPUTS: [&str; 12] = [
     "genes",
     "counts",
     "totals",
+    "loadings",
     "save_loco",
     "site_out",
     "trio_out",
@@ -46,20 +47,24 @@ const OUTPUTS: [&str; 12] = [
     "export_summary",
 ];
 /// Parts of a status that hold paths.
-const PATH_KEYS: [&str; 10] = [
+const PATH_KEYS: [&str; 14] = [
     "out",
     "output",
+    "output_prefix",
     "store",
     "input",
     "path",
     "refresh_with",
+    "loadings",
+    "sumstats",
+    "covariance",
     "site_out",
     "trio_out",
     "export_matrix",
     "save_loco",
 ];
-/// Files of a `pgen` export, which is given as a prefix.
-const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
+/// Suffixes of prefix-based outputs (`pgen` fileset and `gene-test --export-summary`).
+const PREFIX_EXTENSIONS: [&str; 5] = ["pgen", "pvar", "psam", "sumstats.tsv", "cov.tsv"];
 
 /// Groups and `--samples` that the command used, if a record is wanted. A process runs one command.
 static USED: Mutex<Option<BTreeMap<&'static str, Map<String, Value>>>> = Mutex::new(None);
@@ -214,13 +219,13 @@ impl RunRecord {
         Ok(out)
     }
 
-    /// The output files. A prefix stands for the files of PLINK 2.
+    /// The output files. A prefix stands for multi-file outputs (PLINK 2 or `--export-summary`).
     fn describe_outputs(&self) -> Result<Vec<Value>, CoreError> {
         let mut outputs = Vec::new();
         for path in self.outputs.iter().filter(|p| !is_stdout(p)) {
             let found = describe(path)?;
             if found.is_none() {
-                for extension in PGEN {
+                for extension in PREFIX_EXTENSIONS {
                     let mut file = path.clone().into_os_string();
                     file.push(format!(".{extension}"));
                     outputs.extend(describe(Path::new(&file))?);

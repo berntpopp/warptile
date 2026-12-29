@@ -68,7 +68,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         // BOTH variant records and reference blocks (consistent across 20 vs 21).
         wants_capsule_open
     };
-    warn_about_basis(&engine, args.min_gq.is_some());
+    warn_about_basis(&engine, active_min_gq.is_some());
     meta.ensure_samples_loaded()?;
 
     let modality = args.modality.map(ModalitySlot::from);

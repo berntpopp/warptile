@@ -422,4 +422,58 @@ chr1\t40000\t.\tA\tG\t.\t.\tCSQ=G|synonymous_variant|LOW|GENE_ONLY_SYN|ENSG_O|Tr
         all_base, all_ctrl,
         "MASK = ALL (including PRIOR_W/Q_BH/Q_WBH) must match with and without --control-mask"
     );
+
+    // 7. M2 run-record redaction & prefix output hashing for `--export-summary`.
+    let rec_path = store.path_str("export_run_record.json");
+    let rec_out = store.path_str("rec_gt.tsv");
+    let rec_prefix = store.path_str("rec_meta_prefix");
+    let rec_cmd = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args([
+            "--run-record",
+            &rec_path,
+            "gene-test",
+            "--store",
+            &store.path_str("store"),
+            "--plaintext",
+            "--phenotypes",
+            &qt_path,
+            "--mask",
+            "M1=HIGH",
+            "--max-af",
+            "0.1",
+            "--export-summary",
+            &rec_prefix,
+            "--out",
+            &rec_out,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_cmd.status.success(),
+        "run-record export-summary failed: {}",
+        String::from_utf8_lossy(&rec_cmd.stderr)
+    );
+    let rec_text = std::fs::read_to_string(&rec_path).unwrap();
+    let temp_dir_str = store.path_str("");
+    let temp_dir_trimmed = temp_dir_str.trim_end_matches('/');
+    assert!(
+        !rec_text.contains(temp_dir_trimmed),
+        "run-record leaked directory path {temp_dir_trimmed}: {rec_text}"
+    );
+    let rec_json: Value = serde_json::from_str(&rec_text).unwrap();
+    let graph = rec_json["@graph"].as_array().unwrap();
+    let has_hashed_file = |name: &str| {
+        graph.iter().any(|node| {
+            node.get("@id").and_then(Value::as_str) == Some(name)
+                && node.get("sha256").and_then(Value::as_str).is_some()
+        })
+    };
+    assert!(
+        has_hashed_file("rec_meta_prefix.sumstats.tsv"),
+        "missing hashed sumstats.tsv in run-record: {rec_text}"
+    );
+    assert!(
+        has_hashed_file("rec_meta_prefix.cov.tsv"),
+        "missing hashed cov.tsv in run-record: {rec_text}"
+    );
 }
