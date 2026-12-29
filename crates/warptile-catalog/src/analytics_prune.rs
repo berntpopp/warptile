@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use rayon::prelude::*;
+use warptile_codec::{harley_seal_and_popcnt, harley_seal_diploid_dot};
 use warptile_core::{AlleleUid, CoreError, WindowId};
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
@@ -135,14 +136,12 @@ impl Correlated {
         if other.missing.is_empty() {
             return self.sums;
         }
-        let (mut hom, mut two, mut both) = (0_u64, 0_u64, 0_u64);
+        let (mut hom, mut two) = (0_u64, 0_u64);
         for (&[h, t], &m) in self.pairs.iter().zip(&other.missing) {
             hom = hom.wrapping_add(u64::from((h & m).count_ones()));
             two = two.wrapping_add(u64::from((t & m).count_ones()));
         }
-        for (&a, &b) in self.missing.iter().zip(&other.missing) {
-            both = both.wrapping_add(u64::from((a & b).count_ones()));
-        }
+        let both = harley_seal_and_popcnt(&self.missing, &other.missing);
         let [hom, two, both] = [hom, two, both].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
         let (s, dx) = (self.sums, two.saturating_mul(2).saturating_sub(hom));
         Sums {
@@ -152,26 +151,10 @@ impl Correlated {
         }
     }
 
-    /// Sum of the products of the copies less one, 4-way unrolled for hardware `popcnt` throughput.
+    /// Sum of the products of the copies less one, using 15:4 Harley-Seal CSA popcount.
     #[inline(always)]
     fn product(&self, other: &Self) -> i64 {
-        let ((ac, ar), (bc, br)) = (self.pairs.as_chunks::<4>(), other.pairs.as_chunks::<4>());
-        let (mut both_acc, mut unlike_acc) = ([0_u64; 4], [0_u64; 4]);
-        for (a, b) in ac.iter().zip(bc) {
-            let acc = both_acc.iter_mut().zip(&mut unlike_acc);
-            for ((ba, ua), (&[ha, ta], &[hb, tb])) in acc.zip(a.iter().zip(b)) {
-                let m = ha & hb;
-                *ba = ba.wrapping_add(u64::from(m.count_ones()));
-                *ua = ua.wrapping_add(u64::from((m & (ta ^ tb)).count_ones()));
-            }
-        }
-        let mut both = both_acc.into_iter().fold(0_u64, u64::wrapping_add);
-        let mut unlike = unlike_acc.into_iter().fold(0_u64, u64::wrapping_add);
-        for (&[ha, ta], &[hb, tb]) in ar.iter().zip(br) {
-            let m = ha & hb;
-            both = both.wrapping_add(u64::from(m.count_ones()));
-            unlike = unlike.wrapping_add(u64::from((m & (ta ^ tb)).count_ones()));
-        }
+        let (both, unlike) = harley_seal_diploid_dot(&self.pairs, &other.pairs);
         let [both, unlike] = [both, unlike].map(|n| i64::try_from(n).unwrap_or(i64::MAX));
         both.saturating_sub(unlike.saturating_mul(2))
     }

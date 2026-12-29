@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use warptile_codec::harley_seal_diploid_counts;
+
 use crate::analytics_blocks::vectorised;
 use crate::analytics_sites::{SiteGenotypes, is_rare};
 
@@ -100,18 +102,11 @@ impl<'a> Planes<'a> {
         Some(out)
     }
 
-    /// Subjects of `mask` with one and with two copies.
+    /// Subjects of `mask` with one and with two copies (via 15:4 Harley-Seal CSA).
     pub(crate) fn carriers(&self, mask: &Plane) -> [u64; 2] {
         vectorised(
             #[inline(always)]
-            || {
-                let (mut one, mut two) = (0_u64, 0_u64);
-                for ((&a, &b), &m) in self.one.iter().zip(self.two.iter()).zip(mask) {
-                    one = one.wrapping_add(u64::from((a & m).count_ones()));
-                    two = two.wrapping_add(u64::from((b & m).count_ones()));
-                }
-                [one, two]
-            },
+            || harley_seal_diploid_counts(&self.one, &self.two, mask),
         )
     }
 

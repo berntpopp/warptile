@@ -324,15 +324,7 @@ pub(crate) fn decode_sites(
     let mut planes: Vec<SitePlane> = Vec::new();
     let mut haplotypes = DecodedHaplotypes::new();
     for &idx in &parsed.empty_idxs {
-        let plane = SitePlane::new(
-            idx,
-            Bitmap::new(),
-            Bitmap::new(),
-            Bitmap::new(),
-            Bitmap::new(),
-            Vec::new(),
-        )?;
-        planes.push(plane);
+        planes.push(SitePlane::empty(idx));
     }
 
     let common_payload = wstp_bytes
@@ -438,11 +430,23 @@ pub(crate) fn lookup_site_carriers_in_wire(
             .get(parsed.common_payload_off..parsed.common_payload_off + parsed.common_payload_len)
             .ok_or_else(|| CoreError::Codec("common payload out of bounds".to_owned()))?;
         let block_slice = slice_block(common_payload, off, len, "common block")?;
-        let block = decode_common_block(block_slice, parsed.block_zstd)?;
-        if let Some(site) = block.site(allele_idx) {
-            hom_out.fill_from_roaring(&site.hom_alt)?;
-            let het = site.carriers.andnot(&site.hom_alt);
-            het_out.fill_from_roaring(&het)?;
+        check_zstd_allowed(block_slice, parsed.block_zstd)?;
+        let (_, sites, _) = CommonPlaneBlock::decode_sites(block_slice)?;
+        if let Some(site) = sites.into_iter().find(|s| s.site_key() == allele_idx) {
+            let (carriers, hom_alt, _, _) = site.into_planes();
+            if let (Some(c_words), Some(h_words)) = (carriers.words(), hom_alt.words()) {
+                for (dst, &w) in hom_out.words_mut().iter_mut().zip(h_words) {
+                    *dst = w;
+                }
+                for (idx, (dst, &cw)) in het_out.words_mut().iter_mut().zip(c_words).enumerate() {
+                    let hw = h_words.get(idx).copied().unwrap_or(0);
+                    *dst = cw & !hw;
+                }
+            } else {
+                hom_out.fill_from_roaring(hom_alt.bitmap())?;
+                let het = carriers.bitmap().andnot(hom_alt.bitmap());
+                het_out.fill_from_roaring(&het)?;
+            }
             return Ok(true);
         }
     }

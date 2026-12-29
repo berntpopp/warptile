@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use croaring::Bitmap;
-use warptile_codec::SubjectSet;
+use warptile_codec::{SubjectSet, harley_seal_diploid_counts};
 use warptile_core::bits::{copy_bits, numbers};
 use warptile_core::{
     AlleleUid, ContigPloidyKind, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot,
@@ -272,17 +272,19 @@ impl SiteGenotypes {
         rejected: &[u16],
         planes: Option<usize>,
     ) {
-        let rejected = rejected.iter().map(|local| u32::from(*local));
+        let rejected_u32 = rejected.iter().map(|local| u32::from(*local));
         let before = self.missing.len();
         self.missing
-            .extend(rejected.clone().filter_map(|l| members.index_of(l)));
+            .extend(rejected_u32.clone().filter_map(|l| members.index_of(l)));
         let missing = self.missing.len().saturating_sub(before);
         let called = members.count.saturating_sub(count(missing));
         self.an = self.an.saturating_add(called.saturating_mul(2));
         let Some(plane) = plane else {
             return;
         };
-        let left_out = rejected.clone().filter(|l| plane.sets()[0].contains(*l));
+        let left_out = rejected_u32
+            .clone()
+            .filter(|&l| u16::try_from(l).is_ok_and(|id| plane.contains_carrier(id)));
         let carriers = plane.k_stripe();
         let carriers = carriers.saturating_sub(count(left_out.count()));
         self.with_copies = self.with_copies.saturating_add(carriers);
@@ -291,27 +293,10 @@ impl SiteGenotypes {
             && !is_rare(carriers, members.count)
         {
             let [mut one, mut two] = std::mem::take(&mut self.stripe);
-            for (out, set) in [&mut one, &mut two].into_iter().zip(plane.sets()) {
-                out.clear();
-                if let Some(words) = set.words() {
-                    out.extend_from_slice(words);
-                }
-                out.resize(members.words.len(), 0);
-                if set.words().is_none() {
-                    set.bitmap().word_range_to_bitset(0, out);
-                }
-                for local in rejected.clone() {
-                    let word = usize::try_from(local >> 6).ok();
-                    if let Some(word) = word.and_then(|nth| out.get_mut(nth)) {
-                        *word &= !(1 << (local & 63));
-                    }
-                }
-            }
-            let mut copies = 0_u64;
-            for ((one, two), member) in one.iter_mut().zip(&two).zip(&members.words) {
-                let carriers = u64::from((*one & member).count_ones());
-                copies = copies.saturating_add(carriers);
-                copies = copies.saturating_add((two & member).count_ones().into());
+            fill_called_plane_words(plane, members.words.len(), rejected, [&mut one, &mut two]);
+            let [c_all, c_hom] = harley_seal_diploid_counts(&one, &two, &members.words);
+            let copies = c_all.saturating_add(c_hom);
+            for (one, two) in one.iter_mut().zip(&two) {
                 *one &= !two;
             }
             self.add_planes(members, subjects, [&one, &two]);
@@ -320,14 +305,33 @@ impl SiteGenotypes {
             return;
         }
         let first = self.carriers.len();
+        if let (Some(rare_all), Some(rare_hom)) = (plane.rare_carriers(), plane.rare_hom_alt()) {
+            self.carriers.reserve(rare_all.len());
+            let mut hom = rare_hom.iter().copied().peekable();
+            let mut rej = rejected_u32.peekable();
+            for &id in rare_all {
+                let raw = u32::from(id);
+                while rej.next_if(|&r| r < raw).is_some() {}
+                let is_hom = hom.next_if_eq(&id).is_some();
+                if rej.peek() == Some(&raw) {
+                    continue;
+                }
+                if let Some(i) = members.index_of(raw) {
+                    self.carriers.push((i, if is_hom { 2 } else { 1 }));
+                }
+            }
+            let copies = self.carriers.iter().skip(first).map(|&(_, d)| u64::from(d));
+            self.ac = self.ac.saturating_add(copies.sum());
+            return;
+        }
         let [all, hom_alt] = &mut self.scratch;
         for (set, out) in plane.sets().into_iter().zip([&mut *all, &mut *hom_alt]) {
             read_members(set, out);
-            if rejected.len() > 0 {
-                let mut rejected = rejected.clone().peekable();
+            if !rejected.is_empty() {
+                let mut rej = rejected_u32.clone().peekable();
                 out.retain(|local| {
-                    while rejected.next_if(|r| r < local).is_some() {}
-                    rejected.peek() != Some(local)
+                    while rej.next_if(|r| r < local).is_some() {}
+                    rej.peek() != Some(local)
                 });
             }
         }
@@ -401,6 +405,43 @@ impl SiteGenotypes {
         if state.has_star {
             let (one, two) = (state.star_one.as_words(), state.star_two.as_words());
             members.select(|i, _| word(one, i) | word(two, i), &mut self.star);
+        }
+    }
+}
+
+fn fill_called_plane_words(
+    plane: &SitePlane,
+    word_len: usize,
+    rejected: &[u16],
+    [one, two]: [&mut Vec<u64>; 2],
+) {
+    if let (Some(rare_all), Some(rare_hom)) = (plane.rare_carriers(), plane.rare_hom_alt()) {
+        for (out, ids) in [(&mut *one, rare_all), (&mut *two, rare_hom)] {
+            out.clear();
+            out.resize(word_len, 0);
+            for &id in ids {
+                if let Some(w) = out.get_mut(usize::from(id >> 6)) {
+                    *w |= 1_u64 << (id & 63);
+                }
+            }
+        }
+    } else {
+        for (out, set) in [(&mut *one, plane.sets()[0]), (&mut *two, plane.sets()[1])] {
+            out.clear();
+            if let Some(words) = set.words() {
+                out.extend_from_slice(words);
+            }
+            out.resize(word_len, 0);
+            if set.words().is_none() {
+                set.bitmap().word_range_to_bitset(0, out);
+            }
+        }
+    }
+    for out in [one, two] {
+        for &local in rejected {
+            if let Some(word) = out.get_mut(usize::from(local >> 6)) {
+                *word &= !(1_u64 << (local & 63));
+            }
         }
     }
 }

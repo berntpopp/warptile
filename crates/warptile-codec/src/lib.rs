@@ -21,8 +21,14 @@ pub mod filters;
 pub mod fsst;
 pub mod phase_plane;
 pub mod rare_plane;
+pub mod roaring_view;
+pub mod roaring_view_lut;
+pub mod roaring_view_rare;
+pub mod roaring_view_simd;
 pub mod snv;
 mod wire_ext;
+pub mod wsyl;
+mod wsyl_ops;
 pub mod zstd_block;
 
 pub use bitmap_build::{bitmap_from_ids, bitmap_from_u16s, bitmap_from_words, is_subset_plane};
@@ -56,10 +62,23 @@ pub use rare_plane::{
     RARE_CHECKPOINT_STRIDE, RareCarrierCall, RareMiniBlock, RarePlaneCodec, RareSiteEntry,
     dequantize_gq, quantize_gq,
 };
+pub use roaring_view::{
+    EMPTY_PORTABLE_ROARING, ROARING_BITMAP_BYTES, RoaringStripeView, STRIPE_WORD_COUNT,
+};
+pub use roaring_view_lut::{BitSlicedProjection, DiploidSiteStats, NibbleLut};
+pub use roaring_view_rare::{INLINE_RARE_CAP, InlineRareList, RareSiteBacking};
+pub use roaring_view_simd::{
+    harley_seal_and_popcnt, harley_seal_diploid_counts, harley_seal_diploid_dot,
+    harley_seal_diploid_gram, harley_seal_popcnt,
+};
 pub use snv::{
     AlleleSnvCodec, DecodedAllele, EncodedSiteRecord, EpochDeltaStreamDecoder,
     EpochDeltaStreamEncoder, EscapeTag, Nucleotide, SNV_BLOCK_SPAN_BP, SNV_CANONICAL_CODES,
     SNV_OFFSET_BITS,
+};
+pub use wsyl::{
+    WSYL_MAX_SITES, WSYL_SPLIT_DICT_LIMIT, WSYL_SPLIT_SITES, WSYL_TAG, WSYL_VERSION,
+    WSYL_WSTP_FLAG, WsylBlock, WsylSiteInput,
 };
 pub use zstd_block::{
     BLOCK_ZSTD_LEVEL, COMP_FLAG_RAW, COMP_FLAG_ZSTD, MAX_COMMON_BLOCK_RAW_BYTES,
