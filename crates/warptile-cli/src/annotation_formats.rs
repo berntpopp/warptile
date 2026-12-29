@@ -272,9 +272,8 @@ impl Source {
                 (Some(*key), Columns::new(&names, options, spelling, is_vcf))
             }
             // Such as the sites-only VCFs of ClinVar, gnomAD, or CADD.
-            None if (!options.text_fields.is_empty() || !options.fields.is_empty())
-                && options.fields.iter().all(in_numeric_vcf)
-                && options.text_fields.iter().all(in_text_vcf) =>
+            None if options.fields.iter().any(in_numeric_vcf)
+                || options.text_fields.iter().any(in_text_vcf) =>
             {
                 warn!("no CSQ or ANN field is defined, so no genes and effects are imported");
                 (Some("INFO"), Columns::new(&[], options, [""; 7], is_vcf))

@@ -16,11 +16,16 @@ Sidecar files live at:
 warptile_meta/annotations/.vep_cache/<name>.vep_seen
 ```
 
-They are **strictly local** to the host machine:
+They are **strictly local** to local (non-shared) stores:
 
 - `warptile_meta/annotations/.vep_cache/` is a hidden subdirectory, so `shared_files()` (which
   enumerates only regular files directly inside `warptile_meta/annotations/`) never uploads or
   replicates `.vep_seen` files to remote buckets.
+- On **shared (`gs://`) stores** (detected via `warptile_meta/.shared.json`), Warptile keeps **no**
+  `.vep_cache/` or `.vep_seen` sidecar at all, returns an empty set from `load_vep_seen`, and
+  removes any pre-existing `.vep_cache/` directory so local caches can never retain `AlleleUid`s
+  erased remotely on another host (and remote publishing strips `vep.program`/`vep.arguments` from
+  `.wann` regardless).
 - No raw program paths or command-line arguments are stored in `.vep_seen`; only a 32-byte
   SHA-256 fingerprint is written.
 
@@ -72,10 +77,14 @@ where `normalized_arg_utf8` excludes only verified execution-only flags (`--fork
 
 ## Erasure (`delete --shred-subject`)
 
-During `erase_alleles`, Warptile enumerates every `*.vep_seen` file directly inside
-`warptile_meta/annotations/.vep_cache/` (including orphaned sidecars without a `.wann` file):
+During `erase_alleles`:
 
-- Decodable sidecars have erased `AlleleUid`s removed and are atomically rewritten (or deleted if
-  empty).
-- Unreadable or corrupt sidecars are deleted so erased alleles cannot survive; failure to delete
-  fails the erasure with `CoreError::Storage`.
+- On shared stores (`warptile_meta/.shared.json` present), any pre-existing
+  `warptile_meta/annotations/.vep_cache/` directory is removed (propagating `CoreError::Storage`
+  on failure).
+- On local stores, Warptile enumerates every `*.vep_seen` entry directly inside
+  `warptile_meta/annotations/.vep_cache/` (including orphaned sidecars without a `.wann` file):
+  - Decodable sidecars have erased `AlleleUid`s removed and are atomically rewritten (or deleted if
+    empty).
+  - Unreadable or corrupt sidecars are deleted so erased alleles cannot survive; failure to delete
+    fails the erasure with `CoreError::Storage`.

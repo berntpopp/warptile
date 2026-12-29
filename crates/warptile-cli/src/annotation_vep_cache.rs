@@ -104,13 +104,20 @@ pub(crate) fn take_pending_vep_seen(dir: &Path, name: &str) -> Option<PendingSee
 
 /// Commits staged seen-allele state after `<name>.wann` has been written atomically, storing ONLY
 /// alleles absent from the written `.wann` windows (`candidates \ uids_in_windows`). Removes the
-/// sidecar if empty. Any I/O error logs a warning rather than failing the already-committed import.
+/// sidecar if empty. Shared (`gs://`) stores keep no local `.vep_cache/` sidecar and clear any
+/// pre-existing one. Any I/O error logs a warning rather than failing the already-committed import.
 pub(crate) fn commit_pending_vep_seen(
     dir: &Path,
     name: &str,
     mut pending: PendingSeen,
     windows: &[(WindowId, LayerWindow)],
 ) {
+    if is_shared_store(dir) {
+        if let Err(e) = remove_cache_dir(dir) {
+            warn!("failed to clear VEP cache dir on shared store: {e}");
+        }
+        return;
+    }
     if !pending.candidates.is_empty() {
         for (_, lw) in windows {
             if pending.candidates.is_empty() {
@@ -214,13 +221,37 @@ fn cache_dir(dir: &Path) -> PathBuf {
     dir.join(CACHE_SUBDIR)
 }
 
+/// Returns `true` when `dir` (`<meta_root>/annotations`) belongs to a shared remote store
+/// (`<meta_root>/.shared.json` exists). Shared stores keep no local `.vep_seen` sidecar so
+/// local caches cannot retain `AlleleUid`s erased remotely by another host.
+fn is_shared_store(dir: &Path) -> bool {
+    dir.parent()
+        .is_some_and(|meta_root| meta_root.join(".shared.json").exists())
+}
+
+fn remove_cache_dir(dir: &Path) -> Result<(), CoreError> {
+    let cdir = cache_dir(dir);
+    match fs::remove_dir_all(&cdir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::Storage(format!(
+            "remove VEP cache dir {}: {e}",
+            cdir.display()
+        ))),
+    }
+}
+
 fn seen_path(dir: &Path, name: &str) -> Result<PathBuf, CoreError> {
     layer_file::named_path(&cache_dir(dir), name, "annotation layer", SEEN_EXTENSION)
 }
 
 /// Loads the set of empty-row alleles previously sent to VEP for layer `name`, returning an empty
-/// set if absent, corrupt, or recorded for a different VEP fingerprint.
+/// set if absent, corrupt, on a shared store, or recorded for a different VEP fingerprint.
 pub(crate) fn load_vep_seen(dir: &Path, name: &str, vep: &VepCommand) -> BTreeSet<AlleleUid> {
+    if is_shared_store(dir) {
+        let _ = remove_cache_dir(dir);
+        return BTreeSet::new();
+    }
     let Ok(path) = seen_path(dir, name) else {
         return BTreeSet::new();
     };
@@ -257,15 +288,34 @@ pub(crate) fn remove_vep_seen(dir: &Path, name: &str) {
 }
 
 /// Prunes erased alleles from EVERY `.vep_seen` sidecar in `dir/.vep_cache/` (including orphaned
-/// sidecars whose `.wann` layer no longer exists). Corrupt or unreadable sidecars are deleted so
-/// erased alleles cannot survive in them; failure to delete returns [`CoreError::Storage`].
+/// sidecars whose `.wann` layer no longer exists). On shared stores, deletes any pre-existing
+/// `.vep_cache/` directory. Corrupt or unreadable sidecars are deleted so erased alleles cannot
+/// survive in them; failure to delete returns [`CoreError::Storage`].
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] if enumerating, rewriting, or deleting a sidecar fails.
 pub(crate) fn prune_all_vep_seen(dir: &Path, gone: &BTreeSet<AlleleUid>) -> Result<(), CoreError> {
+    if is_shared_store(dir) {
+        return remove_cache_dir(dir);
+    }
     let cdir = cache_dir(dir);
-    for name in layer_file::names_in(&cdir, SEEN_EXTENSION)? {
-        let path = layer_file::named_path(&cdir, &name, "annotation layer", SEEN_EXTENSION)?;
+    let entries = match fs::read_dir(&cdir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CoreError::Storage(format!(
+                "read_dir {}: {e}",
+                cdir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", cdir.display())))?
+            .path();
+        if path.extension().is_none_or(|e| e != SEEN_EXTENSION) {
+            continue;
+        }
         let delete_sidecar = || -> Result<(), CoreError> {
             match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -519,7 +569,49 @@ mod tests {
         prune_all_vep_seen(&ann_dir, &gone).unwrap();
         assert!(!corrupt.exists());
 
+        // Stray dotfile sidecar is also pruned cleanly without failing erasure.
+        let stray = cache_dir(&ann_dir).join("._stray.vep_seen");
+        fs::write(&stray, b"corrupt").unwrap();
+        prune_all_vep_seen(&ann_dir, &gone).unwrap();
+        assert!(!stray.exists());
+
         remove_vep_seen(&ann_dir, "default");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn shared_store_never_writes_and_clears_vep_cache() {
+        let meta_root = tempfile::tempdir().unwrap();
+        let ann_dir = meta_root.path().join("annotations");
+        let u1 = make_uid(100);
+        let vep = cmd(&["--cache"]);
+        let set: BTreeSet<AlleleUid> = [u1].into_iter().collect();
+
+        // Pre-populate `.vep_cache/` before marking the store as shared.
+        stage_pending_vep_seen(&ann_dir, "default", &vep, set.clone());
+        let pending = take_pending_vep_seen(&ann_dir, "default").unwrap();
+        commit_pending_vep_seen(&ann_dir, "default", pending, &[]);
+        assert!(cache_dir(&ann_dir).exists());
+
+        // Mark as shared store (`<meta_root>/.shared.json`).
+        fs::write(meta_root.path().join(".shared.json"), b"{}").unwrap();
+
+        // Committing on a shared store clears any pre-existing `.vep_cache/` and writes nothing.
+        stage_pending_vep_seen(&ann_dir, "default", &vep, set.clone());
+        let pending = take_pending_vep_seen(&ann_dir, "default").unwrap();
+        commit_pending_vep_seen(&ann_dir, "default", pending, &[]);
+        assert!(!cache_dir(&ann_dir).exists());
+
+        // `load_vep_seen` returns empty and clears pre-existing `.vep_cache/`.
+        fs::create_dir_all(cache_dir(&ann_dir)).unwrap();
+        fs::write(cache_dir(&ann_dir).join("default.vep_seen"), b"x").unwrap();
+        assert_eq!(load_vep_seen(&ann_dir, "default", &vep), BTreeSet::new());
+        assert!(!cache_dir(&ann_dir).exists());
+
+        // `prune_all_vep_seen` also clears pre-existing `.vep_cache/`.
+        fs::create_dir_all(cache_dir(&ann_dir)).unwrap();
+        fs::write(cache_dir(&ann_dir).join("default.vep_seen"), b"x").unwrap();
+        prune_all_vep_seen(&ann_dir, &set).unwrap();
+        assert!(!cache_dir(&ann_dir).exists());
     }
 }

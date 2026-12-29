@@ -331,6 +331,9 @@ fn sites_only_numeric_vcf_and_vcf_qual_filter_work() {
         &["--input", &gnomad, "--text-fields", "VCF_QUAL"],
     );
     assert!(err.contains("--fields"), "{err}");
+    // Sites-only VCF with a valid field plus a typo reports the missing field, not "no CSQ or ANN".
+    let err = store.fail("annotate", &["--input", &gnomad, "--fields", "AF,TYPO"]);
+    assert!(err.contains("no field \"TYPO\""), "{err}");
 }
 
 #[cfg(unix)]
@@ -506,6 +509,15 @@ fn failure_after_vep_exit_does_not_commit_vep_seen() {
     // Shredding subject 3 prunes chr2:900 from `.vep_seen` (leaving only chr2:50).
     store.run("delete", &["--shred-subject", "3"]);
     assert_eq!(fs::read(&seen_file).unwrap().len(), 12 + 32 + 1 + 64);
+
+    // When `warptile_meta/.shared.json` exists (shared store), `annotate --vep` writes no
+    // `.vep_cache/` or `.vep_seen` and clears any pre-existing `.vep_cache/`.
+    let cache_dir = store.path("store/warptile_meta/annotations/.vep_cache");
+    assert!(Path::new(&cache_dir).exists());
+    fs::write(store.path("store/warptile_meta/.shared.json"), b"{}").unwrap();
+    store.run("annotate", &vep_args);
+    assert!(!Path::new(&cache_dir).exists());
+    assert!(!Path::new(&seen_file).exists());
 }
 
 #[cfg(unix)]
