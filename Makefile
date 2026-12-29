@@ -1,9 +1,44 @@
-.PHONY: dev quality test-fast ci-check docs test-base test-catalog test-analytics test-cli test-cli-versions test-release parity gcs-check bench
+.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-cli test-cli-versions test-release parity gcs-check bench
+
+# Auto-detect cargo-nextest (set USE_NEXTEST=0 to force plain `cargo test`).
+USE_NEXTEST ?= $(if $(shell cargo nextest --version >/dev/null 2>&1 && echo 1),1,0)
+NEXTEST_FLAGS ?=
+
+# Use /dev/shm for test tempdirs on Linux when TMPDIR is unset and >= 2 GiB is free, matching CI
+# so fsync-heavy durability and oracle tests do not stall on physical disk flushes.
+# Set USE_SHM_TMPDIR=0 (or export TMPDIR) to disable.
+USE_SHM_TMPDIR ?= 1
+ifeq ($(origin TMPDIR),undefined)
+ifeq ($(USE_SHM_TMPDIR),1)
+SHM_OK := $(shell [ -d /dev/shm ] && [ -w /dev/shm ] && df -Pk /dev/shm 2>/dev/null | awk 'NR==2 && $$4 >= 2097152 { print 1 }')
+endif
+endif
+TEST_ENV := $(if $(SHM_OK),TMPDIR=/dev/shm,)
+
+# Run tests with cargo-nextest when available, falling back to `cargo test`.
+# $(1) = cargo test/nextest target selector flags.
+# $(2) = non-empty to also run doc-tests under nextest (nextest does not run `--doc`).
+define run-tests
+	@set -e; \
+	if [ "$(USE_NEXTEST)" = "1" ]; then \
+		$(TEST_ENV) cargo nextest run $(NEXTEST_FLAGS) --locked $(1); \
+		if [ -n "$(2)" ]; then $(TEST_ENV) cargo test --locked --doc $(1); fi; \
+	else \
+		$(TEST_ENV) cargo test --locked $(1); \
+	fi
+endef
 
 dev:
 	rustc --version
 	cargo --version
 	cargo fetch --locked
+
+check-fast:
+	cargo check --locked --workspace --all-targets
+	cargo check --locked -p warptile-cli --no-default-features --all-targets
+
+check-features:
+	cargo clippy --locked -p warptile-cli --no-default-features --all-targets -- -D warnings
 
 quality:
 	cargo fmt --all -- --check
@@ -11,14 +46,14 @@ quality:
 	./scripts/check_file_size.sh
 
 test-fast:
-	cargo test --locked --workspace --lib --bins
+	$(call run-tests,--workspace --lib --bins,)
 
 ci-check: quality
-	cargo test --locked --workspace
+	$(call run-tests,--workspace,doc)
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
-# The parts of `ci-check` that CI runs at the same time; together they run every test. A new test
-# file of the CLI belongs to `test-cli` unless it is named here.
+# The parts of `ci-check` that CI runs at the same time; together they run every test across all
+# 10 workspace crates with zero overlap. A new CLI test file belongs to `test-cli` unless listed here.
 CLI_VERSION_TESTS := versions versions_locus versions_many
 CLI_TESTS := $(filter-out $(CLI_VERSION_TESTS),$(basename $(notdir $(wildcard crates/warptile-cli/tests/*.rs))))
 
@@ -26,25 +61,25 @@ docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
 test-base:
-	cargo test --locked --workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-cli
+	$(call run-tests,--workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-cli,doc)
 
 test-catalog:
-	cargo test --locked -p warptile-catalog
+	$(call run-tests,-p warptile-catalog,doc)
 
 test-analytics:
-	cargo test --locked -p warptile-analytics
+	$(call run-tests,-p warptile-analytics,doc)
 
 test-cli:
-	cargo test --locked -p warptile-cli --bins $(addprefix --test ,$(CLI_TESTS))
+	$(call run-tests,-p warptile-cli --bins $(addprefix --test ,$(CLI_TESTS)),)
 
 test-cli-versions:
-	cargo test --locked -p warptile-cli $(addprefix --test ,$(CLI_VERSION_TESTS))
+	$(call run-tests,-p warptile-cli $(addprefix --test ,$(CLI_VERSION_TESTS)),)
 
 # Release-build verification (#42): builds optimized binary + runs release-mode unit & integration smoke tests.
 test-release:
 	cargo build --locked --release -p warptile-cli
-	cargo test --locked --release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io --lib
-	cargo test --locked --release -p warptile-cli --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests
+	$(call run-tests,--release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io --lib,)
+	$(call run-tests,--release -p warptile-cli --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests,)
 	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
 
 # Needs bcftools with the fill-tags plugin.

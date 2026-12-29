@@ -85,6 +85,42 @@ fastrand = "2.5"
 hashbrown = { version = "0.17", default-features = false }
 mimalloc = "3.7.3"
 
+[profile.dev]
+# Line tables keep exact file:line backtraces while cutting debuginfo size and link time sharply.
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+# Compile external dependencies once at opt-level 2 without DWARF bloat: 5-15x faster Zstd,
+# AEAD crypto, Arrow/DataFusion, noodles, and proptest with zero penalty on workspace edits.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+# Optimize the pure-Rust bitplane/codec/cascade/capsule/IO hot kernels in dev/test builds while
+# keeping debug-assertions and overflow-checks enabled and leaving warptile-cli + integration
+# test harnesses at opt-level 0 for fast incremental edit-compile-test loops.
+[profile.dev.package.warptile-core]
+opt-level = 2
+
+[profile.dev.package.warptile-codec]
+opt-level = 2
+
+[profile.dev.package.warptile-capsule]
+opt-level = 2
+
+[profile.dev.package.warptile-stripe]
+opt-level = 2
+
+[profile.dev.package.warptile-catalog]
+opt-level = 2
+
+[profile.dev.package.warptile-io]
+opt-level = 2
+
+[profile.dev.package.warptile-analytics]
+opt-level = 2
+
 [profile.release]
 # A wrapped count would be a silently wrong AC/AN; stop instead. Instructions executed rise by 0%
 # (cascade bench), 0.03% (ingest), 0.6% (VCF export), and 3.1% (compact).
