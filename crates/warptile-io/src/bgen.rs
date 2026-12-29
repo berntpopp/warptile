@@ -270,7 +270,10 @@ pub fn read_bgen_v12(bytes: &[u8]) -> Result<BgenFile, CoreError> {
     })
 }
 
-fn parse_header(cur: &mut WireCursor<'_>, total_len: usize) -> Result<BgenHeader, CoreError> {
+pub(crate) fn parse_header(
+    cur: &mut WireCursor<'_>,
+    total_len: usize,
+) -> Result<BgenHeader, CoreError> {
     let offset = cur.read_u32()?;
     let header_len = cur.read_u32()?;
     ensure(
@@ -319,7 +322,7 @@ fn parse_header(cur: &mut WireCursor<'_>, total_len: usize) -> Result<BgenHeader
     Ok(header)
 }
 
-fn parse_sample_block(
+pub(crate) fn parse_sample_block(
     cur: &mut WireCursor<'_>,
     header: BgenHeader,
 ) -> Result<Vec<String>, CoreError> {
@@ -402,7 +405,7 @@ fn parse_variant(
     })
 }
 
-fn decode_prob_payload(
+pub(crate) fn decode_prob_payload(
     payload: &[u8],
     expected_n: u32,
     expected_k: u16,
@@ -480,7 +483,7 @@ fn read_prob_int(cur: &mut WireCursor<'_>, bits: u8) -> Result<u32, CoreError> {
     }
 }
 
-fn decompress_bounded(
+pub(crate) fn decompress_bounded(
     compressed: &[u8],
     expected_len: u32,
     comp_mode: u32,

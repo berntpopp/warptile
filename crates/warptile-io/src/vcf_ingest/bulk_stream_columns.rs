@@ -120,6 +120,9 @@ impl StreamChunkState {
         }
         self.note_coverage(&lines);
         let lines: Vec<_> = lines.into_iter().map(ParsedLine::without_planes).collect();
+        if let Some(direct) = &mut self.locus_direct {
+            return direct.process_lines(&lines, ctx);
+        }
         process_batch(&lines, ctx, true, &mut self.capsules, &mut self.run_states)
     }
 
@@ -198,13 +201,14 @@ impl StreamChunkState {
     ) -> Result<(), CoreError> {
         for (sample, del) in crossing_deletions(lines, window) {
             let index = usize::try_from(sample).unwrap_or(usize::MAX);
-            let (Some(run), Some(meta)) = (
-                self.run_states.get_mut(index),
-                self.callsets_meta.get(index),
-            ) else {
+            let Some(meta) = self.callsets_meta.get(index) else {
                 continue;
             };
-            run.note_deletion(del.contig, del.end_0based_excl);
+            if let Some(direct) = &mut self.locus_direct {
+                direct.note_deletion(index, del.contig, del.end_0based_excl);
+            } else if let Some(run) = self.run_states.get_mut(index) {
+                run.note_deletion(del.contig, del.end_0based_excl);
+            }
             let stripe = meta.subject.stripe_id()?;
             for (w, start_0based, end_0based_excl) in
                 split_by_window(del.contig, del.start_0based, del.end_0based_excl)?
@@ -252,10 +256,18 @@ impl StreamChunkState {
             cut_stars_at_no_calls(facts);
             settle_phase(*window, facts);
         }
-        let capsules = &self.capsules;
+        let metas = &self.callsets_meta;
         let template = |sample: u32| {
-            let (_, capsule) = capsules.get(usize::try_from(sample).ok()?)?;
-            Some(capsule.clone())
+            let meta = metas.get(usize::try_from(sample).ok()?)?;
+            let mut cap = warptile_capsule::WarpCapsuleData::new(
+                meta.callset_id,
+                meta.subject,
+                meta.modality,
+                warptile_capsule::CapsuleMode::LosslessClinical,
+            );
+            cap.partition = meta.partition;
+            cap.header_template_sha256 = meta.header_template_sha256;
+            Some(cap)
         };
         let done: Vec<TransposedWindow> = waiting
             .into_par_iter()

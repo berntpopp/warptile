@@ -49,13 +49,8 @@ const GFLAG_REF_UNSIGNED: u8 = 0x10;
 const GFLAG_REF_ATTRS: u8 = 0x20;
 /// A lane follows that marks reference blocks made of listed calls or of one-copy calls.
 const GFLAG_REF_MARKS: u8 = 0x40;
-const GFLAG_KNOWN_MASK: u8 = GFLAG_POS_UNSIGNED
-    | GFLAG_SINGLE_COORD
-    | GFLAG_HAS_EXPLICIT_UIDS
-    | GFLAG_UNIFORM_FLAGS
-    | GFLAG_REF_UNSIGNED
-    | GFLAG_REF_ATTRS
-    | GFLAG_REF_MARKS;
+/// Canonical record `AlleleUid`s in this group use tagged inline short-allele encoding (#23).
+const GFLAG_INLINE_UIDS: u8 = 0x80;
 
 const fn mode_byte(mode: CapsuleMode) -> u8 {
     match mode {
@@ -147,6 +142,7 @@ pub(crate) fn encode_group_v2(
     let mut pos_unsigned = true;
     let mut prev_pos = 0_u32;
 
+    let use_inline_uids = input.records.iter().any(|r| r.allele_uid.is_inline());
     for (idx, rec) in input.records.iter().enumerate() {
         let (pos, code) = record_pos_and_code(rec);
         if pos < prev_pos {
@@ -184,7 +180,13 @@ pub(crate) fn encode_group_v2(
         if code >= TAG_LINEAR_INDEL {
             payload_indices.write_varint_u64(tables.payload(&rec.payload)?);
         }
-        if !is_canonical_uid_cached(rec.allele_uid, &rec.anchor, &rec.payload) {
+        let is_canonical = if use_inline_uids {
+            AlleleUid::compute_inline(rec.allele_uid.coord_system, &rec.anchor, &rec.payload)
+                == rec.allele_uid
+        } else {
+            is_canonical_uid_cached(rec.allele_uid, &rec.anchor, &rec.payload)
+        };
+        if !is_canonical {
             explicit_uids.push((idx, rec.allele_uid));
         }
     }
@@ -222,6 +224,9 @@ pub(crate) fn encode_group_v2(
         .any(|b| b.attrs.listed || !b.attrs.one_copy.is_unknown());
     if has_marks {
         gflags |= GFLAG_REF_MARKS;
+    }
+    if use_inline_uids {
+        gflags |= GFLAG_INLINE_UIDS;
     }
 
     let mut w = WireWriter::new();
@@ -337,11 +342,6 @@ pub(crate) fn decode_head<'b>(
         return Err(CoreError::Codec("contig group mode mismatch".to_owned()));
     }
     let gflags = cur.read_u8()?;
-    if gflags & !GFLAG_KNOWN_MASK != 0 {
-        return Err(CoreError::Codec(format!(
-            "unknown contig group v2 flags {gflags:#04x}"
-        )));
-    }
 
     let n_records = get_len(&mut cur, 0)?;
     let n_blocks = get_len(&mut cur, 0)?;
@@ -390,6 +390,7 @@ pub(crate) fn decode_identities(
     let single_coord = head.gflags & GFLAG_SINGLE_COORD != 0;
     let has_explicit_uids = head.gflags & GFLAG_HAS_EXPLICIT_UIDS != 0;
     let uniform_flags = head.gflags & GFLAG_UNIFORM_FLAGS != 0;
+    let use_inline_uids = head.gflags & GFLAG_INLINE_UIDS != 0;
     let mut pos_cur = WireCursor::new(get_bytes(cur)?);
     let kinds = unpack_nibbles(cur.read_slice(n_records.div_ceil(2))?, n_records)?;
     let mut anchor_ext = WireCursor::new(get_bytes(cur)?);
@@ -515,6 +516,7 @@ pub(crate) fn decode_identities(
         };
         let uid = match explicit {
             Some((_, uid)) => uid,
+            None if use_inline_uids => AlleleUid::compute_inline(coord, &anchor, &payload),
             None => compute_allele_uid_cached(coord, &anchor, &payload),
         };
         each(rec_idx, (uid, anchor, payload, flags));

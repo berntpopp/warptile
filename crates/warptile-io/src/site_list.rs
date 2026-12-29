@@ -38,7 +38,7 @@ pub const MAGIC_SITE_LIST_V1: [u8; 8] = *b"WSLT\x01\x00\x00\x00";
 const BLOCK_LINES: u32 = 4_096;
 const BLOCK_TEXT_BYTES: usize = 1 << 20;
 const MAX_BLOCK_BYTES: u32 = 1 << 30;
-const ZSTD_LEVEL: i32 = 9;
+const ZSTD_LEVEL: i32 = 2;
 
 const FLAG_ERASED: u8 = 0x01;
 const FLAG_PHASED_REF: u8 = 0x02;

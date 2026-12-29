@@ -10,6 +10,8 @@ mod index;
 mod phase;
 mod planes;
 mod reader;
+mod stream;
+mod stream_reader;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -39,6 +41,7 @@ pub use self::planes::encode_pgen_planes;
 pub use self::reader::{
     decode_pgen_variant_dosages, decode_pgen_variant_sparse, parse_pgen_header,
 };
+pub use self::stream::stream_pgen_fileset;
 use crate::contig::classify_contig_ploidy;
 
 /// Official PLINK 2 `.pgen` 2-byte magic signature (`0x6c, 0x1b`).

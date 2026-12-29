@@ -58,6 +58,9 @@ pub struct SpooledCallsets {
     site_info: SiteInfo,
     sites: Vec<CohortVariantSite>,
     info_in_rows: bool,
+    /// Emit `MODE_FLAG_RAW_SECTIONS` when unencrypted so `.blob` v2 packs train shared
+    /// cross-sample dictionaries over raw columnar `SoA` lanes (#50).
+    raw_sections: bool,
     /// See [`CHUNK_INFO`].
     chunk_info: usize,
     /// Average spooled rows (records + reference blocks) per callset.
@@ -224,6 +227,7 @@ impl SpooledCallsets {
             site_info,
             sites: sites.into_sites(),
             info_in_rows: true,
+            raw_sections: false,
             chunk_info: CHUNK_INFO,
             avg_records_per_callset,
         })
@@ -234,6 +238,14 @@ impl SpooledCallsets {
     #[must_use]
     pub const fn without_info_in_rows(mut self) -> Self {
         self.info_in_rows = false;
+        self
+    }
+
+    /// Emits unencrypted capsules with `MODE_FLAG_RAW_SECTIONS` so outer `.blob` v2 packs train
+    /// shared cross-sample dictionaries over raw columnar `SoA` lanes (#50).
+    #[must_use]
+    pub const fn with_raw_sections(mut self, raw_sections: bool) -> Self {
+        self.raw_sections = raw_sections;
         self
     }
 
@@ -407,8 +419,10 @@ impl SpooledCallsets {
             let (mode, keeps_phase_sets) = (data.mode, data.keeps_phase_sets);
             seal(&mut data, &mut chunks, &mut next_chunk_ord)?;
             data.mode = CapsuleMode::LosslessClinical;
-            let bytes = WarpCapsuleWriter::stitch_chunks(&data, chunks, None, false)?;
-            data = WarpCapsuleReader::open(&bytes, None)?.read_all()?;
+            data = {
+                let bytes = WarpCapsuleWriter::stitch_chunks(&data, chunks, None, false)?;
+                WarpCapsuleReader::open(&bytes, None)?.read_all()?
+            };
             data.mode = mode;
             data.keeps_phase_sets = keeps_phase_sets;
         }
@@ -450,8 +464,13 @@ impl SpooledCallsets {
         places: &[Option<TagPlace>],
         cryptor: Option<&dyn EnvelopeCryptor>,
     ) -> Result<Vec<u8>, CoreError> {
-        if self.site_info.is_empty() {
-            return WarpCapsuleWriter::write(data, cryptor);
+        let use_raw = self.raw_sections && cryptor.is_none();
+        if self.site_info.is_empty() || data.mode == CapsuleMode::QuantizedBiobank {
+            return if use_raw {
+                WarpCapsuleWriter::write_raw_sections(data)
+            } else {
+                WarpCapsuleWriter::write(data, cryptor)
+            };
         }
         let mut ords = BTreeMap::new();
         let mut chunks = Vec::new();
@@ -466,29 +485,55 @@ impl SpooledCallsets {
             });
             let part = full.map_or(rest, |last| rest.get(..=last).unwrap_or(rest));
             let end = start.saturating_add(part.len());
-            let info;
-            let shared: Vec<Option<SharedTags<'_>>> = match data.mode {
-                CapsuleMode::LosslessClinical => {
-                    info = self.site_info.load(part.iter().flatten().map(|p| p.1))?;
-                    let tags = |p: &Option<TagPlace>| p.map(|(at, site)| info.tags(site, at));
-                    let tags = part.iter().map(|p| tags(p).transpose());
-                    tags.collect::<Result<_, _>>()?
+            let info = self.site_info.load(part.iter().flatten().map(|p| p.1))?;
+            if use_raw {
+                let mut slice_cap =
+                    WarpCapsuleData::new(data.callset_id, data.subject, data.modality, data.mode);
+                slice_cap.catalog_epoch = data.catalog_epoch;
+                slice_cap.partition = data.partition;
+                slice_cap.header_template_sha256 = data.header_template_sha256;
+                slice_cap.provenance.clone_from(&data.provenance);
+                if start == 0 {
+                    slice_cap.ref_blocks.clone_from(&data.ref_blocks);
+                    slice_cap
+                        .spanning_deletions
+                        .clone_from(&data.spanning_deletions);
+                    slice_cap.witnesses.clone_from(&data.witnesses);
                 }
-                CapsuleMode::QuantizedBiobank => Vec::new(),
-            };
-            chunks.extend(WarpCapsuleWriter::seal_chunks_with_tags(
-                data,
-                start..end,
-                &shared,
-                cryptor,
-                &mut ords,
-            )?);
+                let rows = data.records.get(start..end).unwrap_or_default();
+                slice_cap.records = Vec::with_capacity(rows.len());
+                for (rec, place) in rows.iter().zip(part) {
+                    let mut rec = rec.clone();
+                    if let Some((at, site)) = *place {
+                        let at = at.min(rec.ext_tags.len());
+                        rec.ext_tags
+                            .splice(at..at, info.decoded(site)?)
+                            .for_each(drop);
+                    }
+                    slice_cap.records.push(rec);
+                }
+                chunks.extend(WarpCapsuleWriter::seal_chunks_from_data(
+                    &slice_cap, None, true, &mut ords,
+                )?);
+            } else {
+                let shared: Vec<Option<SharedTags<'_>>> = part
+                    .iter()
+                    .map(|p| p.map(|(at, site)| info.tags(site, at)).transpose())
+                    .collect::<Result<_, _>>()?;
+                chunks.extend(WarpCapsuleWriter::seal_chunks_with_tags(
+                    data,
+                    start..end,
+                    &shared,
+                    cryptor,
+                    &mut ords,
+                )?);
+            }
             if part.is_empty() {
                 break;
             }
             start = end;
         }
-        WarpCapsuleWriter::stitch_chunks(data, chunks, cryptor, false)
+        WarpCapsuleWriter::stitch_chunks(data, chunks, cryptor, use_raw)
     }
 
     /// Inserts the `INFO` of the `places` of `records`.

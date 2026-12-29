@@ -26,6 +26,7 @@ impl<'a> TextColumns<'a> {
         format: &FormatLayout,
         (samples, alleles): (usize, u32),
         depth: Option<u32>,
+        min_witness_ad: u16,
     ) -> Result<Samples<'a>, CoreError> {
         let used = format.roles.iter().rposition(|r| *r != Role::Unused);
         let (roles, unused) = format.roles.split_at(used.map_or(0, |at| at + 1));
@@ -39,7 +40,7 @@ impl<'a> TextColumns<'a> {
                 context: "sample columns",
             })?);
             let (values, next) = read_cell(cell, roles, unused.len(), no_values);
-            cells.push(Cell::new(&values, alleles));
+            cells.push(Cell::new(&values, alleles, min_witness_ad));
             rest = next;
         }
         Ok(Samples::of_text(cells, Self { text, starts }))
@@ -141,7 +142,7 @@ fn read_cell<'t>(
         }
         rest = rest.get(1..).unwrap_or_default();
     }
-    let end = rest.iter().position(|b| *b == b'\t');
+    let end = memchr::memchr(b'\t', rest);
     let (tail, next) = match end {
         Some(end) => (rest.get(..end), rest.get(end + 1..)),
         None => (Some(rest), None),
@@ -157,7 +158,7 @@ fn read_cell<'t>(
 /// The first value of `rest`, and what follows from its separator on.
 #[inline]
 fn split_value(rest: &[u8]) -> (&[u8], &[u8]) {
-    let end = rest.iter().position(|b| matches!(b, b':' | b'\t'));
+    let end = memchr::memchr2(b':', b'\t', rest);
     rest.split_at_checked(end.unwrap_or(rest.len()))
         .unwrap_or((rest, &[]))
 }

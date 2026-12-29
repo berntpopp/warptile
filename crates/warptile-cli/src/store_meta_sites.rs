@@ -59,6 +59,15 @@ fn snapshot_data_digest(snapshot: &ManifestSnapshot) -> Result<[u8; 32], CoreErr
     Ok(Sha256::digest(&payload).into())
 }
 
+/// Where newly indexed sites awaiting commit are stored (avoids cloning full `SiteIndex`, #69).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StagedSource {
+    #[default]
+    Inline,
+    Added,
+    Sites,
+}
+
 /// The sites on disk and what changes in them.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SiteIndex {
@@ -68,8 +77,10 @@ pub(super) struct SiteIndex {
     sites: Vec<CohortVariantSite>,
     /// Sorted sites that join those on disk, unless all are loaded.
     added: Vec<CohortVariantSite>,
-    /// Newly indexed sites awaiting commit to `alleles.wmeta` (used for local crash-safe staging).
+    /// Newly indexed sites awaiting commit when `is_loaded` already held prior sites.
     staged: Vec<CohortVariantSite>,
+    /// Tracks whether pending sites can be borrowed directly from `added` or `sites` without clone.
+    staged_source: StagedSource,
     /// Alleles that leave those on disk, unless all are loaded.
     removed: BTreeSet<AlleleUid>,
     /// Windows whose sites were changed and saved.
@@ -165,8 +176,14 @@ impl StoreMeta {
         }
         self.index.sites = sites;
         self.index.is_loaded = true;
+        let had_staged_added = std::mem::take(&mut self.index.staged_source) == StagedSource::Added;
         let added = std::mem::take(&mut self.index.added);
-        self.index_sites(added);
+        if had_staged_added && !added.is_empty() {
+            self.index_sites(added);
+        } else if !added.is_empty() {
+            self.index.sites.extend(added);
+            sort_and_dedup_sites(&mut self.index.sites);
+        }
         Ok(())
     }
 
@@ -189,6 +206,7 @@ impl StoreMeta {
             let all = store_sites::all_windows(&self.index.sites)?;
             store_sites::write(&path, None, &all)?;
             self.index.staged.clear();
+            self.index.staged_source = StagedSource::Inline;
         } else {
             let mut stored = self.open_sites()?;
             let changes = match &mut stored {
@@ -199,6 +217,7 @@ impl StoreMeta {
             self.index.changed.extend(changes.into_keys());
             self.index.added.clear();
             self.index.staged.clear();
+            self.index.staged_source = StagedSource::Inline;
             self.index.removed.clear();
         }
         if remove_file_if_exists(&self.root.join(LEGACY_ALLELES_JSON_FILE))? {
@@ -214,14 +233,24 @@ impl StoreMeta {
     /// # Errors
     /// Returns encoding or write errors.
     pub fn stage_pending_sites(&mut self, snapshot: &ManifestSnapshot) -> Result<(), CoreError> {
-        if self.index.staged.is_empty() {
+        let to_stage: &[CohortVariantSite] = match (self.index.is_loaded, self.index.staged_source)
+        {
+            (false, StagedSource::Added) => &self.index.added,
+            (true, StagedSource::Sites) => &self.index.sites,
+            _ => {
+                if !self.index.staged.is_empty() {
+                    sort_and_dedup_sites(&mut self.index.staged);
+                }
+                &self.index.staged
+            }
+        };
+        if to_stage.is_empty() {
             return Ok(());
         }
-        sort_and_dedup_sites(&mut self.index.staged);
         let mut w = WireWriter::new();
         w.write_u64(snapshot.seq.0);
         w.write_raw(&snapshot_data_digest(snapshot)?);
-        w.write_raw(&encode_alleles_wmeta(&self.index.staged)?);
+        w.write_raw(&encode_alleles_wmeta(to_stage)?);
         let bytes = encode_frame(MAGIC_PENDING_SITES, w.as_slice())?;
         atomic_write_bytes(&self.root.join(PENDING_SITES_FILE), &bytes)
     }
@@ -286,8 +315,16 @@ impl StoreMeta {
             return;
         }
         let index = &mut self.index;
-        index.staged.extend(unique_sites.iter().cloned());
         let sites = if index.is_loaded {
+            if index.sites.is_empty() && index.staged.is_empty() {
+                index.staged_source = StagedSource::Sites;
+            } else {
+                if index.staged_source == StagedSource::Sites {
+                    index.staged = index.sites.clone();
+                    index.staged_source = StagedSource::Inline;
+                }
+                index.staged.extend(unique_sites.iter().cloned());
+            }
             &mut index.sites
         } else {
             if !index.removed.is_empty() {
@@ -295,6 +332,7 @@ impl StoreMeta {
                     index.removed.remove(&site.allele_uid);
                 }
             }
+            index.staged_source = StagedSource::Added;
             &mut index.added
         };
         if sites.is_empty() {
@@ -370,6 +408,9 @@ impl StoreMeta {
         };
         if !dropped.is_empty() {
             sites.retain(|site| !gone.contains(&site.allele_uid));
+            if !index.staged.is_empty() {
+                index.staged.retain(|site| !gone.contains(&site.allele_uid));
+            }
         }
         Ok(dropped)
     }

@@ -9,8 +9,8 @@ use aws_lc_rs::digest::{Context as ShaContext, SHA256};
 use noodles::bgzf;
 use rayon::prelude::*;
 
-/// Compressed bytes read at once.
-const READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Compressed bytes read at once (`4 MiB` megachunk framing, ~64 BGZF blocks).
+const READ_BYTES: u64 = 4 * 1024 * 1024;
 /// Blocks that a thread decompresses in a row.
 const RUN_BLOCKS: usize = 8;
 /// Bytes to read at a time while the header is parsed.
@@ -250,12 +250,18 @@ type Run = (usize, usize);
 
 /// The runs of whole blocks at the start of `packed` with up to about `size` bytes of data, the
 /// compressed bytes and the bytes of data of all of them.
-fn whole_blocks(packed: &[u8], size: usize) -> io::Result<(Vec<Run>, usize, usize)> {
+pub(super) fn whole_blocks(packed: &[u8], size: usize) -> io::Result<(Vec<Run>, usize, usize)> {
     let mut runs: Vec<Run> = Vec::new();
     let (mut at, mut data, mut count) = (0_usize, 0_usize, 0_usize);
     while data < size.max(1)
         && let Some(low_high) = packed.get(at + 16..at + 18)
     {
+        if packed.get(at..at + 2) != Some(&[0x1f, 0x8b]) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid BGZF block magic",
+            ));
+        }
         let len = usize::from(u16::from_le_bytes(low_high.try_into().unwrap_or_default())) + 1;
         if len < MIN_BLOCK {
             return Err(io::Error::new(ErrorKind::InvalidData, "invalid BGZF block"));
@@ -280,6 +286,26 @@ fn whole_blocks(packed: &[u8], size: usize) -> io::Result<(Vec<Run>, usize, usiz
         count += 1;
     }
     Ok((runs, at, data))
+}
+
+/// Inflates a sequence of complete BGZF blocks in parallel via Rayon and returns their
+/// concatenated uncompressed bytes (`packed` must contain exact complete BGZF blocks).
+pub(super) fn decompress_bgzf_megachunk(packed: &[u8]) -> io::Result<Vec<u8>> {
+    if packed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (runs, used, _data) = whole_blocks(packed, usize::MAX)?;
+    if used != packed.len() {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "incomplete trailing BGZF block in megachunk",
+        ));
+    }
+    let mut out = Buffer::default();
+    decompress(packed, &runs, &mut out)?;
+    let mut bytes = out.bytes;
+    bytes.truncate(out.len);
+    Ok(bytes)
 }
 
 /// Appends the data of `runs` to `to`.

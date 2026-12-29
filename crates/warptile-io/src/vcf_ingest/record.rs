@@ -334,18 +334,25 @@ fn can_collapse_pure_hom_ref(
     if options.storage_profile.is_gt_only() {
         return true;
     }
+    let min_witness_ad = options.effective_min_witness_ad();
     for alt in &site.precomputed_alts {
         let depth = fields.alt_depth(alt.alt_idx_1based).unwrap_or(0);
-        if is_witness_depth(depth, fields.dp) || (site.is_mito && depth > 0) {
+        if is_witness_depth(depth, fields.dp, min_witness_ad) || (site.is_mito && depth > 0) {
             return false;
         }
     }
     true
 }
 
-/// Alternate-read support strong enough to keep a hom-ref record (`>= 2` reads or `>= 3%`).
-pub(super) fn is_witness_depth(alt_depth: u32, dp: Option<u32>) -> bool {
-    alt_depth >= 2 || compute_vaf_bps(alt_depth, dp.unwrap_or(0)) >= 300
+/// Alternate-read support strong enough to keep a hom-ref witness (`>= min_witness_ad` reads AND
+/// `>= 2` reads or `>= 3%` VAF).
+pub(super) fn is_witness_depth(alt_depth: u32, dp: Option<u32>, min_witness_ad: u16) -> bool {
+    let ad_u16 = u16::try_from(alt_depth).unwrap_or(u16::MAX);
+    warptile_core::SubthresholdWitness::qualifies_with_min_ad(
+        ad_u16,
+        compute_vaf_bps(alt_depth, dp.unwrap_or(0)),
+        min_witness_ad,
+    )
 }
 
 fn build_record_ext_tags(
@@ -404,11 +411,18 @@ fn emit_alt_record(
         || (partition == PartitionKind::GermlineDiploid
             && dosage == 0
             && fields.gt.called_ploidy() > 0);
+    let min_witness_ad = mode.options.effective_min_witness_ad();
     if lacks_allele
         && !alt.flags.contains(AlleleFlags::IS_SPANNING_DEL_STAR)
         && let Some(ad_alt) = alt_depth
-        && let Some(witness) =
-            build_witness(alt.allele_uid, site.contig, alt.pos_0based, ad_alt, depth)
+        && let Some(witness) = build_witness(
+            alt.allele_uid,
+            site.contig,
+            alt.pos_0based,
+            ad_alt,
+            depth,
+            min_witness_ad,
+        )
     {
         capsule.witnesses.push(witness);
     }
@@ -434,12 +448,18 @@ fn emit_alt_record(
         .filter(|&f| site.is_mito && f > 0.0)
         .map(LogHeteroplasmy::from_fraction);
 
+    // On locus-only profiles (`locus-bcf`), witnesses are already pushed to `capsule.witnesses`;
+    // never construct a discarded `CapsuleVariantRecord` or call `fields.project_site()` for a
+    // hom-ref witness (#69).
+    let emit_hom_ref_witness_record = !mode.options.storage_profile.is_locus_only()
+        && ref_only
+        && alt_depth.is_some_and(|ad| is_witness_depth(ad, fields.dp, min_witness_ad));
     let should_emit = keeps_every_record(mode)
         || dosage > 0
         || mode.kept.iter().any(|o| o.alt == alt_idx)
         || somatic_vaf.is_some()
         || heteroplasmy.is_some()
-        || (ref_only && alt_depth.is_some_and(|ad| is_witness_depth(ad, fields.dp)))
+        || emit_hom_ref_witness_record
         || fields.m5mc.or(site.info_m5mc).is_some()
         || fields.m5hmc.or(site.info_m5hmc).is_some();
     if !should_emit {

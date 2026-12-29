@@ -208,18 +208,21 @@ pub(super) fn build_witness(
     pos_0based: u32,
     ad_alt: u32,
     dp: u32,
+    min_witness_ad: u16,
 ) -> Option<SubthresholdWitness> {
     let ad_u16 = u16::try_from(ad_alt).unwrap_or(u16::MAX);
     let dp_u16 = u16::try_from(dp).unwrap_or(u16::MAX);
     let vaf_bps = compute_vaf_bps(ad_alt, dp);
-    SubthresholdWitness::qualifies(ad_u16, vaf_bps).then_some(SubthresholdWitness {
-        allele_uid,
-        contig,
-        pos_0based,
-        ad_alt: ad_u16,
-        dp: dp_u16,
-        vaf_bps,
-    })
+    SubthresholdWitness::qualifies_with_min_ad(ad_u16, vaf_bps, min_witness_ad).then_some(
+        SubthresholdWitness {
+            allele_uid,
+            contig,
+            pos_0based,
+            ad_alt: ad_u16,
+            dp: dp_u16,
+            vaf_bps,
+        },
+    )
 }
 
 /// `called` as [`SpanningDeletionInterval::called_ploidy`]. Unsupported ploidies are reported where

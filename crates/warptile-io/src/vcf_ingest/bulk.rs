@@ -16,7 +16,7 @@ use super::bulk_parse::{HeaderInfo, parse_raw_info};
 use super::bulk_reads::reads_of_line;
 use super::bulk_runs::RefEvidence;
 use super::cells::{Cell, Cells, Samples};
-use super::format_fields::FormatLayout;
+use super::format_fields::{FormatLayout, Role};
 use super::genotype::{Gt, GtCell, ListedGts};
 use super::notes::IngestNotes;
 use super::own_calls::{COMPLETE, OwnCall};
@@ -48,7 +48,7 @@ pub(super) struct ParsedLine<'a> {
     /// The line can be stored as columns.
     is_columnar: bool,
     /// The line has nothing that a plain call could carry besides quality and depth.
-    fast_eligible: bool,
+    pub(super) fast_eligible: bool,
     /// Its other fields are of no use for plain hom-ref calls.
     has_plain_refs: bool,
     /// Usual hom-ref genotype of the line, for lines of a site list.
@@ -130,7 +130,7 @@ impl ParsedLine<'_> {
     }
 
     /// Entries of [`Self::own`] of one sample.
-    fn own_of(&self, sample: usize) -> &[OwnCall] {
+    pub(super) fn own_of(&self, sample: usize) -> &[OwnCall] {
         let (false, Ok(sample)) = (self.own.is_empty(), u32::try_from(sample)) else {
             return &[];
         };
@@ -327,6 +327,7 @@ fn record_batch_notes(parsed: &[ParsedLine<'_>], expected_samples: usize, notes:
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn finish_line<'a>(
     number: u64,
     (staged, columns): (StagedLine<'a>, Option<&'a BcfColumns>),
@@ -362,8 +363,18 @@ fn finish_line<'a>(
     let is_gt_only = options.storage_profile.is_gt_only();
     let has_one_field = format.gt == Some(0) && format.roles.len() == 1;
     // A profile without qualities keeps nothing of the other fields but the phase tags.
-    let keeps_genotypes_only =
-        ctx.list_cells && is_gt_only && format.gt == Some(0) && format.has_no_phase_tags;
+    // On `locus-bcf`, lines that carry no GQ/DP/MIN_DP/AD/phase tags also qualify for pure
+    // columnar genotype planes (#69).
+    let no_bcf_aux_fields = !format
+        .roles
+        .iter()
+        .any(|role| matches!(role, Role::Gq | Role::Dp | Role::MinDp | Role::Ad))
+        && format.dp.is_none()
+        && site.info_dp.is_none();
+    let keeps_genotypes_only = ctx.list_cells
+        && format.gt == Some(0)
+        && format.has_no_phase_tags
+        && (is_gt_only || (options.storage_profile.is_locus_only() && no_bcf_aux_fields));
     let expected = ctx.header.sample_count;
     let mut usual = None;
     let mut is_columnar = false;
@@ -401,8 +412,16 @@ fn finish_line<'a>(
     let depth = site.info_dp.filter(|_| format.dp.is_none());
     let samples = match (samples, columns, sample_tail) {
         (Some(samples), _, _) => samples,
-        (None, Some(columns), _) => columns.read(&format, alleles, depth),
-        (None, None, Some(tail)) => TextColumns::read(tail, &format, (expected, alleles), depth)?,
+        (None, Some(columns), _) => {
+            columns.read(&format, alleles, depth, options.effective_min_witness_ad())
+        }
+        (None, None, Some(tail)) => TextColumns::read(
+            tail,
+            &format,
+            (expected, alleles),
+            depth,
+            options.effective_min_witness_ad(),
+        )?,
         (None, None, None) => Samples::none(),
     };
     if let Cells::All(cells) = &samples.cells

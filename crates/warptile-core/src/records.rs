@@ -264,10 +264,21 @@ pub struct SubthresholdWitness {
 }
 
 impl SubthresholdWitness {
+    /// Default minimum alternate read depth on locus-only profiles (`locus-bcf`) to prevent
+    /// single-read (`ad_alt = 1`, `DP <= 33`) witness explosion on WES cohorts (#69).
+    pub const DEFAULT_LOCUS_MIN_AD: u16 = 2;
+
     /// Returns `true` if the witness meets mosaicism rescue criteria (`AD_alt >= 2` or `VAF >= 3%`).
     #[must_use]
     pub const fn qualifies(ad_alt: u16, vaf_bps: u16) -> bool {
         ad_alt >= 2 || vaf_bps >= 300
+    }
+
+    /// Returns `true` if the witness meets mosaicism rescue criteria AND has at least `min_ad`
+    /// supporting alternate reads (`ad_alt >= min_ad && (ad_alt >= 2 || vaf_bps >= 300)`).
+    #[must_use]
+    pub const fn qualifies_with_min_ad(ad_alt: u16, vaf_bps: u16, min_ad: u16) -> bool {
+        ad_alt >= min_ad && Self::qualifies(ad_alt, vaf_bps)
     }
 }
 

@@ -6,7 +6,7 @@
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, ExtTagValue};
 
-use crate::wire_ext::{get_ext_value, get_str, put_ext_value, put_len, put_str};
+use crate::wire_ext::{get_ext_value, get_str, put_ext_value, put_str};
 
 /// Encoded tags that belong to a record besides its own `ext_tags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,19 +50,6 @@ impl SharedTags<'_> {
         (0..self.count)
             .map(|_| Ok((get_str(&mut cur)?, get_ext_value(&mut cur)?)))
             .collect()
-    }
-
-    /// Writes `own` with these tags among them, as [`crate::wire_ext::put_ext_tags`] would.
-    pub(crate) fn put_among(
-        &self,
-        w: &mut WireWriter,
-        own: &[(String, ExtTagValue)],
-    ) -> Result<(), CoreError> {
-        let (before, after) = own.split_at_checked(self.at).unwrap_or((own, &[]));
-        put_len(w, own.len().saturating_add(self.count))?;
-        put_tags(w, before)?;
-        w.write_raw(self.encoded);
-        put_tags(w, after)
     }
 }
 

@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+
+use noodles::bgzf;
 
 use super::*;
 use crate::vcf_ingest::source::NumberedLine;
@@ -118,15 +121,13 @@ fn indexed_bgzf_body_strictly_stops_at_chunk_end_offset() {
         w.finish().unwrap();
     }
     // Two non-adjacent chunks inside the SAME BGZF block: [0..1] and [2..3], skipping B!
-    let mut body = IndexedBgzfBody {
-        reader: bgzf::io::Reader::new(File::open(&path).unwrap()),
-        chunks: vec![
+    let mut body = IndexedBgzfBody::from_file_and_chunks(
+        File::open(&path).unwrap(),
+        vec![
             (vpos_starts[0], vpos_starts[1]),
             (vpos_starts[2], vpos_starts[3]),
         ],
-        chunk_idx: 0,
-        positioned: false,
-    };
+    );
     let mut got = String::new();
     body.read_to_string(&mut got).unwrap();
     assert_eq!(got, "A_FIRST_RECORD\nC_THIRD_RECORD\n");

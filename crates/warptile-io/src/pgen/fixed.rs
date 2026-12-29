@@ -302,11 +302,7 @@ pub(super) fn decode_pgen_variant_with_state(
         )));
     }
     let rec = slice_variant_record(bytes, header, variant_idx)?;
-    let n = usize::try_from(header.sample_ct).map_err(|_| CoreError::IntegerOverflow {
-        context: "PGEN sample_ct",
-    })?;
     let base_vrtype = vrtype & 0x07;
-    let dosage_mode = vrtype & 0x60;
 
     let owned_ref;
     let ld_ref: Option<&[PgenGenotype]> = if base_vrtype == 2 || base_vrtype == 3 {
@@ -320,7 +316,40 @@ pub(super) fn decode_pgen_variant_with_state(
         None
     };
 
-    let (hardcalls, mut cur) = decode_hardcall_prefix(rec, header.sample_ct, base_vrtype, ld_ref)?;
+    decode_pgen_record_slice(rec, header.sample_ct, vrtype, ld_ref)
+}
+
+/// Decodes one raw PLINK 2 `.pgen` variant record slice (already framed by length) into
+/// `(hardcalls, continuous_dosages)` for streaming file-backed PGEN ingestion.
+///
+/// Supports main tracks `0`/`1`/LD `2`/`3`/sparse `4`/`5`/`6`/`7`, phase skip (`0x10`), and
+/// dosage tracks `0x20` (sparse difflist), `0x40` (dense), `0x60` (present bitarray).
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] or [`CoreError::WireEof`] on malformed or unsupported tracks.
+pub(crate) fn decode_pgen_record_slice(
+    rec: &[u8],
+    sample_ct: u32,
+    vrtype: u8,
+    ld_ref: Option<&[PgenGenotype]>,
+) -> Result<(Vec<PgenGenotype>, Vec<Option<f64>>), CoreError> {
+    if (vrtype & 0x08) != 0 {
+        return Err(CoreError::Codec(format!(
+            "PGEN variant has unsupported multiallelic patch track (vrtype {vrtype:#04x})"
+        )));
+    }
+    if (vrtype & 0x80) != 0 {
+        return Err(CoreError::Codec(format!(
+            "PGEN variant has unsupported phased dosage track (vrtype {vrtype:#04x})"
+        )));
+    }
+    let n = usize::try_from(sample_ct).map_err(|_| CoreError::IntegerOverflow {
+        context: "PGEN sample_ct",
+    })?;
+    let base_vrtype = vrtype & 0x07;
+    let dosage_mode = vrtype & 0x60;
+
+    let (hardcalls, mut cur) = decode_hardcall_prefix(rec, sample_ct, base_vrtype, ld_ref)?;
     if (vrtype & 0x10) != 0 {
         skip_phase_track(&mut cur, &hardcalls)?;
     }
@@ -345,7 +374,7 @@ pub(super) fn decode_pgen_variant_with_state(
             Ok((hardcalls, out))
         }
         PGEN_VRTYPE_DOSAGE_SPARSE => {
-            decode_sparse_dosages(&mut cur, header.sample_ct, &mut out, n)?;
+            decode_sparse_dosages(&mut cur, sample_ct, &mut out, n)?;
             Ok((hardcalls, out))
         }
         PGEN_VRTYPE_DOSAGE_PRESENT => {

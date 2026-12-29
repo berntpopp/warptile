@@ -259,6 +259,7 @@ fn options_for(
         notes: Arc::default(),
         reference: genome,
         regions: Vec::new(),
+        ..VcfIngestOptions::default()
     }
 }
 

@@ -43,7 +43,7 @@ pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize
             && rec.heteroplasmy.is_none()
             && rec.m5mc.is_none()
             && rec.m5hmc.is_none()
-            && !is_witness_depth(rec.alt_depth.unwrap_or(0), rec.dp_opt());
+            && !is_witness_depth(rec.alt_depth.unwrap_or(0), rec.dp_opt(), 1);
         if eligible {
             collapsed = collapsed.saturating_add(1);
             push_or_coalesce(

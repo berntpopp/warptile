@@ -401,7 +401,7 @@ fn ingest_bgen_variant(
     ))
 }
 
-type NormalizedSite = (
+pub(crate) type NormalizedSite = (
     warptile_core::ContigId,
     warptile_core::ContigPloidyKind,
     u32,
@@ -410,7 +410,7 @@ type NormalizedSite = (
     ImputedAllele,
 );
 
-fn normalize_imputed_site(
+pub(crate) fn normalize_imputed_site(
     contigs: &mut ContigRegistry,
     coord: warptile_core::CoordSystemDigest,
     chrom: &str,
@@ -452,7 +452,7 @@ fn normalize_imputed_site(
     ))
 }
 
-fn bgen_genotype_call(called: bool, ploidy: u8, hard_dosage: u8) -> GenotypeCall {
+pub(crate) fn bgen_genotype_call(called: bool, ploidy: u8, hard_dosage: u8) -> GenotypeCall {
     match (called, ploidy, hard_dosage) {
         (false, 1, _) => GenotypeCall::haploid(None),
         (false, _, _) => GenotypeCall::diploid(None, None, false),
@@ -464,7 +464,7 @@ fn bgen_genotype_call(called: bool, ploidy: u8, hard_dosage: u8) -> GenotypeCall
     }
 }
 
-fn record_dosage_diff(
+pub(crate) fn record_dosage_diff(
     s_idx: usize,
     ds: f64,
     hard_dosage: u8,
@@ -537,7 +537,7 @@ fn resolve_bgen_samples(
     Ok((names, vec![SexKaryotype::Unknown; n]))
 }
 
-fn default_sample_path(bgen_path: &Path) -> Option<PathBuf> {
+pub(crate) fn default_sample_path(bgen_path: &Path) -> Option<PathBuf> {
     let stem = bgen_path.file_stem()?;
     let mut name = stem.to_os_string();
     name.push(".sample");

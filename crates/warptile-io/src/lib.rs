@@ -26,6 +26,8 @@ use noodles_bgzf as _;
 pub mod arrow_export;
 pub mod bgen;
 pub mod bgen_ingest;
+pub mod bgen_stream;
+mod bgen_stream_window;
 mod bgen_write;
 pub mod contig;
 pub mod gbz;
@@ -60,6 +62,9 @@ pub use bgen_ingest::{
     VariantInfoSummary, bgen_to_dosage_column, ingest_bgen_file, mach_info_r2,
     parse_bgen_sample_file, write_bgen_v12_with_compression,
 };
+pub use bgen_stream::{
+    ImputedStreamStats, StreamedImputedChunk, StreamedImputedOutput, stream_bgen_file,
+};
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use gbz::{
     GBZ_SECTION_GBWT, GBZ_SECTION_GRAPH, GBZ_VERSION, GbzGraph, GbzSegmentMeta, GbzTag,
@@ -74,9 +79,10 @@ pub use pgen::{
     decode_pgen_dosage_u16, decode_pgen_variant_dosages, decode_pgen_variant_imputed_dosages,
     decode_pgen_variant_sparse, encode_pgen_dosage_u16, encode_pgen_genotypes,
     encode_pgen_phased_genotypes, encode_pgen_planes, ingest_pgen_fileset, parse_pgen_header,
-    parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column, sanitize_plink_token, write_pgen,
-    write_pgen_dosage_0x03, write_pgen_dosage_0x10, write_pgen_fixed_0x02, write_plink2_fileset,
-    write_psam, write_pvar, write_pvar_header, write_pvar_row,
+    parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column, sanitize_plink_token,
+    stream_pgen_fileset, write_pgen, write_pgen_dosage_0x03, write_pgen_dosage_0x10,
+    write_pgen_fixed_0x02, write_plink2_fileset, write_psam, write_pvar, write_pvar_header,
+    write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,

@@ -29,6 +29,7 @@ use super::genotype::GtKind;
 use super::held_capsules::HeldParts;
 use super::sample_slots::SampleSlots;
 use super::sv::compute_spanning_deletion;
+use super::swar_transpose::sort_samples_swar;
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
@@ -261,7 +262,14 @@ struct Totals {
 }
 
 /// Finds the samples to replay and the no-calls, as sample and line, of all samples.
+///
+/// When `lines` and `samples` are large enough to benefit from bit-matrix transposition, packs
+/// per-line missingness into 64-line slabs and applies [`transpose_rows_to_cols`] (`64x64` SWAR)
+/// so no-calls are produced directly in ascending `(sample, line)` order without sorting (#23).
 fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u32, usize)>) {
+    if lines.len() >= 16 && samples >= 64 {
+        return sort_samples_swar(lines, samples);
+    }
     let mut replayed = vec![false; samples];
     let mut no_calls = Vec::new();
     let numbered: Vec<(usize, &ParsedLine<'_>)> = lines.iter().enumerate().collect();

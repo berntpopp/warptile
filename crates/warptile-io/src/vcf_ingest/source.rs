@@ -71,6 +71,7 @@ impl LineBatch {
         &self,
         parse: impl FnOnce(&[NumberedLine<'_>]) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        const PAR_UTF8_MIN_BYTES: usize = 256 * 1024;
         if self.places.is_empty() {
             return parse(&self.records);
         }
@@ -88,7 +89,10 @@ impl LineBatch {
                 columns: None,
             })
         };
-        let lines = if self.places.len() < 2048 || rayon::current_thread_index().is_some() {
+        let lines = if self.text.as_slice().len() < PAR_UTF8_MIN_BYTES
+            || self.places.len() <= 1
+            || rayon::current_thread_index().is_some()
+        {
             self.places.iter().map(line).collect::<Vec<_>>()
         } else {
             self.places.par_iter().map(line).collect::<Vec<_>>()

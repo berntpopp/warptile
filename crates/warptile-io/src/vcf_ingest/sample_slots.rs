@@ -6,8 +6,8 @@ use warptile_core::bits::copy_bits;
 use warptile_core::{CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, SubjectStripeId};
 
 /// Where the samples of a file are stored.
-pub(super) struct SampleSlots {
-    pub(super) stripes: Vec<SubjectStripeId>,
+pub(crate) struct SampleSlots {
+    pub(crate) stripes: Vec<SubjectStripeId>,
     /// Index into `stripes` and local id, per sample.
     slots: Vec<(usize, LocalSubjectId)>,
     /// Samples after another whose local ids are too; none if there are too many such runs.
@@ -15,8 +15,8 @@ pub(super) struct SampleSlots {
     /// Words of a set of local ids, per stripe.
     words: Vec<usize>,
     /// Ids grow with the sample index inside every stripe.
-    pub(super) ascending: bool,
-    pub(super) modality: ModalitySlot,
+    pub(crate) ascending: bool,
+    pub(crate) modality: ModalitySlot,
 }
 
 struct Run {
@@ -49,11 +49,11 @@ fn runs_of(slots: &[(usize, LocalSubjectId)]) -> Vec<Run> {
 }
 
 impl SampleSlots {
-    pub(super) fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.slots.len()
     }
 
-    pub(super) fn new(
+    pub(crate) fn new(
         subjects: impl Iterator<Item = GlobalSubjectId>,
         modality: ModalitySlot,
     ) -> Result<Self, CoreError> {
@@ -83,17 +83,17 @@ impl SampleSlots {
         })
     }
 
-    pub(super) fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
+    pub(crate) fn get(&self, sample: u32) -> Option<(usize, LocalSubjectId)> {
         self.slots.get(usize::try_from(sample).ok()?).copied()
     }
 
     /// Whether [`Self::split`] can divide a set of samples.
-    pub(super) const fn can_split(&self) -> bool {
+    pub(crate) const fn can_split(&self) -> bool {
         !self.runs.is_empty()
     }
 
     /// The local ids of the samples in `set` for each stripe.
-    pub(super) fn split(&self, set: &[u64]) -> Vec<Vec<u64>> {
+    pub(crate) fn split(&self, set: &[u64]) -> Vec<Vec<u64>> {
         let mut out: Vec<_> = self.words.iter().map(|words| vec![0; *words]).collect();
         for run in &self.runs {
             if let Some(out) = out.get_mut(run.stripe) {
@@ -103,7 +103,7 @@ impl SampleSlots {
         out
     }
 
-    pub(super) fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
+    pub(crate) fn subject(&self, sample: u32) -> Option<GlobalSubjectId> {
         let (stripe, local) = self.get(sample)?;
         let stripe = *self.stripes.get(stripe)?;
         Some(GlobalSubjectId::from_stripe_and_local(stripe, local))

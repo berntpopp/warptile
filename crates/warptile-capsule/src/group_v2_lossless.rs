@@ -1,5 +1,8 @@
 //! Lossless Clinical columnar `SoA` record call lanes for contig group v2.
 
+#[path = "group_v2_lossless_tags.rs"]
+pub(crate) mod tags;
+
 use std::collections::HashMap;
 
 use warptile_core::wire::{WireCursor, WireWriter};
@@ -8,6 +11,7 @@ use warptile_core::{
     LocusAnchor, LogHeteroplasmy, LogMicroVaf, PhaseInfo,
 };
 
+use self::tags::{ColumnarExtTagsReader, encode_columnar_ext_tags};
 use crate::decode_limit::DecodeBudget;
 use crate::group::GroupInput;
 use crate::record_codec::{
@@ -17,7 +21,7 @@ use crate::record_codec::{
 use crate::shared_tags::SharedTags;
 use crate::wire_ext::{
     get_bytes, get_ext_tags, get_len, get_str, get_str_list, get_varint_u16, get_varint_u32,
-    put_bytes, put_ext_tags, put_len, put_str, put_str_list,
+    put_bytes, put_len, put_str, put_str_list,
 };
 
 pub(crate) const LFLAG_UNIFORM_PARTITION: u8 = 0x01;
@@ -25,11 +29,14 @@ pub(crate) const LFLAG_ALL_DEFAULT_PHASE: u8 = 0x02;
 pub(crate) const LFLAG_SINGLE_FILTER: u8 = 0x04;
 pub(crate) const LFLAG_UNIFORM_PRESENCE: u8 = 0x08;
 pub(crate) const LFLAG_UNIFORM_SOURCE_ALT: u8 = 0x10;
+/// Bit-9 `ext_tags` lane uses typed columnar + interned-key + deduplicated `INFO` encoding (#50).
+pub(crate) const LFLAG_COLUMNAR_EXT_TAGS: u8 = 0x20;
 pub(crate) const LFLAG_KNOWN_MASK: u8 = LFLAG_UNIFORM_PARTITION
     | LFLAG_ALL_DEFAULT_PHASE
     | LFLAG_SINGLE_FILTER
     | LFLAG_UNIFORM_PRESENCE
-    | LFLAG_UNIFORM_SOURCE_ALT;
+    | LFLAG_UNIFORM_SOURCE_ALT
+    | LFLAG_COLUMNAR_EXT_TAGS;
 
 const FAST_GT_ESCAPE: u8 = 0xFF;
 
@@ -188,6 +195,7 @@ pub(crate) fn encode_lossless_lanes(
     }
     let single_filter = filter_table.len() <= 1;
 
+    let has_any_ext_tags = presence.iter().any(|&p| p & (1 << 9) != 0);
     let mut lflags = 0_u8;
     if uniform_part {
         lflags |= LFLAG_UNIFORM_PARTITION;
@@ -203,6 +211,9 @@ pub(crate) fn encode_lossless_lanes(
     }
     if uniform_src_alt {
         lflags |= LFLAG_UNIFORM_SOURCE_ALT;
+    }
+    if has_any_ext_tags {
+        lflags |= LFLAG_COLUMNAR_EXT_TAGS;
     }
     w.write_u8(lflags);
 
@@ -376,16 +387,7 @@ fn encode_optional_lanes(
         put_bytes(w, &sub)?;
     }
     if union_mask & (1 << 9) != 0 {
-        let mut sub = WireWriter::new();
-        let mut shared = input.shared.iter();
-        for rec in records {
-            if let Some(tags) = non_empty_shared(shared.next()) {
-                tags.put_among(&mut sub, &rec.ext_tags)?;
-            } else if !rec.ext_tags.is_empty() {
-                put_ext_tags(&mut sub, &rec.ext_tags)?;
-            }
-        }
-        put_bytes(w, sub.as_slice())?;
+        encode_columnar_ext_tags(w, records, &input.shared)?;
     }
     Ok(())
 }
@@ -470,6 +472,13 @@ pub(crate) fn decode_lossless_lanes(
             *slot = WireCursor::new(get_bytes(cur)?);
         }
     }
+    let columnar_tags = lflags & LFLAG_COLUMNAR_EXT_TAGS != 0 && union_mask & (1 << 9) != 0;
+    let mut col_tags_reader = if columnar_tags {
+        let lane = opt_cursors[9].read_slice(opt_cursors[9].remaining())?;
+        Some(ColumnarExtTagsReader::open(lane)?)
+    } else {
+        None
+    };
 
     let mut out = Vec::with_capacity(n);
     for (i, (allele_uid, anchor, payload, flags)) in identities.into_iter().enumerate() {
@@ -563,7 +572,11 @@ pub(crate) fn decode_lossless_lanes(
             None
         };
         let ext_tags = if has(9) {
-            get_ext_tags(&mut opt_cursors[9])?
+            if let Some(reader) = col_tags_reader.as_mut() {
+                reader.next_record()?
+            } else {
+                get_ext_tags(&mut opt_cursors[9])?
+            }
         } else {
             Vec::new()
         };
@@ -598,7 +611,10 @@ pub(crate) fn decode_lossless_lanes(
         && filter_idx_cur.as_ref().is_none_or(WireCursor::is_eof)
         && dp_cur.is_eof()
         && src_alt_cur.as_ref().is_none_or(WireCursor::is_eof)
-        && opt_cursors.iter().all(WireCursor::is_eof);
+        && opt_cursors.iter().all(WireCursor::is_eof)
+        && col_tags_reader
+            .as_ref()
+            .is_none_or(ColumnarExtTagsReader::is_eof);
     if !sub_eof {
         return Err(CoreError::Codec(
             "trailing bytes in lossless SoA lanes".to_owned(),

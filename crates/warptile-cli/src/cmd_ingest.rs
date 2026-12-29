@@ -114,6 +114,8 @@ pub(crate) fn build_vcf_options(
         notes: Arc::default(),
         reference,
         regions,
+        min_witness_ad: args.min_witness_ad,
+        inline_allele_uid: false,
     })
 }
 
@@ -155,6 +157,7 @@ pub(crate) fn open_genome(path: Option<&Path>) -> Result<Option<Arc<ReferenceGen
 }
 
 /// Default ingest: every sample gets its capsule and its facts one after the other.
+#[allow(clippy::too_many_lines)]
 async fn ingest_vcf_by_callset(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -173,6 +176,12 @@ async fn ingest_vcf_by_callset(
         &mut meta.contigs,
     )?
     .without_info_in_rows();
+    if cap_cryptor.is_none()
+        && params.storage_profile.has_axis1_capsules()
+        && callsets.len() > FEW_CALLSETS
+    {
+        callsets = callsets.with_raw_sections(true);
+    }
     apply_scope_and_sync(engine, meta, args, params.modality)?;
 
     let planned: Vec<PlannedCallset> = callsets
