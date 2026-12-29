@@ -19,7 +19,7 @@ pub(super) const MAGIC_LOCO_V1: [u8; 8] = *b"WLOC\x01\x00\x00\x00";
 const WLOC_VERSION_1: u32 = 1;
 /// Header length in bytes: `magic(8)` + `version(4)` + `flags(4)` + `raw_len(8)` + `context_digest(32)` + `crc32(4)`.
 const WLOC_HEADER_LEN: usize = 60;
-/// Maximum plausible contig count per WLOC file (`u16::MAX` contigs).
+/// Maximum plausible contig count per WLOC file (`1,024` contigs).
 pub(super) const MAX_WLOC_CONTIGS: u64 = 1_024;
 /// Monotonic counter for unique sibling temp file names during atomic WLOC writes (`M9`).
 static WLOC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -214,6 +214,11 @@ pub(super) fn save_wloc_v1(
     let n_contigs = u32::try_from(pred.contigs.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "WLOC contigs",
     })?;
+    if u64::from(n_contigs) > MAX_WLOC_CONTIGS {
+        return Err(CoreError::Codec(format!(
+            "WLOC save: contig count {n_contigs} exceeds maximum {MAX_WLOC_CONTIGS}"
+        )));
+    }
     let n_subjects = u32::try_from(subjects.len()).map_err(|_| CoreError::IntegerOverflow {
         context: "WLOC subjects",
     })?;

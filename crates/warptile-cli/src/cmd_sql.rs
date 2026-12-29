@@ -92,6 +92,7 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
             let mut out = OutputFile::create(out_path)?;
             let props = WriterProperties::builder()
                 .set_compression(Compression::ZSTD(ZstdLevel::default()))
+                .set_max_row_group_row_count(Some(65_536))
                 .build();
             let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props))
                 .map_err(|e| CoreError::Codec(format!("init Parquet writer: {e}")))?;

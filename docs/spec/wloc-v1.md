@@ -24,9 +24,10 @@ using explicit fixed-width wire types (`u8`, `u16`, `u32`, `u64`). Platform-depe
 
 1. **Header-inclusive CRC32**: Readers MUST compute CRC32 over bytes `[0..56]` followed by
    `[60..]` and reject any mismatch before decompressing.
-2. **Dynamic geometry-bounded streaming decompression**: Readers MUST compute the maximum
-   plausible payload length for the expected `(trait_names, subjects)` at up to `1,024` contigs
-   before decompressing, stream-decompress with a hard `raw_len + 1` byte limit, verify
+2. **Dynamic geometry-bounded streaming decompression**: Writers MUST reject contig counts above
+   `1,024` (`MAX_WLOC_CONTIGS`). Readers MUST compute the maximum plausible payload length for
+   the expected `(trait_names, subjects)` at up to `1,024` contigs before decompressing,
+   stream-decompress with a hard `raw_len + 1` byte limit, verify
    `raw_len == exact_expected_bytes(trait_names, n_contigs, n_subjects)`, and confirm zero
    trailing bytes.
 3. **Atomic private creation**: Writers MUST write to a sibling temporary file with `0600`
@@ -72,7 +73,8 @@ order by:
    - `has_depth_filter: u8` (`0` or `1`)
 3. CLI filter `extra_tag` (`len: u64` + bytes), encoding:
    - `trait_kind: u8` (`0` = quantitative, `1` = case-control)
-   - `has_min_depth: u8` + `min_depth: u32` (`0` when absent)
+   - `has_min_depth: u8` + `min_depth: u32` (`0` when absent), followed when `has_min_depth == 1`
+     by a 32-byte `coverage_sidecar_digest` = `SHA-256("warptile-wloc-v1-coverage" || n_subjects: u64 || for each sorted subject: subject_id: u64 || sha256_len: u64 || track.sha256 || targets: u8 || levels_len: u64 || levels: [u32] || bases_len: u64 || bases: [u64])`
    - `has_genotypes_expr: u8` + (`len: u64` + UTF-8 `--genotypes` expression)
    - `define_count: u64` + each `--define` entry (`len: u64` + UTF-8 bytes)
    - `definition_file_count: u64` + each `--definitions` file's raw contents (`len: u64` + bytes)

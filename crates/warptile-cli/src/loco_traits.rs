@@ -2,15 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path;
 use warptile_analytics::AnalyticsEngine;
 
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tracing::warn;
 use warptile_analytics::{DepthFilter, LocoOptions, LocoPrediction, TraitKind};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{ContigId, CoreError, ModalitySlot};
 
 use crate::args_analytics::LocoArgs;
+use crate::coverage_layer::Coverage;
 use crate::traits::Traits;
 
 /// One value per subject, for each trait.
@@ -126,8 +129,9 @@ fn bytes(gigabytes: f64) -> u64 {
     (gigabytes * 1e9) as u64
 }
 
-/// Encodes trait kind, exact `--min-depth`, `--genotypes` expression, `--define` entries, and
-/// `--definitions` file contents verbatim per `docs/spec/wloc-v1.md` (`H2`).
+/// Encodes trait kind, exact `--min-depth` + coverage sidecar digest, `--genotypes` expression,
+/// `--define` entries, and `--definitions` file contents verbatim per `docs/spec/wloc-v1.md`
+/// (`H2`, `M-1`).
 fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     out.push(match kind {
@@ -137,6 +141,12 @@ fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, Cor
     if let Some(min_depth) = args.context_min_depth {
         out.push(1_u8);
         out.extend_from_slice(&min_depth.to_le_bytes());
+        let cov_dir = args.context_coverage_dir.as_deref().ok_or_else(|| {
+            CoreError::Codec(
+                "missing coverage directory for --min-depth LOCO context digest".to_owned(),
+            )
+        })?;
+        out.extend_from_slice(&coverage_sidecar_digest(cov_dir)?);
     } else {
         out.push(0_u8);
         out.extend_from_slice(&0_u32.to_le_bytes());
@@ -165,4 +175,30 @@ fn build_loco_extra_tag(kind: TraitKind, args: &LocoArgs) -> Result<Vec<u8>, Cor
         out.extend_from_slice(&bytes);
     }
     Ok(out)
+}
+
+/// SHA-256 fingerprint of the active coverage sidecar mapping (subject -> track SHA-256, target
+/// flag, depth levels, and per-level covered base counts) so replacing a sample's coverage track
+/// without a manifest commit invalidates persisted `.wloc` files (`M-1`).
+fn coverage_sidecar_digest(cov_dir: &Path) -> Result<[u8; 32], CoreError> {
+    let coverage = Coverage::open(cov_dir)?;
+    let subjects = coverage.subjects();
+    let mut h = Sha256::new();
+    h.update(b"warptile-wloc-v1-coverage");
+    h.update((subjects.len() as u64).to_le_bytes());
+    for (subject, cov) in subjects {
+        h.update(subject.0.to_le_bytes());
+        h.update((cov.track.sha256.len() as u64).to_le_bytes());
+        h.update(cov.track.sha256.as_bytes());
+        h.update([u8::from(cov.track.targets)]);
+        h.update((cov.levels.len() as u64).to_le_bytes());
+        for &level in cov.levels {
+            h.update(level.to_le_bytes());
+        }
+        h.update((cov.track.bases.len() as u64).to_le_bytes());
+        for &bases in &cov.track.bases {
+            h.update(bases.to_le_bytes());
+        }
+    }
+    Ok(h.finalize().into())
 }

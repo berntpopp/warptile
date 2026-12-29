@@ -228,8 +228,8 @@ pub use meta_catalog::{
 };
 pub use migrate_v9::{
     MigrationContig, V9MigrationMetadata, V9MigrationPlan, V9MigrationReport, V9RollbackPlan,
-    V9VerifyReport, is_already_v9, migrate_engine_to_v9, plan_v9_migration, plan_v9_rollback,
-    rollback_v9_to_flat,
+    V9VerifyReport, ensure_v9_rollback_allowed, is_already_v9, migrate_engine_to_v9,
+    plan_v9_migration, plan_v9_rollback, rollback_v9_to_flat,
 };
 pub use model::{
     AllelePlane, CONSEQUENCE_CLASS_COUNT, CallsetStatus, CallsetSubmission, CarrierCall,

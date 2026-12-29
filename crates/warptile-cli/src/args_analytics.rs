@@ -167,6 +167,9 @@ pub struct LocoArgs {
     /// Internal: exact `--min-depth` threshold propagated into WLOC `context_digest` (`H2`).
     #[arg(skip)]
     pub context_min_depth: Option<u32>,
+    /// Internal: store coverage sidecar directory hashed when `--min-depth` is active (`M-1`).
+    #[arg(skip)]
+    pub context_coverage_dir: Option<PathBuf>,
     /// Internal: exact `--genotypes` expression propagated into WLOC `context_digest` (`H2`).
     #[arg(skip)]
     pub context_genotypes: Option<String>,

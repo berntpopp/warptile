@@ -348,6 +348,66 @@ fn issue25_issue41_condition_with_related_and_loco_save_load() {
         !bad_gt.status.success(),
         "--load-loco must reject changed --genotypes expression"
     );
+
+    // M-1: Replacing a sample's coverage track via `warptile coverage` does not commit a new
+    // manifest, so `--min-depth` LOCO digest must hash the coverage sidecar and reject stale `.wloc`.
+    let (cov_bed1, cov_bed2) = (dir.path().join("cov_v1.bed"), dir.path().join("cov_v2.bed"));
+    fs::write(&cov_bed1, "chr1\t0\t200000\t30\nchr2\t0\t200000\t30\n").unwrap();
+    fs::write(&cov_bed2, "chr1\t0\t200000\t5\nchr2\t0\t200000\t30\n").unwrap();
+    let (all_samples, cov_loco) = (names.join(","), dir.path().join("step1_cov.wloc"));
+    let cov_loco_s = cov_loco.to_str().unwrap();
+    let pheno_file = pheno_path.to_str().unwrap();
+    run_json(&[
+        "coverage",
+        "--store",
+        &store_s,
+        "--plaintext",
+        "--input",
+        cov_bed1.to_str().unwrap(),
+        "--sample",
+        &all_samples,
+        "--levels",
+        "10",
+    ]);
+    let cov_args = |flag: &'static str| {
+        [
+            "gwas",
+            "--store",
+            &store_s,
+            "--plaintext",
+            "--phenotypes",
+            pheno_file,
+            "--min-depth",
+            "10",
+            "--loco",
+            "--loco-sites",
+            "1000",
+            flag,
+            cov_loco_s,
+        ]
+    };
+    run_json(&cov_args("--save-loco"));
+    run_json(&cov_args("--load-loco"));
+    run_json(&[
+        "coverage",
+        "--store",
+        &store_s,
+        "--plaintext",
+        "--input",
+        cov_bed2.to_str().unwrap(),
+        "--sample",
+        &names[0],
+        "--levels",
+        "10",
+    ]);
+    let stale_cov = Command::new(warptile_bin())
+        .args(cov_args("--load-loco"))
+        .output()
+        .unwrap();
+    assert!(
+        !stale_cov.status.success(),
+        "--load-loco must reject stale Step-1 predictions after `warptile coverage` replaces a track"
+    );
 }
 
 #[test]

@@ -310,6 +310,10 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Prs(args) => cmd_analytics::run_prs(&args).await,
         Command::Gwas(mut args) => {
             args.loco.context_min_depth = args.traits.min_depth;
+            args.loco.context_coverage_dir = args.access.local_state_root().ok().map(|root| {
+                root.join(store_lock::META_DIR)
+                    .join(store_meta::COVERAGE_DIR)
+            });
             args.loco
                 .context_genotypes
                 .clone_from(&args.traits.genotypes);
@@ -331,6 +335,10 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
         Command::GeneTest(mut args) => {
             args.loco.context_min_depth = args.traits.min_depth;
+            args.loco.context_coverage_dir = args.access.local_state_root().ok().map(|root| {
+                root.join(store_lock::META_DIR)
+                    .join(store_meta::COVERAGE_DIR)
+            });
             args.loco
                 .context_genotypes
                 .clone_from(&args.traits.genotypes);

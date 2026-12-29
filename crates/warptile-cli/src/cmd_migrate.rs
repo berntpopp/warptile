@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_catalog::{
-    CatalogAlleleRecord, CatalogSampleRecord, MigrationContig, V9MigrationMetadata, is_already_v9,
-    migrate_engine_to_v9, plan_v9_migration, plan_v9_rollback, rollback_v9_to_flat,
+    CatalogAlleleRecord, CatalogSampleRecord, MigrationContig, V9MigrationMetadata,
+    ensure_v9_rollback_allowed, is_already_v9, migrate_engine_to_v9, plan_v9_migration,
+    plan_v9_rollback, rollback_v9_to_flat,
 };
 use warptile_core::{CoreError, GlobalSubjectId};
 
@@ -93,6 +94,7 @@ async fn execute_migrate(args: &MigrateArgs) -> Result<serde_json::Value, CoreEr
     let pre_bytes = pre_snap.encode()?;
 
     if args.rollback_to_flat {
+        ensure_v9_rollback_allowed(&engine)?;
         if let Some(backup_path) = &args.backup_manifest {
             write_synced_backup(backup_path, &pre_bytes)?;
         }

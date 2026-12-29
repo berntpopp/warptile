@@ -296,16 +296,12 @@ pub async fn migrate_engine_to_v9(
     })
 }
 
-/// Safely rolls back a V9 manifest to a non-V9 flat-pointer manifest via CAS without losing any
-/// data (all L2 partition pages remain identical, and `directory` + `meta_catalog` +
-/// `has_summary_deltas` are cleared so older v0.4 binaries can read the store, `H7`).
+/// Validates that `engine` has no uncompacted window summary deltas that would be orphaned on
+/// rollback from V9 to a flat-pointer manifest (`L-1`).
 ///
 /// # Errors
-/// Returns KV, encoding, or CAS commit errors.
-pub async fn rollback_v9_to_flat(engine: &mut WarptileEngine) -> Result<SnapshotSeq, CoreError> {
-    engine.ensure_writable()?;
-    // L-1: Refuse rollback while LSM summary deltas are uncompacted (clearing `has_summary_deltas`
-    // while tiles still carry delta refs would orphan delta state on older v0.4 readers).
+/// Returns [`CoreError::Storage`] when uncompacted window summary deltas exist.
+pub fn ensure_v9_rollback_allowed(engine: &WarptileEngine) -> Result<(), CoreError> {
     let has_deltas = engine.staged.has_summary_deltas
         || engine.partitions().super_tiles.values().any(|desc| {
             desc.stripes.values().any(|sref| {
@@ -321,6 +317,18 @@ pub async fn rollback_v9_to_flat(engine: &mut WarptileEngine) -> Result<Snapshot
                 .to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Safely rolls back a V9 manifest to a non-V9 flat-pointer manifest via CAS without losing any
+/// data (all L2 partition pages remain identical, and `directory` + `meta_catalog` +
+/// `has_summary_deltas` are cleared so older v0.4 binaries can read the store, `H7`).
+///
+/// # Errors
+/// Returns KV, encoding, CAS commit, or uncompacted summary delta errors.
+pub async fn rollback_v9_to_flat(engine: &mut WarptileEngine) -> Result<SnapshotSeq, CoreError> {
+    engine.ensure_writable()?;
+    ensure_v9_rollback_allowed(engine)?;
     engine.staged.directory = None;
     engine.staged.meta_catalog = None;
     engine.staged.has_summary_deltas = false;
