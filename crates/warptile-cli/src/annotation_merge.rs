@@ -50,6 +50,8 @@ struct MergePlan {
     new_num_names: Vec<String>,
     new_num_rules: Vec<NumberRule>,
     new_txt_names: Vec<String>,
+    added_num_names: Vec<String>,
+    added_txt_names: Vec<String>,
     num_targets: Vec<usize>,
     txt_targets: Vec<usize>,
 }
@@ -82,10 +84,11 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let store_sites = meta.region_sites()?.count();
     let skipped_unindexed = store_sites.saturating_sub(layer_sites);
     if skipped_unindexed > 0 {
+        let renew = crate::annotation_source::refresh_command(&dir, &args.name, &existing.header);
         warn!(
             "{skipped_unindexed} alleles in the store are absent from annotation {:?} and cannot \
-             receive merged scores until `warptile annotate --refresh --name {}` is run",
-            args.name, args.name
+             receive merged scores until it is refreshed (`{renew}`)",
+            args.name
         );
     }
 
@@ -230,6 +233,8 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
             "files": merged_files,
             "fields": merge_plan.new_num_names,
             "text_fields": merge_plan.new_txt_names,
+            "added_fields": merge_plan.added_num_names,
+            "added_text_fields": merge_plan.added_txt_names,
             "alleles_matched": matched_alleles,
             "unresolved_gene_entries": unresolved_genes,
         }),
@@ -354,6 +359,7 @@ fn build_merge_plan(
     let mut merged_var_texts: Vec<TextField> = existing.variant_text_fields().to_vec();
 
     let mut num_targets = Vec::with_capacity(new_num_names.len());
+    let mut added_num_names = Vec::new();
     for (name, &rule) in new_num_names.iter().zip(&new_num_rules) {
         if merged_var_texts.iter().any(|t| t.name == *name) {
             return Err(CoreError::Codec(format!(
@@ -377,10 +383,12 @@ fn build_merge_plan(
             num_targets.push(var_fields.len());
             var_fields.push(name.clone());
             var_rules.push(rule);
+            added_num_names.push(name.clone());
         }
     }
 
     let mut txt_targets = Vec::with_capacity(new_txt_names.len());
+    let mut added_txt_names = Vec::new();
     for name in &new_txt_names {
         if var_fields.iter().any(|f| f == name) {
             return Err(CoreError::Codec(format!(
@@ -395,6 +403,7 @@ fn build_merge_plan(
         } else {
             txt_targets.push(merged_var_texts.len());
             merged_var_texts.push(make_text_field(name, None)?);
+            added_txt_names.push(name.clone());
         }
     }
 
@@ -416,6 +425,8 @@ fn build_merge_plan(
             new_num_names,
             new_num_rules,
             new_txt_names,
+            added_num_names,
+            added_txt_names,
             num_targets,
             txt_targets,
         },

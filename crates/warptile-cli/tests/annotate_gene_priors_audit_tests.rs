@@ -224,12 +224,9 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
         "{refresh_cmd}"
     );
 
-    // Refresh succeeds and preserves GFLD gene fields on remapped genes!
-    store.run("annotate", &["--name", "vep", "--refresh"]);
-    let out = store.path("after_refresh.tsv");
-    store.run(
-        "query",
-        &[
+    let query_ngs = |name: &str| {
+        let out = store.path(name);
+        let args = [
             "--mode",
             "summary",
             "--contig",
@@ -240,21 +237,27 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
             "ngs >= 0.90 and tier == 'T1'",
             "--out",
             &out,
-        ],
-    );
-    let body = fs::read_to_string(&out).unwrap();
+        ];
+        store.run("query", &args);
+        fs::read_to_string(&out).unwrap()
+    };
+
+    // Refresh succeeds and preserves GFLD gene fields on remapped genes!
+    store.run("annotate", &["--name", "vep", "--refresh"]);
+    let body = query_ngs("after_refresh.tsv");
     assert!(body.contains("G1") && body.contains("0.95"), "{body}");
 
-    // After --merge adds a variant score, --refresh must refuse cleanly with actionable guidance,
-    // and inspect's `refresh_with` must omit `--refresh` and merged fields (N3).
+    // After --merge patches base `X` AND adds new `CUSTOM`, --refresh refuses cleanly,
+    // `refresh_with` omits `--refresh` and `CUSTOM` while KEEPING base `X` (R3-1), and
+    // re-importing with `--input` preserves GFLD while warning to re-apply `--merge` (R3-2).
     let merge_tsv = store.write(
         "m.tsv",
-        "CHROM\tPOS\tREF\tALT\tCUSTOM\nchr1\t100\tA\tG\t0.88\n",
+        "CHROM\tPOS\tREF\tALT\tX\tCUSTOM\nchr1\t100\tA\tG\t4.0\t0.88\n",
     );
     store.run(
         "annotate",
         &[
-            "--name", "vep", "--merge", "--input", &merge_tsv, "--fields", "CUSTOM",
+            "--name", "vep", "--merge", "--input", &merge_tsv, "--fields", "X,CUSTOM",
         ],
     );
     let insp_merged = store.run("inspect", &[]);
@@ -264,11 +267,21 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
     assert!(
         !merged_refresh.contains("--refresh")
             && !merged_refresh.contains("CUSTOM")
+            && merged_refresh.contains("--fields X")
             && merged_refresh.contains("--input"),
         "unexpected refresh_with for merged file layer: {merged_refresh}"
     );
     let err = store.fail("annotate", &["--name", "vep", "--refresh"]);
     assert!(err.contains("--merge"), "{err}");
+
+    let reimport = store.output(
+        "annotate",
+        &["--name", "vep", "--input", &base, "--fields", "X"],
+    );
+    let reimport_stderr = String::from_utf8_lossy(&reimport.stderr);
+    assert!(reimport.status.success(), "{reimport_stderr}");
+    assert!(reimport_stderr.contains("--merge"), "{reimport_stderr}");
+    assert!(query_ngs("after_reimport.tsv").contains("0.95"));
 }
 
 #[test]

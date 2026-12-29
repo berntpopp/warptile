@@ -216,10 +216,13 @@ or updated variant-level numeric/text columns onto an existing `.wann` layer win
 bounded streaming RAM without altering existing transcripts, consequences, genes, untouched variant
 columns, gene-level columns (`GFLD`), or VEP provenance (`origin.vep`). Overwriting an existing
 column preserves existing values at sites absent from the merge input or with missing incoming
-values. Variant text dictionaries follow the same shared-vs-per-window threshold (`<= 4096` distinct
-values and `<= 256 KiB`). Legacy v1 (`has_united_numbers`) and v2 (`ignores_rules`) layers must be
-refreshed via `annotate --refresh` before merging. Alleles added to the store after the base
-annotation import are not indexed in the target `.wann` layer and are reported via
-`skipped_unindexed_alleles` (re-import or `--refresh` first to include them). Merged provenance
-entries are appended to `origin.merged`, and the replacement `.wann` file is committed atomically
-via temp file + `fsync` + rename while preserving file permissions.
+values. Changing the aggregation rule of an existing numeric field during `--merge` is refused so
+untouched windows cannot drift out of sync with the header rule. Variant text dictionaries follow
+the same shared-vs-per-window threshold (`<= 4096` distinct values and `<= 256 KiB`). Legacy v1
+(`has_united_numbers`) and v2 (`ignores_rules`) layers must be refreshed via `annotate --refresh`
+before merging. Repeating `--vep` on a merged layer requires `--full-refresh` (and re-applying
+`--merge` afterward). Alleles added to the store after the base annotation import are not indexed in
+the target `.wann` layer and are reported via `skipped_unindexed_alleles` (re-import or `--refresh`
+first to include them). Merged provenance entries (including `added_fields` / `added_text_fields`)
+are appended to `origin.merged`, and the replacement `.wann` file is committed atomically via temp
+file + `fsync` + rename while preserving file permissions.

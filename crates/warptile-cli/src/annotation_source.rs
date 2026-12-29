@@ -186,8 +186,16 @@ pub fn outdated(dir: &Path, name: &str, header: &LayerHeader) -> Option<String> 
         ));
     }
     (!problems.is_empty()).then(|| {
+        let merge_note = if header.origin.get("merged").is_some() {
+            format!(
+                ", then re-apply `warptile annotate --name {} --merge ...`",
+                quoted(name)
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "annotation {name:?} was imported by an older version: {}. Import it again with `{}`",
+            "annotation {name:?} was imported by an older version: {}. Import it again with `{}`{merge_note}",
             problems.join("; "),
             refresh_command(dir, name, header)
         )
@@ -283,16 +291,25 @@ pub fn plan_refresh(
     })
 }
 
-/// Collects numeric and text field names attached via `annotate --merge`.
+/// Collects numeric and text field names newly introduced by `annotate --merge` (preserving
+/// pre-existing base fields that a merge only partially patched).
 fn merged_field_sets(header: &LayerHeader) -> (BTreeSet<&str>, BTreeSet<&str>) {
     let mut nums = BTreeSet::new();
     let mut txts = BTreeSet::new();
     if let Some(entries) = header.origin.get("merged").and_then(Value::as_array) {
         for entry in entries {
-            if let Some(arr) = entry.get("fields").and_then(Value::as_array) {
+            let num_arr = entry
+                .get("added_fields")
+                .or_else(|| entry.get("fields"))
+                .and_then(Value::as_array);
+            if let Some(arr) = num_arr {
                 nums.extend(arr.iter().filter_map(Value::as_str));
             }
-            if let Some(arr) = entry.get("text_fields").and_then(Value::as_array) {
+            let txt_arr = entry
+                .get("added_text_fields")
+                .or_else(|| entry.get("text_fields"))
+                .and_then(Value::as_array);
+            if let Some(arr) = txt_arr {
                 txts.extend(arr.iter().filter_map(Value::as_str));
             }
         }

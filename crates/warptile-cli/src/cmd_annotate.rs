@@ -88,24 +88,25 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
-    let existing_for_refresh = if args.refresh || args.vep.is_some() {
-        AnnotationLayer::open(&dir, &args.name)?
-    } else {
-        None
-    };
-    if args.vep.is_some()
-        && !args.full_refresh
-        && existing_for_refresh
-            .as_ref()
-            .is_some_and(|l| l.header.origin.get("merged").is_some())
-    {
+    let existing_layer = AnnotationLayer::open(&dir, &args.name)?;
+    let had_merged_columns = existing_layer
+        .as_ref()
+        .is_some_and(|l| l.header.origin.get("merged").is_some());
+    if args.vep.is_some() && !args.full_refresh && had_merged_columns {
         return Err(CoreError::Codec(format!(
             "annotation {:?} contains variant columns attached via `annotate --merge`; pass \
              `--full-refresh` to rebuild it from VEP and then re-apply `annotate --merge`",
             args.name
         )));
     }
-    let preserved_gene_fields = existing_for_refresh
+    if had_merged_columns && !args.refresh {
+        warn!(
+            "annotation {:?} previously had variant columns attached via `annotate --merge`; \
+             re-apply `warptile annotate --name {} --merge ...` after this import to restore them",
+            args.name, args.name
+        );
+    }
+    let preserved_gene_fields = existing_layer
         .filter(|l| !l.header.gene_fields.is_empty())
         .map(|l| {
             (
