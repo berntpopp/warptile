@@ -18,8 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tempfile::tempdir;
 use warptile_analytics::analytics_svqtl::{
-    MAGIC_WHPG_V1, PhasedHaplotypeGraph, WHPG_VERSION, build_window_haplotype_graph,
-    load_validated_window_haplotype_graph, window_graph_digest,
+    build_window_haplotype_graph, load_validated_window_haplotype_graph, window_graph_digest,
 };
 use warptile_analytics::{
     AnalyticsEngine, GwasRegion, GwasSite, PruneWindow, Pruning, SiteLimits, SitePlan,
@@ -27,7 +26,6 @@ use warptile_analytics::{
 use warptile_catalog::{
     CallsetSubmission, CompactionOptions, EngineConfig, ModalityQcState, WarptileEngine,
 };
-use warptile_core::wire::WireWriter;
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, ContigPloidyKind, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId,
@@ -399,60 +397,6 @@ async fn prune_b3_all_plan_settings_and_whpg_h1_h2_h3_gdpr_invalidation() {
     eng_w.ingest_callset(wal_sub).await.unwrap();
     let digest_after_wal = window_graph_digest(&eng_w, WIN0, Some(ModalitySlot::SrsWgs)).unwrap();
     assert_ne!(digest_before_wal, digest_after_wal);
-}
-
-#[test]
-fn whpg_m2_hostile_wire_payloads_and_subset_bounds_are_rejected() {
-    // Craft a valid-CRC WHPG v1 header claiming n_samples = 50_000_000 (> MAX_WHPG_SAMPLES).
-    let mut w = WireWriter::new();
-    w.write_raw(&MAGIC_WHPG_V1);
-    w.write_u8(WHPG_VERSION);
-    w.write_u8(0); // Clades
-    w.write_u8(0); // no window
-    w.write_u8(0); // reserved
-    w.write_u32(50_000_000);
-    w.write_raw(&[0_u8; 32]);
-    w.write_u32(0); // clades
-    w.write_u32(0); // vars
-    w.write_u32(0); // allele_uids
-    let crc = w.crc32();
-    w.write_u32(crc);
-    assert!(PhasedHaplotypeGraph::decode_wire(&w.into_bytes()).is_err());
-
-    // Valid small graph rejects out-of-range subject in multiply_traits_subset (LOW).
-    let g = PhasedHaplotypeGraph::build(4, &[vec![(0, 1.0), (2, 2.0)]]).unwrap();
-    assert!(g.multiply_traits_subset(&[4], &[vec![1.0]]).is_err());
-
-    // M-C: Hostile WHPG WSYL backing claiming 600 blocks × universe=65536 (~39.3M > 33.5M cap)
-    // must be rejected before decoding all blocks.
-    let tiny_block = warptile_codec::WsylBlock::encode(
-        65_536,
-        &[warptile_codec::WsylSiteInput {
-            site_key: 0,
-            hap0: &[1_u64],
-            hap1: &[0_u64],
-            unphased: &[],
-        }],
-    )
-    .unwrap()
-    .encode_wire()
-    .unwrap();
-    let mut wb = WireWriter::new();
-    wb.write_raw(&MAGIC_WHPG_V1);
-    wb.write_u8(WHPG_VERSION);
-    wb.write_u8(1); // WSYL
-    wb.write_u8(0); // no window
-    wb.write_u8(0); // reserved
-    wb.write_u32(1); // n_samples
-    wb.write_raw(&[0_u8; 32]);
-    wb.write_u32(600); // 600 * 65536 > MAX_WHPG_TOTAL_SYLLABLE_IDS
-    for _ in 0..600 {
-        wb.write_bytes_u32(&tiny_block).unwrap();
-    }
-    wb.write_u32(0); // allele_uids
-    let bcrc = wb.crc32();
-    wb.write_u32(bcrc);
-    assert!(PhasedHaplotypeGraph::decode_wire(&wb.into_bytes()).is_err());
 }
 
 #[tokio::test]

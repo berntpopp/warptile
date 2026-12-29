@@ -14,9 +14,23 @@ use super::{
 const MAX_WHPG_SAMPLES: usize = 1_048_576;
 /// Upper bound on clade/variant counts in a decoded `WHPG` graph.
 const MAX_WHPG_ITEMS: usize = 1_048_576;
-/// Cumulative upper bound on `sum(block.universe())` across all `WSYL` blocks in one `WHPG`
-/// file (`32M` subjects × 4 B `h0+h1` = 128 MiB max decoded syllable-ID volume).
-const MAX_WHPG_TOTAL_SYLLABLE_IDS: usize = 33_554_432;
+/// Cumulative upper bound (`128 MiB`) on decoded `WSYL` syllable-ID + dictionary memory
+/// (`sum(universe * 4 + dict_len * 8)`) across all blocks in one `WHPG` file.
+const MAX_WHPG_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+fn checked_wsyl_mem_bytes(universe: usize, dict_len: usize) -> Result<usize, CoreError> {
+    let id_bytes = universe.checked_mul(4).ok_or(CoreError::IntegerOverflow {
+        context: "WHPG syllable ID bytes",
+    })?;
+    let dict_bytes = dict_len.checked_mul(8).ok_or(CoreError::IntegerOverflow {
+        context: "WHPG dictionary bytes",
+    })?;
+    id_bytes
+        .checked_add(dict_bytes)
+        .ok_or(CoreError::IntegerOverflow {
+            context: "WHPG block decoded bytes",
+        })
+}
 
 fn decode_wsyl_backing(
     cur: &mut WireCursor<'_>,
@@ -30,29 +44,42 @@ fn decode_wsyl_backing(
             "WHPG block count exceeds limit".to_owned(),
         ));
     }
-    let mut blocks = Vec::with_capacity(n_blocks.min(cur.remaining() / 4));
-    let mut variant_count = 0_usize;
-    let mut total_syllable_ids = 0_usize;
+    let mut raw_blocks = Vec::with_capacity(n_blocks.min(cur.remaining() / 4));
+    let mut total_decoded_bytes = 0_usize;
     for _ in 0..n_blocks {
         let raw = cur.read_bytes_u32()?;
-        // Peek WSYL header universe (bytes 6..10) BEFORE decoding to bound decoded RAM up front.
+        // Peek WSYL header universe (bytes 6..10) and dict_len (bytes 11..13) BEFORE decoding
+        // any block to bound both syllable-ID and dictionary RAM up front.
         let header_u = raw
             .get(6..10)
             .and_then(|s| <[u8; 4]>::try_from(s).ok())
             .map(u32::from_le_bytes)
             .ok_or_else(|| CoreError::Codec("truncated WSYL block in WHPG".to_owned()))?;
-        let u = usize::try_from(header_u).unwrap_or(usize::MAX);
-        total_syllable_ids =
-            total_syllable_ids
-                .checked_add(u)
+        let header_d = raw
+            .get(11..13)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| CoreError::Codec("truncated WSYL header in WHPG".to_owned()))?;
+        let block_bytes = checked_wsyl_mem_bytes(
+            usize::try_from(header_u).unwrap_or(usize::MAX),
+            usize::from(header_d),
+        )?;
+        total_decoded_bytes =
+            total_decoded_bytes
+                .checked_add(block_bytes)
                 .ok_or(CoreError::IntegerOverflow {
-                    context: "WHPG total syllable IDs",
+                    context: "WHPG total decoded bytes",
                 })?;
-        if total_syllable_ids > MAX_WHPG_TOTAL_SYLLABLE_IDS {
+        if total_decoded_bytes > MAX_WHPG_DECODED_BYTES {
             return Err(CoreError::Codec(format!(
-                "WHPG decoded syllable ID budget exceeded ({total_syllable_ids} > {MAX_WHPG_TOTAL_SYLLABLE_IDS})"
+                "WHPG decoded memory budget exceeded ({total_decoded_bytes} > {MAX_WHPG_DECODED_BYTES})"
             )));
         }
+        raw_blocks.push(raw);
+    }
+    let mut blocks = Vec::with_capacity(raw_blocks.len());
+    let mut variant_count = 0_usize;
+    for raw in raw_blocks {
         let b = WsylBlock::decode_wire(raw)?;
         let actual_u = usize::try_from(b.universe()).unwrap_or(0);
         if n_samples > actual_u {
@@ -169,16 +196,20 @@ fn encode_backing(backing: &GraphBacking, w: &mut WireWriter) -> Result<(), Core
                     "WHPG block count exceeds limit".to_owned(),
                 ));
             }
-            let mut total_ids = 0_usize;
+            let mut total_decoded_bytes = 0_usize;
             for block in blocks {
-                total_ids = total_ids
-                    .checked_add(usize::try_from(block.universe()).unwrap_or(usize::MAX))
-                    .ok_or(CoreError::IntegerOverflow {
-                        context: "WHPG total syllable IDs",
-                    })?;
-                if total_ids > MAX_WHPG_TOTAL_SYLLABLE_IDS {
+                let block_bytes = checked_wsyl_mem_bytes(
+                    usize::try_from(block.universe()).unwrap_or(usize::MAX),
+                    block.dict().len(),
+                )?;
+                total_decoded_bytes = total_decoded_bytes.checked_add(block_bytes).ok_or(
+                    CoreError::IntegerOverflow {
+                        context: "WHPG total decoded bytes",
+                    },
+                )?;
+                if total_decoded_bytes > MAX_WHPG_DECODED_BYTES {
                     return Err(CoreError::Codec(
-                        "WHPG total syllable IDs exceed limit".to_owned(),
+                        "WHPG decoded memory budget exceeded".to_owned(),
                     ));
                 }
             }

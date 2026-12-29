@@ -5,13 +5,16 @@
 
 use std::collections::BTreeSet;
 
-use warptile_analytics::analytics_svqtl::{PhasedHaplotypeGraph, build_window_haplotype_graph};
+use warptile_analytics::analytics_svqtl::{
+    MAGIC_WHPG_V1, PhasedHaplotypeGraph, WHPG_VERSION, build_window_haplotype_graph,
+};
 use warptile_analytics::{
     AnalyticsEngine, GwasRegion, GwasSite, PruneWindow, Pruning, SiteLimits, SitePlan,
 };
 use warptile_catalog::{
     CallsetSubmission, CompactionOptions, EngineConfig, ModalityQcState, WarptileEngine,
 };
+use warptile_core::wire::WireWriter;
 use warptile_core::{
     AlleleFlags, AllelePayload, AlleleUid, CallabilityBand, CallsetId, CapsuleVariantRecord,
     ContigId, CoordSystemDigest, GenotypeCall, GlobalSubjectId, LocalSubjectId, LocusAnchor,
@@ -313,5 +316,105 @@ async fn whpg_ha_interleaved_rare_1_0_mb_and_two_stripe_ma_parity() {
                 Some(ModalitySlot::SrsWgs),
             )
             .unwrap(),
+    );
+}
+
+#[test]
+fn whpg_m2_hostile_wire_payloads_and_subset_bounds_are_rejected() {
+    // Craft a valid-CRC WHPG v1 header claiming n_samples = 50_000_000 (> MAX_WHPG_SAMPLES).
+    let mut w = WireWriter::new();
+    w.write_raw(&MAGIC_WHPG_V1);
+    w.write_u8(WHPG_VERSION);
+    w.write_u8(0); // Clades
+    w.write_u8(0); // no window
+    w.write_u8(0); // reserved
+    w.write_u32(50_000_000);
+    w.write_raw(&[0_u8; 32]);
+    w.write_u32(0); // clades
+    w.write_u32(0); // vars
+    w.write_u32(0); // allele_uids
+    let crc = w.crc32();
+    w.write_u32(crc);
+    assert!(PhasedHaplotypeGraph::decode_wire(&w.into_bytes()).is_err());
+
+    // Valid small graph rejects out-of-range subject in multiply_traits_subset (LOW).
+    let g = PhasedHaplotypeGraph::build(4, &[vec![(0, 1.0), (2, 2.0)]]).unwrap();
+    assert!(g.multiply_traits_subset(&[4], &[vec![1.0]]).is_err());
+
+    // M-C: Hostile WHPG WSYL backing claiming 600 blocks × universe=65536 (~157 MiB > 128 MiB)
+    // must be rejected before decoding all blocks.
+    let tiny_block = warptile_codec::WsylBlock::encode(
+        65_536,
+        &[warptile_codec::WsylSiteInput {
+            site_key: 0,
+            hap0: &[1_u64],
+            hap1: &[0_u64],
+            unphased: &[],
+        }],
+    )
+    .unwrap()
+    .encode_wire()
+    .unwrap();
+    let mut wb = WireWriter::new();
+    wb.write_raw(&MAGIC_WHPG_V1);
+    wb.write_u8(WHPG_VERSION);
+    wb.write_u8(1); // WSYL
+    wb.write_u8(0); // no window
+    wb.write_u8(0); // reserved
+    wb.write_u32(1); // n_samples
+    wb.write_raw(&[0_u8; 32]);
+    wb.write_u32(600);
+    for _ in 0..600 {
+        wb.write_bytes_u32(&tiny_block).unwrap();
+    }
+    wb.write_u32(0); // allele_uids
+    let bcrc = wb.crc32();
+    wb.write_u32(bcrc);
+    assert!(PhasedHaplotypeGraph::decode_wire(&wb.into_bytes()).is_err());
+
+    // Audit #77 M-1: Hostile WHPG WSYL backing with universe=1 and dict_len=65535 (524 KiB/block
+    // × 300 blocks = ~157 MiB > 128 MiB cap) must be rejected before decoding any dictionary!
+    let mut big_dict_wsyl = WireWriter::new();
+    big_dict_wsyl.write_raw(b"WSYL");
+    big_dict_wsyl.write_u8(1); // version
+    big_dict_wsyl.write_u8(0); // flags
+    big_dict_wsyl.write_u32(1); // universe = 1
+    big_dict_wsyl.write_u8(16); // site_count = 16
+    big_dict_wsyl.write_u16(u16::MAX); // dict_len = 65535
+    big_dict_wsyl.write_u8(16); // bits = 16
+    for i in 0..16_u64 {
+        big_dict_wsyl.write_varint_u64(u64::from(i > 0));
+    }
+    let dict_raw = vec![0_u8; usize::from(u16::MAX) * 4];
+    let dict_z = warptile_codec::compress_flagged_zstd(&dict_raw).unwrap();
+    big_dict_wsyl.write_bytes_u32(&dict_z).unwrap();
+    let id_z = warptile_codec::compress_flagged_zstd(&[0_u8; 4]).unwrap();
+    big_dict_wsyl.write_bytes_u32(&id_z).unwrap();
+    big_dict_wsyl.write_varint_u64(0); // unphased = 0
+    let big_dict_bytes = big_dict_wsyl.into_bytes();
+    // Sanity check: a single block IS valid WSYL wire!
+    let one_block = warptile_codec::WsylBlock::decode_wire(&big_dict_bytes).unwrap();
+    assert_eq!(one_block.universe(), 1);
+    assert_eq!(one_block.dict().len(), usize::from(u16::MAX));
+
+    let mut wd = WireWriter::new();
+    wd.write_raw(&MAGIC_WHPG_V1);
+    wd.write_u8(WHPG_VERSION);
+    wd.write_u8(1); // WSYL
+    wd.write_u8(0);
+    wd.write_u8(0);
+    wd.write_u32(1); // n_samples
+    wd.write_raw(&[0_u8; 32]);
+    wd.write_u32(300); // 300 * (4 + 65535 * 8) > 128 MiB
+    for _ in 0..300 {
+        wd.write_bytes_u32(&big_dict_bytes).unwrap();
+    }
+    wd.write_u32(0);
+    let dcrc = wd.crc32();
+    wd.write_u32(dcrc);
+    let err = PhasedHaplotypeGraph::decode_wire(&wd.into_bytes()).unwrap_err();
+    assert!(
+        err.to_string().contains("budget"),
+        "expected budget rejection, got: {err}"
     );
 }

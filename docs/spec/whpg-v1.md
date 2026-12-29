@@ -53,8 +53,9 @@ All multi-byte integers are **little-endian** and use explicit fixed-width wire 
    backing vectors.
 2. Unknown `version`, unknown `backing_kind`, `has_window > 1`, `reserved != 0`,
    `n_samples > 1,048,576`, `n_samples > block.universe()` (for `WSYL`), cumulative
-   `sum(block.universe()) > 33,554,432` across `WSYL` blocks (checked before block
-   decoding to bound decoded syllable-ID RAM to `<= 128 MiB`), out-of-range or
+   decoded memory `sum(block.universe() * 4 + block.dict_len * 8) > 128 MiB` across
+   `WSYL` blocks (peeked from each block's header bytes `6..10` and `11..13` before
+   decoding to bound both syllable-ID and dictionary RAM), out-of-range or
    non-ascending sample/clade/posting entries, invalid dosage weights, mismatched
    `allele_uid_count`, and trailing bytes MUST be rejected.
 3. Allocation capacities MUST be bounded by remaining payload bytes to prevent hostile-input
