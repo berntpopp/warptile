@@ -351,17 +351,18 @@ impl GeneFields {
 
     /// Remaps all gene-level numeric and text columns from `old_genes` onto `new_genes` by gene
     /// identity (exact `(symbol, id)` -> exact `id` -> unversioned `id` -> exact `symbol`),
-    /// skipping any column whose name collides with `reserved_names`.
+    /// skipping any column whose name collides with `reserved_names`. Returns the remapped fields
+    /// and the number of named new genes that had no match in `old_genes` (left `NA`).
     #[must_use]
     pub fn remap_genes(
         &self,
         old_genes: &[crate::annotation_layer::Gene],
         new_genes: &[crate::annotation_layer::Gene],
         reserved_names: &BTreeSet<&str>,
-    ) -> Self {
+    ) -> (Self, usize) {
         use std::collections::HashMap;
         if self.is_empty() {
-            return Self::default();
+            return (Self::default(), 0);
         }
         let mut by_pair: HashMap<(&str, &str), usize> = HashMap::with_capacity(old_genes.len());
         let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(old_genes.len());
@@ -411,6 +412,11 @@ impl GeneFields {
                     .copied()
             })
             .collect();
+        let unmapped_new = new_genes
+            .iter()
+            .zip(&mapping)
+            .filter(|(g, old)| old.is_none() && !(g.symbol.is_empty() && g.id.is_empty()))
+            .count();
         let numbers = self
             .numbers
             .iter()
@@ -439,7 +445,7 @@ impl GeneFields {
                     .collect(),
             })
             .collect();
-        Self { numbers, texts }
+        (Self { numbers, texts }, unmapped_new)
     }
 }
 

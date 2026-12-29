@@ -245,7 +245,8 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
     let body = fs::read_to_string(&out).unwrap();
     assert!(body.contains("G1") && body.contains("0.95"), "{body}");
 
-    // After --merge adds a variant score, --refresh must refuse cleanly with actionable guidance.
+    // After --merge adds a variant score, --refresh must refuse cleanly with actionable guidance,
+    // and inspect's `refresh_with` must omit `--refresh` and merged fields (N3).
     let merge_tsv = store.write(
         "m.tsv",
         "CHROM\tPOS\tREF\tALT\tCUSTOM\nchr1\t100\tA\tG\t0.88\n",
@@ -255,6 +256,16 @@ fn h1_refresh_preserves_gene_fields_and_refuses_merged_layer() {
         &[
             "--name", "vep", "--merge", "--input", &merge_tsv, "--fields", "CUSTOM",
         ],
+    );
+    let insp_merged = store.run("inspect", &[]);
+    let merged_refresh = insp_merged["annotations"][0]["refresh_with"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !merged_refresh.contains("--refresh")
+            && !merged_refresh.contains("CUSTOM")
+            && merged_refresh.contains("--input"),
+        "unexpected refresh_with for merged file layer: {merged_refresh}"
     );
     let err = store.fail("annotate", &["--name", "vep", "--refresh"]);
     assert!(err.contains("--merge"), "{err}");
@@ -401,4 +412,203 @@ fn m6_m8_m9_m12_run_record_redaction_empty_genes_and_duplicate_gene_table_rows()
         .collect();
     assert!(hashed_files.contains(&"panel.txt"), "{hashed_files:?}");
     assert!(hashed_files.contains(&"priors.tsv"), "{hashed_files:?}");
+
+    // N5: Conflicting duplicate scores in `--gene-priors FILE` fail cleanly.
+    let conflict_priors = store.write("bad_p.tsv", "GENE\tSCORE\nG1\t0.95\nG1\t0.10\n");
+    let err = store.fail(
+        "gene-test",
+        &[
+            "--phenotypes",
+            &pheno,
+            "--annotation",
+            "default",
+            "--mask",
+            "all=MODERATE",
+            "--max-af",
+            "0.5",
+            "--gene-priors",
+            &conflict_priors,
+            "--out",
+            &store.path("bad_gt.tsv"),
+        ],
+    );
+    assert!(err.contains("conflicting"), "{err}");
+}
+
+#[test]
+fn n1_n2_n3_rule_change_refusal_single_gene_merge_isolation_and_vep_merge_guard() {
+    let store = cohort_store();
+    let vep = store.write("vep.vcf", BASE_ANN);
+    store.run("annotate", &["--input", &vep, "--fields", "SCORE,REVEL"]);
+
+    // N1: Refusing rule change on existing numeric field leaves multi-gene untouched window valid.
+    let layer_file = store.path("store/warptile_meta/annotations/default.wann");
+    let before = fs::read(&layer_file).unwrap();
+    let patch_rule = store.write(
+        "p_rule.tsv",
+        "CHROM\tPOS\tREF\tALT\tREVEL\nchr1\t100\tA\tG\t0.5\n",
+    );
+    let err = store.fail(
+        "annotate",
+        &["--merge", "--input", &patch_rule, "--fields", "REVEL:min"],
+    );
+    assert!(err.contains("cannot change aggregation rule"), "{err}");
+    assert_eq!(fs::read(&layer_file).unwrap(), before);
+
+    // N2: Merging a brand-new column for ONLY G1 on 2-gene site (pos 300: G1, G2) must leave G2 NA.
+    let g_only = store.write(
+        "g_only.tsv",
+        "CHROM\tPOS\tREF\tALT\tGENE\tG_ONLY\nchr1\t300\tG\tA\tG1\t0.45\n",
+    );
+    let status = store.run(
+        "annotate",
+        &["--merge", "--input", &g_only, "--fields", "G_ONLY"],
+    );
+    assert_eq!(status["alleles_matched"], 1);
+    let rows = summary_rows(&store, &["--where", "pos == 300"]);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].ends_with("0.45;NA"),
+        "G1 must get 0.45 and G2 must stay NA (no cross-gene leakage), got: {:?}",
+        rows[0]
+    );
+    assert_eq!(
+        summary_rows(&store, &["--where", "gene == G2 and G_ONLY >= 0"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        summary_rows(
+            &store,
+            &["--where", "pos == 300 and gene == G2 and missing(G_ONLY)"]
+        )
+        .len(),
+        1
+    );
+
+    // N3 & N6: Repeating `--vep` on a merged layer must refuse unless `--full-refresh` is passed,
+    // `inspect`'s `refresh_with` must include `--full-refresh` and omit merged fields, and
+    // `--vep` introducing a new gene after `--gene-table` must warn about unmapped new genes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mock_vep_g1 = store.write(
+            "mock_vep_g1.sh",
+            "#!/bin/sh\ncat <<'EOF'\n\
+##fileformat=VCFv4.2\n\
+##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|REVEL|NOTE\">\n\
+##INFO=<ID=SCORE,Number=A,Type=Float,Description=\"Score\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+chr1\t100\t.\tA\tG\t.\t.\tSCORE=4.0;CSQ=G|missense_variant|MODERATE|G1|ENSG00000000001.2|0.7|orig_one\n\
+EOF\n",
+        );
+        let mock_vep = store.write(
+            "mock_vep.sh",
+            &format!("#!/bin/sh\ncat <<'EOF'\n{BASE_ANN}EOF\n"),
+        );
+        fs::set_permissions(&mock_vep_g1, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_vep, fs::Permissions::from_mode(0o755)).unwrap();
+        store.run(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--vep",
+                &mock_vep_g1,
+                "--fields",
+                "SCORE,REVEL",
+                "--",
+                "--cache",
+            ],
+        );
+        let gtab = store.write("vep_gt.tsv", "SYMBOL\tngs\nG1\t0.91\n");
+        store.run(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--gene-table",
+                &gtab,
+                "--fields",
+                "ngs",
+            ],
+        );
+        // N6: Running `--vep` that introduces new gene G2 warns about unmapped new gene.
+        let vep_new_out = store.output(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--vep",
+                &mock_vep,
+                "--full-refresh",
+                "--fields",
+                "SCORE,REVEL",
+                "--",
+                "--cache",
+            ],
+        );
+        assert!(
+            vep_new_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&vep_new_out.stderr)
+        );
+        let vep_stderr = String::from_utf8_lossy(&vep_new_out.stderr);
+        assert!(
+            vep_stderr.contains("1 new gene") && vep_stderr.contains("--gene-table"),
+            "expected unmapped new-gene warning on stderr, got: {vep_stderr}"
+        );
+        store.run(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--merge",
+                "--input",
+                &g_only,
+                "--fields",
+                "G_ONLY",
+            ],
+        );
+        let insp = store.run("inspect", &[]);
+        let vep_entry = insp["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "vep_layer")
+            .unwrap();
+        let cmd = vep_entry["refresh_with"].as_str().unwrap();
+        assert!(
+            cmd.contains("--full-refresh") && !cmd.contains("G_ONLY"),
+            "unexpected vep refresh_with: {cmd}"
+        );
+        let err = store.fail(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--vep",
+                &mock_vep,
+                "--fields",
+                "SCORE,REVEL",
+                "--",
+                "--cache",
+            ],
+        );
+        assert!(err.contains("--full-refresh"), "{err}");
+        // Explicit `--full-refresh` succeeds cleanly.
+        store.run(
+            "annotate",
+            &[
+                "--name",
+                "vep_layer",
+                "--vep",
+                &mock_vep,
+                "--full-refresh",
+                "--fields",
+                "SCORE,REVEL",
+                "--",
+                "--cache",
+            ],
+        );
+    }
 }

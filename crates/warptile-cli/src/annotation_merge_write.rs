@@ -451,10 +451,10 @@ pub(super) fn build_merged_number_column(
                         }
                     }
                 }
-                draft.add([site, n_sites], f32::NAN, &combined, &[]);
+                draft.add([site, n_sites], f32::NAN, &combined, row);
             }
             (Some((of_allele, of_genes)), _) => {
-                draft.add([site, n_sites], *of_allele, of_genes, &[]);
+                draft.add([site, n_sites], *of_allele, of_genes, row);
             }
             (None, Some(old_col)) => {
                 if row.is_empty() {
@@ -468,7 +468,7 @@ pub(super) fn build_merged_number_column(
                         .enumerate()
                         .map(|(pos, ge)| (ge.gene, old_col.get(site, Some(pos))))
                         .collect();
-                    draft.add([site, n_sites], f32::NAN, &prev, &[]);
+                    draft.add([site, n_sites], f32::NAN, &prev, row);
                 }
             }
             (None, None) => {}

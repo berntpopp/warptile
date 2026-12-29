@@ -88,19 +88,32 @@ async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
 async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let (_engine, mut meta, _keyring) = open_store_for_read(&args.access).await?;
     let dir = meta.annotations_dir();
-    let preserved_gene_fields = if args.refresh || args.vep.is_some() {
+    let existing_for_refresh = if args.refresh || args.vep.is_some() {
         AnnotationLayer::open(&dir, &args.name)?
-            .filter(|l| !l.header.gene_fields.is_empty())
-            .map(|l| {
-                (
-                    l.header.genes,
-                    (*l.header.gene_fields).clone(),
-                    l.header.origin.get("gene_tables").cloned(),
-                )
-            })
     } else {
         None
     };
+    if args.vep.is_some()
+        && !args.full_refresh
+        && existing_for_refresh
+            .as_ref()
+            .is_some_and(|l| l.header.origin.get("merged").is_some())
+    {
+        return Err(CoreError::Codec(format!(
+            "annotation {:?} contains variant columns attached via `annotate --merge`; pass \
+             `--full-refresh` to rebuild it from VEP and then re-apply `annotate --merge`",
+            args.name
+        )));
+    }
+    let preserved_gene_fields = existing_for_refresh
+        .filter(|l| !l.header.gene_fields.is_empty())
+        .map(|l| {
+            (
+                l.header.genes,
+                (*l.header.gene_fields).clone(),
+                l.header.origin.get("gene_tables").cloned(),
+            )
+        });
     let plan = plan(args, &dir)?;
     check_text_fields(&plan)?;
     let options = InputOptions {
@@ -191,8 +204,17 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
             .map(String::as_str)
             .chain(header.text_fields.iter().map(|t| t.name.as_str()))
             .collect();
-        let remapped = old_gf.remap_genes(&old_genes, &header.genes, &reserved);
+        let (remapped, unmapped_new_genes) =
+            old_gf.remap_genes(&old_genes, &header.genes, &reserved);
         if !remapped.is_empty() {
+            if unmapped_new_genes > 0 {
+                warn!(
+                    "annotation {:?}: {unmapped_new_genes} new gene(s) introduced during refresh \
+                     have missing (NA) values for preserved gene-level fields; re-run `warptile \
+                     annotate --name {} --gene-table ...` to populate them",
+                    args.name, args.name
+                );
+            }
             header.set_gene_fields(remapped)?;
             if let Some(gt) = old_gt_origin {
                 set_value(&mut origin, "gene_tables", gt);

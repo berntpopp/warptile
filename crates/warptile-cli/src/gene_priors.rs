@@ -154,6 +154,62 @@ impl GenePriors {
         }
         inserted
     }
+
+    fn insert_checked_score(
+        &mut self,
+        key: &str,
+        score: f64,
+        path: &Path,
+        line_no: usize,
+    ) -> Result<bool, CoreError> {
+        if key.is_empty() || !score.is_finite() {
+            return Ok(false);
+        }
+        let conflict = |prev: f64| {
+            (prev - score).abs() > 1e-12
+                && (prev - score).abs() > 1e-9 * prev.abs().max(score.abs())
+        };
+        if let Some(&prev) = self.scores.get(key) {
+            if conflict(prev) {
+                return Err(CoreError::Codec(format!(
+                    "{} line {line_no}: conflicting duplicate prior score for gene {key:?} \
+                     ({prev} vs {score})",
+                    path.display()
+                )));
+            }
+            return Ok(false);
+        }
+        let mut already_counted = false;
+        if let Some(base) = strip_ensembl_version(key) {
+            for prev in self
+                .base_id_scores
+                .get(base)
+                .into_iter()
+                .chain(self.scores.get(base))
+            {
+                if conflict(*prev) {
+                    return Err(CoreError::Codec(format!(
+                        "{} line {line_no}: conflicting duplicate prior score for gene {key:?} \
+                         ({prev} vs {score})",
+                        path.display()
+                    )));
+                }
+                already_counted = true;
+            }
+            self.base_id_scores.insert(base.to_owned(), score);
+        } else if let Some(&prev) = self.base_id_scores.get(key) {
+            if conflict(prev) {
+                return Err(CoreError::Codec(format!(
+                    "{} line {line_no}: conflicting duplicate prior score for gene {key:?} \
+                     ({prev} vs {score})",
+                    path.display()
+                )));
+            }
+            already_counted = true;
+        }
+        self.scores.insert(key.to_owned(), score);
+        Ok(!already_counted)
+    }
 }
 
 /// Validates `--prior-floor` / `--prior-power` and loads `--gene-priors` (if requested) from
@@ -290,7 +346,7 @@ fn load_priors_from_file(path: &Path, power: f64, floor: f64) -> Result<GenePrio
         }
         match score_str.parse::<f64>() {
             Ok(score) if score.is_finite() => {
-                if priors.insert_score(gene, score) {
+                if priors.insert_checked_score(gene, score, path, line_no)? {
                     priors.unique_genes = priors.unique_genes.saturating_add(1);
                 }
                 seen_first = true;
@@ -516,5 +572,25 @@ mod tests {
         let bad_priors = dir.path().join("bad_priors.tsv");
         std::fs::write(&bad_priors, "PKD1\t1.2.3\nCOL4A4\t0.9\n").unwrap();
         assert!(load_priors_from_file(&bad_priors, 3.0, 0.05).is_err());
+        // Conflicting duplicate gene or versioned Ensembl IDs fail cleanly (N5).
+        let dup_sym = dir.path().join("dup_sym.tsv");
+        std::fs::write(&dup_sym, "GENE\tSCORE\nPKD1\t0.9\nPKD1\t0.2\n").unwrap();
+        assert!(load_priors_from_file(&dup_sym, 3.0, 0.05).is_err());
+        let dup_ensg = dir.path().join("dup_ensg.tsv");
+        std::fs::write(
+            &dup_ensg,
+            "GENE\tSCORE\nENSG00000008710.1\t0.9\nENSG00000008710.2\t0.2\n",
+        )
+        .unwrap();
+        assert!(load_priors_from_file(&dup_ensg, 3.0, 0.05).is_err());
+        // Identical duplicate + NA duplicate succeed without double-counting.
+        let dup_ok = dir.path().join("dup_ok.tsv");
+        std::fs::write(
+            &dup_ok,
+            "GENE\tSCORE\nENSG00000008710.1\t0.9\nENSG00000008710.2\t0.9\nENSG00000008710.1\tNA\n",
+        )
+        .unwrap();
+        let loaded = load_priors_from_file(&dup_ok, 3.0, 0.05).unwrap();
+        assert_eq!(loaded.unique_genes, 1);
     }
 }

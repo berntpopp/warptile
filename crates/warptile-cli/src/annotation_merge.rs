@@ -21,15 +21,14 @@ use warptile_core::{CoreError, WindowId};
 
 use self::spool::{MergeRecord, MergeSpool, SiteBloom};
 use self::write::{
-    NumUpdates, SharedDictTracker, TextUpdates, build_existing_gene_index,
+    ExistingGeneIndex, NumUpdates, SharedDictTracker, TextUpdates, build_existing_gene_index,
     build_merged_number_column, make_text_field, promote_shared_dicts, push_dir_entry,
     rebuild_merged_window_text, resolve_existing_genes, rewrite_with_shared_dicts,
     write_streamed_layer,
 };
 use crate::annotation_input::{AnnotationInput, InputOptions};
 use crate::annotation_layer::{
-    AnnotationLayer, Gene, GeneEffect, LayerHeader, LayerWindow, find_site, layer_path,
-    magic_for_version,
+    AnnotationLayer, GeneEffect, LayerHeader, LayerWindow, find_site, layer_path, magic_for_version,
 };
 use crate::annotation_numbers::{NumberColumn, NumberDraft};
 use crate::annotation_parquet::open_annotations;
@@ -90,8 +89,9 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
         );
     }
 
-    // Build fixed 2 MiB Bloom filter of existing layer sites so non-layer alleles never enter spool.
-    let bloom = build_layer_site_bloom(&mut existing, &existing_windows)?;
+    // Size Bloom filter dynamically from `layer_sites` (~10 bits/site, 64 KiB..64 MiB) so
+    // non-layer alleles are dropped before spooling even at tens of millions of sites.
+    let bloom = build_layer_site_bloom(&mut existing, &existing_windows, layer_sites)?;
     let valid_windows: BTreeSet<WindowId> = existing_windows.iter().copied().collect();
     let options = InputOptions {
         fields: &merge_plan.new_num_names,
@@ -122,6 +122,7 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let old_var_texts: Vec<TextField> = existing.header.variant_text_fields().to_vec();
     let merged_var_texts: Vec<TextField> = merged_header.variant_text_fields().to_vec();
     let existing_genes = existing.header.genes.clone();
+    let gene_lookup = build_existing_gene_index(&existing_genes);
     let magic = magic_for_version(merged_header.version());
 
     let mut blocks_file = tempfile::tempfile()
@@ -153,7 +154,7 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
                     lw,
                     old_var_num_count,
                     &recs,
-                    &existing_genes,
+                    &gene_lookup,
                     &old_var_texts,
                     &merged_var_texts,
                     &merge_plan,
@@ -286,8 +287,9 @@ pub async fn run_merge(args: &AnnotateArgs) -> Result<Value, CoreError> {
 fn build_layer_site_bloom(
     existing: &mut AnnotationLayer,
     windows: &[WindowId],
+    layer_sites: usize,
 ) -> Result<SiteBloom, CoreError> {
-    let mut bloom = SiteBloom::new();
+    let mut bloom = SiteBloom::for_sites(layer_sites);
     for batch in windows.chunks(MERGE_WINDOW_BATCH) {
         let (Some(&first), Some(&last)) = (batch.first(), batch.last()) else {
             continue;
@@ -359,8 +361,16 @@ fn build_merge_plan(
             )));
         }
         if let Some(pos) = var_fields.iter().position(|f| f == name) {
-            if let Some(r) = var_rules.get_mut(pos) {
-                *r = rule;
+            let existing_rule = existing.rule(pos);
+            if existing_rule != rule {
+                return Err(CoreError::Codec(format!(
+                    "cannot change aggregation rule for existing field {name:?} during --merge \
+                     (layer uses `{}`, requested `{}`); pass `{name}:{}` or re-import the base \
+                     annotation",
+                    existing_rule.name(),
+                    rule.name(),
+                    existing_rule.name()
+                )));
             }
             num_targets.push(pos);
         } else {
@@ -419,7 +429,7 @@ fn merge_window(
     mut window: LayerWindow,
     old_var_num_count: usize,
     records: &[MergeRecord],
-    existing_genes: &[Gene],
+    gene_lookup: &ExistingGeneIndex<'_>,
     old_var_texts: &[TextField],
     merged_var_texts: &[TextField],
     plan: &MergePlan,
@@ -431,14 +441,13 @@ fn merge_window(
     let mut num_updates: Vec<NumUpdates> = vec![BTreeMap::new(); plan.new_num_names.len()];
     let mut txt_updates: Vec<TextUpdates> = vec![BTreeMap::new(); plan.new_txt_names.len()];
 
-    let mut matched = 0_u64;
+    let mut matched_sites: BTreeSet<usize> = BTreeSet::new();
     let mut unresolved = 0_u64;
     let mut promoted_any = false;
     let old_rows = (!records.is_empty()).then(|| window.rows.clone());
 
     if !records.is_empty() {
         let labels = window.sites.labels()?;
-        let gene_lookup = build_existing_gene_index(existing_genes);
         for rec in records {
             let key = (
                 rec.pos_0based,
@@ -470,7 +479,7 @@ fn merge_window(
                     if val.is_nan() {
                         continue;
                     }
-                    let resolved = resolve_existing_genes(sym, id, &known_row, &gene_lookup);
+                    let resolved = resolve_existing_genes(sym, id, &known_row, gene_lookup);
                     if resolved.is_empty() {
                         unresolved = unresolved.saturating_add(1);
                     } else {
@@ -499,7 +508,7 @@ fn merge_window(
                             .push(Arc::from(val.as_str()));
                     }
                     Some((sym, id)) => {
-                        let resolved = resolve_existing_genes(sym, id, &known_row, &gene_lookup);
+                        let resolved = resolve_existing_genes(sym, id, &known_row, gene_lookup);
                         if resolved.is_empty() {
                             unresolved = unresolved.saturating_add(1);
                         } else {
@@ -515,7 +524,7 @@ fn merge_window(
                 }
             }
             if stored_any {
-                matched = matched.saturating_add(1);
+                matched_sites.insert(site_idx);
                 if window.rows.get(site_idx).is_some_and(Option::is_none)
                     && let Some(slot) = window.rows.get_mut(site_idx)
                 {
@@ -565,6 +574,7 @@ fn merge_window(
             &plan.txt_targets,
         )?;
     }
+    let matched = u64::try_from(matched_sites.len()).unwrap_or(u64::MAX);
     Ok((win_id, window, matched, unresolved))
 }
 

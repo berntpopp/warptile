@@ -14,28 +14,41 @@ use crate::annotation_layer::Gene;
 const SPOOL_ALLELE_LIMIT: usize = 100_000;
 /// Maximum open spill files before compacting into one sorted spill file (bounds FDs).
 const MAX_OPEN_SPILLS: usize = 16;
-/// Fixed 2 MiB Bloom filter (`16,777,216` bits) to drop non-layer alleles before spooling.
-const BLOOM_WORDS: usize = 1 << 18;
-const BLOOM_MASK: u64 = (BLOOM_WORDS as u64 * 64) - 1;
+/// Minimum Bloom filter size in bits (`64 KiB`).
+const MIN_BLOOM_BITS: usize = 64 * 1024 * 8;
+/// Maximum Bloom filter size in bits (`64 MiB`).
+const MAX_BLOOM_BITS: usize = 64 * 1024 * 1024 * 8;
+/// Number of Kirsch-Mitzenmacher probes (~1% FPR at ~10 bits/site).
+const BLOOM_PROBES: u64 = 5;
 
 /// Text entry for one incoming record: `(new_text_idx, optional (symbol, gene_id), value)`.
 pub(super) type MergeTextEntry = (usize, Option<(String, String)>, String);
 
-/// Fixed-size 2 MiB Bloom filter over `(WindowId, pos_0based, ref, alt)` with zero false negatives.
+/// Dynamically sized Bloom filter (`~10 bits/site`, clamped to `64 KiB..64 MiB`) over
+/// `(WindowId, pos_0based, ref, alt)` with zero false negatives.
 pub(super) struct SiteBloom {
     words: Vec<u64>,
+    mask: u64,
 }
 
 impl SiteBloom {
-    pub(super) fn new() -> Self {
+    pub(super) fn for_sites(n_sites: usize) -> Self {
+        let target = n_sites
+            .saturating_mul(10)
+            .clamp(MIN_BLOOM_BITS, MAX_BLOOM_BITS);
+        let bits = target.next_power_of_two().min(MAX_BLOOM_BITS);
+        let mask = u64::try_from(bits.saturating_sub(1)).unwrap_or(0);
         Self {
-            words: vec![0_u64; BLOOM_WORDS],
+            words: vec![0_u64; bits >> 6],
+            mask,
         }
     }
 
     pub(super) fn insert(&mut self, win: WindowId, pos: u32, r: &[u8], a: &[u8]) {
         let (h1, h2) = site_hashes(win, pos, r, a);
-        for b in [h1 & BLOOM_MASK, h2 & BLOOM_MASK] {
+        let stride = h2 | 1;
+        for i in 0..BLOOM_PROBES {
+            let b = h1.wrapping_add(i.wrapping_mul(stride)) & self.mask;
             let word = usize::try_from(b >> 6).unwrap_or(0);
             if let Some(slot) = self.words.get_mut(word) {
                 *slot |= 1_u64 << (b & 63);
@@ -45,7 +58,9 @@ impl SiteBloom {
 
     pub(super) fn may_contain(&self, win: WindowId, pos: u32, r: &[u8], a: &[u8]) -> bool {
         let (h1, h2) = site_hashes(win, pos, r, a);
-        [h1 & BLOOM_MASK, h2 & BLOOM_MASK].iter().all(|&b| {
+        let stride = h2 | 1;
+        (0..BLOOM_PROBES).all(|i| {
+            let b = h1.wrapping_add(i.wrapping_mul(stride)) & self.mask;
             let word = usize::try_from(b >> 6).unwrap_or(0);
             self.words
                 .get(word)

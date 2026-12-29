@@ -5,6 +5,7 @@
 //! `origin` has the files with their digests and the transcript filter, and the columns have the names
 //! of the fields.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf, absolute};
 
 use serde::Deserialize;
@@ -99,11 +100,13 @@ fn program_command(dir: &Path, name: &str, header: &LayerHeader) -> Option<Strin
     let arguments = vep.get("arguments").and_then(Value::as_array);
     let arguments: Option<Vec<String>> =
         arguments.map(|all| all.iter().filter_map(Value::as_str).map(quoted).collect());
+    let has_merged = header.origin.get("merged").is_some();
+    let full = if has_merged { " --full-refresh" } else { "" };
     Some(format!(
-        "warptile annotate {} --name {}{} --vep {} -- {}",
+        "warptile annotate {} --name {}{} --vep {}{full} -- {}",
         store_options(dir),
         quoted(name),
-        field_options(header),
+        field_options(header, has_merged),
         program.map_or_else(|| "PROGRAM".to_owned(), quoted),
         arguments.map_or_else(|| "OPTIONS".to_owned(), |all| all.join(" ")),
     ))
@@ -116,11 +119,23 @@ pub fn refresh_command(dir: &Path, name: &str, header: &LayerHeader) -> String {
         return command;
     }
     let store = store_options(dir);
+    let files = files(header);
+    if header.origin.get("merged").is_some() {
+        let mut out = format!("warptile annotate {store} --name {} --input", quoted(name));
+        for file in &files {
+            let path = file.path.as_ref().filter(|p| p.exists());
+            let path = path.map(|p| p.to_string_lossy().into_owned());
+            let path = path.unwrap_or_else(|| format!("DIR/{}", file.name()));
+            out.push(' ');
+            out.push_str(&quoted(&path));
+        }
+        out.push_str(&field_options(header, true));
+        return out;
+    }
     let mut out = format!(
         "warptile annotate {store} --name {} --refresh",
         quoted(name)
     );
-    let files = files(header);
     let found = |f: &SourceFile| f.path.as_ref().is_some_and(|p| p.exists());
     if !files.iter().all(found) || files.is_empty() {
         out.push_str(" --input");
@@ -268,19 +283,43 @@ pub fn plan_refresh(
     })
 }
 
+/// Collects numeric and text field names attached via `annotate --merge`.
+fn merged_field_sets(header: &LayerHeader) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut nums = BTreeSet::new();
+    let mut txts = BTreeSet::new();
+    if let Some(entries) = header.origin.get("merged").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(arr) = entry.get("fields").and_then(Value::as_array) {
+                nums.extend(arr.iter().filter_map(Value::as_str));
+            }
+            if let Some(arr) = entry.get("text_fields").and_then(Value::as_array) {
+                txts.extend(arr.iter().filter_map(Value::as_str));
+            }
+        }
+    }
+    (nums, txts)
+}
+
 /// The options for the variant-level fields of a layer, each after a space.
-fn field_options(header: &LayerHeader) -> String {
+fn field_options(header: &LayerHeader, exclude_merged: bool) -> String {
+    let (merged_nums, merged_txts) = if exclude_merged {
+        merged_field_sets(header)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
     let mut options = String::new();
     let texts: Vec<&str> = header
         .variant_text_fields()
         .iter()
         .map(|f| f.name.as_str())
+        .filter(|name| !merged_txts.contains(name))
         .collect();
     let rules = rules(header).into_iter();
     let numbers = header
         .variant_fields()
         .iter()
         .zip(rules)
+        .filter(|(name, _)| !merged_nums.contains(name.as_str()))
         .map(|(name, rule)| {
             if NumberRule::split(name) == (name.as_str(), rule) {
                 name.clone()
@@ -317,7 +356,7 @@ fn changed(path: &Path, name: &str, header: &LayerHeader) -> CoreError {
         "--name {} --input {}{}",
         quoted(name),
         quoted(&path.to_string_lossy()),
-        field_options(header)
+        field_options(header, header.origin.get("merged").is_some())
     );
     CoreError::Codec(format!(
         "{} is not what annotation {name:?} was imported from: {}. To import it all the same, leave \
