@@ -1,8 +1,11 @@
 //! Null-calibration regression tests at the new default `collapse_copies = 1` (`#76` M3),
 //! verifying ALL five tests (`P_BURDEN`, `P_SKAT`, `P_SKATO`, `P_ACATV`, `P`) at
-//! `alpha = 0.05`, `0.01`, and `0.001` (with both tight upper bounds and non-trivial lower bounds)
-//! on skewed quantitative and unbalanced binary (Firth and `--spa`) cohorts with uncollapsed
-//! `MAC 2..8` rare variants plus singletons.
+//! `alpha = 0.05`, `0.01`, and `0.001` (with tight upper bounds and non-trivial lower bounds) on:
+//! 1. Normal quantitative traits and rank-normalized (RINT) traits derived from heavily skewed
+//!    log-normal inputs across multiple independent phenotypes (also demonstrating raw heavy-tail
+//!    `P_ACATV` inflation and full calibration restoration under `--rank-normalize`).
+//! 2. Unbalanced binary traits at both 10% (clinical WES) and 5% case prevalence under Firth and
+//!    `--spa`, with uncollapsed `MAC 2..8` rare variants plus singletons.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -15,6 +18,7 @@ use super::*;
 use crate::analytics_case_control::{TraitKind, fit_traits};
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_sites::SubjectIndex;
+use crate::analytics_stats::chi_square_1_tail;
 use warptile_core::{AlleleUid, GlobalSubjectId};
 
 struct Lcg(u64);
@@ -41,6 +45,37 @@ impl Lcg {
         let u2 = self.next_f64();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
+}
+
+fn inv_normal(u: f64) -> f64 {
+    let sign = if u < 0.5 { -1.0 } else { 1.0 };
+    let two_tail = 2.0 * u.min(1.0 - u);
+    let (mut lo, mut hi) = (0.0_f64, 8.5_f64);
+    for _ in 0..50 {
+        let mid = f64::midpoint(lo, hi);
+        if chi_square_1_tail(mid * mid) > two_tail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sign * f64::midpoint(lo, hi)
+}
+
+/// Rank-based inverse normal transform (matching `--rank-normalize` / REGENIE `--apply-rint`).
+fn rank_normalize(values: &[Option<f64>]) -> Vec<Option<f64>> {
+    let mut order: Vec<(usize, f64)> = values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| Some((i, (*v)?)))
+        .collect();
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let n = order.len() as f64;
+    let mut out = vec![None; values.len()];
+    for (rank, &(idx, _)) in order.iter().enumerate() {
+        out[idx] = Some(inv_normal((rank as f64 + 0.5) / n));
+    }
+    out
 }
 
 /// Builds a synthetic null gene with 5 rare variants (`MAC 2..8`) + 1 singleton (`MAC = 1`),
@@ -113,10 +148,6 @@ impl Tally {
         }
     }
 
-    /// Enforces tight upper bounds at `0.01` and `0.001` across all 5 stats, plus non-trivial
-    /// lower bounds (`min_05` for every stat so degenerate `p = 1` always fails, and `min_01` for
-    /// all stats or non-SKAT stats where extreme 5%-prevalence discrete kurtosis makes SKAT
-    /// conservative).
     fn assert_calibrated(
         &self,
         label: &str,
@@ -160,17 +191,19 @@ impl Tally {
 }
 
 #[test]
-fn default_collapse_copies_1_calibrates_skewed_quantitative_null() {
+fn default_collapse_copies_1_calibrates_normal_and_rank_normalized_quantitative_null() {
     let opts = GeneTestOptions {
         skat_o: true,
         ..GeneTestOptions::default()
     };
     assert_eq!(opts.collapse_copies, 1);
 
-    // 2,000 null genes (n=600, MAC 2..8 + singleton) on a right-skewed quantitative trait
-    // (`Z + 0.2*(Z^2 - 1)` + covariate): expected 100 at 0.05, 20 at 0.01, and 2 at 0.001.
+    // 5 independent phenotypes x 400 null genes = 2,000 draws each (expected 100 at 0.05,
+    // 20 at 0.01, 2 at 0.001) for: (a) normal quantitative, (b) heavily skewed log-normal
+    // `exp(1.2*Z)` after RINT (`--rank-normalize`), contrasted with (c) raw un-normalized skewed.
     let n = 600_usize;
-    let n_genes = 2_000_usize;
+    let n_phenos = 5_usize;
+    let n_genes = 400_usize;
     let subjects: Vec<GlobalSubjectId> = (0..n as u64).map(GlobalSubjectId).collect();
     let mut rng = Lcg(0x76_0001);
     let x_col: Vec<Option<f64>> = (0..n).map(|_| Some(rng.next_gauss())).collect();
@@ -178,27 +211,75 @@ fn default_collapse_copies_1_calibrates_skewed_quantitative_null() {
         names: vec!["x1".to_owned()],
         columns: vec![x_col.clone()],
     };
-    let y_skewed: Vec<Option<f64>> = (0..n)
-        .map(|i| {
-            let z = rng.next_gauss();
-            Some(0.4 * x_col[i].unwrap() + z + 0.2 * (z * z - 1.0))
-        })
-        .collect();
-    let (traits, _) =
-        fit_traits(TraitKind::Quantitative, &[y_skewed], Some(&covs), &[], n).unwrap();
-    let plan = GenePlan::for_test(SubjectIndex::new(subjects).unwrap(), traits);
-    let set: Vec<usize> = (0..6).collect();
-    let mut tally = Tally::default();
-    for g in 0..n_genes {
-        let alleles = random_rare_gene(&mut rng, n, g);
-        let allele_refs: Vec<&GeneAllele> = alleles.iter().collect();
-        let out = plan
-            .test_sets(0, &allele_refs, std::slice::from_ref(&set), &opts)
-            .0[0];
-        tally.record(out);
+    let mut normal_phenos = Vec::with_capacity(n_phenos);
+    let mut raw_skewed_phenos = Vec::with_capacity(n_phenos);
+    let mut rint_skewed_phenos = Vec::with_capacity(n_phenos);
+    for _ in 0..n_phenos {
+        normal_phenos.push(
+            (0..n)
+                .map(|i| Some(0.4 * x_col[i].unwrap() + rng.next_gauss()))
+                .collect(),
+        );
+        let skewed: Vec<Option<f64>> = (0..n)
+            .map(|i| Some(0.4 * x_col[i].unwrap() + (1.2 * rng.next_gauss()).exp()))
+            .collect();
+        rint_skewed_phenos.push(rank_normalize(&skewed));
+        raw_skewed_phenos.push(skewed);
     }
-    // Expected 100 at 0.05 (>= 50), 20 at 0.01 ([5, 40] = 0.25x..2.0x), and 2 at 0.001 (<= 9).
-    tally.assert_calibrated("skewed_quantitative_collapse1", 50, [5; 5], 40, 9);
+    let genes: Vec<Vec<GeneAllele>> = (0..n_genes)
+        .map(|g| random_rare_gene(&mut rng, n, g))
+        .collect();
+    let set: Vec<usize> = (0..6).collect();
+
+    let eval_batch = |phenos: &[Vec<Option<f64>>]| -> Tally {
+        let (traits, _) = fit_traits(TraitKind::Quantitative, phenos, Some(&covs), &[], n).unwrap();
+        let plan = GenePlan::for_test(SubjectIndex::new(subjects.clone()).unwrap(), traits);
+        let mut tally = Tally::default();
+        for alleles in &genes {
+            let allele_refs: Vec<&GeneAllele> = alleles.iter().collect();
+            for t in 0..n_phenos {
+                let out = plan
+                    .test_sets(t, &allele_refs, std::slice::from_ref(&set), &opts)
+                    .0[0];
+                tally.record(out);
+            }
+        }
+        tally
+    };
+
+    // Normal and RINT-normalized skewed traits: expected 20 at 0.01 -> tight [10, 34] (0.5x..1.7x)
+    // and expected 2 at 0.001 -> <= 7 across ALL five test statistics!
+    let normal_tally = eval_batch(&normal_phenos);
+    normal_tally.assert_calibrated("normal_quantitative_collapse1", 70, [10; 5], 34, 7);
+
+    let rint_tally = eval_batch(&rint_skewed_phenos);
+    rint_tally.assert_calibrated("rint_skewed_quantitative_collapse1", 70, [10; 5], 34, 7);
+
+    // Sanity contrast: raw un-normalized `exp(1.2*Z)` inflates P_ACATV at 0.001 (> 10x nominal),
+    // demonstrating why docs recommend `--rank-normalize` for skewed quantitative traits at MAC>=2.
+    let (raw_traits, _) = fit_traits(
+        TraitKind::Quantitative,
+        &raw_skewed_phenos,
+        Some(&covs),
+        &[],
+        n,
+    )
+    .unwrap();
+    let raw_plan = GenePlan::for_test(SubjectIndex::new(subjects).unwrap(), raw_traits);
+    let mut raw_acatv_001 = 0_usize;
+    for alleles in &genes {
+        let allele_refs: Vec<&GeneAllele> = alleles.iter().collect();
+        for t in 0..n_phenos {
+            let out = raw_plan
+                .test_sets(t, &allele_refs, std::slice::from_ref(&set), &opts)
+                .0[0];
+            raw_acatv_001 += usize::from(out.p_acatv.is_some_and(|p| p < 0.001));
+        }
+    }
+    assert!(
+        raw_acatv_001 >= 20,
+        "expected raw log-normal P_ACATV inflation at 0.001: got {raw_acatv_001}/2000"
+    );
 }
 
 #[test]

@@ -52,6 +52,8 @@ pub struct GeneTestErgonomicsArgs {
     /// `0` disables collapsing entirely. Default `1` collapses singletons (`MAC == 1`) only,
     /// preserving bidirectional `MAC >= 2` signals on clinical WES cohorts (whereas `10`
     /// reproduces legacy biobank collapsing and can degenerate multi-allele SKAT-O to Burden).
+    /// For skewed or heavy-tailed quantitative traits, pair with `--rank-normalize` (recommended)
+    /// or raise `--collapse-copies` so `MAC 2..10` single-marker `P_ACATV` tests stay calibrated.
     #[arg(
         long = "collapse-copies",
         value_name = "N",

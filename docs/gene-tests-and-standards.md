@@ -52,7 +52,10 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
   (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
 - `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
   corrected for few cases. Under the null with legacy `--collapse-copies 10` (85 cases among 3,202 people),
-  `P < 0.001` was 0.85 times as frequent as nominal; at the default `--collapse-copies 1`, null calibration
-  across Burden, SKAT, SKAT-O, ACAT-V, and combined `P` on skewed quantitative and unbalanced 5% case-control
-  cohorts (Firth and `--spa`) is verified directly in the analytics calibration suite.
+  `P < 0.001` was 0.85 times as frequent as nominal. At the default `--collapse-copies 1`, normal or
+  `--rank-normalize` quantitative traits and binary traits (Firth or `--spa`, tested at both 10% and 5%
+  case prevalence, with `P_SKAT` conservative at 5% prevalence) are well-calibrated across all five tests
+  (`P_BURDEN`, `P_SKAT`, `P_SKATO`, `P_ACATV`, `P`); un-normalized skewed or heavy-tailed quantitative traits
+  inflate single-marker `P_ACATV` and combined `P` on `MAC 2..10` alleles, so pass `--rank-normalize`
+  (recommended) or raise `--collapse-copies` (e.g. `10`) for un-normalized skewed quantitative traits.
 
