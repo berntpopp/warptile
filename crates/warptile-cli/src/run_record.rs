@@ -31,7 +31,7 @@ const LOCATIONS: [&str; 5] = [
     "run_record",
 ];
 /// Options that name what is written.
-const OUTPUTS: [&str; 7] = [
+const OUTPUTS: [&str; 12] = [
     "out",
     "output",
     "unrelated",
@@ -39,9 +39,25 @@ const OUTPUTS: [&str; 7] = [
     "genes",
     "counts",
     "totals",
+    "save_loco",
+    "site_out",
+    "trio_out",
+    "export_matrix",
+    "export_summary",
 ];
 /// Parts of a status that hold paths.
-const PATH_KEYS: [&str; 6] = ["out", "output", "store", "input", "path", "refresh_with"];
+const PATH_KEYS: [&str; 10] = [
+    "out",
+    "output",
+    "store",
+    "input",
+    "path",
+    "refresh_with",
+    "site_out",
+    "trio_out",
+    "export_matrix",
+    "save_loco",
+];
 /// Files of a `pgen` export, which is given as a prefix.
 const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
 

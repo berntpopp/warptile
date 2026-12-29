@@ -78,6 +78,9 @@ order by:
    - `has_genotypes_expr: u8` + (`len: u64` + UTF-8 `--genotypes` expression)
    - `define_count: u64` + each `--define` entry (`len: u64` + UTF-8 bytes)
    - `definition_file_count: u64` + each `--definitions` file's raw contents (`len: u64` + bytes)
+   - Optional trailing `--assume-hom-ref` suffix (omitted when inactive, preserving legacy digests):
+     literal `b"assume-hom-ref-v1"` followed by `1_u8` (genome-wide) or `2_u8` + `n_contigs: u64`
+     + per sorted contig `(contig_id: u32, n_spans: u64, [(start_0based: u32, end_0based_excl: u32)])`.
 4. Named trait columns: `n_traits: u64`, then per trait: `name_len: u64`, UTF-8 `name`,
    `n_subjects: u64`, then per subject: `0_u8` (`None`) or `1_u8` + `value.to_bits(): u64`.
 5. Named covariate columns: same layout as trait columns.

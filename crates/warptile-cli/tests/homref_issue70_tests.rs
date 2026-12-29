@@ -527,11 +527,25 @@ async fn variant_only_store_warns_and_assume_hom_ref_restores_all_cohort_analyti
     let p_burden: f64 = causal_row["P_BURDEN"].parse().unwrap();
     assert!(p_burden < 1e-6, "expected strong burden p, got {p_burden}");
 
-    // 7f. Unwired commands (e.g. `prs`) must still reject `--assume-hom-ref` (B3).
+    // 7f. Unwired commands (e.g. `prs`) must still reject `--assume-hom-ref` (B3), while `stats`
+    //     and `sql` emit the variant-only warning on `total_ref_blocks == 0` stores (M1).
     let (prs_accepted, _, prs_err) = store.run_raw("prs", &["--plaintext", "--assume-hom-ref"]);
     assert!(
         !prs_accepted && prs_err.contains("--assume-hom-ref"),
         "B3: unwired `prs` must reject --assume-hom-ref, got ok={prs_accepted}: {prs_err}"
+    );
+    let (_, stats_stderr) = store.run("stats", &["--plaintext", "--format", "json"]);
+    assert!(
+        stats_stderr.contains("total_ref_blocks == 0"),
+        "expected variant-only warning from `stats`, got: {stats_stderr}"
+    );
+    let (_, sql_stderr) = store.run(
+        "sql",
+        &["--plaintext", "SELECT count(*) AS n FROM variants"],
+    );
+    assert!(
+        sql_stderr.contains("total_ref_blocks == 0"),
+        "expected variant-only warning from `sql`, got: {sql_stderr}"
     );
 
     // Engine-level gene-test with target-BED `AssumeHomRef`:
