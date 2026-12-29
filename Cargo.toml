@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -32,12 +32,12 @@ cast_possible_truncation = "deny"
 indexing_slicing = "deny"
 
 [workspace.dependencies]
-warptile-core = { path = "crates/warptile-core", version = "0.2.0" }
-warptile-codec = { path = "crates/warptile-codec", version = "0.2.0" }
-warptile-capsule = { path = "crates/warptile-capsule", version = "0.2.0" }
-warptile-stripe = { path = "crates/warptile-stripe", version = "0.2.0" }
-warptile-catalog = { path = "crates/warptile-catalog", version = "0.2.0" }
-warptile-io = { path = "crates/warptile-io", version = "0.2.0" }
+warptile-core = { path = "crates/warptile-core", version = "0.3.0" }
+warptile-codec = { path = "crates/warptile-codec", version = "0.3.0" }
+warptile-capsule = { path = "crates/warptile-capsule", version = "0.3.0" }
+warptile-stripe = { path = "crates/warptile-stripe", version = "0.3.0" }
+warptile-catalog = { path = "crates/warptile-catalog", version = "0.3.0" }
+warptile-io = { path = "crates/warptile-io", version = "0.3.0" }
 
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
