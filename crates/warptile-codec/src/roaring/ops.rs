@@ -94,17 +94,6 @@ pub(crate) fn or(lhs: &RoaringBitmap, rhs: &RoaringBitmap) -> RoaringBitmap {
     RoaringBitmap { containers }
 }
 
-pub(crate) fn or_inplace(lhs: &mut RoaringBitmap, rhs: &RoaringBitmap) {
-    if rhs.containers.is_empty() {
-        return;
-    }
-    if lhs.containers.is_empty() {
-        lhs.containers.clone_from(&rhs.containers);
-        return;
-    }
-    *lhs = or(lhs, rhs);
-}
-
 pub(crate) fn fast_or(bitmaps: &[&RoaringBitmap]) -> RoaringBitmap {
     if bitmaps.is_empty() {
         return RoaringBitmap::new();
@@ -161,13 +150,6 @@ pub(crate) fn andnot(lhs: &RoaringBitmap, rhs: &RoaringBitmap) -> RoaringBitmap 
         }
     }
     RoaringBitmap { containers }
-}
-
-pub(crate) fn andnot_inplace(lhs: &mut RoaringBitmap, rhs: &RoaringBitmap) {
-    if lhs.containers.is_empty() || rhs.containers.is_empty() {
-        return;
-    }
-    *lhs = andnot(lhs, rhs);
 }
 
 pub(crate) fn andnot_cardinality(lhs: &RoaringBitmap, rhs: &RoaringBitmap) -> u64 {
@@ -273,7 +255,7 @@ pub(crate) fn flip<R: RangeBounds<u32>>(src: &RoaringBitmap, range: R) -> Roarin
     RoaringBitmap { containers: out }
 }
 
-fn container_and(a: &Container, b: &Container) -> Option<Container> {
+pub(super) fn container_and(a: &Container, b: &Container) -> Option<Container> {
     match (a, b) {
         (Container::Array(va), Container::Array(vb)) => {
             let mut out = Vec::with_capacity(va.len().min(vb.len()));
@@ -397,7 +379,7 @@ fn container_intersects(a: &Container, b: &Container) -> bool {
     }
 }
 
-fn container_or(a: &Container, b: &Container) -> Container {
+pub(super) fn container_or(a: &Container, b: &Container) -> Container {
     match (a, b) {
         (Container::Array(va), Container::Array(vb)) => {
             let mut out = Vec::with_capacity(va.len().saturating_add(vb.len()));
@@ -442,7 +424,7 @@ fn container_or(a: &Container, b: &Container) -> Container {
     }
 }
 
-fn container_andnot(lhs: &Container, rhs: &Container) -> Option<Container> {
+pub(super) fn container_andnot(lhs: &Container, rhs: &Container) -> Option<Container> {
     match (lhs, rhs) {
         (Container::Array(va), Container::Array(vb)) => {
             let mut out = Vec::with_capacity(va.len());
@@ -507,7 +489,7 @@ fn container_andnot(lhs: &Container, rhs: &Container) -> Option<Container> {
     }
 }
 
-fn container_xor(lhs: &Container, rhs: &Container) -> Option<Container> {
+pub(super) fn container_xor(lhs: &Container, rhs: &Container) -> Option<Container> {
     if let (Container::Array(va), Container::Array(vb)) = (lhs, rhs) {
         let mut out = Vec::with_capacity(va.len().saturating_add(vb.len()));
         let (mut i, mut j) = (0_usize, 0_usize);

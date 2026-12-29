@@ -5,6 +5,9 @@ mod container;
 mod container_runs;
 mod iter;
 mod ops;
+mod ops_inplace;
+#[cfg(test)]
+mod ops_inplace_tests;
 mod serde_portable;
 
 use std::fmt;
@@ -403,7 +406,7 @@ impl RoaringBitmap {
 
     /// Computes `self &= other` in place.
     pub fn and_inplace(&mut self, other: &Self) {
-        *self = ops::and(self, other);
+        ops_inplace::and_inplace(self, other);
     }
 
     /// Returns `|self & other|` without allocating a result bitmap.
@@ -426,7 +429,7 @@ impl RoaringBitmap {
 
     /// Computes `self |= other` in place.
     pub fn or_inplace(&mut self, other: &Self) {
-        ops::or_inplace(self, other);
+        ops_inplace::or_inplace(self, other);
     }
 
     /// Returns `self \ other` (`self & !other`).
@@ -437,7 +440,7 @@ impl RoaringBitmap {
 
     /// Computes `self &= !other` in place.
     pub fn andnot_inplace(&mut self, other: &Self) {
-        ops::andnot_inplace(self, other);
+        ops_inplace::andnot_inplace(self, other);
     }
 
     /// Returns `|self \ other|` without allocating a result bitmap.
@@ -454,7 +457,7 @@ impl RoaringBitmap {
 
     /// Computes `self ^= other` in place.
     pub fn xor_inplace(&mut self, other: &Self) {
-        *self = ops::xor(self, other);
+        ops_inplace::xor_inplace(self, other);
     }
 
     /// Returns `|self ^ other|` without allocating a result bitmap.
@@ -475,6 +478,16 @@ impl RoaringBitmap {
     pub fn add_offset(&self, offset: i64) -> Self {
         if offset == 0 || self.containers.is_empty() {
             return self.clone();
+        }
+        if offset % 65_536 == 0 {
+            let key_delta = offset / 65_536;
+            let mut containers = Vec::with_capacity(self.containers.len());
+            for (k, c) in &self.containers {
+                if let Ok(new_k) = u16::try_from(i64::from(*k).saturating_add(key_delta)) {
+                    containers.push((new_k, c.clone()));
+                }
+            }
+            return Self { containers };
         }
         let mut out = Vec::with_capacity(usize::try_from(self.cardinality()).unwrap_or(0));
         for v in self.iter() {

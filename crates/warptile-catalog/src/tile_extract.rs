@@ -414,26 +414,31 @@ fn materialize_polar(active: &Bitmap, pb: &warptile_stripe::PolarBitmap) -> Bitm
 
 /// Emits the covered positions of a partly covered plane.
 fn extract_covers(ctx: SectionCtx, blocks: &[CallabilitySubBlock], out: &mut Vec<Fact>) {
-    let mut covered = Bitmap::new();
+    let mut cur: Option<(u32, u32)> = None;
+    let mut push = |start: u32, end: u32| match &mut cur {
+        Some((_, last)) if *last == start => *last = end,
+        Some((s, e)) => {
+            let cover = CoverFact::new(ctx.stripe, ctx.modality, *s, *e);
+            out.push(Fact::Cover(cover));
+            (*s, *e) = (start, end);
+        }
+        None => cur = Some((start, end)),
+    };
     for (block, base) in blocks.iter().zip((ctx.win_start..).step_by(4096)) {
         match &block.covered {
-            Some(offsets) => covered.or_inplace(&offsets.add_offset(i64::from(base))),
-            None => covered.add_range(base..base.saturating_add(warptile_stripe::SUBBLOCK_BP)),
+            Some(offsets) => {
+                for off in offsets.iter() {
+                    if let Some(pos) = base.checked_add(off) {
+                        push(pos, pos.saturating_add(1));
+                    }
+                }
+            }
+            None => push(base, base.saturating_add(warptile_stripe::SUBBLOCK_BP)),
         }
     }
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for pos in covered.iter() {
-        let end = pos.saturating_add(1);
-        match ranges.last_mut() {
-            Some((_, last)) if *last == pos => *last = end,
-            _ => ranges.push((pos, end)),
-        }
+    if let Some((s, e)) = cur {
+        out.push(Fact::Cover(CoverFact::new(ctx.stripe, ctx.modality, s, e)));
     }
-    out.extend(
-        ranges
-            .into_iter()
-            .map(|(start, end)| Fact::Cover(CoverFact::new(ctx.stripe, ctx.modality, start, end))),
-    );
 }
 
 fn extract_bsi_band_facts(
@@ -592,5 +597,52 @@ fn flip_planes<T: Copy + PartialEq>(
         if let Ok(local) = u16::try_from(raw) {
             tracker.set(offset, local, state(cur, raw));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warptile_stripe::PolarBitmap;
+
+    #[test]
+    fn extract_covers_coalesces_direct_and_full_subblocks() {
+        let p = PolarBitmap {
+            is_complement: false,
+            stored: Bitmap::new(),
+        };
+        let sb = |covered| CallabilitySubBlock {
+            slice0: p.clone(),
+            slice1: p.clone(),
+            deltas: vec![],
+            covered,
+        };
+        let ctx = SectionCtx {
+            stripe: SubjectStripeId(0),
+            win_start: 65_536,
+            modality: ModalitySlot::SrsWgs,
+        };
+        let (mut sb0, mut sb2) = (Bitmap::from_range(10..20), Bitmap::from_range(0..5));
+        sb0.add_range(4090..4096);
+        sb2.add(100);
+        let blocks = [
+            sb(Some(sb0)),
+            sb(None),
+            sb(Some(sb2)),
+            sb(Some(Bitmap::new())),
+        ];
+        let mut out = Vec::new();
+        extract_covers(ctx, &blocks, &mut out);
+        let got: Vec<(u32, u32)> = out
+            .into_iter()
+            .filter_map(|f| match f {
+                Fact::Cover(c) => Some((c.start_0based, c.end_0based_excl)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(65_546, 65_556), (69_626, 73_733), (73_828, 73_829)]
+        );
     }
 }
