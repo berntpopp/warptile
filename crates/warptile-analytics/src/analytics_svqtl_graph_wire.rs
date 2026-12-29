@@ -14,6 +14,9 @@ use super::{
 const MAX_WHPG_SAMPLES: usize = 1_048_576;
 /// Upper bound on clade/variant counts in a decoded `WHPG` graph.
 const MAX_WHPG_ITEMS: usize = 1_048_576;
+/// Cumulative upper bound on `sum(block.universe())` across all `WSYL` blocks in one `WHPG`
+/// file (`32M` subjects × 4 B `h0+h1` = 128 MiB max decoded syllable-ID volume).
+const MAX_WHPG_TOTAL_SYLLABLE_IDS: usize = 33_554_432;
 
 fn decode_wsyl_backing(
     cur: &mut WireCursor<'_>,
@@ -29,13 +32,32 @@ fn decode_wsyl_backing(
     }
     let mut blocks = Vec::with_capacity(n_blocks.min(cur.remaining() / 4));
     let mut variant_count = 0_usize;
+    let mut total_syllable_ids = 0_usize;
     for _ in 0..n_blocks {
         let raw = cur.read_bytes_u32()?;
-        let b = WsylBlock::decode_wire(raw)?;
-        let u = usize::try_from(b.universe()).unwrap_or(0);
-        if n_samples > u {
+        // Peek WSYL header universe (bytes 6..10) BEFORE decoding to bound decoded RAM up front.
+        let header_u = raw
+            .get(6..10)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| CoreError::Codec("truncated WSYL block in WHPG".to_owned()))?;
+        let u = usize::try_from(header_u).unwrap_or(usize::MAX);
+        total_syllable_ids =
+            total_syllable_ids
+                .checked_add(u)
+                .ok_or(CoreError::IntegerOverflow {
+                    context: "WHPG total syllable IDs",
+                })?;
+        if total_syllable_ids > MAX_WHPG_TOTAL_SYLLABLE_IDS {
             return Err(CoreError::Codec(format!(
-                "WHPG n_samples {n_samples} exceeds WSYL block universe {u}"
+                "WHPG decoded syllable ID budget exceeded ({total_syllable_ids} > {MAX_WHPG_TOTAL_SYLLABLE_IDS})"
+            )));
+        }
+        let b = WsylBlock::decode_wire(raw)?;
+        let actual_u = usize::try_from(b.universe()).unwrap_or(0);
+        if n_samples > actual_u {
+            return Err(CoreError::Codec(format!(
+                "WHPG n_samples {n_samples} exceeds WSYL block universe {actual_u}"
             )));
         }
         variant_count = variant_count.saturating_add(b.site_keys().len());
@@ -73,11 +95,18 @@ fn decode_clades_backing(
             ));
         }
         let mut members = Vec::with_capacity(m_len.min(cur.remaining() / 4));
+        let mut prev_s: Option<u32> = None;
         for _ in 0..m_len {
             let s = cur.read_u32()?;
             if usize::try_from(s).ok().is_none_or(|u| u >= n_samples) {
                 return Err(CoreError::Codec("WHPG sample out of bounds".to_owned()));
             }
+            if prev_s.is_some_and(|p| s <= p) {
+                return Err(CoreError::Codec(
+                    "WHPG clade members not strictly ascending".to_owned(),
+                ));
+            }
+            prev_s = Some(s);
             members.push(s);
         }
         clades.push(members);
@@ -101,6 +130,7 @@ fn decode_clades_backing(
             ));
         }
         let mut postings = Vec::with_capacity(p_len.min(cur.remaining() / 5));
+        let mut prev_key: Option<(usize, u8)> = None;
         for _ in 0..p_len {
             let cid = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
                 context: "WHPG clade id",
@@ -112,6 +142,12 @@ fn decode_clades_backing(
             if w != 1 && w != 2 {
                 return Err(CoreError::Codec("WHPG invalid dosage weight".to_owned()));
             }
+            if prev_key.is_some_and(|p| (cid, w) <= p) {
+                return Err(CoreError::Codec(
+                    "WHPG postings not strictly ascending".to_owned(),
+                ));
+            }
+            prev_key = Some((cid, w));
             postings.push((cid, f64::from(w)));
         }
         variant_postings.push(postings);
@@ -125,12 +161,101 @@ fn decode_clades_backing(
     ))
 }
 
+fn encode_backing(backing: &GraphBacking, w: &mut WireWriter) -> Result<(), CoreError> {
+    match backing {
+        GraphBacking::Wsyl { blocks, .. } => {
+            if blocks.len() > MAX_WHPG_ITEMS {
+                return Err(CoreError::Codec(
+                    "WHPG block count exceeds limit".to_owned(),
+                ));
+            }
+            let mut total_ids = 0_usize;
+            for block in blocks {
+                total_ids = total_ids
+                    .checked_add(usize::try_from(block.universe()).unwrap_or(usize::MAX))
+                    .ok_or(CoreError::IntegerOverflow {
+                        context: "WHPG total syllable IDs",
+                    })?;
+                if total_ids > MAX_WHPG_TOTAL_SYLLABLE_IDS {
+                    return Err(CoreError::Codec(
+                        "WHPG total syllable IDs exceed limit".to_owned(),
+                    ));
+                }
+            }
+            w.write_u32(
+                u32::try_from(blocks.len()).map_err(|_| CoreError::IntegerOverflow {
+                    context: "WHPG block count",
+                })?,
+            );
+            for block in blocks {
+                let raw = block.encode_wire()?;
+                w.write_bytes_u32(&raw)?;
+            }
+        }
+        GraphBacking::Clades {
+            clades,
+            variant_postings,
+        } => {
+            if clades.len() > MAX_WHPG_ITEMS || variant_postings.len() > MAX_WHPG_ITEMS {
+                return Err(CoreError::Codec(
+                    "WHPG clade/variant count exceeds limit".to_owned(),
+                ));
+            }
+            w.write_u32(
+                u32::try_from(clades.len()).map_err(|_| CoreError::IntegerOverflow {
+                    context: "WHPG clade count",
+                })?,
+            );
+            for members in clades {
+                w.write_u32(u32::try_from(members.len()).map_err(|_| {
+                    CoreError::IntegerOverflow {
+                        context: "WHPG clade member count",
+                    }
+                })?);
+                for &s in members {
+                    w.write_u32(s);
+                }
+            }
+            w.write_u32(u32::try_from(variant_postings.len()).map_err(|_| {
+                CoreError::IntegerOverflow {
+                    context: "WHPG variant count",
+                }
+            })?);
+            for postings in variant_postings {
+                let mut sorted: Vec<(usize, u8)> = postings
+                    .iter()
+                    .map(|&(cid, weight)| (cid, if weight > 1.5 { 2 } else { 1 }))
+                    .collect();
+                sorted.sort_unstable();
+                w.write_u32(u32::try_from(sorted.len()).map_err(|_| {
+                    CoreError::IntegerOverflow {
+                        context: "WHPG posting count",
+                    }
+                })?);
+                for (cid, w_u8) in sorted {
+                    w.write_u32(u32::try_from(cid).map_err(|_| CoreError::IntegerOverflow {
+                        context: "WHPG clade id",
+                    })?);
+                    w.write_u8(w_u8);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PhasedHaplotypeGraph {
     /// Serializes this graph to its versioned, CRC32-verified binary wire form (`WHPG` v1).
     ///
     /// # Errors
     /// Returns [`CoreError`] on length overflow or `WSYL` serialization errors.
     pub fn encode_wire(&self) -> Result<Vec<u8>, CoreError> {
+        if self.n_samples > MAX_WHPG_SAMPLES {
+            return Err(CoreError::Codec(format!(
+                "WHPG n_samples {} exceeds maximum {MAX_WHPG_SAMPLES}",
+                self.n_samples
+            )));
+        }
         let mut w = WireWriter::new();
         w.write_raw(&MAGIC_WHPG_V1);
         w.write_u8(WHPG_VERSION);
@@ -151,59 +276,7 @@ impl PhasedHaplotypeGraph {
             w.write_u16(win.contig.0);
             w.write_u32(win.window_idx);
         }
-        match &self.backing {
-            GraphBacking::Wsyl { blocks, .. } => {
-                w.write_u32(u32::try_from(blocks.len()).map_err(|_| {
-                    CoreError::IntegerOverflow {
-                        context: "WHPG block count",
-                    }
-                })?);
-                for block in blocks {
-                    let raw = block.encode_wire()?;
-                    w.write_bytes_u32(&raw)?;
-                }
-            }
-            GraphBacking::Clades {
-                clades,
-                variant_postings,
-            } => {
-                w.write_u32(u32::try_from(clades.len()).map_err(|_| {
-                    CoreError::IntegerOverflow {
-                        context: "WHPG clade count",
-                    }
-                })?);
-                for members in clades {
-                    w.write_u32(u32::try_from(members.len()).map_err(|_| {
-                        CoreError::IntegerOverflow {
-                            context: "WHPG clade member count",
-                        }
-                    })?);
-                    for &s in members {
-                        w.write_u32(s);
-                    }
-                }
-                w.write_u32(u32::try_from(variant_postings.len()).map_err(|_| {
-                    CoreError::IntegerOverflow {
-                        context: "WHPG variant count",
-                    }
-                })?);
-                for postings in variant_postings {
-                    w.write_u32(u32::try_from(postings.len()).map_err(|_| {
-                        CoreError::IntegerOverflow {
-                            context: "WHPG posting count",
-                        }
-                    })?);
-                    for &(cid, weight) in postings {
-                        w.write_u32(u32::try_from(cid).map_err(|_| {
-                            CoreError::IntegerOverflow {
-                                context: "WHPG clade id",
-                            }
-                        })?);
-                        w.write_u8(if weight > 1.5 { 2 } else { 1 });
-                    }
-                }
-            }
-        }
+        encode_backing(&self.backing, &mut w)?;
         w.write_u32(u32::try_from(self.allele_uids.len()).map_err(|_| {
             CoreError::IntegerOverflow {
                 context: "WHPG allele_uid count",

@@ -8,7 +8,9 @@ use warptile_core::wire::WireCursor;
 use warptile_core::{CallabilityBand, CoreError, ModalitySlot, SubjectStripeId, WindowId};
 
 use crate::callability::{CallabilityPlane, EMPTY_PORTABLE_ROARING, SUBBLOCK_BP};
-use crate::planes_wire::{ParsedWstpDir, decode_rare_block, parse_wstp_full, slice_block};
+use crate::planes_wire::{
+    ParsedWstpDir, decode_checked_wsyl_block, decode_rare_block, parse_wstp_full, slice_block,
+};
 use crate::ploidy_wire::read_ploidy;
 use crate::range_read::{SECTION_SUBTOC_LEN, SectionSubToc};
 use crate::supertile::FLAG_SECTION_SUBTOC;
@@ -88,9 +90,14 @@ pub fn decode_wsyl_section_wire<B: AsRef<[u8]>>(
         let wsyl_payload = wstp_slice
             .get(parsed.wsyl_payload_off..parsed.wsyl_payload_off + parsed.wsyl_payload_len)
             .ok_or_else(|| CoreError::Codec("wsyl payload out of bounds".to_owned()))?;
-        for &(_, _, off, len) in &parsed.wsyl_dir {
-            let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
-            wsyl_blocks.push(WsylBlock::decode_wire(block_slice)?);
+        for &(first, last, off, len) in &parsed.wsyl_dir {
+            wsyl_blocks.push(decode_checked_wsyl_block(
+                wsyl_payload,
+                first,
+                last,
+                off,
+                len,
+            )?);
         }
     }
     let mut rare_entries = Vec::with_capacity(parsed.rare_count);
@@ -281,8 +288,7 @@ pub(crate) fn score_wsyl_blocks_wire(
         if weights_by_allele.range(first..=last).next().is_none() {
             continue;
         }
-        let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
-        let block = WsylBlock::decode_wire(block_slice)?;
+        let block = decode_checked_wsyl_block(wsyl_payload, first, last, off, len)?;
         let mut site_weights: Vec<(u8, &[f64])> = Vec::new();
         for (bit_idx, &key) in block.site_keys().iter().enumerate() {
             if let Some(w) = weights_by_allele.get(&key)
@@ -312,9 +318,8 @@ pub(crate) fn gwas_wsyl_blocks_wire(
     let wsyl_payload = wstp_slice
         .get(parsed.wsyl_payload_off..parsed.wsyl_payload_off + parsed.wsyl_payload_len)
         .ok_or_else(|| CoreError::Codec("wsyl payload out of bounds".to_owned()))?;
-    for &(_, _, off, len) in &parsed.wsyl_dir {
-        let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
-        let block = WsylBlock::decode_wire(block_slice)?;
+    for &(first, last, off, len) in &parsed.wsyl_dir {
+        let block = decode_checked_wsyl_block(wsyl_payload, first, last, off, len)?;
         out.extend(block.mailman_xty_dynamic(phenotypes, n_traits, subject_count)?);
     }
     Ok(())

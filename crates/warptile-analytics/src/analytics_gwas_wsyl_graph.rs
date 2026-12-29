@@ -31,6 +31,14 @@ pub fn window_graph_digest(
     hasher.update(b"WHPG_DIGEST_V2");
     hasher.update(window.contig.0.to_le_bytes());
     hasher.update(window.window_idx.to_le_bytes());
+    let contig_kind_tag = serde_json::to_vec(&ctx.manifest.contig_kind(window.contig))
+        .map_err(|e| CoreError::Codec(format!("WHPG digest contig_kind: {e}")))?;
+    hasher.update(
+        u64::try_from(contig_kind_tag.len())
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    hasher.update(&contig_kind_tag);
     hasher.update([modality.map_or(0xFF, ModalitySlot::as_u8)]);
     hasher.update([ctx.policy.min_ref_band as u8]);
     hasher.update([u8::from(engine.call_filter().is_some())]);
@@ -41,12 +49,17 @@ pub fn window_graph_digest(
         hasher.update(s.0.to_le_bytes());
     }
     for m in ModalitySlot::ALL {
+        let scope_bytes = serde_json::to_vec(ctx.manifest.assay_scope(m))
+            .map_err(|e| CoreError::Codec(format!("WHPG digest assay_scope: {e}")))?;
+        hasher.update([m.as_u8()]);
+        hasher.update(u64::try_from(scope_bytes.len()).unwrap_or(0).to_le_bytes());
+        hasher.update(&scope_bytes);
         if let Some(qc) = ctx.manifest.qc_states.get(&(window, m)) {
             hasher.update([1_u8, m.as_u8()]);
-            if let Ok(qc_bytes) = serde_json::to_vec(qc) {
-                hasher.update(u64::try_from(qc_bytes.len()).unwrap_or(0).to_le_bytes());
-                hasher.update(&qc_bytes);
-            }
+            let qc_bytes = serde_json::to_vec(qc)
+                .map_err(|e| CoreError::Codec(format!("WHPG digest qc_state: {e}")))?;
+            hasher.update(u64::try_from(qc_bytes.len()).unwrap_or(0).to_le_bytes());
+            hasher.update(&qc_bytes);
         }
     }
     hasher.update(
@@ -188,8 +201,9 @@ fn extract_passing_wsyl_sites(
 fn encode_extra_sites_as_wsyl(
     live_locals: &[u16],
     rare_entries: &[warptile_codec::RareSiteEntry],
+    rare_phase: Option<&warptile_codec::PhasePlane>,
     extra_empty_keys: &[u32],
-    extra_wsyl_sites: &[ExtraSitePlanes],
+    extra_wsyl_sites: Vec<ExtraSitePlanes>,
 ) -> Result<Vec<WsylBlock>, CoreError> {
     let n_live = live_locals.len();
     let universe = u32::try_from(n_live.max(1)).unwrap_or(1);
@@ -201,76 +215,75 @@ fn encode_extra_sites_as_wsyl(
         .map(|(new_i, old_l)| (old_l, new_i))
         .collect();
 
-    let mut keys: Vec<u32> = Vec::new();
-    let mut hap0s: Vec<Vec<u64>> = Vec::new();
-    let mut hap1s: Vec<Vec<u64>> = Vec::new();
-    let mut unphs: Vec<Vec<u16>> = Vec::new();
-    let mut pfs: Vec<Vec<u16>> = Vec::new();
-
-    for extra in extra_wsyl_sites {
-        keys.push(extra.key);
-        hap0s.push(extra.hap0.clone());
-        hap1s.push(extra.hap1.clone());
-        unphs.push(extra.unphased.clone());
-        pfs.push(extra.pass_fail.clone());
-    }
+    let mut records = extra_wsyl_sites;
     for rare in rare_entries {
-        let mut h0 = vec![0_u64; words];
-        let mut h1 = vec![0_u64; words];
-        let mut unph = Vec::new();
-        let mut pf = Vec::new();
+        let mut hap0 = vec![0_u64; words];
+        let mut hap1 = vec![0_u64; words];
+        let mut unphased = Vec::new();
+        let mut pass_fail = Vec::new();
+        let first_bm = rare_phase.and_then(|p| p.first.get(&rare.site_key()));
         for (rank, &old_local) in rare.carriers().iter().enumerate() {
             let Some(&new_i) = local_to_new.get(&old_local) else {
                 continue;
             };
             let w = new_i >> 6;
             let mask = 1_u64 << (new_i & 63);
-            if rare.is_hom_alt(rank) {
-                if let Some(slot) = h0.get_mut(w) {
+            let is_hom = rare.is_hom_alt(rank);
+            if is_hom {
+                if let Some(slot) = hap0.get_mut(w) {
                     *slot |= mask;
                 }
-                if let Some(slot) = h1.get_mut(w) {
+                if let Some(slot) = hap1.get_mut(w) {
                     *slot |= mask;
                 }
-            } else if let Some(slot) = h1.get_mut(w) {
+            } else if first_bm.is_some_and(|bm| bm.contains(u32::from(old_local))) {
+                if let Some(slot) = hap0.get_mut(w) {
+                    *slot |= mask;
+                }
+            } else if let Some(slot) = hap1.get_mut(w) {
                 *slot |= mask;
             }
             if let (Ok(new_u16), Some(call)) = (u16::try_from(new_i), rare.call_at(rank)) {
-                if !call.phased {
-                    unph.push(new_u16);
+                if !call.phased || (!is_hom && rare_phase.is_none()) {
+                    unphased.push(new_u16);
                 }
                 if !call.pass {
-                    pf.push(new_u16);
+                    pass_fail.push(new_u16);
                 }
             }
         }
-        keys.push(rare.site_key());
-        hap0s.push(h0);
-        hap1s.push(h1);
-        unphs.push(unph);
-        pfs.push(pf);
+        records.push(ExtraSitePlanes {
+            key: rare.site_key(),
+            hap0,
+            hap1,
+            unphased,
+            pass_fail,
+        });
     }
     for &key in extra_empty_keys {
-        keys.push(key);
-        hap0s.push(vec![0_u64; words]);
-        hap1s.push(vec![0_u64; words]);
-        unphs.push(Vec::new());
-        pfs.push(Vec::new());
+        records.push(ExtraSitePlanes {
+            key,
+            hap0: vec![0_u64; words],
+            hap1: vec![0_u64; words],
+            unphased: Vec::new(),
+            pass_fail: Vec::new(),
+        });
     }
-    if keys.is_empty() {
+    if records.is_empty() {
         return Ok(Vec::new());
     }
-    let inputs: Vec<WsylSiteInput<'_>> = keys
+    records.sort_unstable_by_key(|r| r.key);
+    records.dedup_by_key(|r| r.key);
+    let inputs: Vec<WsylSiteInput<'_>> = records
         .iter()
-        .enumerate()
-        .map(|(i, &site_key)| WsylSiteInput {
-            site_key,
-            hap0: hap0s.get(i).map_or(&[], Vec::as_slice),
-            hap1: hap1s.get(i).map_or(&[], Vec::as_slice),
-            unphased: unphs.get(i).map_or(&[], Vec::as_slice),
+        .map(|r| WsylSiteInput {
+            site_key: r.key,
+            hap0: &r.hap0,
+            hap1: &r.hap1,
+            unphased: &r.unphased,
         })
         .collect();
-    let pf_slices: Vec<&[u16]> = pfs.iter().map(Vec::as_slice).collect();
+    let pf_slices: Vec<&[u16]> = records.iter().map(|r| r.pass_fail.as_slice()).collect();
     WsylBlock::encode_adaptive_with_pass_fail(universe, &inputs, &pf_slices)
 }
 
@@ -363,25 +376,43 @@ pub fn build_window_haplotype_graph(
             passing_empty.push(idx);
         }
     }
+    let rare_phase_section = if passing_rare.is_empty() {
+        None
+    } else {
+        only.tile
+            .decode_section_with_phase(only.stripe, only.modality)?
+    };
+    let rare_phase = match rare_phase_section.as_ref() {
+        Some(sec) => sec.phase.plane()?,
+        None => None,
+    };
     blocks.extend(encode_extra_sites_as_wsyl(
         &only.locals,
         &passing_rare,
+        rare_phase,
         &passing_empty,
-        &filtered_wsyl_sites,
+        filtered_wsyl_sites,
     )?);
 
+    let allele_uids = collect_block_allele_uids(&only.tile, &blocks)?;
+    let graph = PhasedHaplotypeGraph::build_from_wsyl_blocks(n_live, blocks)?
+        .with_allele_uids(allele_uids)?
+        .with_metadata(digest, Some(window));
+    Ok(Some(graph))
+}
+
+fn collect_block_allele_uids(
+    tile: &warptile_stripe::TileView,
+    blocks: &[WsylBlock],
+) -> Result<Vec<warptile_core::AlleleUid>, CoreError> {
     let mut allele_uids = Vec::new();
-    for block in &blocks {
+    for block in blocks {
         for &key in block.site_keys() {
-            let ta = only
-                .tile
+            let ta = tile
                 .allele(key)?
                 .ok_or_else(|| CoreError::Codec(format!("missing tile allele {key}")))?;
             allele_uids.push(ta.uid);
         }
     }
-    let graph = PhasedHaplotypeGraph::build_from_wsyl_blocks(n_live, blocks)?
-        .with_allele_uids(allele_uids)?
-        .with_metadata(digest, Some(window));
-    Ok(Some(graph))
+    Ok(allele_uids)
 }

@@ -52,16 +52,20 @@ All multi-byte integers are **little-endian** and use explicit fixed-width wire 
 1. Decoders MUST verify `body_crc32` over the entire header + payload BEFORE allocating
    backing vectors.
 2. Unknown `version`, unknown `backing_kind`, `has_window > 1`, `reserved != 0`,
-   `n_samples > 1,048,576`, `n_samples > block.universe()` (for `WSYL`), out-of-range
-   sample/clade indices, invalid dosage weights, mismatched `allele_uid_count`, and trailing
-   bytes MUST be rejected.
+   `n_samples > 1,048,576`, `n_samples > block.universe()` (for `WSYL`), cumulative
+   `sum(block.universe()) > 33,554,432` across `WSYL` blocks (checked before block
+   decoding to bound decoded syllable-ID RAM to `<= 128 MiB`), out-of-range or
+   non-ascending sample/clade/posting entries, invalid dosage weights, mismatched
+   `allele_uid_count`, and trailing bytes MUST be rejected.
 3. Allocation capacities MUST be bounded by remaining payload bytes to prevent hostile-input
    OOM.
 4. Window graphs built by `build_window_haplotype_graph` compact `WSYL` blocks strictly onto
    live cohort subjects (`0..live_count`), purging every erased or non-cohort subject's
    haplotypes and unreferenced dictionary syllables before serialization (zero GDPR residual).
+   Rare heterozygotes preserve `1|0` vs `0|1` order from `WPHS` (or are marked unphased when
+   no `WPHS` block is present).
 5. `cohort_digest` (computed by `window_graph_digest` and verified by
-   `load_validated_window_haplotype_graph`) hashes window ID, modality, `min_ref_band`,
-   call-filter presence, WAL state, site QC state, active cohort subjects, stripe
-   generations/LSNs, and `.wtl` tile object/part/aux keys so any erasure, replacement,
-   compaction, or policy change invalidates stale sidecars.
+   `load_validated_window_haplotype_graph`) hashes window ID, contig ploidy kind, modality,
+   assay scopes, `min_ref_band`, call-filter presence, WAL state, site QC state, active
+   cohort subjects, stripe generations/LSNs, and `.wtl` tile object/part/aux keys so any
+   erasure, replacement, compaction, or policy change invalidates stale sidecars.

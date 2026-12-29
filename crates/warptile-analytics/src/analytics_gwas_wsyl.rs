@@ -7,7 +7,8 @@ use std::ops::Range;
 
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
-    AlleleUid, AssayScope, CallabilityBand, ContigPloidyKind, CoreError, ModalitySlot, WindowId,
+    AlleleUid, AssayScope, CallabilityBand, ContigPloidyKind, CoreError, ModalitySlot,
+    SubjectStripeId, WindowId,
 };
 use warptile_stripe::{
     FLAG_OWN_CALLS, FLAG_STAR_PLOIDY, FLAG_WSYL, TileView, WsylSectionWire,
@@ -31,6 +32,7 @@ use warptile_catalog::query::QueryContext;
 /// One validated, clean compacted phased `WSYL` stripe ready for zero-materialization Mailman
 /// `X^T Y` / `X · W` / LD execution.
 pub(crate) struct CleanWsylStripe {
+    pub(crate) stripe: SubjectStripeId,
     pub(crate) modality: ModalitySlot,
     pub(crate) tile: TileView,
     pub(crate) locals: Vec<u16>,
@@ -62,6 +64,14 @@ pub(crate) fn load_clean_wsyl_stripes(
         return Ok(None);
     }
     if !ctx.wal.stripes_in_window(window).is_empty() {
+        return Ok(None);
+    }
+    if ctx
+        .partitions
+        .compacted_stripes_in_window(window)
+        .iter()
+        .any(|s| !index.by_stripe.contains_key(s))
+    {
         return Ok(None);
     }
     let win_start = u32::try_from(window.start_pos_0based()).unwrap_or(u32::MAX);
@@ -128,6 +138,7 @@ pub(crate) fn load_clean_wsyl_stripes(
             return Ok(None);
         };
         out.push(CleanWsylStripe {
+            stripe,
             modality: chosen,
             tile: TileView::Stored(view),
             locals,

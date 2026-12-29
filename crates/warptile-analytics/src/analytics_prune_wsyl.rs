@@ -200,6 +200,36 @@ fn accumulate_stripe_ld(
     accumulate_rare_ld(s, range, wanted, words, by_uid)
 }
 
+fn collect_passing_pos_alleles(
+    ctx: warptile_catalog::query::QueryContext<'_>,
+    stripes: &[crate::analytics_gwas::wsyl::CleanWsylStripe],
+    window: WindowId,
+    range: &Range<u32>,
+    wanted: Option<&BTreeSet<AlleleUid>>,
+) -> Result<Option<BTreeMap<u32, BTreeSet<AlleleUid>>>, CoreError> {
+    let mut pos_alleles: BTreeMap<u32, BTreeSet<AlleleUid>> = BTreeMap::new();
+    for s in stripes {
+        for (_, ta) in s.tile.alleles_in_range(range.start, range.end)? {
+            if !ctx.manifest.site_passes(window, s.modality, ta.pos_0based) {
+                return Ok(None);
+            }
+            if wanted.is_none_or(|set| set.contains(&ta.uid)) {
+                pos_alleles.entry(ta.pos_0based).or_default().insert(ta.uid);
+            }
+        }
+    }
+    if let Some(req) = wanted {
+        for uid in req {
+            if let Some((_, pos, _)) = warptile_catalog::facts::allele_linear_locus(uid)
+                && range.contains(&pos)
+            {
+                pos_alleles.entry(pos).or_default().insert(*uid);
+            }
+        }
+    }
+    Ok(Some(pos_alleles))
+}
+
 /// Directly loads `(pos, uid, Correlated)` sites for `window` from clean compacted phased `WSYL`
 /// blocks without going through `WindowScan` or `RoaringBitmap` materialization.
 ///
@@ -233,17 +263,10 @@ pub(crate) fn try_load_wsyl_pruning_window(
     else {
         return Ok(None);
     };
-    let mut pos_alleles: BTreeMap<u32, BTreeSet<AlleleUid>> = BTreeMap::new();
-    for s in &stripes {
-        for (_, ta) in s.tile.alleles_in_range(range.start, range.end)? {
-            if !ctx.manifest.site_passes(window, s.modality, ta.pos_0based) {
-                return Ok(None);
-            }
-            if wanted.is_none_or(|set| set.contains(&ta.uid)) {
-                pos_alleles.entry(ta.pos_0based).or_default().insert(ta.uid);
-            }
-        }
-    }
+    let Some(pos_alleles) = collect_passing_pos_alleles(ctx, &stripes, window, &range, wanted)?
+    else {
+        return Ok(None);
+    };
 
     let words = people.div_ceil(64);
     let total_copies = u64::try_from(people).unwrap_or(0).saturating_mul(2);

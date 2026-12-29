@@ -490,4 +490,51 @@ fn golden_wsyl_wire_header_matches_spec_and_rejects_duplicate_wsyl_dir() {
             .is_err()
         );
     }
+
+    // M-D: Disjoint wsyl_dir ranges ([0..=3] and [4..=7]) aliasing the SAME (off, len) payload
+    // must be rejected across SuperTile::decode_wire, decode_wsyl_section_wire, gwas_xty_wire,
+    // and score_batch_xw_wire (cannot double-count!).
+    let mut aliased_entry = entry_bytes.clone();
+    aliased_entry[0..4].copy_from_slice(&4_u32.to_le_bytes());
+    aliased_entry[4..8].copy_from_slice(&7_u32.to_le_bytes());
+    let mut bad_alias = Vec::with_capacity(wire.len() + 16);
+    bad_alias.extend_from_slice(&wire[..wsyl_count_off]);
+    bad_alias.extend_from_slice(&2_u32.to_le_bytes());
+    bad_alias.extend_from_slice(&entry_bytes);
+    bad_alias.extend_from_slice(&aliased_entry);
+    bad_alias.extend_from_slice(&wire[wsyl_count_off + 20..]);
+    patch_u32(&mut bad_alias, wstp_pos - 4, 16);
+    patch_u32(&mut bad_alias, wstp_pos + 5, 16);
+    if let Some(wsec_pos) = bad_alias.windows(4).position(|w| w == b"WSEC") {
+        patch_u32(&mut bad_alias, wsec_pos + 16, 16);
+    }
+    let body_end2 = bad_alias.len() - 4;
+    let mut hasher2 = warptile_core::wire::WireWriter::new();
+    hasher2.write_raw(&bad_alias[64..body_end2]);
+    let crc2 = hasher2.crc32();
+    bad_alias[body_end2..].copy_from_slice(&crc2.to_le_bytes());
+    assert!(SuperTile::decode_wire(&bad_alias).is_err());
+    if let Ok(alias_view) = SuperTileView::open(bad_alias.as_slice()) {
+        let n_u = usize::try_from(n_subjects).unwrap();
+        let y = vec![1.0_f64; n_u];
+        assert!(decode_wsyl_section_wire(&alias_view, STRIPE, SLOT).is_err());
+        assert!(gwas_xty_wire(&alias_view, STRIPE, SLOT, &y, 1, n_u).is_err());
+        let w = [1.0_f64];
+        let mut out = vec![0.0_f64; n_u];
+        assert!(
+            score_batch_xw_wire(
+                &alias_view,
+                STRIPE,
+                SLOT,
+                &[TraitWeights {
+                    allele_idx: 4,
+                    weights: &w,
+                }],
+                1,
+                n_u,
+                &mut out,
+            )
+            .is_err()
+        );
+    }
 }

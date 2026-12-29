@@ -124,6 +124,27 @@ pub(crate) fn encode_wsyl_blocks(
     Ok((wsyl_data, wsyl_dir))
 }
 
+/// Decodes one `WSYL` block at `(off, len)` inside `wsyl_payload` and verifies its decoded
+/// `[first_key..=last_key]` bounds match its directory entry `(first, last)`.
+pub(crate) fn decode_checked_wsyl_block(
+    wsyl_payload: &[u8],
+    first: u32,
+    last: u32,
+    off: u32,
+    len: u32,
+) -> Result<WsylBlock, CoreError> {
+    let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
+    let block = WsylBlock::decode_wire(block_slice)?;
+    if block.site_keys().first().copied() != Some(first)
+        || block.site_keys().last().copied() != Some(last)
+    {
+        return Err(CoreError::Codec(
+            "wsyl block key bounds mismatch".to_owned(),
+        ));
+    }
+    Ok(block)
+}
+
 pub(crate) fn decode_wsyl_blocks(
     wstp_bytes: &[u8],
     parsed: &ParsedWstpDir,
@@ -152,15 +173,7 @@ pub(crate) fn decode_wsyl_blocks(
         if !needed {
             continue;
         }
-        let block_slice = slice_block(wsyl_payload, off, len, "wsyl block")?;
-        let block = WsylBlock::decode_wire(block_slice)?;
-        if block.site_keys().first().copied() != Some(first)
-            || block.site_keys().last().copied() != Some(last)
-        {
-            return Err(CoreError::Codec(
-                "wsyl block key bounds mismatch".to_owned(),
-            ));
-        }
+        let block = decode_checked_wsyl_block(wsyl_payload, first, last, off, len)?;
         for mut decoded in block.decode_site_word_planes() {
             let first_words = std::mem::take(&mut decoded.first);
             haplotypes.insert(decoded.site_key, SubjectSet::from(first_words));

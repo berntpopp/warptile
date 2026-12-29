@@ -13,7 +13,12 @@ impl Container {
         } else {
             u32::try_from(BITMAP_BYTES).unwrap_or(8_192)
         };
-        if run_bytes <= other_bytes {
+        let prefer_run = if matches!(self, Self::Run(_)) {
+            run_bytes <= other_bytes
+        } else {
+            run_bytes < other_bytes
+        };
+        if prefer_run {
             if !matches!(self, Self::Run(_)) {
                 *self = Self::Run(self.extract_runs(num_runs));
             }

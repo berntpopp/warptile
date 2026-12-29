@@ -22,6 +22,7 @@ use warptile_core::{CoreError, STRIPE_WIDTH};
 
 #[path = "planes_wire_wsyl.rs"]
 mod wsyl_wire;
+pub(crate) use wsyl_wire::decode_checked_wsyl_block;
 
 use crate::bitset::StripeBitset;
 use crate::planes::{PBWT_BLOCK_SITES, PlaneKind, SitePlane};
