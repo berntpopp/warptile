@@ -19,6 +19,7 @@ use crate::cmd_write::{
     apply_scope_and_sync, finish_sites_after_commit, next_callset_id, prepare_sites_for_commit,
     refresh_summaries_for_stripes, stripes_of, sync_contig_ploidy_kinds,
 };
+use crate::dosage_layer::{Dosages, Person};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, register_samples};
 use crate::store_meta::StoreMeta;
@@ -27,8 +28,9 @@ use crate::store_meta::StoreMeta;
 /// already have active callsets for `(modality, partition)` on strictly disjoint chromosomes (#40).
 ///
 /// Returns `Ok(Err(input))` when the subjects do not all match existing active callsets so normal
-/// ingest proceeds. Verifies stored sample identity, `--samples` matches/karyotypes, and strictly
-/// disjoint contigs before atomically replacing each callset via `change_callsets`.
+/// ingest proceeds. Verifies stored sample identity, absence of stored `WDOS` dosages (which are
+/// keyed by `CallsetId` and would otherwise be orphaned), `--samples` matches/karyotypes, and
+/// strictly disjoint contigs before replacing each callset via `change_callsets`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_append_disjoint_chromosomes(
     engine: &mut WarptileEngine,
@@ -81,6 +83,24 @@ pub(crate) async fn try_append_disjoint_chromosomes(
             )));
         }
         existing_slots.push((name.clone(), subject, active_cid));
+    }
+
+    // Never orphan stored imputed dosages (`WDOS` is keyed by active `CallsetId`).
+    let dosage_people = Dosages::open(&meta.dosages_dir())?.people();
+    if !dosage_people.is_empty() {
+        for (name, subject, old_cid) in &existing_slots {
+            if dosage_people.contains(&Person {
+                subject: *subject,
+                callset: *old_cid,
+            }) {
+                return Err(CoreError::Storage(format!(
+                    "active callset {} for subject {} (sample {name}) has stored imputed dosages; \
+                     sequential per-chromosome append would orphan those dosages — pass all \
+                     chromosome files together via `--input` or `--input-list` instead",
+                    old_cid.0, subject.0
+                )));
+            }
+        }
     }
 
     let (changes, new_planned, touched_subjects, per_callset) = build_appended_changes(
@@ -145,7 +165,7 @@ async fn build_appended_changes(
     let mut touched_subjects = Vec::with_capacity(existing_slots.len());
 
     // Stream incoming spooled callsets one sample at a time so old+new decoded capsules are never
-    // held simultaneously for the whole cohort; `change_callsets` + `flush` commits atomically.
+    // held simultaneously for the whole cohort; all validation runs before `change_callsets`.
     for (sample_name, subject, old_cid) in existing_slots {
         let Some(incoming) = callsets.next_callset(None)? else {
             return Err(CoreError::Codec(format!(

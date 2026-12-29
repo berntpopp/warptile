@@ -546,3 +546,51 @@ fn pgen_chrx_male_haploid_ukb_chrom_normalization_and_validation() {
         "expected multiallelic rejection, got: {err_multi}"
     );
 }
+
+#[test]
+fn sequential_chrom_append_refuses_to_orphan_stored_dosages() {
+    let store = Store::init(&["--plaintext"]);
+    let map = store.write(
+        "samples.tsv",
+        "sample\tsubject_id\tsex\nALICE\t1\tF\nBOB\t2\tM\nCAROL\t3\tF\n",
+    );
+    let chr1_ds = store.write(
+        "chr1_ds.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"DS\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr1\t100\trs1\tA\tG\t50\tPASS\t.\tGT:DS\t0/1:0.85\t0/0:0.12\t1/1:1.91\n",
+    );
+    let chr2_gt = store.write(
+        "chr2_gt.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##contig=<ID=chr2,length=242193529>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tALICE\tBOB\tCAROL\n\
+         chr2\t200\trs2\tG\tA\t50\tPASS\t.\tGT\t1/1\t0/1\t0/0\n",
+    );
+    store.run(
+        "ingest",
+        &["--input", &chr1_ds, "--samples", &map, "--dosages"],
+    );
+
+    // Sequential chr2 ingest without --dosages must fail rather than orphaning chr1's WDOS layer.
+    let err = store.fail("ingest", &["--input", &chr2_gt, "--samples", &map]);
+    assert!(
+        err.to_lowercase().contains("dosage"),
+        "expected dosage orphan guard error, got: {err}"
+    );
+
+    // Verify chr1's imputed dosages remain intact (PRS reflects fractional DS=0.85/0.12/1.91).
+    let weights = store.write("weights.tsv", "PGS1\tchr1\t100\tA\tG\t1.0\n");
+    let prs_out = store.path("prs.tsv");
+    let rep = store.run("prs", &["--weights", &weights, "--out", &prs_out]);
+    assert_eq!(rep["dosages"]["samples_with_dosages"], 3);
+    let prs_rows = parse_tsv(&fs::read_to_string(&prs_out).unwrap());
+    assert_eq!(prs_rows.len(), 3);
+    assert_close(&prs_rows[0]["PGS1"], "0.85", 1e-3, "ALICE chr1 dosage");
+    assert_close(&prs_rows[1]["PGS1"], "0.12", 1e-3, "BOB chr1 dosage");
+    assert_close(&prs_rows[2]["PGS1"], "1.91", 1e-3, "CAROL chr1 dosage");
+}
