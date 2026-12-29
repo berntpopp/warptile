@@ -5,9 +5,11 @@ mod analytics_input;
 mod annotation_effects;
 mod annotation_event;
 mod annotation_formats;
+mod annotation_gene_table;
 mod annotation_input;
 mod annotation_interner;
 mod annotation_layer;
+mod annotation_merge;
 mod annotation_numbers;
 mod annotation_parquet;
 mod annotation_read;
@@ -25,6 +27,7 @@ mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_gene_priors;
 mod args_pca;
 mod args_relatedness;
 mod args_roh;
@@ -102,6 +105,7 @@ mod gene_alleles;
 mod gene_files;
 mod gene_identity;
 mod gene_masks;
+mod gene_priors;
 mod gene_sets;
 mod gwas_models;
 mod gwas_summary;
@@ -313,7 +317,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
         Command::Pca(args) => cmd_pca::run_pca(&args).await,
         Command::Ancestry(args) => cmd_ancestry::run_ancestry(&args).await,
         Command::SexCheck(args) => cmd_sex::run_sex_check(&args).await,
-        Command::GeneTest(args) => cmd_gene_test::run_gene_test(&args).await,
+        Command::GeneTest(mut args) => cmd_gene_test::run_gene_test(&mut args).await,
         Command::MetaGene(args) => cmd_meta::run_meta_gene(&args),
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
         Command::DeNovo(args) => cmd_de_novo::run_de_novo(&args).await,

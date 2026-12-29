@@ -50,7 +50,26 @@ windows. Windows without an annotated allele are left out.
 5. From version 2: `varint` count of text fields, each `str` name and `u8` place of the dictionary: 1 if
    it follows here, 0 if each block has its own.
 6. Version 3 only: per numeric column, `u8` rule: 0 largest, 1 smallest, 2 nearest to zero, where of two at
-   the same distance the positive one counts. Nothing follows.
+   the same distance the positive one counts.
+7. Optional gene-level field block (`GFLD`, present iff bytes remain after section 4/5/6 in versions 1–3):
+   - `magic`: 4 bytes `GFLD`
+   - `version`: `u8` (`1`)
+   - `n_num_cols`: `varint` count of gene-level numeric columns (`<= 1024`), each:
+     - `str` column name (non-empty, unique, must not collide with variant-level columns)
+     - `genes.len()` IEEE-754 little-endian `f32` values (`NaN` = missing), indexed by `GeneId`
+   - `n_text_cols`: `varint` count of gene-level text columns (`<= 1024`), each:
+     - `str` column name (non-empty, unique, must not collide with variant-level or numeric columns)
+     - `dict_len`: `varint` count of dictionary values (`<= 1,048,576`), followed by `dict_len` `str`
+       entries (non-empty UTF-8, strictly ascending by bytes)
+     - `genes.len()` little-endian `u32` indices into the dictionary (`u32::MAX` = missing), indexed by
+       `GeneId`
+
+   When no gene-level fields are attached, section 7 is omitted completely, preserving 100%
+   byte-for-byte compatibility with existing v1–v3 `.wann` files. Attaching a gene-level table via
+   `warptile annotate --gene-table` rewrites only the header (keeping the file magic, block magic,
+   and all compressed window blocks untouched). Readers expose gene-level numeric and text columns
+   transparently after variant-level columns for `--where`, `--mask-where`, `--mask`, `query`,
+   `fields`, `inspect`, and `gene-test --gene-priors`.
 
 A dictionary is a `varint` count of values, then each value as `varint` length and UTF-8 bytes. Values
 are not empty and strictly ascend by their bytes, so a text is found by binary search.
@@ -188,3 +207,12 @@ for numbers of version 1. The rules of versions 1 and 2 are those of the names.
 - The path is only in the layer and in `inspect`; `--run-record` leaves it out.
 - `alleles_in_store` stays as it is when alleles are erased, so the number of alleles added since, which
   `fields` and `inspect` show, can then be too small.
+
+## Additive variant-score merge (`--merge`)
+
+`warptile annotate --merge --name NAME --input FILE... --fields ... [--text-fields ...]` merges new
+or updated variant-level numeric/text columns onto an existing `.wann` layer window-by-window in
+bounded streaming RAM without altering existing transcripts, consequences, genes, untouched variant
+columns, gene-level columns (`GFLD`), or VEP provenance (`origin.vep`). Merged provenance entries are
+appended to `origin.merged`, and the replacement `.wann` file is committed atomically via temp file +
+`fsync` + rename.

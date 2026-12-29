@@ -8,8 +8,8 @@ use crate::args::{ConsequenceArg, StoreAccessArgs};
 
 /// Arguments for `warptile annotate`.
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("import").args(["input", "refresh", "vep"]).multiple(true)))]
-#[command(group(ArgGroup::new("annotator").args(["input", "vep"])))]
+#[command(group(ArgGroup::new("import").args(["input", "refresh", "vep", "gene_table"]).multiple(true)))]
+#[command(group(ArgGroup::new("annotator").args(["input", "vep", "gene_table"])))]
 pub struct AnnotateArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -36,8 +36,21 @@ pub struct AnnotateArgs {
     /// Import the annotation `--name` again, with the options of the last import and from the same
     /// files. Do so after alleles were added to the store, and if a command says that an older version
     /// wrote the annotation. `--input` names the files if they are not where they were.
-    #[arg(long, conflicts_with_all = ["allele", "contig", "consequence", "fields", "text_fields", "transcripts_with"])]
+    #[arg(long, conflicts_with_all = ["allele", "contig", "consequence", "fields", "text_fields", "transcripts_with", "gene_table", "merge"])]
     pub refresh: bool,
+    /// Join a gene-level annotation TSV (plain or gzipped) onto an existing annotation layer in
+    /// place without rewriting per-window allele payloads. Use with `--fields` / `--text-fields`.
+    #[arg(long, value_name = "TSV", conflicts_with_all = ["input", "vep", "refresh", "merge", "allele", "contig", "consequence", "transcripts_with"])]
+    pub gene_table: Option<PathBuf>,
+    /// Gene identifier column in `--gene-table` (default: auto-detect `SYMBOL`, `GENE`,
+    /// `HGNC_SYMBOL`, `GENE_ID`, or `ENSEMBL_GENE_ID`).
+    #[arg(long, value_name = "COL", requires = "gene_table")]
+    pub gene_key: Option<String>,
+    /// Merge new or updated variant-level `--fields` / `--text-fields` from `--input` onto an
+    /// existing annotation layer without overwriting existing transcripts, consequences, genes, or
+    /// provenance.
+    #[arg(long, requires = "input", conflicts_with_all = ["vep", "refresh", "gene_table", "allele", "contig", "consequence"])]
+    pub merge: bool,
     /// Name of the annotation. Importing under the same name again replaces it.
     #[arg(long, default_value = "default", requires = "import")]
     pub name: String,
@@ -72,7 +85,7 @@ pub struct AnnotateArgs {
         long,
         value_enum,
         value_delimiter = ',',
-        required_unless_present_any = ["input", "refresh", "vep"]
+        required_unless_present_any = ["input", "refresh", "vep", "gene_table"]
     )]
     pub consequence: Vec<ConsequenceArg>,
 }

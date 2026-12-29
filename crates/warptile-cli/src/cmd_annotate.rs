@@ -48,6 +48,12 @@ pub async fn run_annotate(args: &AnnotateArgs) -> Result<serde_json::Value, Core
 }
 
 async fn annotate(args: &AnnotateArgs) -> Result<serde_json::Value, CoreError> {
+    if args.gene_table.is_some() {
+        return crate::annotation_gene_table::run_gene_table(args).await;
+    }
+    if args.merge {
+        return crate::annotation_merge::run_merge(args).await;
+    }
     if args.refresh || args.vep.is_some() || !args.input.is_empty() {
         return import(args).await;
     }
@@ -162,6 +168,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         rules: plan.rules,
         has_united_numbers: false,
         ignores_rules: false,
+        ..LayerHeader::default()
     };
     let bytes = write_layer(&dir, &args.name, &header, &windows)?;
     Ok(build_import_report(
@@ -214,7 +221,8 @@ fn build_import_report(
 fn plan(args: &AnnotateArgs, dir: &Path) -> Result<ImportPlan, CoreError> {
     if args.refresh {
         let layer = AnnotationLayer::require_any(dir, &args.name)?;
-        return plan_refresh(dir, &args.name, &layer.header, &args.input, sha256_of);
+        let header = layer.header.without_gene_fields();
+        return plan_refresh(dir, &args.name, &header, &args.input, sha256_of);
     }
     let names = args.fields.iter().map(|f| NumberRule::split(f));
     let rules = names.clone().map(|(_, rule)| rule);
