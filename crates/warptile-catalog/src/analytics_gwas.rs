@@ -479,8 +479,8 @@ impl WarptileEngine {
     }
 
     fn gwas_sites(&self, plan: &GwasPlan, region: GwasRegion) -> Result<Vec<GwasSite>, CoreError> {
-        let mut out = Vec::new();
-        let windows = self.gwas_windows(region);
+        self.query_context().ensure_hydrated()?;
+        let (mut out, windows) = (Vec::new(), self.gwas_windows(region));
         let map = |&w: &WindowId| self.gwas_window(plan, region, w, None);
         map_in_order(&windows, map, |part| {
             out.extend(part);

@@ -430,7 +430,7 @@ impl WarptileEngine {
     /// Returns `.wtl` storage or decoding errors, and [`CoreError::Codec`] if a window of alleles needs
     /// more than half of the free memory.
     pub fn prune(&self, plan: &SitePlan, pruning: &Pruning) -> Result<Pruned, CoreError> {
-        let windows = self.common_windows(plan);
+        let windows = self.common_windows(plan)?;
         if windows.is_empty() {
             return Ok(Pruned::default());
         }

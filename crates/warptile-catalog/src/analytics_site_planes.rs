@@ -198,27 +198,28 @@ impl SitePlan {
 
 impl WarptileEngine {
     /// Windows on autosomes with alleles of `plan`.
-    pub(crate) fn common_windows(&self, plan: &SitePlan) -> Vec<WindowId> {
+    pub(crate) fn common_windows(&self, plan: &SitePlan) -> Result<Vec<WindowId>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut windows = self.gwas_windows(plan.region);
         windows.retain(|w| ctx.manifest.contig_kind(w.contig) == ContigPloidyKind::Autosome);
         if let Some(alleles) = &plan.alleles {
             windows.retain(|w| alleles.contains_key(w));
         }
-        windows
+        Ok(windows)
     }
 
     /// Number of the alleles of `plan` that it reads.
-    pub(crate) fn alleles_read(&self, plan: &SitePlan) -> usize {
+    pub(crate) fn alleles_read(&self, plan: &SitePlan) -> Result<usize, CoreError> {
         let range = plan.region.range();
         let is_read = |uid: &&AlleleUid| {
             allele_linear_locus(uid).is_some_and(|(_, pos, _)| range.contains(&pos))
         };
-        let windows = self.common_windows(plan).into_iter();
+        let windows = self.common_windows(plan)?.into_iter();
         let alleles = windows.filter_map(|window| plan.alleles.as_ref()?.get(&window));
-        alleles
+        Ok(alleles
             .map(|here| here.iter().filter(is_read).count())
-            .sum()
+            .sum())
     }
 
     /// What `make` finds at the positions of `window` that have one alternative allele, ascending.

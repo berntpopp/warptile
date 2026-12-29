@@ -91,7 +91,9 @@ impl<'a> Sites<'a> {
         modality: Option<ModalitySlot>,
         memory: u64,
     ) -> Result<Self, CoreError> {
-        let manifest = engine.query_context().manifest;
+        let ctx = engine.query_context();
+        ctx.ensure_hydrated()?;
+        let manifest = ctx.manifest;
         let mut windows = engine.gwas_windows(GwasRegion::default());
         windows.retain(|w| manifest.contig_kind(w.contig) == ContigPloidyKind::Autosome);
         let (parts, most) = cut(&windows, options.max_sites);

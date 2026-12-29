@@ -183,6 +183,33 @@ async fn v9_directory_preserves_live_packs_on_gc_and_lazy_open_does_zero_l1_gets
             .is_err()
     );
     assert!(lazy.mitochondrial_fractions(&[], None, 0.01).is_err());
+    let plan = warptile_catalog::SitePlan::new(vec![s2], None).unwrap();
+    assert!(
+        lazy.prune(
+            &plan,
+            &warptile_catalog::Pruning {
+                limits: warptile_catalog::SiteLimits {
+                    min_maf: 0.01,
+                    min_call_rate: 0.9,
+                },
+                window: warptile_catalog::PruneWindow::Bases(50_000),
+                max_r2: 0.2,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        lazy.clump(
+            plan,
+            &std::collections::BTreeMap::new(),
+            &warptile_catalog::ClumpRule {
+                index_p: 1e-5,
+                bases: 250_000,
+                min_r2: 0.1,
+            },
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]

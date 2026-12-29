@@ -315,7 +315,7 @@ impl WarptileEngine {
         let people = plan.subjects().len();
         let batch = plan.batch();
         let mut waiting: Vec<Scaled> = Vec::with_capacity(batch);
-        let windows = self.common_windows(plan);
+        let windows = self.common_windows(plan)?;
         let (mut nth, mut skip) = start;
         map_few_in_order(
             windows.get(nth..).unwrap_or_default(),
