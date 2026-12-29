@@ -32,6 +32,7 @@ pub use super::bulk_stream_types::{
 };
 use super::held_capsules::HeldCapsules;
 use super::io_helpers::init_sample_capsules;
+use super::locus_bcf::LocusDirectState;
 use super::open_facts::{OpenFacts, ParsedChunk, finish_chunks};
 use super::pipeline::{for_each_batch, produce_ahead};
 use super::sample_slots::SampleSlots;
@@ -79,6 +80,8 @@ enum ColumnarState {
 struct StreamChunkState {
     capsules: Vec<(String, WarpCapsuleData)>,
     chunk_buffers: Vec<SampleChunkBuffer>,
+    /// Zero-capsule direct-fact state used whenever `storage_profile.is_locus_only()` (#69).
+    locus_direct: Option<LocusDirectState>,
     held: HeldCapsules,
     max_open_records: usize,
     run_states: Vec<CallabilityRun>,
@@ -93,6 +96,7 @@ struct StreamChunkState {
     raw_sections: bool,
     storage_profile: StorageProfile,
     min_dp: u32,
+    min_witness_ad: u16,
     chunks_emitted: usize,
     total_records: usize,
     total_ref_blocks: usize,
@@ -107,13 +111,13 @@ impl StreamChunkState {
         capsules: Vec<(String, WarpCapsuleData)>,
         cfg: StreamingBulkConfig,
         storage_profile: StorageProfile,
-        min_dp: u32,
+        (min_dp, min_witness_ad): (u32, u16),
         encrypted: bool,
         spool_dir: Option<PathBuf>,
-    ) -> Self {
+    ) -> Result<Self, CoreError> {
         let n = capsules.len();
         let raw_sections = cfg.raw_sections_for_pack && !encrypted;
-        let callsets_meta = capsules
+        let callsets_meta: Vec<StreamedCallsetMeta> = capsules
             .iter()
             .map(|(name, d)| StreamedCallsetMeta {
                 sample_name: name.clone(),
@@ -124,13 +128,37 @@ impl StreamChunkState {
                 header_template_sha256: d.header_template_sha256,
             })
             .collect();
-        let chunk_buffers = (0..n).map(|_| SampleChunkBuffer::default()).collect();
-        Self {
+        let is_locus = storage_profile.is_locus_only();
+        // On locus-only profiles (`locus-bcf`/`locus-gt`), never retain per-sample
+        // `WarpCapsuleData` or `SampleChunkBuffer`s (#69).
+        let (capsules, chunk_buffers, locus_direct, run_states) = if is_locus {
+            (
+                Vec::new(),
+                Vec::new(),
+                Some(LocusDirectState::new(&callsets_meta)?),
+                Vec::new(),
+            )
+        } else {
+            let chunk_buffers = (0..n).map(|_| SampleChunkBuffer::default()).collect();
+            (
+                capsules,
+                chunk_buffers,
+                None,
+                vec![CallabilityRun::bridging(false); n],
+            )
+        };
+        Ok(Self {
             capsules,
             chunk_buffers,
+            locus_direct,
             max_open_records: cfg.max_open_records,
-            held: HeldCapsules::new(n, spool_dir, cfg.max_held_bytes, raw_sections),
-            run_states: vec![CallabilityRun::bridging(false); n],
+            held: HeldCapsules::new(
+                if is_locus { 0 } else { n },
+                spool_dir,
+                cfg.max_held_bytes,
+                raw_sections,
+            ),
+            run_states,
             callsets_meta,
             sites: SiteIndex::default(),
             spillover: BTreeMap::new(),
@@ -141,13 +169,14 @@ impl StreamChunkState {
             raw_sections,
             storage_profile,
             min_dp,
+            min_witness_ad,
             chunks_emitted: 0,
             total_records: 0,
             total_ref_blocks: 0,
             columns: ColumnQueue::default(),
             columnar_state: ColumnarState::Fresh,
             site_list: None,
-        }
+        })
     }
 
     /// Numbers the lines of the file, and lets the capsules refer to them.
@@ -181,6 +210,9 @@ impl StreamChunkState {
     }
 
     fn open_rows(&self) -> usize {
+        if let Some(direct) = &self.locus_direct {
+            return direct.open_items();
+        }
         self.capsules
             .iter()
             .map(|(_, c)| c.records.len().saturating_add(c.ref_blocks.len()))
@@ -232,21 +264,36 @@ impl StreamChunkState {
             return Ok(());
         }
         let min_dp = self.min_dp;
+        let min_witness_ad = self.min_witness_ad;
         let raw_sections = self.raw_sections;
         let skip_sealing = self.storage_profile.is_locus_only();
-        let outs: Vec<SampleChunkOut> = self
-            .capsules
-            .par_iter_mut()
-            .zip(&mut self.chunk_buffers)
-            .zip(self.held.parts_mut())
-            .map(|(((_, c), b), held)| {
-                drain_sample_chunk(c, b, held, min_dp, cryptor, raw_sections, skip_sealing)
-            })
-            .collect::<Result<_, _>>()?;
-        self.held.bound_memory()?;
-        for run in &mut self.run_states {
-            run.stop();
-        }
+        let outs: Vec<SampleChunkOut> = if let Some(direct) = &mut self.locus_direct {
+            direct.drain_chunk(min_dp, min_witness_ad)?
+        } else {
+            let outs = self
+                .capsules
+                .par_iter_mut()
+                .zip(&mut self.chunk_buffers)
+                .zip(self.held.parts_mut())
+                .map(|(((_, c), b), held)| {
+                    drain_sample_chunk(
+                        c,
+                        b,
+                        held,
+                        min_dp,
+                        min_witness_ad,
+                        cryptor,
+                        raw_sections,
+                        skip_sealing,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            self.held.bound_memory()?;
+            for run in &mut self.run_states {
+                run.stop();
+            }
+            outs
+        };
         let ctg = self.active_windows.iter().next().map(|w| w.contig);
         let max_idx = self.active_windows.iter().map(|w| w.window_idx).max();
         let spills = |win: WindowId| {
@@ -310,8 +357,14 @@ impl StreamChunkState {
         on_chunk(parsed)
     }
 
-    /// Packs the records of unfinished windows if they take too much memory.
+    /// Packs or drains open records of unfinished windows if they exceed `max_open_records`.
+    ///
+    /// On locus-only profiles (`skip_sealing == true`), never packs discarded `CapsuleVariantRecord`s
+    /// into Zstd buffers, and bounds rare exotic fallback records directly into facts (#69).
     fn bound_records(&mut self) -> Result<(), CoreError> {
+        if let Some(direct) = &mut self.locus_direct {
+            return direct.bound_fallback(self.max_open_records, self.min_dp, self.min_witness_ad);
+        }
         let open: usize = self.capsules.iter().map(|(_, c)| c.records.len()).sum();
         if open <= self.max_open_records {
             return Ok(());
@@ -480,10 +533,10 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         capsules,
         config,
         profile,
-        options.min_dp,
+        (options.min_dp, options.effective_min_witness_ad()),
         cryptor.is_some(),
         spool_dir,
-    );
+    )?;
     provision_batch_keks_if_needed(cryptor, profile, &state.callsets_meta)?;
     let list_cells = config.columnar
         && profile.is_locus_only()

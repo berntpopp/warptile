@@ -29,6 +29,7 @@ use super::genotype::GtKind;
 use super::held_capsules::HeldParts;
 use super::sample_slots::SampleSlots;
 use super::sv::compute_spanning_deletion;
+use super::swar_transpose::sort_samples_swar;
 
 /// Facts of windows that are still being read, by stripe.
 pub(super) type StripeFacts = BTreeMap<SubjectStripeId, Vec<Fact>>;
@@ -261,7 +262,15 @@ struct Totals {
 }
 
 /// Finds the samples to replay and the no-calls, as sample and line, of all samples.
+///
+/// When `lines` and `samples` are large enough to benefit from bit-matrix transposition, packs
+/// per-line missingness into 64-line slabs and applies [`transpose_rows_to_cols`] (`64x64` SWAR)
+/// to emit each 64-line slab in ascending `(sample, line)` order (merged by `no_calls.sort_unstable()`
+/// when a window exceeds 64 lines) (#23).
 fn sort_samples(lines: &[ParsedLine<'_>], samples: usize) -> (Vec<bool>, Vec<(u32, usize)>) {
+    if lines.len() >= 16 && samples >= 64 {
+        return sort_samples_swar(lines, samples);
+    }
     let mut replayed = vec![false; samples];
     let mut no_calls = Vec::new();
     let numbered: Vec<(usize, &ParsedLine<'_>)> = lines.iter().enumerate().collect();
@@ -601,11 +610,13 @@ fn replay(
     process_one_sample(lines, ctx, index, &mut capsule, &mut run)?;
     let mut unused = SampleChunkBuffer::default();
     let min_dp = ctx.options.min_dp;
+    let min_witness_ad = ctx.options.effective_min_witness_ad();
     let (_, records, blocks, facts) = drain_sample_chunk(
         &mut capsule,
         &mut unused,
         &mut HeldParts::default(),
         min_dp,
+        min_witness_ad,
         None,
         false,
         true,

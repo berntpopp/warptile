@@ -103,9 +103,9 @@ pub(super) struct RefQuality {
 }
 
 impl Cell {
-    /// The cell of a line with `alleles` alleles.
+    /// The cell of a line with `alleles` alleles and witness read threshold `min_witness_ad`.
     #[inline]
-    pub(super) fn new(values: &CellValues, alleles: u32) -> Self {
+    pub(super) fn new(values: &CellValues, alleles: u32, min_witness_ad: u16) -> Self {
         let CellValues {
             gt, dp, ref reads, ..
         } = *values;
@@ -141,7 +141,7 @@ impl Cell {
         };
         set(
             ALT_READS,
-            reads.most_alt > 0 && is_witness_depth(reads.most_alt, total),
+            reads.most_alt > 0 && is_witness_depth(reads.most_alt, total, min_witness_ad),
         );
         Self {
             gt,
@@ -175,6 +175,26 @@ impl Cell {
     /// `true` if `DP` is above 0.
     pub(super) const fn has_depth(self) -> bool {
         self.has(HAS_DEPTH)
+    }
+
+    /// `true` if `AD` may support an alternate allele meeting the witness threshold.
+    pub(super) const fn has_alt_reads(self) -> bool {
+        self.has(ALT_READS)
+    }
+
+    /// `true` if any value is unusual (missing/out-of-range/malformed).
+    pub(super) const fn is_unusual(self) -> bool {
+        self.has(UNUSUAL)
+    }
+
+    /// Reported `GQ`, `None` if missing.
+    pub(super) const fn gq_opt(self) -> Option<u8> {
+        if self.has(NO_GQ) { None } else { Some(self.gq) }
+    }
+
+    /// Reported `MIN_DP` or `DP`, `None` if missing.
+    pub(super) fn depth_opt(self) -> Option<u32> {
+        (!self.has(NO_DEPTH)).then(|| u32::from(self.depth))
     }
 
     /// `true` if `GQ`, `DP`, or `MIN_DP` is present on this cell.

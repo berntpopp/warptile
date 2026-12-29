@@ -43,6 +43,25 @@ pub(super) enum Added {
     Columns(ColumnarWindow, Option<Vec<Fact>>),
 }
 
+impl Added {
+    /// Estimated in-memory byte footprint of incoming window work so fresh stores (`tile_bytes == 0`)
+    /// still split large batches cleanly against [`GROUP_BYTES`] (#69).
+    fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Facts(facts) => {
+                u64::try_from(facts.len().saturating_mul(size_of::<Fact>())).unwrap_or(u64::MAX)
+            }
+            Self::Columns(cols, others) => {
+                let col_bytes = u64::try_from(cols.bytes()).unwrap_or(u64::MAX);
+                let other_bytes = others.as_ref().map_or(0, |f| {
+                    u64::try_from(f.len().saturating_mul(size_of::<Fact>())).unwrap_or(u64::MAX)
+                });
+                col_bytes.saturating_add(other_bytes)
+            }
+        }
+    }
+}
+
 /// Validated data of one window, ready for compaction.
 pub(super) enum Prepared {
     Facts(Vec<Fact>),
@@ -346,12 +365,14 @@ impl BulkWindowIngestSession {
         while work.peek().is_some() {
             let mut group = Vec::new();
             let mut bytes = 0_u64;
-            while bytes < GROUP_BYTES
+            while (group.is_empty() || bytes < GROUP_BYTES)
                 && group.len() < GROUP_WINDOWS
                 && let Some(next) = work.next()
             {
                 let tile = engine.partitions.tile_stripe_ref(next.window, next.stripe);
-                bytes = bytes.saturating_add(tile.map_or(0, StripeStateRef::tile_bytes));
+                let stored = tile.map_or(0, StripeStateRef::tile_bytes);
+                let incoming = next.added.estimated_bytes();
+                bytes = bytes.saturating_add(stored.saturating_add(incoming));
                 group.push(next);
             }
             if group.iter().any(|w| self.waits(w.stripe, w.window)) {

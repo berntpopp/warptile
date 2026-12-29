@@ -78,6 +78,7 @@ impl BcfColumns {
         format: &FormatLayout,
         alleles: u32,
         depth: Option<u32>,
+        min_witness_ad: u16,
     ) -> Samples<'_> {
         let mut cells = Vec::with_capacity(self.samples);
         let mut values = [CellValues::missing(depth); SAMPLES_AT_ONCE];
@@ -93,7 +94,11 @@ impl BcfColumns {
                     kind => self.read_values(column, kind, *role, start, values),
                 }
             }
-            cells.extend(values.iter().map(|values| Cell::new(values, alleles)));
+            cells.extend(
+                values
+                    .iter()
+                    .map(|values| Cell::new(values, alleles, min_witness_ad)),
+            );
         }
         Samples::of_record(cells, self)
     }

@@ -78,34 +78,73 @@ impl OpenFacts {
     }
 
     /// One list per tile.
-    fn merge(self) -> FactMap {
-        // Facts take much memory, so the lists get their final size at once.
-        let lists = self.sizes.into_iter();
-        let mut merged: FactMap = lists
-            .map(|(key, count)| (key, Vec::with_capacity(count)))
-            .collect();
+    ///
+    /// Drains per-sample vectors stripe-by-stripe in parallel without pre-allocating every
+    /// destination `Vec` while all source `self.samples` buffers are still live (eliminating
+    /// the 2x RSS spike during multi-sample flush, #69).
+    fn merge(mut self) -> FactMap {
+        let mut by_stripe: BTreeMap<SubjectStripeId, Vec<Vec<(WindowId, Fact)>>> = BTreeMap::new();
         for (stripe, facts) in self.samples {
-            let mut facts = facts.into_iter().peekable();
-            while let Some(&(window, _)) = facts.peek() {
-                let same = std::iter::from_fn(|| facts.next_if(|(w, _)| *w == window));
-                let list = merged.entry((stripe, window)).or_default();
-                list.extend(same.map(|(_, fact)| fact));
+            if !facts.is_empty() {
+                by_stripe.entry(stripe).or_default().push(facts);
             }
         }
-        for (key, mut facts) in self.earlier {
-            let list = merged.entry(key).or_default();
-            settle_ploidy(&mut facts, list);
-            if list.len() < facts.len() {
-                std::mem::swap(list, &mut facts);
-            }
-            list.extend(facts);
-            cut_stars_at_no_calls(list);
+        let mut earlier_by_stripe: BTreeMap<SubjectStripeId, Vec<(WindowId, Vec<Fact>)>> =
+            BTreeMap::new();
+        for ((stripe, window), facts) in self.earlier {
+            earlier_by_stripe
+                .entry(stripe)
+                .or_default()
+                .push((window, facts));
+            by_stripe.entry(stripe).or_default();
         }
-        merged.par_iter_mut().for_each(|((_, window), facts)| {
-            settle_phase(*window, facts);
-            attach_coverage(facts, self.coverage.get(window));
-        });
-        merged
+        let coverage = &self.coverage;
+        let sizes = &self.sizes;
+        let per_stripe: Vec<Vec<(Key, Vec<Fact>)>> = by_stripe
+            .into_iter()
+            .map(|(stripe, samples)| {
+                let earlier = earlier_by_stripe.remove(&stripe).unwrap_or_default();
+                (stripe, samples, earlier)
+            })
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(stripe, mut samples, earlier)| {
+                let mut stripe_map: BTreeMap<WindowId, Vec<Fact>> = BTreeMap::new();
+                // Drain samples from the back so each sample's Vec is freed immediately upon move.
+                while let Some(facts) = samples.pop() {
+                    let mut iter = facts.into_iter().peekable();
+                    while let Some(&(window, _)) = iter.peek() {
+                        let same = std::iter::from_fn(|| iter.next_if(|(w, _)| *w == window));
+                        let list = stripe_map.entry(window).or_insert_with(|| {
+                            let hint = sizes.get(&(stripe, window)).copied().unwrap_or(0);
+                            Vec::with_capacity(hint.min(4096))
+                        });
+                        list.extend(same.map(|(_, fact)| fact));
+                    }
+                }
+                drop(samples);
+                for (window, mut facts) in earlier {
+                    let list = stripe_map.entry(window).or_default();
+                    settle_ploidy(&mut facts, list);
+                    if list.len() < facts.len() {
+                        std::mem::swap(list, &mut facts);
+                    }
+                    list.extend(facts);
+                    cut_stars_at_no_calls(list);
+                }
+                let mut items: Vec<(Key, Vec<Fact>)> = stripe_map
+                    .into_iter()
+                    .map(|(window, facts)| ((stripe, window), facts))
+                    .collect();
+                items.par_iter_mut().for_each(|((_, window), facts)| {
+                    settle_phase(*window, facts);
+                    attach_coverage(facts, coverage.get(window));
+                });
+                items
+            })
+            .collect();
+        self.sizes.clear();
+        per_stripe.into_iter().flatten().collect()
     }
 }
 

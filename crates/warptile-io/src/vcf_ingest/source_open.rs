@@ -65,9 +65,9 @@ pub(super) fn open_path_with_regions(
 
     if !regions.is_empty() {
         let mut header_src = if is_bcf {
-            VariantSource::bcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
+            VariantSource::bcf_of(Pieces::compressed_hashed(file))?
         } else {
-            VariantSource::vcf_of(Pieces::plain(bgzf::io::Reader::new(file)))?
+            VariantSource::vcf_of(Pieces::compressed_hashed(file))?
         };
         let header_contigs = header_contig_names(&header_src.header);
         validate_regions_against_header(regions, &header_contigs)?;

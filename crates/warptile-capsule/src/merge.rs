@@ -99,8 +99,33 @@ pub(crate) fn join_chunks(
     raw_sections: bool,
     input_raw: bool,
 ) -> Result<Vec<SealedContigChunk>, CoreError> {
+    join_chunks_with(data, chunks, cryptor, raw_sections, input_raw, true)
+}
+
+/// Joins chronologically ordered raw chunks of the same contig without requiring distinct `u16`
+/// input `chunk_ord`s (M-1: prevents `u16` chunk-ordinal overflow on biobank-scale multi-million
+/// variant dual-axis streaming ingests).
+pub(crate) fn join_raw_chunks_in_order(
+    data: &WarpCapsuleData,
+    chunks: Vec<SealedContigChunk>,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    raw_sections: bool,
+) -> Result<Vec<SealedContigChunk>, CoreError> {
+    join_chunks_with(data, chunks, cryptor, raw_sections, true, false)
+}
+
+fn join_chunks_with(
+    data: &WarpCapsuleData,
+    chunks: Vec<SealedContigChunk>,
+    cryptor: Option<&dyn EnvelopeCryptor>,
+    raw_sections: bool,
+    input_raw: bool,
+    validate_ords: bool,
+) -> Result<Vec<SealedContigChunk>, CoreError> {
     validate_raw_and_encrypted(raw_sections, cryptor.is_some())?;
-    let _ = validate_and_sum_chunks(&chunks)?;
+    if validate_ords {
+        let _ = validate_and_sum_chunks(&chunks)?;
+    }
     let open_encrypted = !input_raw && cryptor.is_some();
     let open_ctx = SectionCtx {
         callset: data.callset_id,
@@ -197,4 +222,57 @@ pub(crate) fn join_chunks(
         joined.seal(data, seal_ctx, &mut out)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use warptile_core::{
+        CallabilityBand, CallsetId, ContigId, GlobalSubjectId, ModalitySlot, RefBlockAttrs,
+        ReferenceBlockInterval,
+    };
+
+    use crate::{CapsuleMode, WarpCapsuleData, WarpCapsuleReader, WarpCapsuleWriter};
+
+    #[test]
+    fn m1_join_raw_chunks_in_order_handles_over_65535_spills_without_u16_overflow() {
+        // Seal 66,000 tiny single-interval raw chunks (all chunk_ord=0, > u16::MAX) on contig 0
+        // and verify join_raw_chunks_in_order coalesces them cleanly without u16 overflow.
+        let template = WarpCapsuleData::new(
+            CallsetId(1),
+            GlobalSubjectId(1),
+            ModalitySlot::from_u8(0).unwrap(),
+            CapsuleMode::LosslessClinical,
+        );
+        let mut sample_block = template.clone();
+        sample_block.ref_blocks.push(ReferenceBlockInterval {
+            contig: ContigId(0),
+            start_0based: 0,
+            end_0based_excl: 1,
+            band: CallabilityBand::Band3HighPass,
+            min_dp: 20,
+            min_gq: 50,
+            attrs: RefBlockAttrs::default(),
+        });
+        let single_chunk = WarpCapsuleWriter::seal_chunks_from_data(
+            &sample_block,
+            None,
+            true,
+            &mut BTreeMap::new(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let total_spills = 66_000_usize;
+        let chunks = vec![single_chunk; total_spills];
+        let encoded =
+            WarpCapsuleWriter::join_raw_chunks_in_order(&template, chunks, None, false).unwrap();
+        let reader = WarpCapsuleReader::open(&encoded, None).unwrap();
+        let decoded = reader.read_contig(ContigId(0)).unwrap();
+        assert_eq!(decoded.ref_blocks.len(), total_spills);
+        // Final capsule directory has only ceil(66000 / 16384) = 5 chunks!
+        assert!(reader.directory().len() <= 8);
+    }
 }

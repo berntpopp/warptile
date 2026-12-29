@@ -2,6 +2,7 @@
 //! panic-free wire framing, and shared trait boundaries for Warptile.
 
 pub mod allele;
+pub mod allele_uid_inline;
 pub mod bits;
 pub mod c4gh;
 pub mod c4gh_primitives;
@@ -24,6 +25,9 @@ pub mod wire;
 pub use allele::{
     AlleleFlags, AllelePayload, AlleleUid, CoordSystemDigest, LocusAnchor, OrientedNodeStep,
     SvClaim, normalize_linear_allele, sha512t24u, sha512t24u_b64url,
+};
+pub use allele_uid_inline::{
+    AlleleUidEncoding, INLINE_ALLELE_TAG, InlineLinearAllele, MAX_INLINE_BASES_PER_SIDE,
 };
 pub use consequence::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
 pub use crash::crash_point;

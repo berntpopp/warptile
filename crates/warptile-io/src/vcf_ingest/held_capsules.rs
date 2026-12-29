@@ -33,7 +33,7 @@ const SPILL_AAD_DOMAIN: &[u8; 16] = b"WARPTILE_SPILL_1";
 
 /// Parts of one sample in memory.
 #[derive(Debug, Default)]
-pub(super) struct HeldParts {
+pub(crate) struct HeldParts {
     bytes: Vec<u8>,
     /// Size of the capsule so far.
     capsule_len: u64,
@@ -74,6 +74,7 @@ pub struct HeldCapsules {
     spill_cryptor: Option<ChaCha20EnvelopeCryptor>,
     max_held: usize,
     raw_sections: bool,
+    join_in_order: bool,
     next: usize,
 }
 
@@ -96,7 +97,7 @@ fn append_zeroizing(dst: &mut Vec<u8>, src: &[u8], wipe: bool) {
 }
 
 impl HeldParts {
-    pub(super) fn add(&mut self, part: &SealedContigChunk) -> Result<(), CoreError> {
+    pub(crate) fn add(&mut self, part: &SealedContigChunk) -> Result<(), CoreError> {
         let stored_len = length(part.stored.len())?;
         reserve_zeroizing(
             &mut self.bytes,
@@ -122,7 +123,7 @@ impl HeldParts {
         Ok(())
     }
 
-    pub(super) fn add_raw_for_encrypted(
+    pub(crate) fn add_raw_for_encrypted(
         &mut self,
         part: &SealedContigChunk,
     ) -> Result<(), CoreError> {
@@ -184,7 +185,7 @@ fn read_parts(mut bytes: &[u8]) -> Result<Vec<SealedContigChunk>, CoreError> {
 
 impl HeldCapsules {
     /// `raw_sections` tells whether the parts are not compressed yet.
-    pub(super) fn new(
+    pub(crate) fn new(
         samples: usize,
         directory: Option<PathBuf>,
         max_held: usize,
@@ -199,11 +200,19 @@ impl HeldCapsules {
             spill_cryptor: None,
             max_held,
             raw_sections,
+            join_in_order: false,
             next: 0,
         }
     }
 
-    pub(super) fn parts_mut(&mut self) -> &mut [HeldParts] {
+    /// Marks held parts as chronologically ordered raw chunks whose `chunk_ord`s may repeat
+    /// (`chunk_ord = 0`), coalescing and renumbering them per contig on completion (M-1).
+    pub(crate) const fn with_join_in_order(mut self, join_in_order: bool) -> Self {
+        self.join_in_order = join_in_order;
+        self
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> &mut [HeldParts] {
         &mut self.parts
     }
 
@@ -225,7 +234,7 @@ impl HeldCapsules {
     /// When store encryption is active, each spilled group frame is Zstd-compressed first and
     /// then AEAD-encrypted once under an ephemeral per-session ChaCha20-Poly1305 key so
     /// plaintext genotypes are never written to the spill file and ciphertext is never compressed.
-    pub(super) fn bound_memory(&mut self) -> Result<(), CoreError> {
+    pub(crate) fn bound_memory(&mut self) -> Result<(), CoreError> {
         let held: usize = self.parts.iter().map(|p| p.bytes.capacity()).sum();
         let Some(directory) = self.directory.as_ref().filter(|_| held > self.max_held) else {
             return Ok(());
@@ -283,7 +292,7 @@ impl HeldCapsules {
     }
 
     /// Ends the parts. `samples` have the rest of what the capsules contain.
-    pub(super) fn finish(&mut self, samples: Vec<(String, WarpCapsuleData)>) {
+    pub(crate) fn finish(&mut self, samples: Vec<(String, WarpCapsuleData)>) {
         self.samples = samples;
     }
 
@@ -360,6 +369,7 @@ impl HeldCapsules {
             .collect();
         self.next = self.next.saturating_add(count);
         let raw = self.raw_sections;
+        let join_in_order = self.join_in_order;
         samples
             .into_par_iter()
             .zip(bytes)
@@ -367,10 +377,11 @@ impl HeldCapsules {
             .map(|(((name, data), bytes), is_deferred_raw)| {
                 let parts = read_parts(&bytes)?;
                 drop(bytes);
-                // Deferred encrypted parts are raw unencrypted sections: join and compress +
-                // encrypt once here under the capsule's real DEK. Empty encrypted samples go
-                // through `join_chunks`; unencrypted parts stitch verbatim.
-                let capsule_bytes = if is_deferred_raw {
+                // Chronologically-ordered imputed streams spill raw chunks with `chunk_ord = 0`
+                // so per-contig spills never overflow `u16`; join & renumber them here (M-1).
+                let capsule_bytes = if join_in_order {
+                    WarpCapsuleWriter::join_raw_chunks_in_order(data, parts, cryptor, raw)?
+                } else if is_deferred_raw {
                     WarpCapsuleWriter::join_raw_chunks(data, parts, cryptor, raw)?
                 } else if cryptor.is_some() {
                     WarpCapsuleWriter::join_chunks(data, parts, cryptor, raw)?

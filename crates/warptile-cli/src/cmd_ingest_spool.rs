@@ -24,6 +24,7 @@ pub(super) async fn ingest_spooled_bulk(
     (planned, header_digests): (&[PlannedCallset], &[[u8; 32]]),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
     params: ResolvedIngestParams,
+    min_witness_ad: u16,
 ) -> Result<(u64, Vec<serde_json::Value>), CoreError> {
     let (m, part) = (params.modality, params.partition);
     let metas = planned
@@ -53,7 +54,8 @@ pub(super) async fn ingest_spooled_bulk(
                 let (cid, sid) = (item.data.callset_id, item.data.subject);
                 let stripe = sid.stripe_id()?;
                 let mut receipt = callset_receipt(&item, 0);
-                let sub = into_callset_submission(item);
+                let mut sub = into_callset_submission(item);
+                sub.min_witness_ad = min_witness_ad;
                 let facts = derive_callset_facts(&sub, min_dp)?;
                 if let Some(obj) = receipt.as_object_mut() {
                     obj.insert("added_events".to_owned(), facts.len().into());
@@ -106,6 +108,7 @@ pub(super) async fn stream_ingested_callsets(
     engine: &mut WarptileEngine,
     ingested: Vec<IngestedCallset>,
     params: ResolvedIngestParams,
+    min_witness_ad: u16,
 ) -> Result<Vec<serde_json::Value>, CoreError> {
     let (mut per_callset, skip_caps) = (
         Vec::with_capacity(ingested.len()),
@@ -114,6 +117,7 @@ pub(super) async fn stream_ingested_callsets(
     for item in ingested {
         let mut entry = callset_receipt(&item, 0);
         let mut sub = into_callset_submission(item);
+        sub.min_witness_ad = min_witness_ad;
         if skip_caps {
             sub.capsule_bytes.clear();
         }

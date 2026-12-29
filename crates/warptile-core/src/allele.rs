@@ -285,6 +285,21 @@ impl AlleleUid {
         anchor: &LocusAnchor,
         payload: &AllelePayload,
     ) -> Self {
+        if let (
+            LocusAnchor::Linear {
+                contig,
+                pos_0based,
+                ref_len,
+            },
+            AllelePayload::LinearAlt {
+                ref_bases,
+                alt_bases,
+            },
+        ) = (anchor, payload)
+            && usize::try_from(*ref_len).ok() == Some(ref_bases.len())
+        {
+            return Self::compute_linear(coord_system, *contig, *pos_0based, ref_bases, alt_bases);
+        }
         let mut w = WireWriter::with_capacity(128);
         w.write_raw(&coord_system.0);
         encode_anchor_for_hash(&mut w, anchor);
@@ -306,11 +321,42 @@ impl AlleleUid {
         ref_bases: &[u8],
         alt_bases: &[u8],
     ) -> Self {
+        let ref_len = u32::try_from(ref_bases.len()).unwrap_or(u32::MAX);
         let anchor = LocusAnchor::Linear {
             contig,
             pos_0based,
-            ref_len: u32::try_from(ref_bases.len()).unwrap_or(u32::MAX),
+            ref_len,
         };
+        // Zero-allocation stack path for SNVs and short indels (<= 58 total bases).
+        if ref_bases.len() < 128
+            && alt_bases.len() < 128
+            && ref_bases.len().saturating_add(alt_bases.len()) <= 58
+        {
+            let mut buf = [0_u8; 96];
+            let mut pos = 0_usize;
+            let mut push = |src: &[u8]| {
+                let end = pos.saturating_add(src.len());
+                if let Some(dst) = buf.get_mut(pos..end) {
+                    dst.copy_from_slice(src);
+                }
+                pos = end;
+            };
+            push(&coord_system.0);
+            push(&[1]);
+            push(&contig.0.to_le_bytes());
+            push(&pos_0based.to_le_bytes());
+            push(&ref_len.to_le_bytes());
+            push(&[1, u8::try_from(ref_bases.len()).unwrap_or(0)]);
+            push(ref_bases);
+            push(&[u8::try_from(alt_bases.len()).unwrap_or(0)]);
+            push(alt_bases);
+            let slice = buf.get(..pos).unwrap_or_default();
+            return Self {
+                coord_system,
+                anchor_sort_key: anchor.sort_key(),
+                vrs_digest: sha512t24u(slice),
+            };
+        }
         let mut w = WireWriter::with_capacity(64);
         w.write_raw(&coord_system.0);
         encode_anchor_for_hash(&mut w, &anchor);

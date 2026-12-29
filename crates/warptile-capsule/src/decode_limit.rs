@@ -19,8 +19,8 @@
 use std::mem::size_of;
 
 use warptile_core::{
-    AllelePayload, CapsuleVariantRecord, CoreError, OrientedNodeStep, ReferenceBlockInterval,
-    SpanningDeletionInterval, SubthresholdWitness,
+    AllelePayload, CapsuleVariantRecord, CoreError, ExtTagValue, OrientedNodeStep,
+    ReferenceBlockInterval, SpanningDeletionInterval, SubthresholdWitness,
 };
 
 use crate::format::CapsuleMode;
@@ -149,6 +149,31 @@ impl DecodeBudget {
     pub(crate) fn charge_filter(&mut self, filter: &[String]) -> Result<(), CoreError> {
         self.copied.charge(charged_copy(filter_bytes(filter)))
     }
+
+    /// Charges exact copied bytes of interned columnar tag tables, shared blocks, and tags
+    /// without subtracting [`FREE_COPY_BYTES`] per tag (prevents tiny-tag amplification, H-1).
+    pub(crate) fn charge_copied_exact(&mut self, bytes: u64) -> Result<(), CoreError> {
+        self.copied.charge(bytes)
+    }
+}
+
+/// Heap + inline memory charged for one interned string entry (`key` or `str_table` element).
+#[must_use]
+pub(crate) fn interned_str_bytes(s: &str) -> u64 {
+    as_u64(size_of::<String>()).saturating_add(as_u64(s.len()))
+}
+
+/// Heap + inline memory charged for one decoded `(key, ExtTagValue)` entry (H-1/H-2).
+#[must_use]
+pub(crate) fn tag_mem_bytes(key: &str, val: &ExtTagValue) -> u64 {
+    let base = as_u64(size_of::<(String, ExtTagValue)>()).saturating_add(as_u64(key.len()));
+    let extra = match val {
+        ExtTagValue::Str(s) => as_u64(s.len()),
+        ExtTagValue::IntVec(v) => as_u64(v.len()).saturating_mul(8),
+        ExtTagValue::FloatVec(v) => as_u64(v.len()).saturating_mul(4),
+        ExtTagValue::Flag | ExtTagValue::Int(_) | ExtTagValue::Float(_) => 0,
+    };
+    base.saturating_add(extra)
 }
 
 const fn charged_copy(bytes: u64) -> u64 {
@@ -184,6 +209,26 @@ fn filter_bytes(filter: &[String]) -> u64 {
         sum.saturating_add(as_u64(size_of::<String>()))
             .saturating_add(as_u64(name.len()))
     })
+}
+
+/// Returns `true` if encoding a `LosslessClinical` group with `LFLAG_COLUMNAR_EXT_TAGS` (whose
+/// total decoded tag/table/shared-block copies equal `columnar_tag_bytes`) stays within the
+/// default `COPY_RATIO` and `MAX_COPIED_GROUP_BYTES` limits for a group of at least
+/// `payload_len_lower_bound` bytes (H-2).
+pub(crate) fn fits_columnar_ext_tags(
+    input: &GroupInput<'_>,
+    payload_len_lower_bound: usize,
+    columnar_tag_bytes: u64,
+) -> bool {
+    let mut copied = columnar_tag_bytes;
+    for rec in &input.records {
+        copied = copied.saturating_add(charged_copy(payload_bytes(&rec.payload)));
+        copied = copied.saturating_add(charged_copy(filter_bytes(&rec.filter)));
+    }
+    let limit = as_u64(payload_len_lower_bound)
+        .saturating_mul(COPY_RATIO)
+        .min(MAX_COPIED_GROUP_BYTES);
+    copied <= limit
 }
 
 /// Returns `true` if a group encoded into `payload_len` bytes stays within the default rule

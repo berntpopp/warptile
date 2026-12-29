@@ -74,11 +74,13 @@ pub(super) type SampleChunkOut = (SubjectStripeId, usize, usize, Vec<(WindowId, 
 /// Drains `cap`'s accumulated records/blocks/spanning-deletions/witnesses for a completed window
 /// batch, derives index facts whose phase is still to be settled, and (unless `skip_capsule_sealing` is set for locus-only
 /// `StorageProfile`s) seals each contig group once into `buf` using `cap.mode`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drain_sample_chunk(
     cap: &mut WarpCapsuleData,
     buf: &mut SampleChunkBuffer,
     held: &mut HeldParts,
     min_dp: u32,
+    min_witness_ad: u16,
     cryptor: Option<&dyn EnvelopeCryptor>,
     raw_sections: bool,
     skip_capsule_sealing: bool,
@@ -94,6 +96,7 @@ pub(super) fn drain_sample_chunk(
     }
     let mut sub = CallsetSubmission::new(cap.callset_id, cap.subject, cap.modality, cap.partition);
     sub.header_template_sha256 = Some(cap.header_template_sha256);
+    sub.min_witness_ad = min_witness_ad;
     sub.records = recs;
     sub.ref_blocks = rbs;
     sub.spanning_deletions = spans;

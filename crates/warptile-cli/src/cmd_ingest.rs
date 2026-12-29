@@ -114,6 +114,7 @@ pub(crate) fn build_vcf_options(
         notes: Arc::default(),
         reference,
         regions,
+        min_witness_ad: args.min_witness_ad,
     })
 }
 
@@ -155,6 +156,7 @@ pub(crate) fn open_genome(path: Option<&Path>) -> Result<Option<Arc<ReferenceGen
 }
 
 /// Default ingest: every sample gets its capsule and its facts one after the other.
+#[allow(clippy::too_many_lines)]
 async fn ingest_vcf_by_callset(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -173,6 +175,12 @@ async fn ingest_vcf_by_callset(
         &mut meta.contigs,
     )?
     .without_info_in_rows();
+    if cap_cryptor.is_none()
+        && params.storage_profile.has_axis1_capsules()
+        && callsets.len() > FEW_CALLSETS
+    {
+        callsets = callsets.with_raw_sections(true);
+    }
     apply_scope_and_sync(engine, meta, args, params.modality)?;
 
     let planned: Vec<PlannedCallset> = callsets
@@ -201,6 +209,7 @@ async fn ingest_vcf_by_callset(
             cap_cryptor,
             args,
             params,
+            options.effective_min_witness_ad(),
             sample_map,
             &mut callsets,
             &incoming_sites,
@@ -230,6 +239,7 @@ async fn ingest_vcf_by_callset(
     )?;
     commit_scope_first(engine, args).await?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
+    let min_witness_ad = options.effective_min_witness_ad();
     let (committed_seq, per_callset) = if callsets.len() > FEW_CALLSETS {
         ingest_spooled_bulk(
             engine,
@@ -237,13 +247,15 @@ async fn ingest_vcf_by_callset(
             (&planned, &header_digests),
             cap_cryptor,
             params,
+            min_witness_ad,
         )
         .await?
     } else {
         let (mut per_callset, batch_size) = (Vec::with_capacity(callsets.len()), callset_batch());
         while !callsets.is_empty() {
             let batch = callsets.next_callset_batch(batch_size, cap_cryptor)?;
-            per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
+            per_callset
+                .extend(stream_ingested_callsets(engine, batch, params, min_witness_ad).await?);
         }
         (engine.flush().await?.seq.0, per_callset)
     };

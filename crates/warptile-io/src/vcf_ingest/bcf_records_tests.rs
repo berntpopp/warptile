@@ -166,8 +166,8 @@ fn assert_same_samples(columns: &BcfColumns, line: &str, header: &vcf::Header) {
             };
             let format = FormatLayout::parse(cols[8], &options, &info).unwrap();
             for (alleles, depth) in [(2, None), (3, Some(5))] {
-                let of_text = TextColumns::read(cols[9], &format, (3, alleles), depth).unwrap();
-                let of_record = columns.read(&format, alleles, depth);
+                let of_text = TextColumns::read(cols[9], &format, (3, alleles), depth, 1).unwrap();
+                let of_record = columns.read(&format, alleles, depth, 1);
                 for sample in 0..4 {
                     let cell = of_text.cell(sample);
                     assert_eq!(of_record.cell(sample), cell, "{line}");

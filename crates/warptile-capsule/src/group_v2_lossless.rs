@@ -1,5 +1,8 @@
 //! Lossless Clinical columnar `SoA` record call lanes for contig group v2.
 
+#[path = "group_v2_lossless_tags.rs"]
+pub(crate) mod tags;
+
 use std::collections::HashMap;
 
 use warptile_core::wire::{WireCursor, WireWriter};
@@ -8,7 +11,8 @@ use warptile_core::{
     LocusAnchor, LogHeteroplasmy, LogMicroVaf, PhaseInfo,
 };
 
-use crate::decode_limit::DecodeBudget;
+use self::tags::{ColumnarExtTagsReader, encode_columnar_ext_tags, encode_rowwise_ext_tags};
+use crate::decode_limit::{DecodeBudget, fits_columnar_ext_tags};
 use crate::group::GroupInput;
 use crate::record_codec::{
     decode_partition, decode_ploidy, get_gt, get_local_alleles, get_phase, missing_from_presence,
@@ -17,7 +21,7 @@ use crate::record_codec::{
 use crate::shared_tags::SharedTags;
 use crate::wire_ext::{
     get_bytes, get_ext_tags, get_len, get_str, get_str_list, get_varint_u16, get_varint_u32,
-    put_bytes, put_ext_tags, put_len, put_str, put_str_list,
+    put_bytes, put_len, put_str, put_str_list,
 };
 
 pub(crate) const LFLAG_UNIFORM_PARTITION: u8 = 0x01;
@@ -25,11 +29,14 @@ pub(crate) const LFLAG_ALL_DEFAULT_PHASE: u8 = 0x02;
 pub(crate) const LFLAG_SINGLE_FILTER: u8 = 0x04;
 pub(crate) const LFLAG_UNIFORM_PRESENCE: u8 = 0x08;
 pub(crate) const LFLAG_UNIFORM_SOURCE_ALT: u8 = 0x10;
+/// Bit-9 `ext_tags` lane uses typed columnar + interned-key + deduplicated `INFO` encoding (#50).
+pub(crate) const LFLAG_COLUMNAR_EXT_TAGS: u8 = 0x20;
 pub(crate) const LFLAG_KNOWN_MASK: u8 = LFLAG_UNIFORM_PARTITION
     | LFLAG_ALL_DEFAULT_PHASE
     | LFLAG_SINGLE_FILTER
     | LFLAG_UNIFORM_PRESENCE
-    | LFLAG_UNIFORM_SOURCE_ALT;
+    | LFLAG_UNIFORM_SOURCE_ALT
+    | LFLAG_COLUMNAR_EXT_TAGS;
 
 const FAST_GT_ESCAPE: u8 = 0xFF;
 
@@ -204,13 +211,13 @@ pub(crate) fn encode_lossless_lanes(
     if uniform_src_alt {
         lflags |= LFLAG_UNIFORM_SOURCE_ALT;
     }
-    w.write_u8(lflags);
 
+    let mut body = WireWriter::new();
     if uniform_part {
-        w.write_u8(first_part);
+        body.write_u8(first_part);
     } else {
         for rec in records {
-            w.write_u8(partition_byte(rec.partition));
+            body.write_u8(partition_byte(rec.partition));
         }
     }
 
@@ -224,8 +231,8 @@ pub(crate) fn encode_lossless_lanes(
             put_gt(&mut gt_ext, &rec.gt)?;
         }
     }
-    w.write_raw(&gt_fast);
-    put_bytes(w, gt_ext.as_slice())?;
+    body.write_raw(&gt_fast);
+    put_bytes(&mut body, gt_ext.as_slice())?;
 
     if !all_default_phase {
         let mut p_kinds = Vec::with_capacity(n);
@@ -237,20 +244,20 @@ pub(crate) fn encode_lossless_lanes(
                 put_phase(&mut p_ext, &rec.phase)?;
             }
         }
-        w.write_raw(&p_kinds);
-        put_bytes(w, p_ext.as_slice())?;
+        body.write_raw(&p_kinds);
+        put_bytes(&mut body, p_ext.as_slice())?;
     }
 
-    put_len(w, filter_table.len())?;
+    put_len(&mut body, filter_table.len())?;
     for flt in &filter_table {
-        put_str_list(w, flt)?;
+        put_str_list(&mut body, flt)?;
     }
     if !single_filter {
         let mut flt_w = WireWriter::new();
         for idx in filter_indices {
             flt_w.write_varint_u64(idx);
         }
-        put_bytes(w, flt_w.as_slice())?;
+        put_bytes(&mut body, flt_w.as_slice())?;
     }
 
     let mut gq_lane = Vec::with_capacity(n);
@@ -259,33 +266,56 @@ pub(crate) fn encode_lossless_lanes(
         gq_lane.push(rec.gq);
         dp_w.write_varint_u64(u64::from(rec.dp));
     }
-    w.write_raw(&gq_lane);
-    put_bytes(w, dp_w.as_slice())?;
+    body.write_raw(&gq_lane);
+    put_bytes(&mut body, dp_w.as_slice())?;
 
     if uniform_src_alt {
-        w.write_varint_u64(u64::from(first_src_alt));
+        body.write_varint_u64(u64::from(first_src_alt));
     } else {
         let mut sa_w = WireWriter::new();
         for rec in records {
             sa_w.write_varint_u64(u64::from(rec.source_alt_index));
         }
-        put_bytes(w, sa_w.as_slice())?;
+        put_bytes(&mut body, sa_w.as_slice())?;
     }
 
     let mut union_mask = 0_u16;
     if uniform_presence {
         union_mask = first_presence;
-        w.write_varint_u64(u64::from(first_presence));
+        body.write_varint_u64(u64::from(first_presence));
     } else {
         let mut pr_w = WireWriter::new();
         for mask in presence {
             union_mask |= mask;
             pr_w.write_varint_u64(u64::from(mask));
         }
-        put_bytes(w, pr_w.as_slice())?;
+        put_bytes(&mut body, pr_w.as_slice())?;
     }
 
-    encode_optional_lanes(w, input, union_mask)
+    encode_optional_lanes(&mut body, input, union_mask)?;
+    if union_mask & (1 << 9) != 0 {
+        let mut col_buf = WireWriter::new();
+        let col_charged = encode_columnar_ext_tags(&mut col_buf, records, &input.shared)?;
+        let payload_lb = w
+            .len()
+            .saturating_add(1)
+            .saturating_add(body.len())
+            .saturating_add(col_buf.len());
+        if fits_columnar_ext_tags(input, payload_lb, col_charged) {
+            lflags |= LFLAG_COLUMNAR_EXT_TAGS;
+            w.write_u8(lflags);
+            w.write_raw(body.as_slice());
+            w.write_raw(col_buf.as_slice());
+        } else {
+            w.write_u8(lflags);
+            w.write_raw(body.as_slice());
+            encode_rowwise_ext_tags(w, records, &input.shared)?;
+        }
+    } else {
+        w.write_u8(lflags);
+        w.write_raw(body.as_slice());
+    }
+    Ok(())
 }
 
 fn encode_optional_lanes(
@@ -375,18 +405,6 @@ fn encode_optional_lanes(
         }
         put_bytes(w, &sub)?;
     }
-    if union_mask & (1 << 9) != 0 {
-        let mut sub = WireWriter::new();
-        let mut shared = input.shared.iter();
-        for rec in records {
-            if let Some(tags) = non_empty_shared(shared.next()) {
-                tags.put_among(&mut sub, &rec.ext_tags)?;
-            } else if !rec.ext_tags.is_empty() {
-                put_ext_tags(&mut sub, &rec.ext_tags)?;
-            }
-        }
-        put_bytes(w, sub.as_slice())?;
-    }
     Ok(())
 }
 
@@ -470,6 +488,13 @@ pub(crate) fn decode_lossless_lanes(
             *slot = WireCursor::new(get_bytes(cur)?);
         }
     }
+    let columnar_tags = lflags & LFLAG_COLUMNAR_EXT_TAGS != 0 && union_mask & (1 << 9) != 0;
+    let mut col_tags_reader = if columnar_tags {
+        let lane = opt_cursors[9].read_slice(opt_cursors[9].remaining())?;
+        Some(ColumnarExtTagsReader::open(lane, budget)?)
+    } else {
+        None
+    };
 
     let mut out = Vec::with_capacity(n);
     for (i, (allele_uid, anchor, payload, flags)) in identities.into_iter().enumerate() {
@@ -563,7 +588,11 @@ pub(crate) fn decode_lossless_lanes(
             None
         };
         let ext_tags = if has(9) {
-            get_ext_tags(&mut opt_cursors[9])?
+            if let Some(reader) = col_tags_reader.as_mut() {
+                reader.next_record(budget)?
+            } else {
+                get_ext_tags(&mut opt_cursors[9])?
+            }
         } else {
             Vec::new()
         };
@@ -598,7 +627,10 @@ pub(crate) fn decode_lossless_lanes(
         && filter_idx_cur.as_ref().is_none_or(WireCursor::is_eof)
         && dp_cur.is_eof()
         && src_alt_cur.as_ref().is_none_or(WireCursor::is_eof)
-        && opt_cursors.iter().all(WireCursor::is_eof);
+        && opt_cursors.iter().all(WireCursor::is_eof)
+        && col_tags_reader
+            .as_ref()
+            .is_none_or(ColumnarExtTagsReader::is_eof);
     if !sub_eof {
         return Err(CoreError::Codec(
             "trailing bytes in lossless SoA lanes".to_owned(),

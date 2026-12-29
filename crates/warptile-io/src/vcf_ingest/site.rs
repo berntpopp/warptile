@@ -447,11 +447,12 @@ fn resolve_alt_allele(
             String::from_utf8_lossy(&site.ref_bases)
         )
     });
+    let allele_uid = AlleleUid::compute(options.coord_system, &anchor, &payload);
     Ok(PrecomputedAlt {
         alt_str: alt_str.to_owned(),
         alt_idx_1based,
         is_sym_sv,
-        allele_uid: AlleleUid::compute(options.coord_system, &anchor, &payload),
+        allele_uid,
         anchor,
         payload,
         flags,

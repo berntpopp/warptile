@@ -190,6 +190,16 @@ impl CallabilityRun {
         phased: bool,
         capsule: &mut WarpCapsuleData,
     ) {
+        self.no_call_blocks(site, phased, &mut capsule.ref_blocks);
+    }
+
+    /// Same as [`Self::no_call`] writing directly into a [`Vec<ReferenceBlockInterval>`] (#69).
+    pub(super) fn no_call_blocks(
+        &mut self,
+        site: &SiteContext,
+        phased: bool,
+        blocks: &mut Vec<ReferenceBlockInterval>,
+    ) {
         self.stop();
         let end = match self.deleted_until {
             Some((contig, end)) if contig == site.contig => end,
@@ -198,7 +208,7 @@ impl CallabilityRun {
         let is_kept = |pos: u32| phased || pos < end || pos > site.pos_0based;
         for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
             let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
-            capsule.ref_blocks.push(self.marked(block));
+            blocks.push(self.marked(block));
         }
     }
 
@@ -213,9 +223,20 @@ impl CallabilityRun {
         capsule: &mut WarpCapsuleData,
         carries_alt: impl Fn(u32) -> bool,
     ) {
+        self.push_call_blocks(site, evidence, &mut capsule.ref_blocks, carries_alt);
+    }
+
+    /// Same as [`Self::push_call`] writing directly into a [`Vec<ReferenceBlockInterval>`] (#69).
+    pub(super) fn push_call_blocks(
+        &mut self,
+        site: &SiteContext,
+        evidence: RefEvidence,
+        blocks: &mut Vec<ReferenceBlockInterval>,
+        carries_alt: impl Fn(u32) -> bool,
+    ) {
         for &pos in &site.call_positions {
             if pos == site.pos_0based {
-                self.push_site(site, evidence, capsule, !carries_alt(pos));
+                self.push_site(site, evidence, blocks, !carries_alt(pos));
                 continue;
             }
             // Trimmed positions right of `POS` can interleave with later lines, so they stay
@@ -223,9 +244,7 @@ impl CallabilityRun {
             self.stop();
             if !carries_alt(pos) {
                 let end = pos.saturating_add(1);
-                capsule
-                    .ref_blocks
-                    .push(self.marked(evidence.block(site.contig, pos, end)));
+                blocks.push(self.marked(evidence.block(site.contig, pos, end)));
             }
         }
     }
@@ -234,18 +253,16 @@ impl CallabilityRun {
         &mut self,
         site: &SiteContext,
         evidence: RefEvidence,
-        capsule: &mut WarpCapsuleData,
+        blocks: &mut Vec<ReferenceBlockInterval>,
         start_block: bool,
     ) {
-        if (start_block || self.bridge) && self.try_extend(site, evidence, start_block, capsule) {
+        if (start_block || self.bridge) && self.try_extend(site, evidence, start_block, blocks) {
             if self.state != RunState::Contiguous {
                 self.state = RunState::Sites(site.site_ordinal);
             }
         } else if start_block {
             let end = site.pos_0based.saturating_add(1);
-            capsule
-                .ref_blocks
-                .push(self.marked(evidence.block(site.contig, site.pos_0based, end)));
+            blocks.push(self.marked(evidence.block(site.contig, site.pos_0based, end)));
             self.state = RunState::Sites(site.site_ordinal);
         } else {
             self.stop();
@@ -264,13 +281,13 @@ impl CallabilityRun {
     /// Extends a run that ends at a record site through every site up to `site`, all known to
     /// continue it. Returns `false`, changing nothing, when the run ends in a reference block or in a
     /// deletion that matters for the ploidy.
-    pub(super) fn jump(
+    pub(super) fn jump_blocks(
         &mut self,
         site: &SiteContext,
         gap: bool,
-        capsule: &mut WarpCapsuleData,
+        blocks: &mut [ReferenceBlockInterval],
     ) -> bool {
-        let (RunState::Sites(_), Some(prev)) = (self.state, capsule.ref_blocks.last_mut()) else {
+        let (RunState::Sites(_), Some(prev)) = (self.state, blocks.last_mut()) else {
             return false;
         };
         if gap && self.hides_star_ploidy(prev) {
@@ -357,9 +374,9 @@ impl CallabilityRun {
         site: &SiteContext,
         evidence: RefEvidence,
         is_ref: bool,
-        capsule: &mut WarpCapsuleData,
+        blocks: &mut [ReferenceBlockInterval],
     ) -> bool {
-        let Some(prev) = capsule.ref_blocks.last_mut() else {
+        let Some(prev) = blocks.last_mut() else {
             return false;
         };
         if !matches!(self.state, RunState::Contiguous | RunState::Sites(_))

@@ -11,9 +11,11 @@ use crate::decode_limit::DecodeBudget;
 use crate::format::CapsuleMode;
 use crate::group::{GroupRecords, decode_group};
 use crate::group_v2::{GROUP_VERSION_V2, Identity, decode_head, decode_identities};
+use crate::group_v2_lossless::tags::ColumnarExtTagsReader;
 use crate::group_v2_lossless::{
-    LFLAG_ALL_DEFAULT_PHASE, LFLAG_KNOWN_MASK, LFLAG_SINGLE_FILTER, LFLAG_UNIFORM_PARTITION,
-    LFLAG_UNIFORM_PRESENCE, LFLAG_UNIFORM_SOURCE_ALT, check_presence, decode_fast_gt,
+    LFLAG_ALL_DEFAULT_PHASE, LFLAG_COLUMNAR_EXT_TAGS, LFLAG_KNOWN_MASK, LFLAG_SINGLE_FILTER,
+    LFLAG_UNIFORM_PARTITION, LFLAG_UNIFORM_PRESENCE, LFLAG_UNIFORM_SOURCE_ALT, check_presence,
+    decode_fast_gt,
 };
 use crate::group_v2_quant::{
     QFLAG_ALL_LPL_ZERO, QFLAG_HAS_MISSING, QFLAG_HAS_PHASE_SETS, QFLAG_HAS_SOURCES,
@@ -141,7 +143,7 @@ fn decode_calls_v2(
         return Ok((Vec::new(), head.n_records));
     }
     let calls = match mode {
-        CapsuleMode::LosslessClinical => lossless_calls(&mut cur, head.n_records, found)?,
+        CapsuleMode::LosslessClinical => lossless_calls(&mut cur, head.n_records, found, budget)?,
         CapsuleMode::QuantizedBiobank => quantized_calls(&mut cur, &positions, found, budget)?,
     };
     Ok((calls, head.n_records))
@@ -223,10 +225,12 @@ fn quantized_calls(
 }
 
 /// The calls `found`, in ascending order, among `n` lossless records.
+#[allow(clippy::too_many_lines)]
 fn lossless_calls(
     cur: &mut WireCursor<'_>,
     n: usize,
     found: Vec<Found>,
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<StoredCall>, CoreError> {
     let lflags = cur.read_u8()?;
     if lflags & !LFLAG_KNOWN_MASK != 0 {
@@ -279,12 +283,19 @@ fn lossless_calls(
         presences = Some(WireCursor::new(lane));
     }
     // Only lanes that some record needs are there.
-    let mut tags = WireCursor::new(&[]);
+    let mut tags_slice: &[u8] = &[];
     for bit in 0..=EXT_TAGS_BIT {
         if any_presence & (1 << bit) != 0 {
-            tags = WireCursor::new(get_bytes(cur)?);
+            tags_slice = get_bytes(cur)?;
         }
     }
+    let mut tags = WireCursor::new(tags_slice);
+    let mut col_tags = if is_set(LFLAG_COLUMNAR_EXT_TAGS) && any_presence & (1 << EXT_TAGS_BIT) != 0
+    {
+        Some(ColumnarExtTagsReader::open(tags_slice, budget)?)
+    } else {
+        None
+    };
 
     let mut out = Vec::with_capacity(found.len());
     let mut found = found.into_iter().peekable();
@@ -311,14 +322,22 @@ fn lossless_calls(
         let has_tags = presence & (1 << EXT_TAGS_BIT) != 0;
         let Some(found) = found.next_if(|f| f.index == index) else {
             if has_tags {
-                skip_ext_tags(&mut tags)?;
+                if let Some(reader) = col_tags.as_mut() {
+                    reader.skip_record()?;
+                } else {
+                    skip_ext_tags(&mut tags)?;
+                }
             }
             continue;
         };
         let mut call = found.call(source_alt, gt);
         call.phase = phase;
         if has_tags {
-            call.tags = get_ext_tags(&mut tags)?;
+            call.tags = if let Some(reader) = col_tags.as_mut() {
+                reader.next_record(budget)?
+            } else {
+                get_ext_tags(&mut tags)?
+            };
             call.keep_tags();
         }
         out.push(call);

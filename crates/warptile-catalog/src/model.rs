@@ -93,6 +93,9 @@ pub struct CallsetSubmission {
     pub witnesses: Vec<SubthresholdWitness>,
     /// Explicit ploidy exceptions.
     pub ploidy_exceptions: Vec<PloidyInterval>,
+    /// Minimum alternate-read count required to synthesize a `SubthresholdWitness` from a `0/0`
+    /// record (`1` by default for v0.2–v0.4 compatibility; `2` on `locus-bcf` unless overridden).
+    pub min_witness_ad: u16,
 }
 
 impl CallsetSubmission {
@@ -116,6 +119,7 @@ impl CallsetSubmission {
             spanning_deletions: Vec::new(),
             witnesses: Vec::new(),
             ploidy_exceptions: Vec::new(),
+            min_witness_ad: 1,
         }
     }
 }

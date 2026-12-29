@@ -10,6 +10,8 @@ mod index;
 mod phase;
 mod planes;
 mod reader;
+mod stream;
+mod stream_reader;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -22,6 +24,8 @@ use warptile_core::{
     expected_ploidy,
 };
 
+#[cfg(test)]
+pub(crate) use self::encode::encode_difflist_record;
 pub use self::encode::encode_pgen_genotypes;
 use self::encode::{encode_pgen_variant_record, sample_id_byte_width};
 pub use self::fileset::{
@@ -39,6 +43,9 @@ pub use self::planes::encode_pgen_planes;
 pub use self::reader::{
     decode_pgen_variant_dosages, decode_pgen_variant_sparse, parse_pgen_header,
 };
+pub use self::stream::stream_pgen_fileset;
+#[cfg(test)]
+pub(crate) use self::stream_reader::PgenFileStreamer;
 use crate::contig::classify_contig_ploidy;
 
 /// Official PLINK 2 `.pgen` 2-byte magic signature (`0x6c, 0x1b`).

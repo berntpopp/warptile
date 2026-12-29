@@ -26,6 +26,8 @@ use noodles_bgzf as _;
 pub mod arrow_export;
 pub mod bgen;
 pub mod bgen_ingest;
+pub mod bgen_stream;
+mod bgen_stream_window;
 mod bgen_write;
 pub mod contig;
 pub mod gbz;
@@ -60,6 +62,9 @@ pub use bgen_ingest::{
     VariantInfoSummary, bgen_to_dosage_column, ingest_bgen_file, mach_info_r2,
     parse_bgen_sample_file, write_bgen_v12_with_compression,
 };
+pub use bgen_stream::{
+    ImputedStreamStats, StreamedImputedChunk, StreamedImputedOutput, stream_bgen_file,
+};
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
 pub use gbz::{
     GBZ_SECTION_GBWT, GBZ_SECTION_GRAPH, GBZ_VERSION, GbzGraph, GbzSegmentMeta, GbzTag,
@@ -74,9 +79,10 @@ pub use pgen::{
     decode_pgen_dosage_u16, decode_pgen_variant_dosages, decode_pgen_variant_imputed_dosages,
     decode_pgen_variant_sparse, encode_pgen_dosage_u16, encode_pgen_genotypes,
     encode_pgen_phased_genotypes, encode_pgen_planes, ingest_pgen_fileset, parse_pgen_header,
-    parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column, sanitize_plink_token, write_pgen,
-    write_pgen_dosage_0x03, write_pgen_dosage_0x10, write_pgen_fixed_0x02, write_plink2_fileset,
-    write_psam, write_pvar, write_pvar_header, write_pvar_row,
+    parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column, sanitize_plink_token,
+    stream_pgen_fileset, write_pgen, write_pgen_dosage_0x03, write_pgen_dosage_0x10,
+    write_pgen_fixed_0x02, write_plink2_fileset, write_psam, write_pvar, write_pvar_header,
+    write_pvar_row,
 };
 pub use rgfa::{
     GafWalkRecord, MAX_RGFA_LINE_BYTES, NOVEL_PREVIEW_MAX_BP, RgfaGraph, RgfaLink, RgfaSegment,
@@ -107,12 +113,13 @@ pub use vcf_ingest::{
     PlannedFile, ReferenceGenome, SpooledCallsets, StreamedCallsetMeta, StreamedCapsule,
     StreamingBulkConfig, StreamingBulkOutput, VcfIngestOptions, WaveOutput, WindowFactChunk,
     capsule_to_delete_deltas, capsule_to_insert_deltas, capsule_to_replace_deltas,
-    collapse_hom_ref_blocks, ingest_bcf_reader, ingest_bcf_reader_collapsing, ingest_into_engine,
-    ingest_owned_into_engine, ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing,
-    ingest_vcf_reader, ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing,
-    inspect_vcf_headers, into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk,
-    stream_vcf_bulk_collapsing, stream_vcf_reader_bulk_collapsing, stream_vcf_wave_bulk,
-    to_callset_submission, wave_file_limit,
+    collapse_hom_ref_blocks, collapse_hom_ref_blocks_with_min_ad, ingest_bcf_reader,
+    ingest_bcf_reader_collapsing, ingest_into_engine, ingest_owned_into_engine,
+    ingest_vcf_or_bcf_path, ingest_vcf_or_bcf_path_collapsing, ingest_vcf_reader,
+    ingest_vcf_reader_collapsing, ingest_vcf_str, ingest_vcf_str_collapsing, inspect_vcf_headers,
+    into_callset_submission, spool_vcf_or_bcf_path, stream_vcf_bulk, stream_vcf_bulk_collapsing,
+    stream_vcf_reader_bulk_collapsing, stream_vcf_wave_bulk, to_callset_submission,
+    wave_file_limit,
 };
 pub use vcf_ingest::{
     IngestRegion, NormalizedVariant, SymbolicSvInput, header_contigs, is_stdin_path,

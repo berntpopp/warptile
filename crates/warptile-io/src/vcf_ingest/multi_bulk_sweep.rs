@@ -257,6 +257,7 @@ impl<'g> FileCursor<'g> {
         )
         .map_err(|e| with_ctx(&self.path, e))?;
         let min_dp = self.options.min_dp;
+        let min_witness_ad = self.options.effective_min_witness_ad();
         let mut outs = Vec::with_capacity(self.capsules.len());
         for (((_, cap), buf), part) in self
             .capsules
@@ -270,6 +271,7 @@ impl<'g> FileCursor<'g> {
                     buf,
                     part,
                     min_dp,
+                    min_witness_ad,
                     cfg.cryptor,
                     cfg.raw_sections,
                     cfg.skip_sealing,

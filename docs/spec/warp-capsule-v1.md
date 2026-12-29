@@ -386,11 +386,19 @@ varint length plus content, and `lane` is a `bytes` holding one value per item. 
 values per byte, even index in the low half, and unused bits must be `0`.
 
 1. `version u8 = 2 | mode u8 | gflags u8`, then varint counts of records,
-   reference blocks, spanning deletions and witnesses. `gflags`, others must be `0`:
+   reference blocks, spanning deletions and witnesses. `gflags`:
    `0x01` positions ascend, `0x02` at most one coordinate system, `0x04` explicit
    UIDs present, `0x08` all records share `AlleleFlags`, `0x10` reference blocks
    ascend without overlap, `0x20` reference blocks carry attributes, `0x40`
-   some reference blocks are made of listed calls (Section 4.1) or of one-copy calls.
+   some reference blocks are made of listed calls (Section 4.1) or of one-copy calls,
+   `0x80` (`GFLAG_INLINE_UIDS`) non-explicit UIDs reconstruct via inline short-allele
+   encoding (`InlineShortV2`, `<= 14 bp` per side; longer/non-linear fall back to
+   SHA-512t24u; v0.2–v0.4 capsules without `0x80` reconstruct via SHA-512t24u).
+   Tagged 24-byte `vrs_digest` byte layout when `InlineShortV2` is active:
+   `[0..8]` sentinel `[0x00, 'W', 'T', 'I', 'A', 1, 0, 0]`, `[8..10]` BE `contig: u16`,
+   `[10..14]` BE `pos_0based: u32`, `[14]` `(ref_len << 4) | alt_len` (`1..=14` each),
+   `[15]` flags (`0` in v1), `[16..24]` BE `u64` packing `ref_bases` then `alt_bases`
+   at 2 bits/base (`A=0, C=1, G=2, T=3`, upper unused bits `0`).
 2. `varint count` × 24-byte coordinate digests, then `varint count` × payload
    dictionary entries: `1 | bytes REF | bytes ALT`;
    `2 | varint n | n × (varint node, u8 reverse)`;
@@ -410,7 +418,8 @@ values per byte, even index in the low half, and unused bits must be `0`.
    - If not `0x02`: `lane` of varint coordinate system indices (else index `0`).
    - If `0x08`: one varint of `AlleleFlags`; else a `lane` of them.
    - If `0x04`: varint count × (varint record index delta, 64-byte UID), strictly
-     ascending. Every other UID is computed as in Section 5.2.
+     ascending. Every other UID is computed as in Section 5.2 (or inline short-allele
+     encoding when `gflags & 0x80 != 0`).
 4. Record lanes, only if `n > 0`: Section 5.3.1 or 5.3.2 by mode.
 5. Reference blocks, only if any: `lane` of starts relative to the previous end
    (first from `0`), `lane` of `end - start` (both varint if `0x10`, else zz),
@@ -432,7 +441,10 @@ values per byte, even index in the low half, and unused bits must be `0`.
 #### 5.3.1 Lossless Record Lanes
 
 `lflags u8`: `0x01` one partition, `0x02` no phase information, `0x04` at most one
-distinct `FILTER` list, `0x08` one presence mask, `0x10` one `source_alt_index`.
+distinct `FILTER` list, `0x08` one presence mask, `0x10` one `source_alt_index`,
+`0x20` (`LFLAG_COLUMNAR_EXT_TAGS`) bit-9 `ext_tags` uses typed columnar + interned
+dictionary + deduplicated `INFO:*` shared-tag encoding (legacy bit `0x20 == 0` uses
+row-wise `ext_tags` for full v0.2–v0.4 read compatibility). Others must be `0`.
 Then in order:
 
 - partition: one byte if `0x01`, else `n` bytes;
@@ -452,9 +464,31 @@ Then in order:
 - for each bit set in any record, in bit order, a `lane` with the values of the
   records that have it, encoded as in version 1.
 
-One `ext_tags` value is varint count × (`str` key, u8 type, value) with types
-`0` zz integer, `1` f64, `2` `str`, `3` flag (no value), `4` varint count × zz,
-`5` varint count × f32. The tag `FORMAT:GQ` (integer or float) has a source value above `255` or with a fraction, which the byte for `GQ` holds capped or rounded. Older files lack it.
+One legacy (`lflags & 0x20 == 0`) `ext_tags` value is varint count × (`str` key, u8 type,
+value) with types `0` zz integer, `1` f64, `2` `str`, `3` flag (no value), `4` varint
+count × zz, `5` varint count × f32. The tag `FORMAT:GQ` (integer or float) has a source
+value above `255` or with a fraction, which the byte for `GQ` holds capped or rounded.
+Older files lack it.
+
+When `lflags & 0x20 != 0` (`LFLAG_COLUMNAR_EXT_TAGS`), the bit-9 lane holds a single
+columnar container: `tflags u8` (`0x01` has shared `INFO:*` blocks, `0x02` all shared
+blocks insert at index `0`, `0x04` has own tags, `0x08` ints, `0x10` floats, `0x20`
+strings, `0x40` int vecs, `0x80` float vecs), `n_keys` × `str`, optional `n_strs` × `str`
+(if `0x20`), optional `n_shared` × varint `block_len` + `shared_ids` lane (`0` = none,
+`1..=n_shared`) + optional `shared_ats` lane (if `0x01` and not `0x02`), optional
+`own_counts` lane (if `0x04`), `key_ids` varint lane, `kinds` byte lane (`0` flag, `1`
+int, `2` f64, `3` str idx, `4` int vec, `5` float vec; shared-table entries first, then
+own tags in record order), followed by each present typed value lane (`ints` zz, `floats`
+LE f64, `str_idxs` varint, `int_vecs` varint len + zz, `float_vecs` varint len + LE f32).
+Decoders bound `block_len` and `own_len` by remaining `kinds`/`key_ids` bytes and charge
+key/string tables, shared blocks, and decoded tags against `DecodeBudget` (Section 5.4)
+before cloning; writers automatically fall back to legacy row-wise `ext_tags` (`lflags &
+0x20 == 0`) if columnar compression would exceed the default `COPY_RATIO` (`32×`).
+
+Sub-threshold witness admission (`ad_alt >= min_ad && (ad_alt >= 2 || vaf_bps >= 300)`)
+is configurable at ingest via `--min-witness-ad` (default `2` on `locus-bcf` to suppress
+1-read sequencing errors; default `1` on dual-axis profiles; wire decoding retains
+compatibility with existing v0.2–v0.4 tiles containing `ad_alt == 1, vaf_bps >= 300`).
 
 #### 5.3.2 Quantized Record Lanes
 

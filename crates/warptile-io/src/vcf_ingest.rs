@@ -24,8 +24,9 @@ mod fields;
 mod format_fields;
 mod genotype;
 mod gt_planes;
-mod held_capsules;
+pub(crate) mod held_capsules;
 mod io_helpers;
+mod locus_bcf;
 mod multi_bulk;
 mod multi_bulk_sweep;
 mod normalize;
@@ -37,7 +38,8 @@ mod pipeline;
 mod record;
 mod reference;
 pub(crate) mod region;
-mod sample_slots;
+mod region_bgzf;
+pub(crate) mod sample_slots;
 mod site;
 mod site_index;
 mod site_info;
@@ -45,6 +47,7 @@ pub(crate) mod source;
 mod source_open;
 mod spool;
 mod sv;
+pub(crate) mod swar_transpose;
 mod text_cells;
 
 pub use self::bulk_stream::{
@@ -52,7 +55,7 @@ pub use self::bulk_stream::{
     WindowFactChunk, stream_vcf_bulk, stream_vcf_bulk_collapsing,
     stream_vcf_reader_bulk_collapsing,
 };
-pub use self::collapse::collapse_hom_ref_blocks;
+pub use self::collapse::{collapse_hom_ref_blocks, collapse_hom_ref_blocks_with_min_ad};
 pub use self::dosages::{
     AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
 };
@@ -132,6 +135,28 @@ pub struct VcfIngestOptions {
     /// Optional 0-based half-open regions (`--region`) restricting ingested variants and clipping
     /// `<NON_REF>` reference blocks to region bounds.
     pub regions: Vec<IngestRegion>,
+    /// Minimum alternate read depth (`AD_alt`) required to emit a hom-ref `SubthresholdWitness`.
+    /// When `None`, defaults to `2` on `StorageProfile::LocusBcf` (#69) and `1` on dual-axis
+    /// profiles (`clinical-dual`, `biobank-dual`).
+    pub min_witness_ad: Option<u16>,
+}
+
+impl VcfIngestOptions {
+    /// Effective minimum alternate read count (`AD_alt`) required for a `SubthresholdWitness`.
+    #[must_use]
+    pub const fn effective_min_witness_ad(&self) -> u16 {
+        match self.min_witness_ad {
+            Some(v) => v,
+            None => match self.storage_profile {
+                StorageProfile::LocusBcf => {
+                    warptile_core::SubthresholdWitness::DEFAULT_LOCUS_MIN_AD
+                }
+                StorageProfile::ClinicalDual
+                | StorageProfile::BiobankDual
+                | StorageProfile::LocusGt => 1,
+            },
+        }
+    }
 }
 
 impl Default for VcfIngestOptions {
@@ -151,6 +176,7 @@ impl Default for VcfIngestOptions {
             notes: Arc::default(),
             reference: None,
             regions: Vec::new(),
+            min_witness_ad: None,
         }
     }
 }

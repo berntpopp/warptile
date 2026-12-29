@@ -42,6 +42,10 @@ pub struct ReplaceArgs {
     /// Store imputed dosages too, see `warptile ingest`.
     #[arg(long)]
     pub dosages: bool,
+    /// Minimum alternate read count (`AD_alt`) required for a `0/0` hom-ref call to emit a
+    /// `SubthresholdWitness` (default: `2` on `locus-bcf`, `1` on dual-axis profiles).
+    #[arg(long, value_name = "N")]
+    pub min_witness_ad: Option<u16>,
     /// Tags and values of the person.
     #[command(flatten)]
     pub values: ValueArgs,

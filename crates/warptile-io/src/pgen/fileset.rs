@@ -107,7 +107,7 @@ pub fn parse_pvar_or_bim(text: &str) -> Result<Vec<PgenSiteMeta>, CoreError> {
     Ok(out)
 }
 
-fn validate_biallelic_alleles(
+pub(crate) fn validate_biallelic_alleles(
     kind: &str,
     row: usize,
     ref_a: &str,
@@ -431,7 +431,7 @@ fn ingest_pgen_variant(
     Ok((site, dosage, info))
 }
 
-fn build_pgen_site(
+pub(crate) fn build_pgen_site(
     meta: &PgenSiteMeta,
     options: &VcfIngestOptions,
     contigs: &mut ContigRegistry,
@@ -481,7 +481,7 @@ fn build_pgen_site(
     Ok((site, allele, contig_kind))
 }
 
-fn record_pgen_residual(
+pub(crate) fn record_pgen_residual(
     ds: f64,
     hard_i: i32,
     exp_ploidy: u8,
@@ -500,7 +500,7 @@ fn record_pgen_residual(
     }
 }
 
-fn resolve_pgen_sample_call(
+pub(crate) fn resolve_pgen_sample_call(
     exp_ploidy: u8,
     raw_hc: PgenGenotype,
     ds_opt: Option<f64>,
@@ -555,7 +555,7 @@ fn check_pgen_header_budget(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn find_companion(pgen_path: &Path, suffixes: &[&str]) -> Result<PathBuf, CoreError> {
+pub(crate) fn find_companion(pgen_path: &Path, suffixes: &[&str]) -> Result<PathBuf, CoreError> {
     let stem = pgen_path.file_stem().ok_or_else(|| {
         CoreError::Codec(format!(
             "cannot infer fileset stem from {}",

@@ -51,7 +51,7 @@ fn layout() -> FormatLayout {
 }
 
 fn read<'a>(line: &'a str, format: &FormatLayout) -> Samples<'a> {
-    TextColumns::read(line, format, (1, 2), None).unwrap()
+    TextColumns::read(line, format, (1, 2), None, 1).unwrap()
 }
 
 /// Every cell says the same as all of its values, and all plain calls are found.
@@ -97,7 +97,7 @@ fn cells_equal_all_values() {
             "{text}"
         );
         let mut alts = fields.ad.iter().skip(1).flatten();
-        assert!(!alts.any(|n| is_witness_depth(*n, fields.dp)), "{text}");
+        assert!(!alts.any(|n| is_witness_depth(*n, fields.dp, 1)), "{text}");
     }
     assert_eq!(plain, 15);
     assert_eq!(samples.cell(CELLS.len()), None);
@@ -126,7 +126,7 @@ fn cells_are_counted_like_columns() {
 fn cells_have_the_depth_of_their_line() {
     let format = layout();
     let depth = |line| {
-        let samples = TextColumns::read(line, &format, (1, 2), Some(9)).unwrap();
+        let samples = TextColumns::read(line, &format, (1, 2), Some(9), 1).unwrap();
         samples.cell(0).unwrap().plain_ref().unwrap().depth
     };
     assert_eq!(depth("0/0:1"), Some(9));

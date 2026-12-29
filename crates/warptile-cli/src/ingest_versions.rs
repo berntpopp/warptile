@@ -147,6 +147,7 @@ pub async fn ingest(
             meta,
             &mut callsets,
             &steps,
+            options.effective_min_witness_ad(),
             (cryptor, tiles.as_mut()),
         );
         report = out.await?;
@@ -465,6 +466,7 @@ async fn store(
     meta: &StoreMeta,
     callsets: &mut SpooledCallsets,
     steps: &BTreeMap<CallsetId, Step>,
+    min_witness_ad: u16,
     (cryptor, mut tiles): (Option<&dyn EnvelopeCryptor>, Option<&mut TilesPlan>),
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
@@ -479,6 +481,7 @@ async fn store(
             None | Some(Step::Stored(_)) => continue,
             Some(step) => {
                 let mut sub = into_callset_submission(callset);
+                sub.min_witness_ad = min_witness_ad;
                 if tiles.is_some() {
                     sub.capsule_bytes = Vec::new();
                 }

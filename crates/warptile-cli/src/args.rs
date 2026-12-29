@@ -239,6 +239,10 @@ pub struct IngestArgs {
     /// twice; values must match `GT`).
     #[arg(long)]
     pub dosages: bool,
+    /// Minimum alternate read depth (`AD_alt`) required to record a hom-ref sub-threshold witness
+    /// (defaults to `2` on `locus-bcf` to avoid 1-read WES explosion, `1` on dual-axis profiles).
+    #[arg(long)]
+    pub min_witness_ad: Option<u16>,
     /// Tags and values of the persons.
     #[command(flatten)]
     pub values: ValueArgs,

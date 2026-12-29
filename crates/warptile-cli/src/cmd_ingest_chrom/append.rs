@@ -39,6 +39,7 @@ pub(crate) async fn try_append_disjoint_chromosomes(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
+    min_witness_ad: u16,
     sample_map: Option<&SampleMap>,
     callsets: &mut SpooledCallsets,
     incoming_sites: &[CohortVariantSite],
@@ -111,6 +112,7 @@ pub(crate) async fn try_append_disjoint_chromosomes(
         cryptor,
         args,
         params,
+        min_witness_ad,
         &existing_slots,
         callsets,
     )
@@ -158,6 +160,7 @@ async fn build_appended_changes(
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
+    min_witness_ad: u16,
     existing_slots: &[(String, GlobalSubjectId, CallsetId)],
     callsets: &mut SpooledCallsets,
 ) -> Result<AppendedChanges, CoreError> {
@@ -223,6 +226,7 @@ async fn build_appended_changes(
         let capsule_bytes = WarpCapsuleWriter::write(&merged, cap_cryptor)?;
         let mut sub = CallsetSubmission::new(new_cid, *subject, params.modality, params.partition);
         sub.header_template_sha256 = Some(merged.header_template_sha256);
+        sub.min_witness_ad = min_witness_ad;
         sub.capsule_bytes = capsule_bytes;
         sub.records = merged.records;
         sub.ref_blocks = merged.ref_blocks;

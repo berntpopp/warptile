@@ -9,11 +9,21 @@ use warptile_core::{
 
 use super::record::is_witness_depth;
 
-/// Collapses pure `0/0` (`ad_alt < 2 && vaf_bps < 300`, germline diploid, no somatic VAF,
-/// heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s in `data` into coalesced
-/// [`ReferenceBlockInterval`]s, returning the number of variant records collapsed. A half-call stays
-/// where another record of the position calls more copies, because a block belongs to no allele.
+/// Collapses pure `0/0` (`ad_alt < min_witness_ad || (ad_alt < 2 && vaf_bps < 300)`, germline
+/// diploid, no somatic VAF, heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s
+/// in `data` into coalesced [`ReferenceBlockInterval`]s, returning the number of variant records
+/// collapsed. A half-call stays where another record of the position calls more copies, because a
+/// block belongs to no allele.
 pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize {
+    collapse_hom_ref_blocks_with_min_ad(data, min_dp, 1)
+}
+
+/// Same as [`collapse_hom_ref_blocks`] with an explicit minimum alternate-read witness threshold.
+pub fn collapse_hom_ref_blocks_with_min_ad(
+    data: &mut WarpCapsuleData,
+    min_dp: u32,
+    min_witness_ad: u16,
+) -> usize {
     let mut kept = Vec::with_capacity(data.records.len());
     let mut collapsed = 0_usize;
     let mut new_blocks = Vec::new();
@@ -43,7 +53,7 @@ pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize
             && rec.heteroplasmy.is_none()
             && rec.m5mc.is_none()
             && rec.m5hmc.is_none()
-            && !is_witness_depth(rec.alt_depth.unwrap_or(0), rec.dp_opt());
+            && !is_witness_depth(rec.alt_depth.unwrap_or(0), rec.dp_opt(), min_witness_ad);
         if eligible {
             collapsed = collapsed.saturating_add(1);
             push_or_coalesce(
