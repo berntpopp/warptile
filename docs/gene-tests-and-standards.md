@@ -35,10 +35,28 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
 - `P_BURDEN` tests the largest dosage over the alleles, with `BETA` and `SE`. `P_SKAT` allows effects in
   both directions and `P_ACATV` finds a few strong alleles among many; both weight alleles by frequency
   (`--weights`), as does SKAT-O (`--skat-o`). `P` combines the three, and the line `ALL` combines the masks and limits of a gene.
-  Alleles with up to 10 copies are first collapsed into one, as in REGENIE.
+- `--collapse-copies N` (default `1` on both `gene-test` and `meta-gene`) collapses alleles with `MAC <= N`
+  into one super-marker for SKAT, SKAT-O, and ACAT-V. The default `1` collapses singletons only so
+  bidirectional `MAC >= 2` signals are preserved on clinical WES cohorts; `0` disables collapsing, and `10`
+  reproduces legacy biobank collapsing. The closing JSON reports `collapse_copies`, `multi_allele_rows`,
+  and `fully_collapsed_rows`, and logs a warning if at least half of multi-allele rows fully collapse.
+- `--control-mask NAME=TERMS` (repeatable) and `--exclude-from-gene-p NAMES` test negative-control
+  calibration masks (such as `N=synonymous_variant`) in the same single pass while strictly excluding them
+  from `MASK = ALL` omnibus `--gene-p` combinations and from `--export-summary` federated exports.
+- `--include-bed BED` and `--exclude-bed BED` (repeatable on both `gene-test` and `gwas`) compose 0-based
+  BED interval filters with `--where`, `--mask`, `--rare-in`, and `--genes` (unlike `--regions`), e.g. to
+  mask GIAB low-mappability / segmental-duplication regions such as `PKD1` exons 1–33. For VEP
+  annotations, pair with `warptile annotate --transcripts-with CANONICAL` so non-canonical transcripts
+  (such as `cds_end_NF`) do not promote canonical intronic indels to `LOF=HC`.
 - Alleles with a genotype in less than 90% of the cases or of the controls are left out
   (`--min-call-rate`, column `LOW_CALL_RATE`), because such differences look like association.
 - `SKAT` without the corrections below equals the R package on its test cohorts. By default the tests are
-  corrected for few cases. Under the null, with 85 cases among 3,202 people, `P < 0.001` was 0.85 times
-  as frequent as it should be.
+  corrected for few cases. Under the null with legacy `--collapse-copies 10` (85 cases among 3,202 people),
+  `P < 0.001` was 0.85 times as frequent as nominal. At the default `--collapse-copies 1`, normal or
+  `--rank-normalize` quantitative traits and binary traits (Firth or `--spa`, tested at both 10% and 5%
+  case prevalence, with `P_SKAT` conservative at 5% prevalence) are well-calibrated across all five tests
+  (`P_BURDEN`, `P_SKAT`, `P_SKATO`, `P_ACATV`, `P`); un-normalized skewed or heavy-tailed quantitative traits
+  inflate rare-variant gene tests (most strongly single-marker `P_ACATV` and combined `P` on `MAC 2..10`
+  alleles; raising `--collapse-copies` reduces but does not remove this inflation), so always pass
+  `--rank-normalize` for skewed or heavy-tailed quantitative traits.
 

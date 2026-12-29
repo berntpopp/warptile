@@ -234,8 +234,9 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         let columns = engine.dosages(&found, modality, filters.clone())?;
         traits.condition_on(&args.condition, columns);
     }
+    let effective_filter = crate::gene_ergonomics::filter_with_beds(&args.filter, &args.beds)?;
     let selected = SelectedAlleles::find(
-        &args.filter,
+        &effective_filter,
         args.annotation.as_deref(),
         region,
         Some(&traits.tested(&args.traits, modality)),

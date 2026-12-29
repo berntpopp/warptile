@@ -39,3 +39,17 @@ pub use schema::{
     AnnotationSchema, AttributeTest, DepthLevels, Group, GroupFacts, SampleNames, Schema, Source,
     Sources,
 };
+
+/// Validates that `text` parses as a syntactically complete filter expression, preventing
+/// unbalanced parentheses from escaping when composed with `and` clauses (`#76`).
+///
+/// # Errors
+/// Returns [`warptile_core::CoreError::Codec`] with the error location if `text` is malformed.
+pub fn validate_expression_syntax(
+    origin: &str,
+    text: &str,
+) -> Result<(), warptile_core::CoreError> {
+    parser::parse(text)
+        .map(|_| ())
+        .map_err(|problem| problem.within(origin, text).into())
+}

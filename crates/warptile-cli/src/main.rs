@@ -25,6 +25,7 @@ mod args_catalog;
 mod args_compound;
 mod args_export;
 mod args_filter;
+mod args_gene_ergonomics;
 mod args_migrate;
 mod args_pca;
 mod args_qc;
@@ -110,6 +111,7 @@ mod field_sections;
 mod field_stats;
 mod filter;
 mod gene_alleles;
+mod gene_ergonomics;
 mod gene_files;
 mod gene_identity;
 mod gene_masks;
@@ -365,7 +367,7 @@ async fn dispatch(command: Command) -> Result<serde_json::Value, CoreError> {
             args.loco
                 .context_definition_files
                 .clone_from(&args.filter.definitions);
-            cmd_gene_test::run_gene_test(&args).await
+            cmd_gene_test::run_gene_test(&mut args).await
         }
         Command::MetaGene(args) => cmd_meta::run_meta_gene(&args),
         Command::CompoundHet(args) => cmd_compound_het::run_compound_het(&args).await,
