@@ -166,6 +166,18 @@ async fn v9_directory_preserves_live_packs_on_gc_and_lazy_open_does_zero_l1_gets
             .is_err()
     );
     assert!(lazy.alleles_with_live_calls(&[], None).is_err());
+    assert!(lazy.alleles_carried_by(s2).is_err());
+    assert!(lazy.alleles_carried_only_by(s2).is_err());
+    assert!(
+        lazy.query_catalog_annotations_in_window(WindowId {
+            contig: ContigId(1),
+            window_idx: 0,
+        })
+        .is_err()
+    );
+    assert!(lazy.score_prs_cohort(&[], Some(&[s2])).is_err());
+    let cols = warptile_catalog::CohortColumns::new(&[s2]).unwrap();
+    assert!(lazy.genotype_scanner(&cols).cells(&[]).is_err());
 }
 
 #[tokio::test]
@@ -406,12 +418,41 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
         ),
         "out-of-order snapshot_seq delta (5 after 10) must be rejected on append"
     );
+    // Compacting deltas whose snapshot_seq exceeds `committed.seq + 1` must preserve the higher
+    // sequence watermark on the checkpoint so retried deltas cannot double-count (M4)!
+    let mut d2 = WindowSummaryDelta::new(win, SnapshotSeq(12));
+    d2.watermarks.push(StripeWatermark {
+        stripe: SubjectStripeId(1),
+        generation: 1,
+        folded_lsn: 100,
+    });
+    d2.allele_deltas.push(AlleleCountDelta {
+        allele_uid: shared_uid,
+        delta: [1, 1, 2, 0, 2, 0, 0, 0, 1, 0],
+    });
+    engine.append_window_summary_delta(&d2).await.unwrap();
+    assert!(
+        engine
+            .compact_window_summary_deltas_with_alleles(win, &[shared_uid], 2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        matches!(
+            engine.append_window_summary_delta(&d2).await,
+            Err(CoreError::Codec(_))
+        ),
+        "retrying folded delta snapshot_seq 12 after compaction must be rejected"
+    );
 
     // WAL-only sole-carrier allele in an uncompacted window MUST be pruned from WALP atomically
-    // by `shred_and_scrub_subject` (A-H1, A-M2)!
+    // by `shred_and_scrub_subject`, while an unrelated `0/0` allele in the SAME window belonging
+    // to another subject MUST be preserved in WALP (A-H1, M1, A-M2)!
     let wal_only_uid = make_uid(ContigId(1), 200_000, b"C", b"T");
+    let other_hom_ref_uid = make_uid(ContigId(1), 200_100, b"G", b"A");
     let wal_win = WindowId::from_linear_pos(ContigId(1), 200_000).0;
     let s_wal = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(2), LocalSubjectId(0));
+    let s_other = GlobalSubjectId::from_stripe_and_local(SubjectStripeId(2), LocalSubjectId(1));
     let vcf_wal = concat!(
         "##fileformat=VCFv4.2\n",
         "##contig=<ID=chr1,length=248956422>\n",
@@ -419,27 +460,50 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_WAL\n",
         "chr1\t200001\t.\tC\tT\t.\tPASS\t.\tGT\t0/1\n",
     );
+    let vcf_other = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##contig=<ID=chr1,length=248956422>\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_OTHER\n",
+        "chr1\t200101\t.\tG\tA\t.\tPASS\t.\tGT\t0/0\n",
+    );
     let mut headers = warptile_capsule::HeaderTemplateStore::new();
     let mut contigs = warptile_io::ContigRegistry::grch38_default();
-    let opts = warptile_io::VcfIngestOptions {
-        base_callset_id: CallsetId(3),
-        base_subject_id: s_wal,
-        ..warptile_io::VcfIngestOptions::default()
-    };
-    let ingested =
-        warptile_io::ingest_vcf_str(vcf_wal, &opts, &mut headers, &mut contigs, None).unwrap();
-    let sub = warptile_io::into_callset_submission(ingested.into_iter().next().unwrap());
-    engine.ingest_callset(sub).await.unwrap();
+    for (cid, subj, txt) in [
+        (CallsetId(3), s_wal, vcf_wal),
+        (CallsetId(4), s_other, vcf_other),
+    ] {
+        let opts = warptile_io::VcfIngestOptions {
+            base_callset_id: cid,
+            base_subject_id: subj,
+            ..warptile_io::VcfIngestOptions::default()
+        };
+        let ingested =
+            warptile_io::ingest_vcf_str(txt, &opts, &mut headers, &mut contigs, None).unwrap();
+        let sub = warptile_io::into_callset_submission(ingested.into_iter().next().unwrap());
+        engine.ingest_callset(sub).await.unwrap();
+    }
     engine
-        .register_catalog_alleles([CatalogAlleleRecord {
-            contig: ContigId(1),
-            pos_0based: 200_000,
-            ref_bases: b"C".to_vec(),
-            alt_bases: b"T".to_vec(),
-            allele_uid: wal_only_uid,
-            variant_class: VariantClass::Snv,
-            record_id: None,
-        }])
+        .register_catalog_alleles([
+            CatalogAlleleRecord {
+                contig: ContigId(1),
+                pos_0based: 200_000,
+                ref_bases: b"C".to_vec(),
+                alt_bases: b"T".to_vec(),
+                allele_uid: wal_only_uid,
+                variant_class: VariantClass::Snv,
+                record_id: None,
+            },
+            CatalogAlleleRecord {
+                contig: ContigId(1),
+                pos_0based: 200_100,
+                ref_bases: b"G".to_vec(),
+                alt_bases: b"A".to_vec(),
+                allele_uid: other_hom_ref_uid,
+                variant_class: VariantClass::Snv,
+                record_id: None,
+            },
+        ])
         .unwrap();
     engine.flush().await.unwrap();
     assert_eq!(
@@ -448,18 +512,19 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
-    // Do NOT compact stripe 2; shred_and_scrub_subject must capture the WAL window BEFORE
-    // wal.scrub_subject() removes it and prune wal_only_uid from WALP atomically!
+    // Do NOT compact stripe 2; shred_and_scrub_subject must prune `wal_only_uid` atomically
+    // while preserving `other_hom_ref_uid` (unrelated 0/0 allele of s_other in the same window)!
     engine.shred_and_scrub_subject(s_wal).await.unwrap();
-    assert!(
-        engine
-            .query_catalog_alleles_in_window(wal_win)
-            .await
-            .unwrap()
-            .is_empty(),
-        "WAL-only sole-carrier allele must be pruned from WALP on shred_and_scrub_subject"
+    let after_shred = engine
+        .query_catalog_alleles_in_window(wal_win)
+        .await
+        .unwrap();
+    assert_eq!(after_shred.len(), 1);
+    assert_eq!(
+        after_shred[0].allele_uid, other_hom_ref_uid,
+        "unrelated 0/0 allele of another subject in the same window must stay in WALP"
     );
 }
 

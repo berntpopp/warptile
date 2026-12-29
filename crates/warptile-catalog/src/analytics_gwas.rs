@@ -415,6 +415,7 @@ impl WarptileEngine {
         window: WindowId,
         alleles: Option<&BTreeSet<AlleleUid>>,
     ) -> Result<Vec<GwasSite>, CoreError> {
+        self.query_context().ensure_hydrated()?;
         let (mut out, mut cache) = (Vec::new(), NullCache::new());
         if plan.is_empty() {
             return Ok(out);

@@ -136,6 +136,7 @@ impl<'a> WindowScan<'a> {
         request: &RegionRequest<'_>,
         wanted: impl Fn(SubjectStripeId) -> bool,
     ) -> Result<Self, CoreError> {
+        ctx.ensure_hydrated()?;
         let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         let range = request.range.start.max(clamp(window.start_pos_0based()))
             ..request.range.end.min(clamp(window.end_pos_0based()));

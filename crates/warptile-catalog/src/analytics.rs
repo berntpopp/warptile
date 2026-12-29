@@ -108,6 +108,7 @@ impl WarptileEngine {
         weights: &[PrsWeightEntry],
         subjects: Option<&[GlobalSubjectId]>,
     ) -> Result<PrsCohortReport, CoreError> {
+        self.query_context().ensure_hydrated()?;
         for entry in weights {
             if !entry.weight.is_finite() {
                 return Err(CoreError::Codec(format!(

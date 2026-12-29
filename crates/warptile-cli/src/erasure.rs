@@ -258,7 +258,7 @@ impl PendingErasure {
             }
         }
         engine.partitions().callsets.ensure_read()?;
-        let erased = if let Some(switch) = self.switch.take() {
+        let removed_alleles = if let Some(switch) = self.switch.take() {
             self.alleles.extend(switch.added.iter().copied());
             if tiles_only {
                 switch.settle_planned(engine, meta, &self.alleles)?
@@ -293,8 +293,10 @@ impl PendingErasure {
                     Box::pin(engine.erase_history()).await?;
                 }
             }
-            gone.len()
+            gone
         };
+        self.alleles.extend(removed_alleles.iter().copied());
+        let erased = removed_alleles.len();
         meta.retain_stored_samples(engine, &self.subjects);
         engine.partitions().callsets.ensure_read()?;
         let mut coverage = Coverage::open(&meta.coverage_dir())?;
@@ -335,7 +337,7 @@ impl Switch {
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         going: &BTreeSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let is_current = |id: &CallsetId| {
             let callset = engine.callset(*id);
             callset.is_some_and(|c| c.status == CallsetStatus::Active)
@@ -359,7 +361,7 @@ impl Switch {
         engine: &WarptileEngine,
         meta: &mut StoreMeta,
         carried: &BTreeSet<AlleleUid>,
-    ) -> Result<usize, CoreError> {
+    ) -> Result<BTreeSet<AlleleUid>, CoreError> {
         let done = self.targets.iter().all(|id| {
             engine
                 .callset(*id)

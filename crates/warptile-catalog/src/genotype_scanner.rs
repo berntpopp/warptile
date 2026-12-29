@@ -272,6 +272,7 @@ impl<'a> GenotypeScanner<'a> {
         start: impl Fn(&mut R) + Sync,
         make: impl Fn(usize, &mut R) -> Result<T, CoreError> + Sync,
     ) -> Result<Vec<T>, CoreError> {
+        self.ctx.ensure_hydrated()?;
         let mut sorted = loci
             .iter()
             .enumerate()
@@ -358,6 +359,7 @@ fn open_window<'a>(
     columns: &'a CohortColumns,
     quality: bool,
 ) -> Result<OpenWindow<'a>, CoreError> {
+    ctx.ensure_hydrated()?;
     let key = scan_key(locus);
     let start = u32::try_from(key.0.start_pos_0based()).unwrap_or(u32::MAX);
     let request = ScanRequest {

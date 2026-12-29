@@ -345,6 +345,7 @@ impl WarptileEngine {
         &self,
         window: WindowId,
     ) -> Result<BTreeMap<AlleleUid, ConsequenceSet>, CoreError> {
+        self.query_context().ensure_hydrated()?;
         let mut out = BTreeMap::new();
         if let Some(ann_ref) = self.partitions.annotations.get(&window) {
             let table = self.tile_cache.get_or_load_annotation(ann_ref)?;
@@ -546,7 +547,12 @@ impl WarptileEngine {
         if lsm.uncompacted_deltas < min_deltas {
             return Ok(false);
         }
-        let seq = SnapshotSeq(self.committed.seq.0.saturating_add(1));
+        let highest_folded = self
+            .partitions
+            .window_summary(window)
+            .and_then(|s| s.deltas.iter().map(|d| d.snapshot_seq).max())
+            .unwrap_or(0);
+        let seq = SnapshotSeq(self.committed.seq.0.saturating_add(1).max(highest_folded));
         let ckpt = lsm.compact_to_checkpoint(seq)?;
         let encoded = ckpt.encode()?;
         let byte_len = len_u64(encoded.len(), "compacted summary delta length")?;

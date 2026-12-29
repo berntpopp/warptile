@@ -64,6 +64,7 @@ impl WarptileEngine {
         listed: impl Fn(WindowId) -> Result<Vec<AlleleUid>, CoreError> + Sync,
     ) -> Result<HashSet<AlleleUid>, CoreError> {
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut windows: BTreeSet<WindowId> = BTreeSet::new();
         for stripe in self.wal.active_stripes() {
             windows.extend(ctx.wal.windows_of_stripe(stripe));
@@ -110,6 +111,7 @@ impl WarptileEngine {
     ) -> Result<Vec<T>, CoreError> {
         let stripe = subject.stripe_id()?;
         let ctx = self.query_context();
+        ctx.ensure_hydrated()?;
         let mut windows = ctx.wal.windows_of_stripe(stripe);
         windows.extend(ctx.partitions.compacted_windows_of_stripe(stripe));
         let windows: Vec<WindowId> = windows.into_iter().collect();
