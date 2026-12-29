@@ -8,13 +8,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
-  # Without these the test binaries fill the runner's disk and the linker dies with a bus error.
-  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Disable incremental artifacts on ephemeral runners to keep disk usage and caches lean.
   CARGO_INCREMENTAL: "0"
-  # The randomised tests take half an hour unoptimised. Assertions and overflow checks stay on.
-  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+  # Strip DWARF from CI binaries to avoid filling the runner disk across 100+ test binaries;
+  # local dev retains `debug = "line-tables-only"` and opt-level overrides from Cargo.toml.
+  # rustc 1.100.1 already uses its self-contained `rust-lld` linker on x86_64-unknown-linux-gnu.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  NEXTEST_PROFILE: ci
   RUST_BACKTRACE: "1"
   # Tests that interrupt a command at each of its writes wait for the disk thousands of times.
   # Memory has no such wait, and an interrupted process loses nothing in it.
@@ -22,50 +28,90 @@ env:
 
 jobs:
   ci-check:
-    name: Quality, Tests & Docs
+    name: Quality, Features, Docs & Base Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: dev-base-1.100.1
+          cache-on-failure: true
       # The durability tests abort a command at each of its writes. Ubuntu hands every abort to its
       # crash reporter, which reads the memory of the process and takes about a second.
       - name: No crash reports
         run: sudo sysctl -w kernel.core_pattern=core
-      - name: Format, clippy, <650 lines, docs, tests of the libraries
-        run: make quality docs test-base
+      - name: Format, clippy, <650 lines, no-default-features, docs, base tests
+        run: make quality check-features docs test-base
 
-  # With ci-check these jobs run what `make ci-check` runs.
+  # Together with `ci-check`, these sharded jobs run every test in `make ci-check` with zero overlap.
   tests:
-    name: Tests (${{ matrix.part }})
+    name: Tests (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        part: [test-catalog, test-analytics, test-cli, test-cli-versions]
+        include:
+          - name: catalog
+            target: test-catalog
+            nextest_flags: ""
+            cache_key: dev-catalog-1.100.1
+          - name: analytics
+            target: test-analytics
+            nextest_flags: ""
+            cache_key: dev-analytics-1.100.1
+          - name: cli (1/2)
+            target: test-cli
+            nextest_flags: "--partition count:1/2"
+            cache_key: dev-cli-1.100.1
+          - name: cli (2/2)
+            target: test-cli
+            nextest_flags: "--partition count:2/2"
+            cache_key: dev-cli-1.100.1
+          - name: cli-versions
+            target: test-cli-versions
+            nextest_flags: ""
+            cache_key: dev-cli-1.100.1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: |
+        with:
+          shared-key: ${{ matrix.cache_key }}
+          cache-on-failure: true
+      - name: No crash reports
+        run: |
           cat /proc/sys/kernel/core_pattern
           sudo sysctl -w kernel.core_pattern=core
-      - run: make ${{ matrix.part }}
+      - name: Run ${{ matrix.name }} tests
+        run: make ${{ matrix.target }} NEXTEST_FLAGS="${{ matrix.nextest_flags }}"
 
   parity:
     name: Genotype parity with bcftools
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-1.100.1
+          cache-on-failure: true
       - name: Install bcftools
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
       - name: Compare allele counts on synthetic VCFs
@@ -76,24 +122,35 @@ jobs:
   msrv-check:
     name: MSRV 1.95 Check
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: "1.95"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: msrv-1.95
+          cache-on-failure: true
       - name: Check workspace on MSRV
         run: cargo check --locked --workspace --all-targets
 
   release-check:
     name: Release Build & Cluster Smoke Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.100.1"
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-1.100.1
+          cache-on-failure: true
       - name: Install tabix for HTSlib index parity
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends tabix
       - name: Run release-mode tests and cluster lock smoke check
@@ -102,6 +159,7 @@ jobs:
   supply-chain:
     name: Supply Chain (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2

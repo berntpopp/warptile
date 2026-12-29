@@ -1,0 +1,29 @@
+# Nextest configuration for Warptile.
+# Docs: https://nexte.st/docs/configuration/
+
+[profile.default]
+# Never mask flaky bugs with automatic retries.
+retries = 0
+# Report slow tests (such as randomized differential proptests) every 60s and only terminate
+# genuinely hung tests after 10 minutes.
+slow-timeout = { period = "60s", terminate-after = 10 }
+# Allow CLI subprocesses / mock HTTP servers a brief teardown window while still catching leaks.
+leak-timeout = "500ms"
+status-level = "pass"
+final-status-level = "slow"
+
+# Latency-SLA tests assert tight wall-clock bounds (< 20 ms / < 50 ms / < 200 ms / < 500 ms).
+# Schedule them exclusively so 32-way CPU contention from sibling tests never causes false failures.
+[[profile.default.overrides]]
+filter = 'binary(beacon_v2_tests) | binary(diagnose_tests) | binary(v9_lazy_migrate_tests) | binary(wave5_axis1_tests)'
+threads-required = "num-cpus"
+
+[profile.ci]
+# Report every failure in a CI run instead of stopping at the first one.
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 10 }
+leak-timeout = "1s"
+status-level = "pass"
+final-status-level = "slow"
+failure-output = "immediate-final"
