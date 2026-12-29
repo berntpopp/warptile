@@ -370,3 +370,124 @@ fn united_view_seamlessly_unites_wsyl_and_legacy_wcmp_wphs_parts() {
     assert_eq!(sec.callability.active().cardinality(), 1_100);
     assert_eq!(sec, *full.section(STRIPE, SLOT).unwrap());
 }
+
+/// Golden WSYL v1 wire-format header verification (H4) and duplicate `wsyl_dir` rejection (M3).
+#[test]
+fn golden_wsyl_wire_header_matches_spec_and_rejects_duplicate_wsyl_dir() {
+    let n_subjects = 64_u32;
+    let active = Bitmap::from_range(0..n_subjects);
+    let bsi = ComplementBsiBuilder::new(WIN, &AssayScope::FullGenome, active).unwrap();
+    let cal = CallabilityPlane::from_bsi(WIN, bsi.build().unwrap());
+    let mut builder = SuperTileBuilder::new(SuperTileId::from_window_and_stripe(WIN, STRIPE));
+    let mut section = ModalitySection::new(STRIPE, SLOT, cal);
+    let mut first = BTreeMap::new();
+    for i in 0..4_u32 {
+        let allele_uid = uid(2_000 + i * 50);
+        let idx = builder.add_allele(allele_uid, 2_000 + i * 50).unwrap();
+        let mut carriers = Bitmap::new();
+        let mut hom = Bitmap::new();
+        let mut f = Bitmap::new();
+        for s in 0..32_u32 {
+            carriers.add(s);
+            if s % 4 == 0 {
+                hom.add(s);
+            } else if (s + i) % 2 == 0 {
+                f.add(s);
+            }
+        }
+        first.insert(idx, f);
+        section.sites.push(
+            SitePlane::new(
+                idx,
+                carriers.clone(),
+                hom,
+                carriers.clone(),
+                carriers,
+                vec![],
+            )
+            .unwrap(),
+        );
+    }
+    section = section.with_phase(PhasePlane {
+        first,
+        star_first: BTreeMap::new(),
+        runs: vec![],
+    });
+    builder
+        .add_section(section, &AssayScope::FullGenome)
+        .unwrap();
+    let tile = builder.build().unwrap();
+    let wire = tile.encode_wire().unwrap();
+
+    // Locate the embedded "WSYL" block inside wire bytes and verify exact spec header order:
+    // "WSYL" | version(1): u8 | flags(0): u8 | universe(64): u32 LE | site_count(4): u8 | dict_len: u16 LE | bits: u8
+    let wsyl_pos = wire.windows(4).position(|w| w == b"WSYL").unwrap();
+    assert_eq!(wire[wsyl_pos + 4], 1, "WSYL version == 1");
+    assert_eq!(wire[wsyl_pos + 5], 0, "WSYL flags == 0 (all PASS)");
+    let universe = u32::from_le_bytes(wire[wsyl_pos + 6..wsyl_pos + 10].try_into().unwrap());
+    assert_eq!(universe, n_subjects);
+    assert_eq!(wire[wsyl_pos + 10], 4, "WSYL site_count == 4");
+    let dict_len = u16::from_le_bytes(wire[wsyl_pos + 11..wsyl_pos + 13].try_into().unwrap());
+    assert!(dict_len >= 2);
+    let bits = wire[wsyl_pos + 13];
+    assert_eq!(
+        bits,
+        u8::try_from((u32::from(dict_len) - 1).ilog2() + 1).unwrap()
+    );
+
+    // M3: Corrupt WSTP split directory to duplicate the single wsyl_dir entry (same [first..=last])
+    // and recalculate the tile body CRC32; both SuperTile::decode_wire and gwas_xty_wire MUST fail.
+    let wstp_pos = wire.windows(4).position(|w| w == b"WSTP").unwrap();
+    let dir_len = usize::try_from(u32::from_le_bytes(
+        wire[wstp_pos + 5..wstp_pos + 9].try_into().unwrap(),
+    ))
+    .unwrap();
+    let dir_start = wstp_pos + 9;
+    let dir_end = dir_start + dir_len;
+    // Last 24 bytes of split dir with 1 WSYL block are: [count=1:u32][entry:16B][payload_len:u32].
+    let wsyl_count_off = dir_end - 24;
+    assert_eq!(
+        u32::from_le_bytes(wire[wsyl_count_off..wsyl_count_off + 4].try_into().unwrap()),
+        1
+    );
+    let entry_bytes = wire[wsyl_count_off + 4..wsyl_count_off + 20].to_vec();
+    let mut bad = Vec::with_capacity(wire.len() + 16);
+    bad.extend_from_slice(&wire[..wsyl_count_off]);
+    bad.extend_from_slice(&2_u32.to_le_bytes()); // duplicate count = 2
+    bad.extend_from_slice(&entry_bytes);
+    bad.extend_from_slice(&entry_bytes);
+    bad.extend_from_slice(&wire[wsyl_count_off + 20..]);
+    // Patch outer WSTP u32 len (+16), dir_len (+16), and section u32 len (+16) + CRC32.
+    let patch_u32 = |buf: &mut [u8], off: usize, delta: u32| {
+        let cur = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        buf[off..off + 4].copy_from_slice(&(cur + delta).to_le_bytes());
+    };
+    patch_u32(&mut bad, wstp_pos - 4, 16); // WSTP u32 len prefix
+    patch_u32(&mut bad, wstp_pos + 5, 16); // WSTP dir_len
+    // Locate WSEC sub-TOC to patch tail_off (+16) and section_dir byte_len (+16) if present.
+    if let Some(wsec_pos) = bad.windows(4).position(|w| w == b"WSEC") {
+        // WSEC layout: tag(4), ver(1), flags(1), res(2), callability_off(4), sites_off(4), tail_off(4), ...
+        patch_u32(&mut bad, wsec_pos + 16, 16);
+    }
+    // Recompute body CRC32 (bytes 64..len-4) so we test WSTP directory validation, not CRC!
+    let body_end = bad.len() - 4;
+    let mut hasher = warptile_core::wire::WireWriter::new();
+    hasher.write_raw(&bad[64..body_end]);
+    let new_crc = hasher.crc32();
+    bad[body_end..].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(SuperTile::decode_wire(&bad).is_err());
+    if let Ok(bad_view) = SuperTileView::open(bad.as_slice()) {
+        let y = vec![1.0_f64; usize::try_from(n_subjects).unwrap()];
+        assert!(
+            gwas_xty_wire(
+                &bad_view,
+                STRIPE,
+                SLOT,
+                &y,
+                1,
+                usize::try_from(n_subjects).unwrap()
+            )
+            .is_err()
+        );
+    }
+}

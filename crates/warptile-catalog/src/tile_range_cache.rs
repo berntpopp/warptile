@@ -356,40 +356,25 @@ impl LruSuperTileCache {
         )?;
         let mut wbsi_bytes = Vec::with_capacity(metas.len());
         let mut site_blocks: Vec<Option<(SiteBlockKind, Bytes)>> = Vec::with_capacity(metas.len());
-        let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
-        let mut fallback_targets: Vec<(usize, SiteBlockKind)> = Vec::new();
-
-        for (sec_idx, slot) in plan_slots.into_iter().enumerate() {
-            let wb = slot
-                .wbsi_slot
-                .and_then(|idx| fetched.get(idx).cloned())
-                .unwrap_or_default();
-            let sb = slot
-                .site_slot
-                .and_then(|(kind, idx)| fetched.get(idx).cloned().map(|b| (kind, b)));
-            if let (Some(entry), Some(meta)) = (entries.get(sec_idx), metas.get(sec_idx))
-                && let Some(fb) = plan_interleaved_fallback(sb.as_ref(), entry, meta, allele_idx)?
-            {
-                fallback_ranges.push(fb.range);
-                fallback_targets.push((sec_idx, fb.kind));
-            }
-            wbsi_bytes.push(wb);
-            site_blocks.push(sb);
+        for slot in plan_slots {
+            wbsi_bytes.push(
+                slot.wbsi_slot
+                    .and_then(|idx| fetched.get(idx).cloned())
+                    .unwrap_or_default(),
+            );
+            site_blocks.push(
+                slot.site_slot
+                    .and_then(|(kind, idx)| fetched.get(idx).cloned().map(|b| (kind, b))),
+            );
         }
-
-        if !fallback_ranges.is_empty() {
-            let fb_chunks = self.fetch_ranges_with_cached_slices(
-                &state_ref.object_key,
-                fallback_ranges,
-                prefetch,
-                &extra_slices,
-            )?;
-            for ((sec_idx, kind), chunk) in fallback_targets.into_iter().zip(fb_chunks) {
-                if let Some(slot) = site_blocks.get_mut(sec_idx) {
-                    *slot = Some((kind, chunk));
-                }
-            }
-        }
+        self.resolve_site_fallbacks(
+            &state_ref.object_key,
+            prefetch,
+            &extra_slices,
+            (&entries, &metas),
+            allele_idx,
+            &mut site_blocks,
+        )?;
 
         Ok(PartialLeafFetch {
             window: prefix.window(),
@@ -399,6 +384,42 @@ impl LruSuperTileCache {
             wbsi_bytes,
             site_blocks,
         })
+    }
+
+    fn resolve_site_fallbacks(
+        &self,
+        object_key: &str,
+        prefetch: &Bytes,
+        extra_slices: &[(u64, &Bytes)],
+        (entries, metas): (&[SectionDirEntry], &[Arc<CachedSectionMeta>]),
+        allele_idx: u32,
+        site_blocks: &mut [Option<(SiteBlockKind, Bytes)>],
+    ) -> Result<(), CoreError> {
+        for _ in 0..2 {
+            let mut ranges = Vec::new();
+            let mut targets = Vec::new();
+            for (sec_idx, (sb, (entry, meta))) in site_blocks
+                .iter()
+                .zip(entries.iter().zip(metas.iter()))
+                .enumerate()
+            {
+                if let Some(fb) = plan_interleaved_fallback(sb.as_ref(), entry, meta, allele_idx)? {
+                    ranges.push(fb.range);
+                    targets.push((sec_idx, fb.kind));
+                }
+            }
+            if ranges.is_empty() {
+                break;
+            }
+            let chunks =
+                self.fetch_ranges_with_cached_slices(object_key, ranges, prefetch, extra_slices)?;
+            for ((sec_idx, kind), chunk) in targets.into_iter().zip(chunks) {
+                if let Some(slot) = site_blocks.get_mut(sec_idx) {
+                    *slot = Some((kind, chunk));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates scalar [`CascadeCounts`] for a single locus via coalesced `GetRange` partial
@@ -564,7 +585,7 @@ pub(crate) fn common_block_contains_allele(
     Ok(block.site(allele_idx).is_some())
 }
 
-fn plan_interleaved_fallback(
+pub(crate) fn plan_interleaved_fallback(
     sb: Option<&(SiteBlockKind, Bytes)>,
     entry: &SectionDirEntry,
     meta: &CachedSectionMeta,

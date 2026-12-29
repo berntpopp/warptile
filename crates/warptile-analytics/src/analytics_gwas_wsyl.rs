@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use sha2::{Digest, Sha256};
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{
     AlleleUid, AssayScope, CallabilityBand, ContigPloidyKind, CoreError, ModalitySlot, WindowId,
@@ -15,12 +14,17 @@ use warptile_stripe::{
     open_clean_wsyl_section_wire,
 };
 
+#[path = "analytics_gwas_wsyl_graph.rs"]
+mod graph_build;
+pub use graph_build::{
+    build_window_haplotype_graph, load_validated_window_haplotype_graph, window_graph_digest,
+};
+
 use crate::analytics::u64_to_f64;
 use crate::analytics_gwas::{GwasPlan, GwasRegion, GwasSite, GwasTraitResult, Model, TraitColumn};
 use crate::analytics_model::GeneticModel;
 use crate::analytics_sites::SubjectIndex;
 use crate::analytics_stats::RegressionSums;
-use crate::analytics_svqtl::PhasedHaplotypeGraph;
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::query::QueryContext;
 
@@ -132,68 +136,6 @@ pub(crate) fn load_clean_wsyl_stripes(
         });
     }
     Ok(Some(out))
-}
-
-/// Computes a deterministic 32-byte cohort + tile-generation digest for [`PhasedHaplotypeGraph`]
-/// cache validation in `window`.
-#[must_use]
-pub fn window_graph_digest(
-    ctx: QueryContext<'_>,
-    window: WindowId,
-    index: &SubjectIndex,
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"WHPG_DIGEST_V1");
-    hasher.update(window.contig.0.to_le_bytes());
-    hasher.update(window.window_idx.to_le_bytes());
-    for s in &index.subjects {
-        hasher.update(s.0.to_le_bytes());
-    }
-    for &stripe in index.by_stripe.keys() {
-        hasher.update(stripe.0.to_le_bytes());
-        hasher.update(ctx.partitions.generation(stripe).to_le_bytes());
-        hasher.update(ctx.partitions.folded_lsn(stripe).to_le_bytes());
-    }
-    hasher.finalize().into()
-}
-
-/// Builds a disposable, WSYL-backed [`PhasedHaplotypeGraph`] for a single-stripe clean phased
-/// window, stamped with its cohort/generation digest for safe on-disk persistence (#6).
-///
-/// # Errors
-/// Returns `.wtl` storage or decoding errors.
-pub fn build_window_haplotype_graph(
-    engine: &WarptileEngine,
-    window: WindowId,
-    modality: Option<ModalitySlot>,
-) -> Result<Option<PhasedHaplotypeGraph>, CoreError> {
-    if engine.call_filter().is_some() {
-        return Ok(None);
-    }
-    let ctx = engine.query_context();
-    ctx.ensure_hydrated()?;
-    let index = SubjectIndex::live(engine, modality)?;
-    let Some(mut stripes) = load_clean_wsyl_stripes(ctx, &index, window, 0..u32::MAX, modality)?
-    else {
-        return Ok(None);
-    };
-    if stripes.len() != 1 {
-        return Ok(None);
-    }
-    let Some(only) = stripes.pop() else {
-        return Ok(None);
-    };
-    let digest = window_graph_digest(ctx, window, &index);
-    let n_samples = only
-        .wire
-        .wsyl_blocks
-        .first()
-        .map_or(index.subjects.len(), |b| {
-            usize::try_from(b.universe()).unwrap_or(index.subjects.len())
-        });
-    let graph = PhasedHaplotypeGraph::build_from_wsyl_blocks(n_samples, only.wire.wsyl_blocks)?
-        .with_metadata(digest, Some(window));
-    Ok(Some(graph))
 }
 
 #[derive(Default)]
@@ -369,16 +311,23 @@ pub(crate) fn try_gwas_window_wsyl(
     else {
         return Ok(None);
     };
+    let n_traits = traits.len();
+    let mut acc_by_uid: BTreeMap<AlleleUid, SiteAcc> = BTreeMap::new();
     for s in &stripes {
         for (_, ta) in s.tile.alleles_in_range(range.start, range.end)? {
             if !ctx.manifest.site_passes(window, s.modality, ta.pos_0based) {
                 return Ok(None);
             }
+            if alleles.is_none_or(|set| set.contains(&ta.uid)) {
+                acc_by_uid.entry(ta.uid).or_insert_with(|| SiteAcc {
+                    pos: ta.pos_0based,
+                    ac: vec![0; n_traits],
+                    xx: vec![0; n_traits],
+                    xy: vec![0.0; n_traits],
+                });
+            }
         }
     }
-
-    let n_traits = traits.len();
-    let mut acc_by_uid: BTreeMap<AlleleUid, SiteAcc> = BTreeMap::new();
     for s in &stripes {
         accumulate_stripe_gwas(s, traits, &range, alleles, &mut acc_by_uid)?;
     }

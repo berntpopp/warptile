@@ -79,13 +79,8 @@ impl Eq for RoaringBitmap {}
 
 #[inline]
 const fn split_u32(value: u32) -> (u16, u16) {
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "intentional high/low 16-bit split of u32"
-    )]
-    {
-        ((value >> 16) as u16, value as u16)
-    }
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    (u16::from_le_bytes([b2, b3]), u16::from_le_bytes([b0, b1]))
 }
 
 #[inline]

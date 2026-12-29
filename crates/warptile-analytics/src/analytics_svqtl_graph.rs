@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 use warptile_codec::WsylBlock;
-use warptile_core::{CoreError, WindowId};
+use warptile_core::{AlleleUid, CoreError, WindowId};
+
+use crate::analytics::usize_to_f64;
 
 #[path = "analytics_svqtl_graph_wire.rs"]
 mod wire;
@@ -42,6 +44,7 @@ pub struct PhasedHaplotypeGraph {
     pub(super) n_samples: usize,
     pub(super) cohort_digest: [u8; 32],
     pub(super) window: Option<WindowId>,
+    pub(super) allele_uids: Vec<AlleleUid>,
     pub(super) backing: GraphBacking,
 }
 
@@ -128,6 +131,7 @@ impl PhasedHaplotypeGraph {
             n_samples,
             cohort_digest: [0_u8; 32],
             window: None,
+            allele_uids: Vec::new(),
             backing: GraphBacking::Clades {
                 clades,
                 variant_postings,
@@ -159,11 +163,34 @@ impl PhasedHaplotypeGraph {
             n_samples,
             cohort_digest: [0_u8; 32],
             window: None,
+            allele_uids: Vec::new(),
             backing: GraphBacking::Wsyl {
                 blocks,
                 variant_count,
             },
         })
+    }
+
+    /// Attaches exact [`AlleleUid`] identities for each variant index in `0..variant_count()`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `allele_uids.len() != self.variant_count()`.
+    pub fn with_allele_uids(mut self, allele_uids: Vec<AlleleUid>) -> Result<Self, CoreError> {
+        if allele_uids.len() != self.variant_count() {
+            return Err(CoreError::Codec(format!(
+                "WHPG allele_uids len {} != variant_count {}",
+                allele_uids.len(),
+                self.variant_count()
+            )));
+        }
+        self.allele_uids = allele_uids;
+        Ok(self)
+    }
+
+    /// Variant [`AlleleUid`] identities (empty if built without UIDs).
+    #[must_use]
+    pub fn allele_uids(&self) -> &[AlleleUid] {
+        &self.allele_uids
     }
 
     /// Attaches a cohort/generation digest (and optional host [`WindowId`]) used to detect stale
@@ -323,6 +350,14 @@ impl PhasedHaplotypeGraph {
                 )));
             }
         }
+        for &subj in subjects {
+            if usize::from(subj) >= self.n_samples {
+                return Err(CoreError::Codec(format!(
+                    "subset subject {subj} out of bounds (n_samples={})",
+                    self.n_samples
+                )));
+            }
+        }
         let n_traits = traits_subset.len();
         match &self.backing {
             GraphBacking::Wsyl {
@@ -475,8 +510,7 @@ impl PhasedHaplotypeGraph {
         let mut db = vec![0.0_f64; self.n_samples];
         self.fill_variant_dosages(site_a, &mut da)?;
         self.fill_variant_dosages(site_b, &mut db)?;
-        #[allow(clippy::cast_precision_loss)]
-        let n = self.n_samples as f64;
+        let n = usize_to_f64(self.n_samples);
         if n <= 1.0 {
             return Ok(0.0);
         }

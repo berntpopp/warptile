@@ -9,7 +9,9 @@ use warptile_core::{AlleleUid, CoreError, LocusAnchor};
 
 #[path = "analytics_svqtl_graph.rs"]
 mod graph;
-pub use crate::analytics_gwas::wsyl::build_window_haplotype_graph;
+pub use crate::analytics_gwas::wsyl::{
+    build_window_haplotype_graph, load_validated_window_haplotype_graph, window_graph_digest,
+};
 pub use crate::analytics_prune::wsyl_ld::wsyl_diploid_r2;
 pub use graph::{MAGIC_WHPG_V1, PhasedHaplotypeGraph, WHPG_VERSION};
 

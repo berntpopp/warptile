@@ -172,6 +172,16 @@ impl SitePlan {
         self.shared_positions = true;
     }
 
+    /// The genomic region filter configured on this plan.
+    pub(crate) const fn region(&self) -> GwasRegion {
+        self.region
+    }
+
+    /// Whether positions with multiple alternative alleles are retained.
+    pub(crate) const fn shared_positions(&self) -> bool {
+        self.shared_positions
+    }
+
     /// The people in the order of the results.
     #[must_use]
     pub fn subjects(&self) -> &[GlobalSubjectId] {

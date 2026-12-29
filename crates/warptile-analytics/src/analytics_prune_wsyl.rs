@@ -1,7 +1,8 @@
 //! `WSYL` 64-site biological haplotype syllable LD (`r^2`) and direct `Correlated` extraction
 //! for `analytics_prune` (#6 / #22).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use warptile_codec::WsylBlock;
 use warptile_core::{AlleleUid, CoreError, WindowId};
@@ -68,6 +69,8 @@ struct LdSiteAcc {
 
 fn accumulate_rare_ld(
     s: &crate::analytics_gwas::wsyl::CleanWsylStripe,
+    range: &Range<u32>,
+    wanted: Option<&BTreeSet<AlleleUid>>,
     words: usize,
     by_uid: &mut BTreeMap<AlleleUid, LdSiteAcc>,
 ) -> Result<(), CoreError> {
@@ -81,6 +84,9 @@ fn accumulate_rare_ld(
         let Some(ta) = s.tile.allele(rare.site_key())? else {
             continue;
         };
+        if !range.contains(&ta.pos_0based) || wanted.is_some_and(|set| !set.contains(&ta.uid)) {
+            continue;
+        }
         let entry = by_uid.entry(ta.uid).or_insert_with(|| LdSiteAcc {
             pos: ta.pos_0based,
             het: vec![0_u64; words],
@@ -112,6 +118,8 @@ fn accumulate_rare_ld(
 
 fn accumulate_stripe_ld(
     s: &crate::analytics_gwas::wsyl::CleanWsylStripe,
+    range: &Range<u32>,
+    wanted: Option<&BTreeSet<AlleleUid>>,
     words: usize,
     by_uid: &mut BTreeMap<AlleleUid, LdSiteAcc>,
 ) -> Result<(), CoreError> {
@@ -161,6 +169,9 @@ fn accumulate_stripe_ld(
             let Some(ta) = s.tile.allele(allele_idx)? else {
                 continue;
             };
+            if !range.contains(&ta.pos_0based) || wanted.is_some_and(|set| !set.contains(&ta.uid)) {
+                continue;
+            }
             let entry = by_uid.entry(ta.uid).or_insert_with(|| LdSiteAcc {
                 pos: ta.pos_0based,
                 het: vec![0_u64; words],
@@ -186,7 +197,7 @@ fn accumulate_stripe_ld(
                 .saturating_add(site_twos.get(b).copied().unwrap_or(0));
         }
     }
-    accumulate_rare_ld(s, words, by_uid)
+    accumulate_rare_ld(s, range, wanted, words, by_uid)
 }
 
 /// Directly loads `(pos, uid, Correlated)` sites for `window` from clean compacted phased `WSYL`
@@ -203,19 +214,33 @@ pub(crate) fn try_load_wsyl_pruning_window(
     if engine.call_filter().is_some() {
         return Ok(None);
     }
+    let region = plan.region();
+    if region.contig.is_some_and(|c| c != window.contig) {
+        return Ok(Some(Vec::new()));
+    }
     let people = plan.subjects().len();
     if people == 0 {
         return Ok(Some(Vec::new()));
     }
+    let range = region.range();
+    let wanted = plan.alleles.as_ref().and_then(|all| all.get(&window));
+    if wanted.is_some_and(BTreeSet::is_empty) {
+        return Ok(Some(Vec::new()));
+    }
     let ctx = engine.query_context();
     let index = SubjectIndex::new(plan.subjects().to_vec())?;
-    let Some(stripes) = load_clean_wsyl_stripes(ctx, &index, window, 0..u32::MAX, None)? else {
+    let Some(stripes) = load_clean_wsyl_stripes(ctx, &index, window, range.clone(), plan.modality)?
+    else {
         return Ok(None);
     };
+    let mut pos_alleles: BTreeMap<u32, BTreeSet<AlleleUid>> = BTreeMap::new();
     for s in &stripes {
-        for (_, ta) in s.tile.alleles_in_range(0, u32::MAX)? {
+        for (_, ta) in s.tile.alleles_in_range(range.start, range.end)? {
             if !ctx.manifest.site_passes(window, s.modality, ta.pos_0based) {
                 return Ok(None);
+            }
+            if wanted.is_none_or(|set| set.contains(&ta.uid)) {
+                pos_alleles.entry(ta.pos_0based).or_default().insert(ta.uid);
             }
         }
     }
@@ -231,12 +256,16 @@ pub(crate) fn try_load_wsyl_pruning_window(
 
     let mut by_uid: BTreeMap<AlleleUid, LdSiteAcc> = BTreeMap::new();
     for s in &stripes {
-        accumulate_stripe_ld(s, words, &mut by_uid)?;
+        accumulate_stripe_ld(s, &range, wanted, words, &mut by_uid)?;
     }
 
+    let shared_positions = plan.shared_positions();
     let people_i64 = i64::try_from(people).unwrap_or(i64::MAX);
     let mut out = Vec::new();
     for (uid, acc) in by_uid {
+        if !shared_positions && pos_alleles.get(&acc.pos).is_some_and(|set| set.len() > 1) {
+            continue;
+        }
         let alt = acc.ones.saturating_add(acc.twos.saturating_mul(2));
         let rarer = alt.min(total_copies.saturating_sub(alt));
         if total_copies == 0 || rarer == 0 {

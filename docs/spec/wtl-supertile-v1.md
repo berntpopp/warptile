@@ -3,7 +3,7 @@
 All multi-byte wire integers are **little-endian** (except `LocusAnchor::sort_key`
 inside 64-byte `AlleleUid`s and standalone `warptile-codec` `AlleleSnvCodec`
 keys). Wire layouts use explicit fixed-width types (`u16`/`u32`/`u64`) — never
-`usize` or signed `i32`. Every `croaring::Bitmap` is serialized in the
+`usize` or signed `i32`. Every `warptile_codec::RoaringBitmap` is serialized in the
 cross-platform **portable Roaring** format:
 
 - **Container & sidecar fields** (`warptile-stripe/src/wirefmt.rs`,
@@ -259,12 +259,15 @@ len: u32`, with offsets relative to the payload and keys being `allele_idx`):
    is one bare `RareMiniBlock` (Section 6.4) without the `WRAR` wrapper.
 5. If `0x08` (`FLAG_WSYL`): `wsyl_block_count: u32 | count × block entry | wsyl_payload_len: u32`.
    Each block is a `WSYL` v1 64-site biological haplotype syllable block (`warptile-codec/src/wsyl.rs`,
-   see [phase](wtl-phase-v1.md) Section 7): `"WSYL" | version(1): u8 | flags: u8 | site_count: u8 |
-   reserved(0): u8 | universe: u32 | site_keys: site_count × u32 | dict_len: u32 |
-   syllables: dict_len × u64 | hap_idx_mode: u8 | hap0_indices | hap1_indices |
-   unphased_count: u32 | unphased × (site_bit: u8, local: u16)` plus, when `flags & 0x01`
-   (`WSYL_FLAG_PASS_FAIL`) is set, `pass_fail_count: u32 | pass_fail × (site_bit: u8, local: u16)`,
-   wrapped in `WZB` when smaller. Legacy tiles without `0x08` remain 100% readable.
+   see [phase](wtl-phase-v1.md) Section 7): `"WSYL" | version(1): u8 | flags: u8 | universe: u32 |
+   site_count: u8 | dict_len: u16 | bits_per_id: u8 | site_keys` (`site_count` unsigned LEB128
+   varints: first key absolute, subsequent keys delta `key[i] - key[i-1]`) `| dict_z` (`u32-len`
+   flagged-Zstd stream of `dict_len` XOR-delta entries, `u32` LE when `site_count <= 32` else `u64`
+   LE, Gray-rank ordered with `dict[0] == 0`) `| id_z` (`u32-len` flagged-Zstd stream of `h0_syl`
+   followed by `h1_syl`, each bit-packed at `bits_per_id = ceil(log2(dict_len))` bits per subject)
+   `| varint(unphased_count) | unphased × (site_bit: u8, local: u16)` plus, when `flags & 0x01`
+   (`WSYL_FLAG_PASS_FAIL`) is set, `varint(pass_fail_count) | pass_fail × (site_bit: u8, local: u16)`.
+   Legacy tiles without `0x08` remain 100% readable.
 
 **`WZB` envelope** (`zstd_block.rs`): `"WZB" | 1: u8 | raw_len: u32 | Zstd frame`,
 used per block only when it is smaller than the plain block. `raw_len` is at most

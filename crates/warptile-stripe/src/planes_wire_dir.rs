@@ -107,6 +107,39 @@ pub(crate) fn parse_wstp_split_dir_prefix(wstp_prefix: &[u8]) -> Result<ParsedWs
     )
 }
 
+fn parse_wsyl_dir_section(
+    dcur: &mut WireCursor<'_>,
+) -> Result<(Vec<BlockDirEntry>, usize), CoreError> {
+    let wb_count = read_count(dcur, 16, "wsyl block count")?;
+    let mut wdir = Vec::with_capacity(wb_count);
+    let mut prev_wsyl_last: Option<u32> = None;
+    for _ in 0..wb_count {
+        let first = dcur.read_u32()?;
+        let last = dcur.read_u32()?;
+        let off = dcur.read_u32()?;
+        let len = dcur.read_u32()?;
+        if first > last || prev_wsyl_last.is_some_and(|p| first <= p) {
+            return Err(CoreError::Codec(
+                "wsyl block directory ranges out of order".to_owned(),
+            ));
+        }
+        prev_wsyl_last = Some(last);
+        wdir.push((first, last, off, len));
+    }
+    let wlen = to_usize(dcur.read_u32()?, "wsyl payload len")?;
+    for &(_, _, off, len) in &wdir {
+        let end = to_usize(off, "wsyl block offset")?
+            .checked_add(to_usize(len, "wsyl block len")?)
+            .ok_or(CoreError::IntegerOverflow {
+                context: "wsyl block end",
+            })?;
+        if end > wlen {
+            return Err(CoreError::Codec("wsyl block out of bounds".to_owned()));
+        }
+    }
+    Ok((wdir, wlen))
+}
+
 fn parse_split_dir_body(
     dir_bytes: &[u8],
     is_ascending: bool,
@@ -168,18 +201,7 @@ fn parse_split_dir_body(
         (Vec::new(), Vec::new(), 0)
     };
     let (wsyl_dir, wsyl_payload_len) = if has_wsyl {
-        let wb_count = read_count(&mut dcur, 16, "wsyl block count")?;
-        let mut wdir = Vec::with_capacity(wb_count);
-        for _ in 0..wb_count {
-            wdir.push((
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-                dcur.read_u32()?,
-            ));
-        }
-        let wlen = to_usize(dcur.read_u32()?, "wsyl payload len")?;
-        (wdir, wlen)
+        parse_wsyl_dir_section(&mut dcur)?
     } else {
         (Vec::new(), 0)
     };

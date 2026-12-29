@@ -4,42 +4,74 @@ use std::path::Path;
 
 use warptile_codec::WsylBlock;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
-use warptile_core::{ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 
 use super::{
     BACKING_CLADES, BACKING_WSYL, GraphBacking, MAGIC_WHPG_V1, PhasedHaplotypeGraph, WHPG_VERSION,
 };
 
-fn decode_wsyl_backing(cur: &mut WireCursor<'_>) -> Result<GraphBacking, CoreError> {
+/// Upper bound on `n_samples` in a decoded `WHPG` graph (guards against hostile-input OOM).
+const MAX_WHPG_SAMPLES: usize = 1_048_576;
+/// Upper bound on clade/variant counts in a decoded `WHPG` graph.
+const MAX_WHPG_ITEMS: usize = 1_048_576;
+
+fn decode_wsyl_backing(
+    cur: &mut WireCursor<'_>,
+    n_samples: usize,
+) -> Result<(GraphBacking, usize), CoreError> {
     let n_blocks = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "WHPG block count",
     })?;
+    if n_blocks > MAX_WHPG_ITEMS {
+        return Err(CoreError::Codec(
+            "WHPG block count exceeds limit".to_owned(),
+        ));
+    }
     let mut blocks = Vec::with_capacity(n_blocks.min(cur.remaining() / 4));
     let mut variant_count = 0_usize;
     for _ in 0..n_blocks {
         let raw = cur.read_bytes_u32()?;
         let b = WsylBlock::decode_wire(raw)?;
+        let u = usize::try_from(b.universe()).unwrap_or(0);
+        if n_samples > u {
+            return Err(CoreError::Codec(format!(
+                "WHPG n_samples {n_samples} exceeds WSYL block universe {u}"
+            )));
+        }
         variant_count = variant_count.saturating_add(b.site_keys().len());
         blocks.push(b);
     }
-    Ok(GraphBacking::Wsyl {
-        blocks,
+    Ok((
+        GraphBacking::Wsyl {
+            blocks,
+            variant_count,
+        },
         variant_count,
-    })
+    ))
 }
 
 fn decode_clades_backing(
     cur: &mut WireCursor<'_>,
     n_samples: usize,
-) -> Result<GraphBacking, CoreError> {
+) -> Result<(GraphBacking, usize), CoreError> {
     let n_clades = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "WHPG clade count",
     })?;
+    if n_clades > MAX_WHPG_ITEMS {
+        return Err(CoreError::Codec(
+            "WHPG clade count exceeds limit".to_owned(),
+        ));
+    }
     let mut clades = Vec::with_capacity(n_clades.min(cur.remaining() / 4));
     for _ in 0..n_clades {
         let m_len = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
             context: "WHPG clade member count",
         })?;
+        if m_len > n_samples {
+            return Err(CoreError::Codec(
+                "WHPG clade member count exceeds n_samples".to_owned(),
+            ));
+        }
         let mut members = Vec::with_capacity(m_len.min(cur.remaining() / 4));
         for _ in 0..m_len {
             let s = cur.read_u32()?;
@@ -53,11 +85,21 @@ fn decode_clades_backing(
     let n_vars = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
         context: "WHPG variant count",
     })?;
+    if n_vars > MAX_WHPG_ITEMS {
+        return Err(CoreError::Codec(
+            "WHPG variant count exceeds limit".to_owned(),
+        ));
+    }
     let mut variant_postings = Vec::with_capacity(n_vars.min(cur.remaining() / 4));
     for _ in 0..n_vars {
         let p_len = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
             context: "WHPG posting count",
         })?;
+        if p_len > clades.len().saturating_mul(2) {
+            return Err(CoreError::Codec(
+                "WHPG posting count exceeds clade limit".to_owned(),
+            ));
+        }
         let mut postings = Vec::with_capacity(p_len.min(cur.remaining() / 5));
         for _ in 0..p_len {
             let cid = usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
@@ -74,10 +116,13 @@ fn decode_clades_backing(
         }
         variant_postings.push(postings);
     }
-    Ok(GraphBacking::Clades {
-        clades,
-        variant_postings,
-    })
+    Ok((
+        GraphBacking::Clades {
+            clades,
+            variant_postings,
+        },
+        n_vars,
+    ))
 }
 
 impl PhasedHaplotypeGraph {
@@ -159,6 +204,14 @@ impl PhasedHaplotypeGraph {
                 }
             }
         }
+        w.write_u32(u32::try_from(self.allele_uids.len()).map_err(|_| {
+            CoreError::IntegerOverflow {
+                context: "WHPG allele_uid count",
+            }
+        })?);
+        for uid in &self.allele_uids {
+            w.write_raw(&uid.to_bytes());
+        }
         let crc = w.crc32();
         w.write_u32(crc);
         Ok(w.into_bytes())
@@ -201,6 +254,11 @@ impl PhasedHaplotypeGraph {
             usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
                 context: "WHPG n_samples",
             })?;
+        if n_samples > MAX_WHPG_SAMPLES {
+            return Err(CoreError::Codec(format!(
+                "WHPG n_samples {n_samples} exceeds maximum {MAX_WHPG_SAMPLES}"
+            )));
+        }
         let cohort_digest = cur.read_array::<32>()?;
         let window = if has_win == 1 {
             Some(WindowId {
@@ -210,8 +268,8 @@ impl PhasedHaplotypeGraph {
         } else {
             None
         };
-        let backing = match kind {
-            BACKING_WSYL => decode_wsyl_backing(&mut cur)?,
+        let (backing, variant_count) = match kind {
+            BACKING_WSYL => decode_wsyl_backing(&mut cur, n_samples)?,
             BACKING_CLADES => decode_clades_backing(&mut cur, n_samples)?,
             _ => {
                 return Err(CoreError::Codec(format!(
@@ -219,6 +277,19 @@ impl PhasedHaplotypeGraph {
                 )));
             }
         };
+        let uid_count =
+            usize::try_from(cur.read_u32()?).map_err(|_| CoreError::IntegerOverflow {
+                context: "WHPG allele_uid count",
+            })?;
+        if uid_count != 0 && uid_count != variant_count {
+            return Err(CoreError::Codec(format!(
+                "WHPG allele_uid count {uid_count} != variant_count {variant_count}"
+            )));
+        }
+        let mut allele_uids = Vec::with_capacity(uid_count.min(cur.remaining() / 64));
+        for _ in 0..uid_count {
+            allele_uids.push(AlleleUid::from_bytes(cur.read_array::<64>()?)?);
+        }
         if !cur.is_eof() {
             return Err(CoreError::Codec(
                 "trailing bytes in WHPG payload".to_owned(),
@@ -228,6 +299,7 @@ impl PhasedHaplotypeGraph {
             n_samples,
             cohort_digest,
             window,
+            allele_uids,
             backing,
         })
     }

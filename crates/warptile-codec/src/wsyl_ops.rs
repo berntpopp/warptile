@@ -194,6 +194,86 @@ impl WsylBlock {
         self.dict = new_dict;
     }
 
+    /// Projects this block onto ONLY the live subjects in `live_locals` (`0..live_locals.len()`),
+    /// purging every erased or non-cohort subject's syllables from `dict`, `h0_syl`, `h1_syl`,
+    /// `unphased`, and `pass_fail` (GDPR-safe compaction for persistent sidecars).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `live_locals` exceeds `65_536` entries.
+    pub fn compact_subjects(&self, live_locals: &[u16]) -> Result<Self, CoreError> {
+        if live_locals.len() > 65_536 {
+            return Err(CoreError::Codec(
+                "WSYL compact_subjects exceeds stripe width 65536".to_owned(),
+            ));
+        }
+        let universe = u32::try_from(live_locals.len().max(1)).unwrap_or(1);
+        let mut h0_syl = vec![0_u16; usize::try_from(universe).unwrap_or(1)];
+        let mut h1_syl = vec![0_u16; usize::try_from(universe).unwrap_or(1)];
+        let mut old_to_new: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut used = vec![false; self.dict.len()];
+        if let Some(z) = used.first_mut() {
+            *z = true;
+        }
+        for (new_idx, &old_local) in live_locals.iter().enumerate() {
+            let new_u16 = u16::try_from(new_idx).unwrap_or(0);
+            old_to_new.insert(old_local, new_u16);
+            let old_idx = usize::from(old_local);
+            let u0 = self.h0_syl.get(old_idx).copied().unwrap_or(0);
+            let u1 = self.h1_syl.get(old_idx).copied().unwrap_or(0);
+            if let Some(slot) = h0_syl.get_mut(new_idx) {
+                *slot = u0;
+            }
+            if let Some(slot) = h1_syl.get_mut(new_idx) {
+                *slot = u1;
+            }
+            if let Some(f) = used.get_mut(usize::from(u0)) {
+                *f = true;
+            }
+            if let Some(f) = used.get_mut(usize::from(u1)) {
+                *f = true;
+            }
+        }
+        let mut remap = vec![0_u16; self.dict.len()];
+        let mut new_dict = Vec::with_capacity(self.dict.len());
+        for (old_id, (&pat, &keep)) in self.dict.iter().zip(&used).enumerate() {
+            if keep {
+                let new_id = u16::try_from(new_dict.len()).unwrap_or(0);
+                if let Some(slot) = remap.get_mut(old_id) {
+                    *slot = new_id;
+                }
+                new_dict.push(pat);
+            }
+        }
+        for id in h0_syl.iter_mut().chain(&mut h1_syl) {
+            if let Some(&mapped) = remap.get(usize::from(*id)) {
+                *id = mapped;
+            }
+        }
+        let mut unphased: Vec<(u8, u16)> = self
+            .unphased
+            .iter()
+            .filter_map(|&(b, old_s)| old_to_new.get(&old_s).map(|&new_s| (b, new_s)))
+            .collect();
+        unphased.sort_unstable();
+        unphased.dedup();
+        let mut pass_fail: Vec<(u8, u16)> = self
+            .pass_fail
+            .iter()
+            .filter_map(|&(b, old_s)| old_to_new.get(&old_s).map(|&new_s| (b, new_s)))
+            .collect();
+        pass_fail.sort_unstable();
+        pass_fail.dedup();
+        Ok(Self {
+            universe,
+            site_keys: self.site_keys.clone(),
+            dict: new_dict,
+            h0_syl,
+            h1_syl,
+            unphased,
+            pass_fail,
+        })
+    }
+
     /// L1D dictionary-factored Mailman matmul `X^T Y` across all sites in this block.
     ///
     /// Aggregates `S[u] += Y[s]` sequentially into a compact `U x T` L1D buffer once for all

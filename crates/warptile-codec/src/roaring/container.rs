@@ -176,21 +176,15 @@ impl Container {
         if values.len() <= MAX_ARRAY_CARD {
             let mut arr = Vec::with_capacity(values.len());
             for &v in values {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "extracting low 16 bits of u32"
-                )]
-                arr.push(v as u16);
+                let [b0, b1, _, _] = v.to_le_bytes();
+                arr.push(u16::from_le_bytes([b0, b1]));
             }
             Self::Array(arr)
         } else {
             let mut words = Box::new([0_u64; BITMAP_WORDS]);
             for &v in values {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "extracting low 16 bits of u32"
-                )]
-                let low = v as u16;
+                let [b0, b1, _, _] = v.to_le_bytes();
+                let low = u16::from_le_bytes([b0, b1]);
                 if let Some(w) = words.get_mut(usize::from(low >> 6)) {
                     *w |= 1_u64 << (low & 63);
                 }

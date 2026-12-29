@@ -21,8 +21,7 @@ use warptile_core::{
 use warptile_stripe::{
     FLAG_SOMATIC, LocusSectionSlice, OwnCalls, PloidyEntry, PloidyItem, SECTION_SUBTOC_LEN_U32,
     SectionDirEntry, SectionSubToc, SiteBlockKind, SiteBlockRange, SitePosting, StripeBitset,
-    WbsiSubblockRange, add_own_record, plan_locus_leaf_ranges, plan_rare_site_block_range,
-    plan_wsyl_site_block_range, read_ploidy, wsyl_block_contains_allele,
+    WbsiSubblockRange, add_own_record, plan_locus_leaf_ranges, read_ploidy,
 };
 
 use crate::facts::covers;
@@ -180,71 +179,40 @@ impl QueryContext<'_> {
             &extra_slices,
         )?;
 
-        // When a Common block's [first, last] allele_idx span overlaps an interleaved Rare site,
-        // plan_locus_leaf_ranges returns the Common block; check whether the allele is actually
-        // present there and fetch its Rare mini-block if not.
-        let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
-        let mut fallback_slots: Vec<(usize, usize, SiteBlockKind)> = Vec::new();
-        for (sec_idx, (((entry, _), meta), req)) in passing_entries
-            .iter()
-            .zip(metas.iter())
-            .zip(requests.iter())
-            .enumerate()
-        {
-            for (sb_idx, &(a_idx, kind, r_idx)) in req.site_blocks.iter().enumerate() {
-                let missing_in_block = match kind {
-                    SiteBlockKind::Common => {
-                        fetched
-                            .get(r_idx)
-                            .map(|b| {
-                                crate::tile_range_cache::common_block_contains_allele(b, a_idx)
-                            })
-                            .transpose()?
-                            == Some(false)
-                    }
-                    SiteBlockKind::Wsyl => {
-                        fetched
-                            .get(r_idx)
-                            .map(|b| wsyl_block_contains_allele(b, a_idx))
-                            .transpose()?
-                            == Some(false)
-                    }
-                    SiteBlockKind::Rare | SiteBlockKind::RareLegacyGq => false,
-                };
-                if missing_in_block {
-                    let wsyl_fb = if kind == SiteBlockKind::Common {
-                        plan_wsyl_site_block_range(
-                            u64::from(entry.file_offset),
-                            &meta.subtoc,
-                            &meta.wstp_dir,
-                            a_idx,
-                        )?
-                    } else {
-                        None
-                    };
-                    if let Some(fb) = wsyl_fb {
-                        fallback_ranges.push(fb.range);
-                        fallback_slots.push((sec_idx, sb_idx, fb.kind));
-                    } else if let Some(rare_block) = plan_rare_site_block_range(
-                        u64::from(entry.file_offset),
-                        &meta.subtoc,
-                        &meta.wstp_dir,
+        // Chain Common -> WSYL -> Rare fallback when an outer block's [first, last] allele_idx
+        // span overlaps an interleaved allele from a denser/sparser tier.
+        for _ in 0..2 {
+            let mut fallback_ranges: Vec<Range<u64>> = Vec::new();
+            let mut fallback_slots: Vec<(usize, usize, SiteBlockKind)> = Vec::new();
+            for (sec_idx, (((entry, _), meta), req)) in passing_entries
+                .iter()
+                .zip(metas.iter())
+                .zip(requests.iter())
+                .enumerate()
+            {
+                for (sb_idx, &(a_idx, kind, r_idx)) in req.site_blocks.iter().enumerate() {
+                    let sb = fetched.get(r_idx).cloned().map(|b| (kind, b));
+                    if let Some(fb) = crate::tile_range_cache::plan_interleaved_fallback(
+                        sb.as_ref(),
+                        entry,
+                        meta,
                         a_idx,
                     )? {
-                        fallback_ranges.push(rare_block.range);
-                        fallback_slots.push((sec_idx, sb_idx, rare_block.kind));
+                        fallback_ranges.push(fb.range);
+                        fallback_slots.push((sec_idx, sb_idx, fb.kind));
                     }
                 }
             }
-        }
-        if !fallback_ranges.is_empty() {
-            let rare_chunks = self.tile_cache.fetch_ranges_with_cached_slices(
+            if fallback_ranges.is_empty() {
+                break;
+            }
+            let fb_chunks = self.tile_cache.fetch_ranges_with_cached_slices(
                 &sref.object_key,
                 fallback_ranges,
                 prefetch,
                 &extra_slices,
             )?;
-            for ((sec_idx, sb_idx, kind), chunk) in fallback_slots.into_iter().zip(rare_chunks) {
+            for ((sec_idx, sb_idx, kind), chunk) in fallback_slots.into_iter().zip(fb_chunks) {
                 let new_r_idx = fetched.len();
                 fetched.push(chunk);
                 if let Some(req) = requests.get_mut(sec_idx)

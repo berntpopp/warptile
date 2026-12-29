@@ -273,7 +273,7 @@ fn parse_run_container(slice: &[u8], card: u32) -> Option<(Container, usize)> {
         if e32 > u32::from(u16::MAX) {
             return None;
         }
-        if prev_end.is_some_and(|pe| s32 <= pe) {
+        if prev_end.is_some_and(|pe| s32 <= pe.saturating_add(1)) {
             return None;
         }
         total = total.checked_add(u32::from(len_m1) + 1)?;

@@ -52,9 +52,11 @@ pub(crate) fn read_count(
     Ok(count)
 }
 
-/// Writes a `u32`-length-prefixed portable Roaring bitmap.
+/// Writes a `u32`-length-prefixed portable Roaring bitmap (run-optimized).
 pub(crate) fn write_bitmap(w: &mut WireWriter, bitmap: &Bitmap) -> Result<(), CoreError> {
-    let bytes = bitmap.serialize::<Portable>();
+    let mut opt = bitmap.clone();
+    opt.run_optimize();
+    let bytes = opt.serialize::<Portable>();
     w.write_bytes_u32(&bytes)
 }
 

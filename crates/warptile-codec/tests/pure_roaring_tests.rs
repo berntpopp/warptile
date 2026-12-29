@@ -353,4 +353,97 @@ fn wsyl_pass_fail_and_dynamic_mailman_kernels_match_dense_oracle() {
             assert!((sub_scores[r * n_traits + t] - exp).abs() < 1e-11);
         }
     }
+
+    // Verify GDPR compact_subjects remaps strictly to live subjects and purges dead syllables.
+    let live = vec![0_u16, 2, 5, 11];
+    let compacted = decoded.compact_subjects(&live).unwrap();
+    assert_eq!(compacted.universe(), u32::try_from(live.len()).unwrap());
+    for (new_s, &old_s) in live.iter().enumerate() {
+        let new_u16 = u16::try_from(new_s).unwrap();
+        for site_i in 0..n_sites {
+            let bit = u8::try_from(site_i).unwrap();
+            assert_eq!(
+                compacted.haplotypes(bit, new_u16),
+                decoded.haplotypes(bit, old_s)
+            );
+            assert_eq!(
+                compacted.is_phased(bit, new_u16),
+                decoded.is_phased(bit, old_s)
+            );
+            assert_eq!(compacted.is_pass(bit, new_u16), decoded.is_pass(bit, old_s));
+        }
+    }
+}
+
+/// Regression test for B1 (`extract_runs` with gap at top of word before an all-ones `u64::MAX`
+/// word in a dense Bitmap container `> 4,096` members) + rejecting adjacent unmerged runs.
+#[test]
+fn run_optimize_preserves_word_boundary_gaps_and_rejects_adjacent_runs() {
+    // Exact counterexample from audit #56 B1: `{0} ∪ 64..=8191`.
+    let mut bm = RoaringBitmap::new();
+    bm.add(0);
+    bm.add_range(64..=8191);
+    let expected = bm.to_vec();
+    assert_eq!(expected.len(), 1 + (8191 - 64 + 1));
+    assert!(bm.run_optimize());
+    assert_eq!(bm.to_vec(), expected);
+    let rt = RoaringBitmap::try_deserialize::<Portable>(&bm.serialize::<Portable>()).unwrap();
+    assert_eq!(rt.to_vec(), expected);
+
+    // Additional word-boundary gap patterns (gap at bit 63, bit 127, multiple all-ones words).
+    let mut bm2 = RoaringBitmap::new();
+    for x in [0_u32, 5, 62] {
+        bm2.add(x);
+    }
+    bm2.add_range(64..=255);
+    bm2.add(300);
+    bm2.add_range(384..=9000);
+    let expected2 = bm2.to_vec();
+    assert!(bm2.run_optimize());
+    assert_eq!(bm2.to_vec(), expected2);
+    let rt2 = RoaringBitmap::try_deserialize::<Portable>(&bm2.serialize::<Portable>()).unwrap();
+    assert_eq!(rt2.to_vec(), expected2);
+
+    // Adjacent unmerged runs `[0..=1]` followed immediately by `[2..=3]` must be rejected.
+    let mut adj = Vec::new();
+    adj.extend_from_slice(&12_347_u32.to_le_bytes()); // SERIAL_COOKIE_RUN | (0 << 16) -> 1 container
+    adj.push(0x01); // run bitset: container 0 is Run
+    adj.extend_from_slice(&0_u16.to_le_bytes()); // key 0
+    adj.extend_from_slice(&3_u16.to_le_bytes()); // card - 1 = 3 (4 elements)
+    adj.extend_from_slice(&2_u16.to_le_bytes()); // 2 runs
+    adj.extend_from_slice(&0_u16.to_le_bytes()); // run 0 start = 0
+    adj.extend_from_slice(&1_u16.to_le_bytes()); // run 0 len-1 = 1 -> [0..=1]
+    adj.extend_from_slice(&2_u16.to_le_bytes()); // run 1 start = 2 (adjacent!)
+    adj.extend_from_slice(&1_u16.to_le_bytes()); // run 1 len-1 = 1 -> [2..=3]
+    assert!(RoaringBitmap::try_deserialize::<Portable>(&adj).is_none());
+}
+
+proptest! {
+    #[test]
+    fn prop_dense_bitmap_run_optimize_preserves_exact_elements(
+        gaps in prop::collection::vec((0_u32..16_384, 1_u32..128), 1..24),
+        word_boundary_dots in prop::collection::vec(0_u32..256, 0..16),
+    ) {
+        let mut bm = RoaringBitmap::new();
+        bm.add_range(0..12_288);
+        for (start, len) in gaps {
+            for x in start..start.saturating_add(len).min(12_288) {
+                bm.remove(x);
+            }
+        }
+        // Force bit 63 gaps right before u64::MAX words!
+        for w in word_boundary_dots {
+            let edge = w.saturating_mul(64);
+            if edge >= 64 && edge + 64 < 12_288 {
+                bm.remove(edge - 1);
+                bm.add_range(edge..edge + 64);
+            }
+        }
+        let before = bm.to_vec();
+        let _ = bm.run_optimize();
+        prop_assert_eq!(bm.to_vec(), before.clone());
+        let bytes = bm.serialize::<Portable>();
+        let decoded = RoaringBitmap::try_deserialize::<Portable>(&bytes).unwrap();
+        prop_assert_eq!(decoded.to_vec(), before);
+    }
 }

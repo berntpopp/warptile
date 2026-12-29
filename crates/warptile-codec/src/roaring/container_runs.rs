@@ -1,6 +1,6 @@
 //! Run-optimization, run insertion, and container iterators for [`super::container::Container`].
 
-use super::container::{BITMAP_BYTES, BITMAP_WORDS, Container, MAX_ARRAY_CARD};
+use super::container::{BITMAP_BYTES, Container, MAX_ARRAY_CARD};
 
 impl Container {
     /// Optimizes container representation matching `CRoaring`'s exact Portable size cost model.
@@ -13,7 +13,7 @@ impl Container {
         } else {
             u32::try_from(BITMAP_BYTES).unwrap_or(8_192)
         };
-        if run_bytes < other_bytes {
+        if run_bytes <= other_bytes {
             if !matches!(self, Self::Run(_)) {
                 *self = Self::Run(self.extract_runs(num_runs));
             }
@@ -88,7 +88,12 @@ impl Container {
                     }
                     let base = u16::try_from(w_idx.saturating_mul(64)).unwrap_or(0);
                     if word == u64::MAX {
-                        if cur_start.is_none() {
+                        if let Some(s) = cur_start {
+                            if cur_end.saturating_add(1) != base {
+                                runs.push((s, cur_end - s));
+                                cur_start = Some(base);
+                            }
+                        } else {
                             cur_start = Some(base);
                         }
                         cur_end = base.saturating_add(63);
@@ -322,6 +327,3 @@ impl ContainerIter<'_> {
         }
     }
 }
-
-#[allow(dead_code)]
-const _: usize = BITMAP_WORDS;
