@@ -238,6 +238,7 @@ async fn ingest_vcf_by_callset(
     )?;
     commit_scope_first(engine, args).await?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
+    let min_witness_ad = options.effective_min_witness_ad();
     let (committed_seq, per_callset) = if callsets.len() > FEW_CALLSETS {
         ingest_spooled_bulk(
             engine,
@@ -245,13 +246,15 @@ async fn ingest_vcf_by_callset(
             (&planned, &header_digests),
             cap_cryptor,
             params,
+            min_witness_ad,
         )
         .await?
     } else {
         let (mut per_callset, batch_size) = (Vec::with_capacity(callsets.len()), callset_batch());
         while !callsets.is_empty() {
             let batch = callsets.next_callset_batch(batch_size, cap_cryptor)?;
-            per_callset.extend(stream_ingested_callsets(engine, batch, params).await?);
+            per_callset
+                .extend(stream_ingested_callsets(engine, batch, params, min_witness_ad).await?);
         }
         (engine.flush().await?.seq.0, per_callset)
     };

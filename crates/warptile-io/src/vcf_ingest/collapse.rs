@@ -9,11 +9,11 @@ use warptile_core::{
 
 use super::record::is_witness_depth;
 
-/// Collapses pure `0/0` (`ad_alt < min_witness_ad && vaf_bps < 300`, germline diploid, no somatic
-/// VAF, heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s in `data` into
-/// coalesced [`ReferenceBlockInterval`]s, returning the number of variant records collapsed. A
-/// half-call stays where another record of the position calls more copies, because a block belongs
-/// to no allele.
+/// Collapses pure `0/0` (`ad_alt < min_witness_ad || (ad_alt < 2 && vaf_bps < 300)`, germline
+/// diploid, no somatic VAF, heteroplasmy, or methylation) [`warptile_core::CapsuleVariantRecord`]s
+/// in `data` into coalesced [`ReferenceBlockInterval`]s, returning the number of variant records
+/// collapsed. A half-call stays where another record of the position calls more copies, because a
+/// block belongs to no allele.
 pub fn collapse_hom_ref_blocks(data: &mut WarpCapsuleData, min_dp: u32) -> usize {
     collapse_hom_ref_blocks_with_min_ad(data, min_dp, 1)
 }

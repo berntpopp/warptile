@@ -1,7 +1,7 @@
 //! Streaming columnar `PLINK 2` `.pgen` (`0x02`/`0x03`/`0x10`) fileset ingestion directly into
 //! 64-kb [`warptile_catalog::ColumnarWindow`] chunks and sparse-residual [`crate::AlleleDosages`]
-//! with `< 1 GiB` RAM, streaming `.pvar`/`.bim` parsing, per-65,536-variant vblock table
-//! streaming, and no `64M` cap.
+//! with O(1)-window streaming genotype/dosage RAM, streaming `.pvar`/`.bim` parsing,
+//! per-65,536-variant vblock table streaming, and no `64M` cap.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -36,7 +36,7 @@ const MAX_PGEN_BATCH_VARIANTS: usize = 64;
 
 /// Streams a PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen` + `.pvar`/`.bim` +
 /// `.psam`/`.fam`) directly into 64-kb columnar window chunks + sparse-residual `WDOS` dosages
-/// with bounded `< 1 GiB` RAM and no `64M` call cap.
+/// with O(1)-window streaming genotype/dosage RAM and no `64M` call cap.
 ///
 /// # Errors
 /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on missing companion files, header/row

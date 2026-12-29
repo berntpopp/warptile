@@ -610,11 +610,13 @@ fn replay(
     process_one_sample(lines, ctx, index, &mut capsule, &mut run)?;
     let mut unused = SampleChunkBuffer::default();
     let min_dp = ctx.options.min_dp;
+    let min_witness_ad = ctx.options.effective_min_witness_ad();
     let (_, records, blocks, facts) = drain_sample_chunk(
         &mut capsule,
         &mut unused,
         &mut HeldParts::default(),
         min_dp,
+        min_witness_ad,
         None,
         false,
         true,

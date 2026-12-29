@@ -1,7 +1,8 @@
 //! Streaming columnar `BGEN v1.2` (`zlib`/`zstd`/uncompressed) and PLINK 2 `.pgen`
 //! (`0x02`/`0x03`/`0x10`) ingestion directly into 64-kb `.wtl` window tiles, disk-spilled `.warp`
 //! capsules (when dual-axis), and sparse-residual `WDOS` dosages with `MaCH` `INFO` (`R^2`)
-//! propagation into `gwas` and `prs` (`< 1 GiB` RAM, no `64M` call cap).
+//! propagation into `gwas` and `prs` (O(1)-window streaming genotype/dosage RAM plus ~150–200 B
+//! per unique site for commit-stage site indexing; no `64M` call cap).
 
 use std::collections::BTreeSet;
 
@@ -15,8 +16,8 @@ use warptile_io::{
 
 use crate::args::{IngestArgs, IngestFormatArg};
 use crate::cmd_ingest::{
-    ResolvedIngestParams, build_vcf_options, commit_bulk_session, commit_scope_first,
-    planned_from_stream, upload_bulk_capsules,
+    ResolvedIngestParams, build_vcf_options, commit_bulk_session, planned_from_stream,
+    upload_bulk_capsules,
 };
 use crate::cmd_ingest_multi::held_capsules_spool_dir;
 use crate::cmd_write::{
@@ -30,8 +31,9 @@ use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
 
 /// Executes `warptile ingest` for UK Biobank `BGEN v1.2` (`zlib`/`zstd`/uncompressed) or PLINK 2
-/// `.pgen` (`0x02`/`0x03`/`0x10`) datasets using streaming columnar window ingestion (`< 1 GiB`
-/// RAM, no `64M` call cap).
+/// `.pgen` (`0x02`/`0x03`/`0x10`) datasets using streaming columnar window ingestion (O(1)-window
+/// streaming genotype/dosage RAM plus ~150–200 B per unique site for commit-stage `meta.index_sites`;
+/// no `64M` call cap).
 ///
 /// # Errors
 /// Returns parse, validation, catalog, or storage errors.
@@ -67,6 +69,10 @@ pub(crate) async fn ingest_imputed_file(
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let sex_overrides = sample_map.as_ref().map(SampleMap::karyotypes);
     let options = build_vcf_options(engine, args, params, sample_map.as_ref(), None)?;
+    // Stage & validate `--assay-scope` / QC flags in memory BEFORE streaming or uploading any
+    // chunks so malformed BEDs fail fast with zero store mutation; `commit_bulk_session` commits
+    // scope and callsets atomically (M-2).
+    apply_scope_and_sync(engine, meta, args, params.modality)?;
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
     let spool_dir = Some(held_capsules_spool_dir(&args.access));
 
@@ -186,12 +192,9 @@ pub(crate) async fn ingest_imputed_file(
         upload_bulk_capsules(&mut active_session, engine, &mut held, cap_cryptor).await?;
     }
 
-    // Scope/QC changes apply only after streaming + callset validation have succeeded so truncated
-    // inputs or duplicate callsets never mutate the store before failing (H8).
-    apply_scope_and_sync(engine, meta, args, params.modality)?;
-    commit_scope_first(engine, args).await?;
-    // Note: `meta.index_sites` stages the cohort site index (~64 B/site) once at commit; during
-    // streaming, genotype tiles and dosages flush per 64-kb window in bounded RAM (M5).
+    // `meta.index_sites` stages the cohort site index (~150–200 B/site including `CohortVariantSite`
+    // heap strings/alleles) once at commit; during streaming, genotype tiles and dosages flush per
+    // 64-kb window in O(1)-window RAM (M-5).
     meta.index_sites(state.all_sites);
     register_samples(
         engine,

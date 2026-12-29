@@ -186,4 +186,20 @@ impl WarpCapsuleWriter {
         let joined = merge::join_chunks(template, chunks, cryptor, raw_sections, true)?;
         chunk::stitch_chunks(template, joined, cryptor, raw_sections)
     }
+
+    /// As [`Self::join_raw_chunks`], except `chunks` are already in chronological order per contig
+    /// and may share `chunk_ord = 0` across arbitrarily many spills (`> 65,535`, M-1).
+    ///
+    /// # Errors
+    /// Those of [`Self::stitch_chunks`], and errors for damaged chunks.
+    pub fn join_raw_chunks_in_order(
+        template: &WarpCapsuleData,
+        mut chunks: Vec<SealedContigChunk>,
+        cryptor: Option<&dyn EnvelopeCryptor>,
+        raw_sections: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        chunks.sort_by_key(|c| c.contig);
+        let joined = merge::join_raw_chunks_in_order(template, chunks, cryptor, raw_sections)?;
+        chunk::stitch_chunks(template, joined, cryptor, raw_sections)
+    }
 }

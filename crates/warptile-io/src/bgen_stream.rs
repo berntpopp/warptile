@@ -1,6 +1,6 @@
 //! Streaming file-backed `BGEN v1.2` (`Layout = 2`, uncompressed / `zlib` / `Zstd`, 8-bit or
 //! 16-bit) ingestion directly into 64-kb columnar window chunks + sparse-residual `WDOS` dosages
-//! (`< 1 GiB` RAM, no `64M` call cap).
+//! (O(1)-window streaming genotype/dosage RAM, no `64M` call cap).
 
 #[path = "bgen_stream_helpers.rs"]
 mod helpers;
@@ -16,9 +16,10 @@ use rayon::prelude::*;
 use warptile_capsule::HeaderTemplateStore;
 use warptile_core::{ContigPloidyKind, CoreError, EnvelopeCryptor, SexKaryotype, VariantClass};
 
+pub use self::helpers::{ImputedStreamStats, StreamedImputedChunk, StreamedImputedOutput};
 pub(crate) use self::helpers::{
-    add_deletion_stars, build_coverage_positions, compute_inline_mach_r2, coverage_facts,
-    coverage_runs, run_over_slice, synthetic_imputed_header, update_ploidy_run,
+    ResolvedSampleCall, add_deletion_stars, build_coverage_positions, compute_inline_mach_r2,
+    coverage_facts, coverage_runs, run_over_slice, synthetic_imputed_header, update_ploidy_run,
 };
 
 use crate::bgen::{
@@ -29,10 +30,7 @@ use crate::bgen_ingest::{
     best_guess_hardcall, default_sample_path, normalize_imputed_site, parse_bgen_sample_file,
     record_dosage_diff,
 };
-pub use crate::bgen_stream_window::{
-    ImputedStreamStats, StreamedImputedChunk, StreamedImputedOutput,
-};
-pub(crate) use crate::bgen_stream_window::{ImputedWindowStream, ResolvedSampleCall};
+pub(crate) use crate::bgen_stream_window::ImputedWindowStream;
 use crate::contig::ContigRegistry;
 use crate::vcf_export::CohortVariantSite;
 use crate::vcf_ingest::held_capsules::HeldCapsules;

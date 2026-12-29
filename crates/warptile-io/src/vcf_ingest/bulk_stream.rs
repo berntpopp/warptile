@@ -96,6 +96,7 @@ struct StreamChunkState {
     raw_sections: bool,
     storage_profile: StorageProfile,
     min_dp: u32,
+    min_witness_ad: u16,
     chunks_emitted: usize,
     total_records: usize,
     total_ref_blocks: usize,
@@ -110,7 +111,7 @@ impl StreamChunkState {
         capsules: Vec<(String, WarpCapsuleData)>,
         cfg: StreamingBulkConfig,
         storage_profile: StorageProfile,
-        min_dp: u32,
+        (min_dp, min_witness_ad): (u32, u16),
         encrypted: bool,
         spool_dir: Option<PathBuf>,
     ) -> Result<Self, CoreError> {
@@ -168,6 +169,7 @@ impl StreamChunkState {
             raw_sections,
             storage_profile,
             min_dp,
+            min_witness_ad,
             chunks_emitted: 0,
             total_records: 0,
             total_ref_blocks: 0,
@@ -262,10 +264,11 @@ impl StreamChunkState {
             return Ok(());
         }
         let min_dp = self.min_dp;
+        let min_witness_ad = self.min_witness_ad;
         let raw_sections = self.raw_sections;
         let skip_sealing = self.storage_profile.is_locus_only();
         let outs: Vec<SampleChunkOut> = if let Some(direct) = &mut self.locus_direct {
-            direct.drain_chunk(min_dp)?
+            direct.drain_chunk(min_dp, min_witness_ad)?
         } else {
             let outs = self
                 .capsules
@@ -273,7 +276,16 @@ impl StreamChunkState {
                 .zip(&mut self.chunk_buffers)
                 .zip(self.held.parts_mut())
                 .map(|(((_, c), b), held)| {
-                    drain_sample_chunk(c, b, held, min_dp, cryptor, raw_sections, skip_sealing)
+                    drain_sample_chunk(
+                        c,
+                        b,
+                        held,
+                        min_dp,
+                        min_witness_ad,
+                        cryptor,
+                        raw_sections,
+                        skip_sealing,
+                    )
                 })
                 .collect::<Result<_, _>>()?;
             self.held.bound_memory()?;
@@ -351,7 +363,7 @@ impl StreamChunkState {
     /// into Zstd buffers, and bounds rare exotic fallback records directly into facts (#69).
     fn bound_records(&mut self) -> Result<(), CoreError> {
         if let Some(direct) = &mut self.locus_direct {
-            return direct.bound_fallback(self.max_open_records, self.min_dp);
+            return direct.bound_fallback(self.max_open_records, self.min_dp, self.min_witness_ad);
         }
         let open: usize = self.capsules.iter().map(|(_, c)| c.records.len()).sum();
         if open <= self.max_open_records {
@@ -521,7 +533,7 @@ fn stream_source<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         capsules,
         config,
         profile,
-        options.min_dp,
+        (options.min_dp, options.effective_min_witness_ad()),
         cryptor.is_some(),
         spool_dir,
     )?;

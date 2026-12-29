@@ -123,6 +123,7 @@ impl WarptileEngine {
             spanning_deletions: Vec::new(),
             witnesses: Vec::new(),
             ploidy_exceptions: Vec::new(),
+            min_witness_ad: 1,
         };
         Ok(PlannedChange {
             header,

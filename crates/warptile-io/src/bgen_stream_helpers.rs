@@ -3,13 +3,76 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use warptile_catalog::{
-    Carrier, CoverFact, Fact, PloidyFact, SharedFact, StarFact, split_by_window,
+    Carrier, ColumnarWindow, CoverFact, Fact, PloidyFact, SharedFact, StarFact, split_by_window,
 };
 use warptile_codec::bitmap_from_u16s;
 use warptile_core::{
     AlleleUid, ContigId, CoreError, GlobalSubjectId, LocalSubjectId, ModalitySlot, PloidyException,
-    SubjectStripeId, WindowId,
+    SexKaryotype, SubjectStripeId, WindowId,
 };
+
+use crate::vcf_export::CohortVariantSite;
+use crate::vcf_ingest::{AlleleDosages, StreamedCallsetMeta};
+
+/// One flushed 64-kb window chunk from streaming BGEN or PGEN ingestion.
+pub struct StreamedImputedChunk {
+    /// Monotonic 0-based chunk ordinal.
+    pub chunk_index: usize,
+    /// Genomic window(s) finalized in this chunk.
+    pub windows: Vec<WindowId>,
+    /// Per-stripe columnar genotype windows ready for `BulkWindowIngestSession`.
+    pub columns_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), ColumnarWindow>,
+    /// Any cross-window spillover facts (e.g., spanning deletions crossing into completed windows).
+    pub facts_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
+    /// Variant sites discovered in this chunk.
+    pub sites: Vec<CohortVariantSite>,
+    /// Sparse-residual allele dosages sorted by `(window, pos, allele)` ready for `WDOS`.
+    pub allele_dosages: Vec<AlleleDosages>,
+    /// Number of ALT genotype records emitted in this chunk.
+    pub record_count: usize,
+    /// Number of callability runs emitted in this chunk.
+    pub ref_block_count: usize,
+    /// Callset metadata emitted once on chunk 0.
+    pub callsets_meta: Option<Vec<StreamedCallsetMeta>>,
+}
+
+/// Running imputation quality and throughput summary accumulated in `O(1)` memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImputedStreamStats {
+    /// Total variants ingested.
+    pub variant_count: u64,
+    /// Total uncertain calls with `|ds - hardcall| >= 0.01`.
+    pub residual_count: u64,
+    /// Mean `MaCH` `INFO` (`R^2`) across polymorphic diploid sites.
+    pub mean_mach_r2: Option<f64>,
+    /// Minimum `MaCH` `INFO` (`R^2`) across polymorphic diploid sites.
+    pub min_mach_r2: Option<f64>,
+    /// Number of chunks emitted to the caller callback.
+    pub chunks_emitted: usize,
+    /// Total ALT records emitted.
+    pub total_records: usize,
+    /// Total callability runs emitted.
+    pub total_ref_blocks: usize,
+}
+
+/// Final summary returned after streaming a BGEN or PGEN dataset completes.
+pub struct StreamedImputedOutput {
+    /// Callset descriptors for all samples in column order.
+    pub callsets_meta: Vec<StreamedCallsetMeta>,
+    /// Per-sample sex karyotypes inferred from `.sample` / `.psam` / `.fam`.
+    pub sample_karyotypes: Vec<SexKaryotype>,
+    /// Running `MaCH` `R^2` and throughput stats.
+    pub stats: ImputedStreamStats,
+}
+
+/// One resolved per-sample call fed into `ImputedWindowStream::push_variant`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResolvedSampleCall {
+    pub(crate) called: bool,
+    pub(crate) ploidy: u8,
+    pub(crate) hard_dosage: u8,
+    pub(crate) ploidy_override: Option<PloidyException>,
+}
 
 pub(crate) fn add_deletion_stars(
     (contig, window, uid): (ContigId, WindowId, AlleleUid),

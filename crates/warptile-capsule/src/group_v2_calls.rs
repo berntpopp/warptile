@@ -143,7 +143,7 @@ fn decode_calls_v2(
         return Ok((Vec::new(), head.n_records));
     }
     let calls = match mode {
-        CapsuleMode::LosslessClinical => lossless_calls(&mut cur, head.n_records, found)?,
+        CapsuleMode::LosslessClinical => lossless_calls(&mut cur, head.n_records, found, budget)?,
         CapsuleMode::QuantizedBiobank => quantized_calls(&mut cur, &positions, found, budget)?,
     };
     Ok((calls, head.n_records))
@@ -230,6 +230,7 @@ fn lossless_calls(
     cur: &mut WireCursor<'_>,
     n: usize,
     found: Vec<Found>,
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<StoredCall>, CoreError> {
     let lflags = cur.read_u8()?;
     if lflags & !LFLAG_KNOWN_MASK != 0 {
@@ -291,7 +292,7 @@ fn lossless_calls(
     let mut tags = WireCursor::new(tags_slice);
     let mut col_tags = if is_set(LFLAG_COLUMNAR_EXT_TAGS) && any_presence & (1 << EXT_TAGS_BIT) != 0
     {
-        Some(ColumnarExtTagsReader::open(tags_slice)?)
+        Some(ColumnarExtTagsReader::open(tags_slice, budget)?)
     } else {
         None
     };
@@ -333,7 +334,7 @@ fn lossless_calls(
         call.phase = phase;
         if has_tags {
             call.tags = if let Some(reader) = col_tags.as_mut() {
-                reader.next_record(None)?
+                reader.next_record(budget)?
             } else {
                 get_ext_tags(&mut tags)?
             };

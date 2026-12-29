@@ -471,3 +471,120 @@ fn m7_stream_pgen_crosses_65536_variant_vblock_boundary() {
     }
     assert!(streamer.next_record().is_err(), "must error past EOF");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m1_dual_axis_frequent_spills_join_cleanly_in_plaintext_and_encrypted() {
+    use warptile_capsule::{ChaCha20EnvelopeCryptor, WarpCapsuleReader};
+    use warptile_core::{AllelePayload, AlleleUid, ContigId, LocusAnchor, VariantClass};
+
+    use crate::bgen_ingest::ImputedAllele;
+    use crate::bgen_stream::{ImputedWindowStream, ResolvedSampleCall};
+    use crate::vcf_export::CohortVariantSite;
+
+    let samples = vec!["S0".to_owned(), "S1".to_owned(), "S2".to_owned()];
+    let karyos = vec![SexKaryotype::XX; samples.len()];
+    let opts = VcfIngestOptions {
+        storage_profile: StorageProfile::ClinicalDual,
+        ..VcfIngestOptions::default()
+    };
+
+    for encrypted in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut header_store = HeaderTemplateStore::new();
+        let cryptor = encrypted.then(ChaCha20EnvelopeCryptor::new);
+        let cryptor_ref = cryptor
+            .as_ref()
+            .map(|c| c as &dyn warptile_core::EnvelopeCryptor);
+        let mut stream = ImputedWindowStream::new(
+            &samples,
+            karyos.clone(),
+            &opts,
+            &mut header_store,
+            Some(dir.path().to_path_buf()),
+            cryptor_ref,
+        )
+        .unwrap();
+        // Force a spill on EVERY single variant (M-1)!
+        stream.set_seal_limit(1);
+
+        let n_variants = 40_u32;
+        for i in 0..n_variants {
+            let pos = 1_000 + i * 100;
+            let anchor = LocusAnchor::Linear {
+                contig: ContigId(0),
+                pos_0based: pos,
+                ref_len: 1,
+            };
+            let payload = AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+            };
+            let uid = AlleleUid::compute(opts.coord_system, &anchor, &payload);
+            let allele = ImputedAllele {
+                uid,
+                anchor,
+                payload,
+                record_id: Some(format!("rs{i}")),
+            };
+            let site = CohortVariantSite {
+                contig: ContigId(0),
+                pos_0based: pos,
+                record_id: allele.record_id.clone(),
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"G".to_vec(),
+                allele_uid: uid,
+                variant_class: VariantClass::Snv,
+            };
+            let calls = vec![
+                ResolvedSampleCall {
+                    called: true,
+                    ploidy: 2,
+                    hard_dosage: 0,
+                    ploidy_override: None,
+                },
+                ResolvedSampleCall {
+                    called: true,
+                    ploidy: 2,
+                    hard_dosage: u8::from(i % 4 == 0),
+                    ploidy_override: None,
+                },
+                ResolvedSampleCall {
+                    called: i % 5 != 0,
+                    ploidy: 2,
+                    hard_dosage: 0,
+                    ploidy_override: None,
+                },
+            ];
+            stream
+                .push_variant(
+                    (site, false),
+                    &allele,
+                    &calls,
+                    Vec::new(),
+                    0,
+                    None,
+                    cryptor_ref,
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+        }
+        let (_out, mut held) = stream.finish(cryptor_ref, &mut |_| Ok(())).unwrap();
+        let caps = held.next_capsules(cryptor_ref).unwrap();
+        assert_eq!(caps.len(), 3);
+        // Sample 0 had 40 non-adjacent hom-ref calls -> 40 ref_blocks joined into 1 contig chunk!
+        let r0 = WarpCapsuleReader::open(&caps[0].capsule_bytes, cryptor_ref).unwrap();
+        let c0 = r0.read_contig(ContigId(0)).unwrap();
+        assert_eq!(c0.ref_blocks.len(), 40, "encrypted={encrypted}");
+        assert_eq!(
+            r0.directory().len(),
+            1,
+            "joined into 1 chunk (encrypted={encrypted})"
+        );
+        // Sample 1 had 10 ALT records + 30 hom-ref ref_blocks.
+        let r1 = WarpCapsuleReader::open(&caps[1].capsule_bytes, cryptor_ref).unwrap();
+        let c1 = r1.read_contig(ContigId(0)).unwrap();
+        assert_eq!(c1.records.len(), 10, "encrypted={encrypted}");
+        assert_eq!(c1.ref_blocks.len(), 30, "encrypted={encrypted}");
+    }
+}

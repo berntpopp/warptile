@@ -1,5 +1,6 @@
 //! Shared streaming columnar 64-kb window builder for `BGEN v1.2` and `PLINK 2` `PGEN`
-//! ingestion (`< 1 GiB` RAM, no `64M` call cap, 64x64 SWAR missingness transpose).
+//! ingestion (O(1)-window streaming genotype/dosage RAM, no `64M` call cap, 64x64 SWAR
+//! missingness transpose).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,10 +14,12 @@ use warptile_codec::bitmap_from_u16s;
 use warptile_core::bits::set_bit;
 use warptile_core::{
     AlleleUidHashSet, CallabilityBand, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    LocalSubjectId, PartitionKind, PloidyException, SexKaryotype, SubjectStripeId, WindowId,
+    LocalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
 use crate::bgen_ingest::{ImputedAllele, bgen_genotype_call, init_capsules};
+pub(crate) use crate::bgen_stream::ResolvedSampleCall;
+pub use crate::bgen_stream::{ImputedStreamStats, StreamedImputedChunk, StreamedImputedOutput};
 use crate::bgen_stream::{
     add_deletion_stars, build_coverage_positions, coverage_facts, coverage_runs, run_over_slice,
     synthetic_imputed_header, update_ploidy_run,
@@ -30,67 +33,17 @@ use crate::vcf_ingest::{AlleleDosages, StreamedCallsetMeta, VcfIngestOptions};
 
 /// Maximum held capsule chunk bytes in RAM before spilling to disk (`128 MiB`).
 const MAX_HELD_CAPSULE_BYTES: usize = 128 * 1024 * 1024;
-/// Maximum open ALT carrier records before sealing open capsules to disk.
+/// Maximum open ALT/ref-block capsule items before sealing open capsules to disk.
 const MAX_OPEN_CARRIERS: usize = 2_000_000;
 
-/// One flushed 64-kb window chunk from streaming BGEN or PGEN ingestion.
-pub struct StreamedImputedChunk {
-    /// Monotonic 0-based chunk ordinal.
-    pub chunk_index: usize,
-    /// Genomic window(s) finalized in this chunk.
-    pub windows: Vec<WindowId>,
-    /// Per-stripe columnar genotype windows ready for `BulkWindowIngestSession`.
-    pub columns_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), ColumnarWindow>,
-    /// Any cross-window spillover facts (e.g., spanning deletions crossing into completed windows).
-    pub facts_by_stripe_window: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
-    /// Variant sites discovered in this chunk.
-    pub sites: Vec<CohortVariantSite>,
-    /// Sparse-residual allele dosages sorted by `(window, pos, allele)` ready for `WDOS`.
-    pub allele_dosages: Vec<AlleleDosages>,
-    /// Number of ALT genotype records emitted in this chunk.
-    pub record_count: usize,
-    /// Number of callability runs emitted in this chunk.
-    pub ref_block_count: usize,
-    /// Callset metadata emitted once on chunk 0.
-    pub callsets_meta: Option<Vec<StreamedCallsetMeta>>,
-}
-
-/// Running imputation quality and throughput summary accumulated in `O(1)` memory.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ImputedStreamStats {
-    /// Total variants ingested.
-    pub variant_count: u64,
-    /// Total uncertain calls with `|ds - hardcall| >= 0.01`.
-    pub residual_count: u64,
-    /// Mean `MaCH` `INFO` (`R^2`) across polymorphic diploid sites.
-    pub mean_mach_r2: Option<f64>,
-    /// Minimum `MaCH` `INFO` (`R^2`) across polymorphic diploid sites.
-    pub min_mach_r2: Option<f64>,
-    /// Number of chunks emitted to the caller callback.
-    pub chunks_emitted: usize,
-    /// Total ALT records emitted.
-    pub total_records: usize,
-    /// Total callability runs emitted.
-    pub total_ref_blocks: usize,
-}
-
-/// Final summary returned after streaming a BGEN or PGEN dataset completes.
-pub struct StreamedImputedOutput {
-    /// Callset descriptors for all samples in column order.
-    pub callsets_meta: Vec<StreamedCallsetMeta>,
-    /// Per-sample sex karyotypes inferred from `.sample` / `.psam` / `.fam`.
-    pub sample_karyotypes: Vec<SexKaryotype>,
-    /// Running `MaCH` `R^2` and throughput stats.
-    pub stats: ImputedStreamStats,
-}
-
-/// One resolved per-sample call fed into [`ImputedWindowStream::push_variant`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ResolvedSampleCall {
-    pub(crate) called: bool,
-    pub(crate) ploidy: u8,
-    pub(crate) hard_dosage: u8,
-    pub(crate) ploidy_override: Option<PloidyException>,
+fn max_open_carriers() -> usize {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("WARPTILE_TEST_IMPUTED_SEAL_ITEMS")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n.max(1);
+    }
+    MAX_OPEN_CARRIERS
 }
 
 struct OpenImputedWindow {
@@ -132,9 +85,7 @@ pub(crate) struct ImputedWindowStream {
     sample_karyotypes: Vec<SexKaryotype>,
     partition: warptile_core::PartitionKind,
     skip_caps: bool,
-    raw_sections: bool,
     capsules: Vec<(String, WarpCapsuleData)>,
-    chunk_ords: Vec<BTreeMap<warptile_core::ContigId, u16>>,
     held: HeldCapsules,
     open_windows: BTreeMap<WindowId, OpenImputedWindow>,
     spillover: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
@@ -143,6 +94,7 @@ pub(crate) struct ImputedWindowStream {
     min_r2: Option<f64>,
     stats: ImputedStreamStats,
     open_carriers: usize,
+    seal_limit: usize,
 }
 
 impl ImputedWindowStream {
@@ -197,23 +149,23 @@ impl ImputedWindowStream {
             let _ = c.provision_subjects_batch(&subs)?;
         }
         let raw_sections = cryptor.is_none() && sample_names.len() > 16;
-        let (capsules, chunk_ords, held_n) = if skip_caps {
-            (Vec::new(), Vec::new(), 0)
+        let (capsules, held_n) = if skip_caps {
+            (Vec::new(), 0)
         } else {
-            let caps = init_capsules(sample_names, header_sha, options)?;
-            let ords = vec![BTreeMap::new(); sample_names.len()];
-            (caps, ords, sample_names.len())
+            (
+                init_capsules(sample_names, header_sha, options)?,
+                sample_names.len(),
+            )
         };
-        let held = HeldCapsules::new(held_n, spool_dir, MAX_HELD_CAPSULE_BYTES, raw_sections);
+        let held = HeldCapsules::new(held_n, spool_dir, MAX_HELD_CAPSULE_BYTES, raw_sections)
+            .with_join_in_order(true);
         Ok(Self {
             slots,
             callsets_meta,
             sample_karyotypes,
             partition: options.partition,
             skip_caps,
-            raw_sections,
             capsules,
-            chunk_ords,
             held,
             open_windows: BTreeMap::new(),
             spillover: BTreeMap::new(),
@@ -222,7 +174,13 @@ impl ImputedWindowStream {
             min_r2: None,
             stats: ImputedStreamStats::default(),
             open_carriers: 0,
+            seal_limit: max_open_carriers(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_seal_limit(&mut self, limit: usize) {
+        self.seal_limit = limit.max(1);
     }
 
     /// Pushes one biallelic variant's resolved per-sample calls into the columnar window builder,
@@ -388,7 +346,7 @@ impl ImputedWindowStream {
             self.min_r2 = Some(self.min_r2.map_or(r2, |m| m.min(r2)));
         }
 
-        if self.open_carriers >= MAX_OPEN_CARRIERS && !self.skip_caps {
+        if self.open_carriers >= self.seal_limit && !self.skip_caps {
             self.seal_open_capsules(cryptor)?;
             self.open_carriers = 0;
         }
@@ -402,20 +360,20 @@ impl ImputedWindowStream {
         if self.skip_caps {
             return Ok(());
         }
-        let raw_sections = self.raw_sections;
+        // Seal raw sections with `chunk_ord = 0` so arbitrarily many spills (> 65,535) never
+        // overflow `u16`; `HeldCapsules::next_capsules` joins & renumbers them per contig (M-1).
         self.capsules
             .par_iter_mut()
-            .zip(self.chunk_ords.par_iter_mut())
             .zip(self.held.parts_mut().par_iter_mut())
-            .try_for_each(|(((_, cap), ords), held)| {
+            .try_for_each(|((_, cap), held)| {
                 if cap.records.is_empty() && cap.ref_blocks.is_empty() {
                     return Ok(());
                 }
                 let chunks = WarpCapsuleWriter::seal_chunks_from_data(
                     cap,
                     None,
-                    cryptor.is_some() || raw_sections,
-                    ords,
+                    true,
+                    &mut BTreeMap::new(),
                 )?;
                 for chunk in &chunks {
                     if cryptor.is_some() {

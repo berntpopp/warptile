@@ -117,6 +117,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.save_without_sites()?;
     prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
+    sub.min_witness_ad = options.effective_min_witness_ad();
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
     }
@@ -259,7 +260,7 @@ fn options_for(
         notes: Arc::default(),
         reference: genome,
         regions: Vec::new(),
-        min_witness_ad: None,
+        min_witness_ad: args.min_witness_ad,
     }
 }
 

@@ -121,7 +121,9 @@ fn derive_facts(sub: &CallsetSubmission, min_dp: u32) -> Result<DerivedFacts, Co
                         },
                     );
                 }
-                if !is_star && let Some(w) = synthesize_record_witness(rec, contig, pos) {
+                if !is_star
+                    && let Some(w) = synthesize_record_witness(rec, contig, pos, sub.min_witness_ad)
+                {
                     insert_witness_fact(&mut facts, sub, w);
                 }
             }

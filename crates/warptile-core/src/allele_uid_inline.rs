@@ -6,11 +6,12 @@
 //! (`anchor_sort_key`), fixed 64-byte wire layout, and 100% read compatibility with v0.2–v0.4
 //! `SHA-512t24u` stores via [`AlleleUid::to_canonical_sha512`] and [`AlleleUid::equivalent`].
 //!
-//! Wire-layer scope: in-memory, tile, and catalog [`AlleleUid`] keys remain canonical `SHA-512t24u`
-//! digests (computed via a zero-allocation stack path in [`AlleleUid::compute_linear`]) so mixed
-//! v0.2–v0.5 stores never diverge on `Eq`/`Hash`/`Ord`. `InlineShortV2` is used at the wire/codec
-//! boundary (e.g. `GFLAG_INLINE_UIDS` in `.warp` capsules) and canonicalized back via
-//! [`AlleleUid::to_canonical_sha512`] on read.
+//! Wire-layer scope: production ingest paths keep in-memory, tile, and catalog [`AlleleUid`] keys
+//! as canonical `SHA-512t24u` digests (computed via a zero-allocation stack path in
+//! [`AlleleUid::compute_linear`]) so mixed v0.2–v0.5 stores never diverge on `Eq`/`Hash`/`Ord`.
+//! `InlineShortV2` is an opt-in wire/codec encoding (`GFLAG_INLINE_UIDS` in `.warp` v2 capsules)
+//! that preserves exact inline [`AlleleUid`] round-trips; callers needing canonical SHA-512 keys
+//! convert via [`AlleleUid::to_canonical_sha512`] or compare with [`AlleleUid::equivalent`].
 //!
 //! Wire layout of `vrs_digest: [u8; 24]` when tagged inline:
 //! - `0..8`: versioned sentinel tag [`INLINE_ALLELE_TAG`] (`[0x00, b'W', b'T', b'I', b'A', 1, 0, 0]`)

@@ -74,6 +74,7 @@ pub struct HeldCapsules {
     spill_cryptor: Option<ChaCha20EnvelopeCryptor>,
     max_held: usize,
     raw_sections: bool,
+    join_in_order: bool,
     next: usize,
 }
 
@@ -199,8 +200,16 @@ impl HeldCapsules {
             spill_cryptor: None,
             max_held,
             raw_sections,
+            join_in_order: false,
             next: 0,
         }
+    }
+
+    /// Marks held parts as chronologically ordered raw chunks whose `chunk_ord`s may repeat
+    /// (`chunk_ord = 0`), coalescing and renumbering them per contig on completion (M-1).
+    pub(crate) const fn with_join_in_order(mut self, join_in_order: bool) -> Self {
+        self.join_in_order = join_in_order;
+        self
     }
 
     pub(crate) fn parts_mut(&mut self) -> &mut [HeldParts] {
@@ -360,6 +369,7 @@ impl HeldCapsules {
             .collect();
         self.next = self.next.saturating_add(count);
         let raw = self.raw_sections;
+        let join_in_order = self.join_in_order;
         samples
             .into_par_iter()
             .zip(bytes)
@@ -367,10 +377,11 @@ impl HeldCapsules {
             .map(|(((name, data), bytes), is_deferred_raw)| {
                 let parts = read_parts(&bytes)?;
                 drop(bytes);
-                // Deferred encrypted parts are raw unencrypted sections: join and compress +
-                // encrypt once here under the capsule's real DEK. Empty encrypted samples go
-                // through `join_chunks`; unencrypted parts stitch verbatim.
-                let capsule_bytes = if is_deferred_raw {
+                // Chronologically-ordered imputed streams spill raw chunks with `chunk_ord = 0`
+                // so per-contig spills never overflow `u16`; join & renumber them here (M-1).
+                let capsule_bytes = if join_in_order {
+                    WarpCapsuleWriter::join_raw_chunks_in_order(data, parts, cryptor, raw)?
+                } else if is_deferred_raw {
                     WarpCapsuleWriter::join_raw_chunks(data, parts, cryptor, raw)?
                 } else if cryptor.is_some() {
                     WarpCapsuleWriter::join_chunks(data, parts, cryptor, raw)?

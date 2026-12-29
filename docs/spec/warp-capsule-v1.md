@@ -392,8 +392,13 @@ values per byte, even index in the low half, and unused bits must be `0`.
    ascend without overlap, `0x20` reference blocks carry attributes, `0x40`
    some reference blocks are made of listed calls (Section 4.1) or of one-copy calls,
    `0x80` (`GFLAG_INLINE_UIDS`) non-explicit UIDs reconstruct via inline short-allele
-   encoding (`INLINE_ALLELE_TAG`, `<= 14 bp` per side; longer/non-linear fall back to
+   encoding (`InlineShortV2`, `<= 14 bp` per side; longer/non-linear fall back to
    SHA-512t24u; v0.2–v0.4 capsules without `0x80` reconstruct via SHA-512t24u).
+   Tagged 24-byte `vrs_digest` byte layout when `InlineShortV2` is active:
+   `[0..8]` sentinel `[0x00, 'W', 'T', 'I', 'A', 1, 0, 0]`, `[8..10]` BE `contig: u16`,
+   `[10..14]` BE `pos_0based: u32`, `[14]` `(ref_len << 4) | alt_len` (`1..=14` each),
+   `[15]` flags (`0` in v1), `[16..24]` BE `u64` packing `ref_bases` then `alt_bases`
+   at 2 bits/base (`A=0, C=1, G=2, T=3`, upper unused bits `0`).
 2. `varint count` × 24-byte coordinate digests, then `varint count` × payload
    dictionary entries: `1 | bytes REF | bytes ALT`;
    `2 | varint n | n × (varint node, u8 reverse)`;
@@ -476,9 +481,11 @@ int, `2` f64, `3` str idx, `4` int vec, `5` float vec; shared-table entries firs
 own tags in record order), followed by each present typed value lane (`ints` zz, `floats`
 LE f64, `str_idxs` varint, `int_vecs` varint len + zz, `float_vecs` varint len + LE f32).
 Decoders bound `block_len` and `own_len` by remaining `kinds`/`key_ids` bytes and charge
-copied shared blocks and tag payloads against `DecodeBudget` (Section 5.4).
+key/string tables, shared blocks, and decoded tags against `DecodeBudget` (Section 5.4)
+before cloning; writers automatically fall back to legacy row-wise `ext_tags` (`lflags &
+0x20 == 0`) if columnar compression would exceed the default `COPY_RATIO` (`32×`).
 
-Sub-threshold witness admission (`ad_alt >= min_ad` and `vaf_bps >= 300`, or `ad_alt >= 2`)
+Sub-threshold witness admission (`ad_alt >= min_ad && (ad_alt >= 2 || vaf_bps >= 300)`)
 is configurable at ingest via `--min-witness-ad` (default `2` on `locus-bcf` to suppress
 1-read sequencing errors; default `1` on dual-axis profiles; wire decoding retains
 compatibility with existing v0.2–v0.4 tiles containing `ad_alt == 1, vaf_bps >= 300`).

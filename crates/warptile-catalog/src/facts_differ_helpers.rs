@@ -160,6 +160,7 @@ pub(super) fn synthesize_record_witness(
     rec: &CapsuleVariantRecord,
     contig: ContigId,
     pos: u32,
+    min_witness_ad: u16,
 ) -> Option<SubthresholdWitness> {
     let alt = rec.alt_depth?;
     let vaf = if rec.dp == 0 {
@@ -169,12 +170,14 @@ pub(super) fn synthesize_record_witness(
     };
     let ad_alt = u16::try_from(alt).unwrap_or(u16::MAX);
     let vaf_bps = u16::try_from(vaf).unwrap_or(u16::MAX);
-    SubthresholdWitness::qualifies(ad_alt, vaf_bps).then(|| SubthresholdWitness {
-        allele_uid: rec.allele_uid,
-        contig,
-        pos_0based: pos,
-        ad_alt,
-        dp: u16::try_from(rec.dp).unwrap_or(u16::MAX),
-        vaf_bps,
+    SubthresholdWitness::qualifies_with_min_ad(ad_alt, vaf_bps, min_witness_ad).then(|| {
+        SubthresholdWitness {
+            allele_uid: rec.allele_uid,
+            contig,
+            pos_0based: pos,
+            ad_alt,
+            dp: u16::try_from(rec.dp).unwrap_or(u16::MAX),
+            vaf_bps,
+        }
     })
 }

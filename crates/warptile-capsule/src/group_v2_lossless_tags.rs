@@ -28,8 +28,9 @@ use std::collections::HashMap;
 use warptile_core::wire::WireWriter;
 use warptile_core::{CapsuleVariantRecord, CoreError, ExtTagValue};
 
-use crate::shared_tags::SharedTags;
-use crate::wire_ext::{len_u64, put_bytes, put_len, put_str, zigzag_encode};
+use crate::decode_limit::{interned_str_bytes, tag_mem_bytes};
+use crate::shared_tags::{SharedTags, put_tags};
+use crate::wire_ext::{len_u64, put_bytes, put_ext_tags, put_len, put_str, zigzag_encode};
 
 pub(super) const TFLAG_HAS_SHARED: u8 = 0x01;
 pub(super) const TFLAG_UNIFORM_AT_ZERO: u8 = 0x02;
@@ -217,13 +218,14 @@ impl RecordOwn<'_> {
 }
 
 /// Encodes all records' `ext_tags` (for records that have at least one tag) into typed columnar
-/// lanes with per-group key interning and `INFO:*` shared-block deduplication.
+/// lanes with per-group key interning and `INFO:*` shared-block deduplication, returning the exact
+/// copied memory bytes that [`ColumnarExtTagsReader`] will charge to `DecodeBudget` (H-2).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn encode_columnar_ext_tags<'a>(
     w: &mut WireWriter,
     records: &[&'a CapsuleVariantRecord],
     shared_slots: &[Option<SharedTags<'a>>],
-) -> Result<(), CoreError> {
+) -> Result<u64, CoreError> {
     let mut builder = ColumnarTagBuilder::default();
     let mut shared_ids: Vec<u64> = Vec::new();
     let mut shared_ats: Vec<usize> = Vec::new();
@@ -284,18 +286,55 @@ pub(crate) fn encode_columnar_ext_tags<'a>(
         }
     }
 
-    // Encode shared blocks first into the shared columnar descriptor & value lanes.
+    // Encode shared blocks first into the shared columnar descriptor & value lanes,
+    // tracking exact DecodeBudget bytes charged on open() + every next_record() (H-2).
     let shared_blocks = std::mem::take(&mut builder.shared_blocks);
     let mut shared_lens = Vec::with_capacity(shared_blocks.len());
+    let mut shared_block_bytes = Vec::with_capacity(shared_blocks.len());
+    let mut charged_bytes = 0_u64;
     for block in &shared_blocks {
         shared_lens.push(block.len());
+        let mut blk_b = 0_u64;
         for (k, v) in block {
             builder.push_tag(k, v)?;
+            blk_b = blk_b.saturating_add(tag_mem_bytes(k, v));
+        }
+        charged_bytes = charged_bytes.saturating_add(blk_b);
+        shared_block_bytes.push(blk_b);
+    }
+    for &sid in &shared_ids {
+        if let Some(idx) = usize::try_from(sid).ok().and_then(|s| s.checked_sub(1))
+            && let Some(&blk_b) = shared_block_bytes.get(idx)
+        {
+            charged_bytes = charged_bytes.saturating_add(blk_b);
         }
     }
     let has_own = own_records.iter().any(|r| r.len() > 0);
     for own in &own_records {
+        match own {
+            RecordOwn::Borrowed(slice) => {
+                for (k, v) in *slice {
+                    charged_bytes = charged_bytes.saturating_add(tag_mem_bytes(k, v));
+                }
+            }
+            RecordOwn::Split(a, b) => {
+                for (k, v) in a.iter().chain(b.iter()) {
+                    charged_bytes = charged_bytes.saturating_add(tag_mem_bytes(k, v));
+                }
+            }
+            RecordOwn::Owned(v) => {
+                for (k, val) in v {
+                    charged_bytes = charged_bytes.saturating_add(tag_mem_bytes(k, val));
+                }
+            }
+        }
         own.push_into(&mut builder)?;
+    }
+    for key in &builder.keys {
+        charged_bytes = charged_bytes.saturating_add(interned_str_bytes(key));
+    }
+    for s in &builder.strs {
+        charged_bytes = charged_bytes.saturating_add(interned_str_bytes(s));
     }
 
     let has_shared = !shared_lens.is_empty();
@@ -374,6 +413,33 @@ pub(crate) fn encode_columnar_ext_tags<'a>(
     ] {
         if tflags & flag != 0 {
             put_bytes(&mut sub, bytes)?;
+        }
+    }
+    put_bytes(w, sub.as_slice())?;
+    Ok(charged_bytes)
+}
+
+/// Encodes the bit-9 `ext_tags` lane in legacy row-wise format (zero shared-table amplification;
+/// used as automatic fallback when columnar deduplication would exceed default `COPY_RATIO`, H-2).
+pub(crate) fn encode_rowwise_ext_tags(
+    w: &mut WireWriter,
+    records: &[&CapsuleVariantRecord],
+    shared: &[Option<SharedTags<'_>>],
+) -> Result<(), CoreError> {
+    let mut sub = WireWriter::new();
+    let mut shared_it = shared.iter();
+    for rec in records {
+        let st = shared_it.next().copied().flatten().filter(|s| s.count > 0);
+        if let Some(st) = st {
+            let own = &rec.ext_tags;
+            let at = st.at.min(own.len());
+            let (before, after) = own.split_at(at);
+            put_len(&mut sub, own.len().saturating_add(st.count))?;
+            put_tags(&mut sub, before)?;
+            sub.write_raw(st.encoded);
+            put_tags(&mut sub, after)?;
+        } else if !rec.ext_tags.is_empty() {
+            put_ext_tags(&mut sub, &rec.ext_tags)?;
         }
     }
     put_bytes(w, sub.as_slice())

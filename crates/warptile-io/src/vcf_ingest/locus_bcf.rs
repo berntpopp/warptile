@@ -11,6 +11,9 @@
 
 #[path = "locus_bcf_emit.rs"]
 mod emit;
+#[cfg(test)]
+#[path = "locus_bcf_tests.rs"]
+mod tests;
 
 use rayon::prelude::*;
 use warptile_capsule::{CapsuleMode, WarpCapsuleData};
@@ -50,9 +53,12 @@ pub(super) struct LocusSampleState {
     /// Direct diploid ALT calls tagged with source VCF line number for file-order merging (H4).
     pub(super) calls: Vec<(u64, WindowId, CallFact)>,
     pub(super) ploidy_exceptions: Vec<PloidyInterval>,
-    /// Direct explicit `*` stars and bounded early-drained fallback facts.
+    /// Direct explicit `*` stars emitted by plain diploid ALT calls.
     pub(super) extra_facts: Vec<(WindowId, Fact)>,
-    /// Early-drained fallback germline calls tagged with their source line number (H4).
+    /// Separate early-drained fallback fact batches kept disjoint until `drain()` so
+    /// `reconcile_window_ploidy` settles cross-batch half-calls against diploid calls (M-3).
+    pub(super) drained_batches: Vec<Vec<(WindowId, Fact)>>,
+    /// Early-drained fallback germline calls tagged with exact source line number (H4/LOW-1).
     pub(super) extra_calls: Vec<(u64, WindowId, CallFact)>,
     /// Rare exotic fallback records tagged with source line number; bounded by `bound_fallback`.
     pub(super) fallback_records: Vec<(u64, CapsuleVariantRecord)>,
@@ -62,6 +68,7 @@ pub(super) struct LocusSampleState {
 
 /// Drained facts and counts for one sample: `(stripe, record_count, ref_block_count, facts)`.
 pub(super) type DrainedLocusSample = (SubjectStripeId, usize, usize, Vec<(WindowId, Fact)>);
+type DerivedFallback = (Vec<(WindowId, Fact)>, Vec<(u64, WindowId, CallFact)>);
 
 impl LocusSampleState {
     fn new(meta: &StreamedCallsetMeta) -> Result<Self, CoreError> {
@@ -79,6 +86,7 @@ impl LocusSampleState {
             calls: Vec::new(),
             ploidy_exceptions: Vec::new(),
             extra_facts: Vec::new(),
+            drained_batches: Vec::new(),
             extra_calls: Vec::new(),
             fallback_records: Vec::new(),
             record_count: 0,
@@ -87,47 +95,122 @@ impl LocusSampleState {
     }
 
     fn open_items(&self) -> usize {
+        let drained_len: usize = self.drained_batches.iter().map(Vec::len).sum();
         self.calls
             .len()
             .saturating_add(self.ref_blocks.len())
             .saturating_add(self.extra_facts.len())
+            .saturating_add(drained_len)
             .saturating_add(self.extra_calls.len())
             .saturating_add(self.fallback_records.len())
             .saturating_add(self.witnesses.len())
     }
 
-    /// Drains accumulated `fallback_records` into compact facts when bounding memory mid-window.
-    fn drain_fallback_mid_window(&mut self, min_dp: u32) -> Result<(), CoreError> {
+    /// Derives facts from `tagged` records while preserving exact per-record line numbers even
+    /// when multiple fallback records share a normalized `AlleleUid` (LOW-1).
+    fn derive_tagged_fallback(
+        &self,
+        tagged: Vec<(u64, CapsuleVariantRecord)>,
+        ref_blocks: Vec<ReferenceBlockInterval>,
+        spanning: Vec<SpanningDeletionInterval>,
+        witnesses: Vec<SubthresholdWitness>,
+        ploidy: Vec<PloidyInterval>,
+        (min_dp, min_witness_ad): (u32, u16),
+    ) -> Result<DerivedFallback, CoreError> {
+        let mut uid_counts: AlleleUidHashMap<u32> = AlleleUidHashMap::default();
+        let mut first_line: AlleleUidHashMap<u64> = AlleleUidHashMap::default();
+        let mut has_dup_uid = false;
+        for (line_num, rec) in &tagged {
+            first_line.entry(rec.allele_uid).or_insert(*line_num);
+            let cnt = uid_counts.entry(rec.allele_uid).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+            if *cnt > 1 {
+                has_dup_uid = true;
+            }
+        }
+        let mut ordered_calls = Vec::new();
+        let mut recs = Vec::with_capacity(tagged.len());
+        if has_dup_uid {
+            // Derive each colliding record's own germline CallFact with its exact source line_num
+            // so direct calls interleaved between two fallback duplicates merge in exact file order.
+            for (line_num, rec) in tagged {
+                if uid_counts.get(&rec.allele_uid).copied().unwrap_or(0) > 1 {
+                    let mut single = CallsetSubmission::new(
+                        self.callset_id,
+                        self.subject,
+                        self.modality,
+                        self.partition,
+                    );
+                    single.min_witness_ad = min_witness_ad;
+                    single.records.push(rec.clone());
+                    for (w, fact) in derive_partial_facts(&single, min_dp)? {
+                        if let Fact::Call(c) = fact
+                            && !c.somatic
+                            && c.somatic_vaf.is_none()
+                            && c.heteroplasmy.is_none()
+                        {
+                            ordered_calls.push((line_num, w, c));
+                        }
+                    }
+                }
+                recs.push(rec);
+            }
+        } else {
+            for (_, rec) in tagged {
+                recs.push(rec);
+            }
+        }
+
+        let mut sub =
+            CallsetSubmission::new(self.callset_id, self.subject, self.modality, self.partition);
+        sub.min_witness_ad = min_witness_ad;
+        sub.records = recs;
+        sub.ref_blocks = ref_blocks;
+        sub.spanning_deletions = spanning;
+        sub.witnesses = witnesses;
+        sub.ploidy_exceptions = ploidy;
+        let batch_facts = derive_partial_facts(&sub, min_dp)?;
+        for &(w, fact) in &batch_facts {
+            if let Fact::Call(c) = fact
+                && !c.somatic
+                && c.somatic_vaf.is_none()
+                && c.heteroplasmy.is_none()
+                && uid_counts.get(&c.allele_uid).copied().unwrap_or(0) <= 1
+            {
+                let ord = first_line.get(&c.allele_uid).copied().unwrap_or(0);
+                ordered_calls.push((ord, w, c));
+            }
+        }
+        Ok((batch_facts, ordered_calls))
+    }
+
+    /// Drains accumulated `fallback_records` into a disjoint fact batch mid-window (M-1/M-3).
+    fn drain_fallback_mid_window(
+        &mut self,
+        min_dp: u32,
+        min_witness_ad: u16,
+    ) -> Result<(), CoreError> {
         if self.fallback_records.is_empty() {
             return Ok(());
         }
         let tagged = std::mem::take(&mut self.fallback_records);
         self.record_count = self.record_count.saturating_add(tagged.len());
-        let mut first_line: AlleleUidHashMap<u64> = AlleleUidHashMap::default();
-        let mut recs = Vec::with_capacity(tagged.len());
-        for (line_num, rec) in tagged {
-            first_line.entry(rec.allele_uid).or_insert(line_num);
-            recs.push(rec);
+        let (batch_facts, batch_calls) = self.derive_tagged_fallback(
+            tagged,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            (min_dp, min_witness_ad),
+        )?;
+        if !batch_facts.is_empty() {
+            self.drained_batches.push(batch_facts);
         }
-        let mut sub =
-            CallsetSubmission::new(self.callset_id, self.subject, self.modality, self.partition);
-        sub.records = recs;
-        for (w, fact) in derive_partial_facts(&sub, min_dp)? {
-            if let Fact::Call(c) = fact
-                && !c.somatic
-                && c.somatic_vaf.is_none()
-                && c.heteroplasmy.is_none()
-            {
-                let ord = first_line.get(&c.allele_uid).copied().unwrap_or(0);
-                self.extra_calls.push((ord, w, c));
-            } else {
-                self.extra_facts.push((w, fact));
-            }
-        }
+        self.extra_calls.extend(batch_calls);
         Ok(())
     }
 
-    fn drain(&mut self, min_dp: u32) -> Result<DrainedLocusSample, CoreError> {
+    fn drain(&mut self, min_dp: u32, min_witness_ad: u16) -> Result<DrainedLocusSample, CoreError> {
         self.run.stop();
         let ref_blocks = std::mem::take(&mut self.ref_blocks);
         let spanning = std::mem::take(&mut self.spanning_deletions);
@@ -135,6 +218,7 @@ impl LocusSampleState {
         let calls = std::mem::take(&mut self.calls);
         let ploidy = std::mem::take(&mut self.ploidy_exceptions);
         let extra = std::mem::take(&mut self.extra_facts);
+        let drained_batches = std::mem::take(&mut self.drained_batches);
         let extra_calls = std::mem::take(&mut self.extra_calls);
         let tagged_fallback = std::mem::take(&mut self.fallback_records);
         let record_count =
@@ -148,77 +232,83 @@ impl LocusSampleState {
             && calls.is_empty()
             && ploidy.is_empty()
             && extra.is_empty()
+            && drained_batches.is_empty()
             && extra_calls.is_empty()
             && tagged_fallback.is_empty()
         {
             return Ok((self.stripe, 0, 0, Vec::new()));
         }
 
-        let mut fallback_first_line: AlleleUidHashMap<u64> = AlleleUidHashMap::default();
-        let mut fallback_recs = Vec::with_capacity(tagged_fallback.len());
-        for (line_num, rec) in tagged_fallback {
-            fallback_first_line
-                .entry(rec.allele_uid)
-                .or_insert(line_num);
-            fallback_recs.push(rec);
-        }
-
-        let mut facts = if ref_blocks.is_empty()
+        let (final_batch, final_calls) = if ref_blocks.is_empty()
             && spanning.is_empty()
             && witnesses.is_empty()
             && ploidy.is_empty()
-            && fallback_recs.is_empty()
+            && tagged_fallback.is_empty()
         {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
-            let mut sub = CallsetSubmission::new(
-                self.callset_id,
-                self.subject,
-                self.modality,
-                self.partition,
-            );
-            sub.records = fallback_recs;
-            sub.ref_blocks = ref_blocks;
-            sub.spanning_deletions = spanning;
-            sub.witnesses = witnesses;
-            sub.ploidy_exceptions = ploidy;
-            derive_partial_facts(&sub, min_dp)?
+            self.derive_tagged_fallback(
+                tagged_fallback,
+                ref_blocks,
+                spanning,
+                witnesses,
+                ploidy,
+                (min_dp, min_witness_ad),
+            )?
         };
 
-        let mut direct_facts: Vec<(WindowId, Fact)> =
+        let mut direct_batch: Vec<(WindowId, Fact)> =
             Vec::with_capacity(calls.len().saturating_add(extra.len()));
         for &(_, w, c) in &calls {
-            direct_facts.push((w, Fact::Call(c)));
+            direct_batch.push((w, Fact::Call(c)));
         }
-        direct_facts.extend(extra);
-        let has_single_ploidy = facts
-            .iter()
-            .chain(&direct_facts)
-            .any(|(_, f)| matches!(f, Fact::Ploidy(p) if p.copies == 1));
-        if has_single_ploidy && !facts.is_empty() && !direct_facts.is_empty() {
-            reconcile_window_ploidy(&mut facts, &mut direct_facts);
+        direct_batch.extend(extra);
+
+        // Reconcile ploidy sequentially across every disjoint batch (early mid-window fallback
+        // drains, final fallback/ref_blocks batch, and direct diploid calls/stars) so half-calls
+        // split across a mid-window drain settle identically to undrained ingest (M-3).
+        let mut all_batches: Vec<Vec<(WindowId, Fact)>> =
+            Vec::with_capacity(drained_batches.len().saturating_add(2));
+        all_batches.extend(drained_batches);
+        if !final_batch.is_empty() {
+            all_batches.push(final_batch);
+        }
+        if !direct_batch.is_empty() {
+            all_batches.push(direct_batch);
+        }
+        let mut facts = Vec::new();
+        for mut batch in all_batches {
+            if facts.is_empty() {
+                facts = batch;
+                continue;
+            }
+            let has_single = facts
+                .iter()
+                .chain(&batch)
+                .any(|(_, f)| matches!(f, Fact::Ploidy(p) if p.copies == 1));
+            if has_single {
+                reconcile_window_ploidy(&mut facts, &mut batch);
+            }
+            facts.extend(batch);
         }
 
-        // Extract germline Fact::Calls with exact source line numbers and merge in ascending
-        // file order (H4), avoiding out-of-order fallback/direct merges or `swap_remove`.
-        let mut ordered_calls: Vec<(u64, WindowId, CallFact)> =
-            Vec::with_capacity(calls.len().saturating_add(extra_calls.len()));
-        facts.retain(|(w, f)| match *f {
-            Fact::Call(c) if !c.somatic && c.somatic_vaf.is_none() && c.heteroplasmy.is_none() => {
-                let ord = fallback_first_line.get(&c.allele_uid).copied().unwrap_or(0);
-                ordered_calls.push((ord, *w, c));
-                false
-            }
-            _ => true,
+        // Replace reconciled germline Fact::Calls with the strictly file-order-merged set (H4).
+        facts.retain(|(_, f)| {
+            !matches!(
+                f,
+                Fact::Call(c)
+                    if !c.somatic && c.somatic_vaf.is_none() && c.heteroplasmy.is_none()
+            )
         });
+        let mut ordered_calls: Vec<(u64, WindowId, CallFact)> = Vec::with_capacity(
+            extra_calls
+                .len()
+                .saturating_add(final_calls.len())
+                .saturating_add(calls.len()),
+        );
         ordered_calls.extend(extra_calls);
+        ordered_calls.extend(final_calls);
         ordered_calls.extend(calls);
-        // Keep non-Call facts from direct_facts (explicit `*` stars, etc.).
-        for (w, f) in direct_facts {
-            if !matches!(f, Fact::Call(_)) {
-                facts.push((w, f));
-            }
-        }
         for (w, c) in merge_germline_calls_in_order(ordered_calls) {
             facts.push((w, Fact::Call(c)));
         }
@@ -245,11 +335,12 @@ impl LocusDirectState {
     }
 
     /// Bounds rare exotic fallback records when a single window accumulates many multiallelic /
-    /// local-allele records across samples (M1).
+    /// local-allele records across samples (M1/M3).
     pub(super) fn bound_fallback(
         &mut self,
         max_open_records: usize,
         min_dp: u32,
+        min_witness_ad: u16,
     ) -> Result<(), CoreError> {
         if max_open_records == 0 {
             return Ok(());
@@ -260,7 +351,7 @@ impl LocusDirectState {
         }
         self.samples
             .par_iter_mut()
-            .try_for_each(|s| s.drain_fallback_mid_window(min_dp))
+            .try_for_each(|s| s.drain_fallback_mid_window(min_dp, min_witness_ad))
     }
 
     pub(super) fn note_deletion(
@@ -348,10 +439,11 @@ impl LocusDirectState {
     pub(super) fn drain_chunk(
         &mut self,
         min_dp: u32,
+        min_witness_ad: u16,
     ) -> Result<Vec<DrainedLocusSample>, CoreError> {
         self.samples
             .par_iter_mut()
-            .map(|s| s.drain(min_dp))
+            .map(|s| s.drain(min_dp, min_witness_ad))
             .collect()
     }
 }
