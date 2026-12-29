@@ -10,27 +10,74 @@ use super::{RgfaGraph, RgfaLink, RgfaSegment, SnarlSite};
 pub(super) fn detect_graph_snarls(graph: &RgfaGraph) -> Vec<SnarlSite> {
     let adj = build_bidirected_adjacency(&graph.links);
 
-    let mut by_contig: BTreeMap<Option<&str>, Vec<&RgfaSegment>> = BTreeMap::new();
+    let mut by_contig: BTreeMap<Option<&str>, Vec<OrientedNodeStep>> = BTreeMap::new();
+    let mut sr0_by_contig: BTreeMap<Option<&str>, Vec<&RgfaSegment>> = BTreeMap::new();
     for seg in graph.segments.values() {
         if seg.stable_rank == Some(0) {
-            by_contig
+            sr0_by_contig
                 .entry(seg.stable_name.as_deref())
                 .or_default()
                 .push(seg);
         }
     }
 
+    if sr0_by_contig.is_empty() {
+        // HPRC GFA v1.1 fallback: select reference spine per `seq_id` from `W`/`P` walks using
+        // priority `GRCh38` > `CHM13` / `T2T` > primary/first walk.
+        let mut walks_by_seq: BTreeMap<&str, Vec<&super::RgfaWalk>> = BTreeMap::new();
+        for walk in &graph.walks {
+            if !walk.steps.is_empty() {
+                walks_by_seq
+                    .entry(walk.seq_id.as_str())
+                    .or_default()
+                    .push(walk);
+            }
+        }
+        for (seq_id, walks) in walks_by_seq {
+            if let Some(best) = walks
+                .into_iter()
+                .min_by_key(|w| reference_walk_priority(&w.sample))
+            {
+                by_contig.insert(Some(seq_id), best.steps.clone());
+            }
+        }
+    } else {
+        for (contig, mut spine) in sr0_by_contig {
+            spine.sort_by(|a, b| {
+                a.stable_offset
+                    .cmp(&b.stable_offset)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let steps: Vec<OrientedNodeStep> = spine
+                .into_iter()
+                .map(|seg| OrientedNodeStep {
+                    node_id: seg.id,
+                    reverse: false,
+                })
+                .collect();
+            by_contig.insert(contig, steps);
+        }
+    }
+
     let mut snarls = Vec::new();
     let mut seen_anchors: BTreeSet<LocusAnchor> = BTreeSet::new();
-    for mut spine in by_contig.into_values() {
-        spine.sort_by(|a, b| {
-            a.stable_offset
-                .cmp(&b.stable_offset)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+    for spine in by_contig.into_values() {
         detect_contig_spine_snarls(&spine, &adj, &mut seen_anchors, &mut snarls);
     }
     snarls
+}
+
+fn reference_walk_priority(sample: &str) -> u8 {
+    let upper = sample.to_ascii_uppercase();
+    if upper.contains("GRCH38") || upper.contains("HG38") {
+        0
+    } else if upper.contains("CHM13") || upper.contains("T2T") {
+        1
+    } else if upper.contains("GRCH37") || upper.contains("HG19") {
+        2
+    } else {
+        3
+    }
 }
 
 fn build_bidirected_adjacency(
@@ -66,7 +113,7 @@ fn build_bidirected_adjacency(
 }
 
 fn detect_contig_spine_snarls(
-    spine: &[&RgfaSegment],
+    spine: &[OrientedNodeStep],
     adj: &BTreeMap<OrientedNodeStep, Vec<OrientedNodeStep>>,
     seen_anchors: &mut BTreeSet<LocusAnchor>,
     snarls: &mut Vec<SnarlSite>,
@@ -77,29 +124,14 @@ fn detect_contig_spine_snarls(
     let spine_pos: BTreeMap<OrientedNodeStep, usize> = spine
         .iter()
         .enumerate()
-        .map(|(idx, seg)| {
-            (
-                OrientedNodeStep {
-                    node_id: seg.id,
-                    reverse: false,
-                },
-                idx,
-            )
-        })
+        .map(|(idx, &step)| (step, idx))
         .collect();
 
-    for (idx, start_seg) in spine.iter().enumerate() {
-        let start_step = OrientedNodeStep {
-            node_id: start_seg.id,
-            reverse: false,
-        };
+    for (idx, &start_step) in spine.iter().enumerate() {
         let Some(neighbors) = adj.get(&start_step) else {
             continue;
         };
-        let immediate_next = spine.get(idx.saturating_add(1)).map(|s| OrientedNodeStep {
-            node_id: s.id,
-            reverse: false,
-        });
+        let immediate_next = spine.get(idx.saturating_add(1)).copied();
         let has_alt_departure = neighbors.iter().any(|&n| Some(n) != immediate_next);
         if !has_alt_departure {
             continue;
@@ -108,14 +140,14 @@ fn detect_contig_spine_snarls(
         let conv = explore_alt_branches(start_step, idx, immediate_next, adj, &spine_pos);
 
         if let Some(end_idx) = conv.forward_end
-            && let Some(end_seg) = spine.get(end_idx)
+            && let Some(&end_step) = spine.get(end_idx)
         {
             push_spine_snarl(
                 spine,
                 idx,
                 end_idx,
-                start_seg.id,
-                end_seg.id,
+                start_step,
+                end_step,
                 &conv.internal_nodes,
                 seen_anchors,
                 snarls,
@@ -126,7 +158,7 @@ fn detect_contig_spine_snarls(
             let cycle_start_idx = min_back_idx.saturating_sub(1);
             let cycle_end_idx = idx.saturating_add(1).min(spine.len().saturating_sub(1));
             if cycle_end_idx > cycle_start_idx
-                && let (Some(c_start), Some(c_end)) =
+                && let (Some(&c_start), Some(&c_end)) =
                     (spine.get(cycle_start_idx), spine.get(cycle_end_idx))
             {
                 let mut cyc_internal = conv.internal_nodes.clone();
@@ -134,14 +166,14 @@ fn detect_contig_spine_snarls(
                     .get(cycle_start_idx.saturating_add(1)..cycle_end_idx)
                     .unwrap_or_default()
                 {
-                    cyc_internal.insert(mid.id);
+                    cyc_internal.insert(mid.node_id);
                 }
                 push_spine_snarl(
                     spine,
                     cycle_start_idx,
                     cycle_end_idx,
-                    c_start.id,
-                    c_end.id,
+                    c_start,
+                    c_end,
                     &cyc_internal,
                     seen_anchors,
                     snarls,
@@ -153,37 +185,30 @@ fn detect_contig_spine_snarls(
 
 #[allow(clippy::too_many_arguments)]
 fn push_spine_snarl(
-    spine: &[&RgfaSegment],
+    spine: &[OrientedNodeStep],
     start_idx: usize,
     end_idx: usize,
-    start_node_id: u64,
-    end_node_id: u64,
+    start_step: OrientedNodeStep,
+    end_step: OrientedNodeStep,
     raw_internal: &BTreeSet<u64>,
     seen_anchors: &mut BTreeSet<LocusAnchor>,
     snarls: &mut Vec<SnarlSite>,
 ) {
     let anchor = LocusAnchor::GraphSnarl {
-        start_node_id,
-        start_orient_rev: false,
-        end_node_id,
-        end_orient_rev: false,
+        start_node_id: start_step.node_id,
+        start_orient_rev: start_step.reverse,
+        end_node_id: end_step.node_id,
+        end_orient_rev: end_step.reverse,
     };
     if !seen_anchors.insert(anchor.clone()) {
         return;
     }
-    let ref_walk: Vec<OrientedNodeStep> = spine
-        .get(start_idx..=end_idx)
-        .unwrap_or_default()
-        .iter()
-        .map(|s| OrientedNodeStep {
-            node_id: s.id,
-            reverse: false,
-        })
-        .collect();
+    let ref_walk: Vec<OrientedNodeStep> =
+        spine.get(start_idx..=end_idx).unwrap_or_default().to_vec();
     let internal_nodes: Vec<u64> = raw_internal
         .iter()
         .copied()
-        .filter(|&nid| nid != start_node_id && nid != end_node_id)
+        .filter(|&nid| nid != start_step.node_id && nid != end_step.node_id)
         .collect();
     snarls.push(SnarlSite {
         anchor,

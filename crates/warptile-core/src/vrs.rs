@@ -117,6 +117,70 @@ impl VrsAllele {
         let allele = format!(r#"{{"location":"{location}","state":{state},"type":"Allele"}}"#);
         format!("ga4gh:VA.{}", sha512t24u_b64url(allele.as_bytes()))
     }
+
+    /// Computes the GA4GH VRS 2.0 `SequenceLocation` digest (`ga4gh:SL.<sha512t24u>`).
+    #[must_use]
+    pub fn location_identifier(&self, accession: &str) -> String {
+        let (start, end) = (self.start, self.end);
+        let location = format!(
+            r#"{{"end":{end},"sequenceReference":{{"refgetAccession":"{accession}","type":"SequenceReference"}},"start":{start},"type":"SequenceLocation"}}"#
+        );
+        format!("ga4gh:SL.{}", sha512t24u_b64url(location.as_bytes()))
+    }
+
+    /// Builds a structured GA4GH VRS 2.0 `Allele` JSON object (suitable for Beacon v2
+    /// `/api/g_variants` responses).
+    #[must_use]
+    pub fn to_vrs2_json(&self, accession: &str) -> serde_json::Value {
+        let id = self.identifier(accession);
+        let loc_id = self.location_identifier(accession);
+        let state = match &self.state {
+            VrsState::Literal(bases) => serde_json::json!({
+                "type": "LiteralSequenceExpression",
+                "sequence": String::from_utf8_lossy(bases),
+            }),
+            VrsState::ReferenceLength { length, unit } => serde_json::json!({
+                "type": "ReferenceLengthExpression",
+                "length": length,
+                "repeatSubunitLength": unit,
+            }),
+        };
+        serde_json::json!({
+            "id": id,
+            "type": "Allele",
+            "location": {
+                "id": loc_id,
+                "type": "SequenceLocation",
+                "sequenceReference": {
+                    "type": "SequenceReference",
+                    "refgetAccession": accession,
+                },
+                "start": self.start,
+                "end": self.end,
+            },
+            "state": state,
+        })
+    }
+}
+
+/// Builds a fallback VRS 2.0 `Allele` directly from linear coordinates `(start, ref, alt)` when
+/// full reference sequence context is unavailable (e.g. stateless Beacon v2 without FASTA).
+#[must_use]
+pub fn vrs2_allele_from_linear(pos_0based: u32, ref_bases: &[u8], alt_bases: &[u8]) -> VrsAllele {
+    let start = usize::try_from(pos_0based).unwrap_or(0);
+    let prefix = common(ref_bases.iter().copied(), alt_bases.iter().copied());
+    let r = ref_bases.get(prefix..).unwrap_or_default();
+    let a = alt_bases.get(prefix..).unwrap_or_default();
+    let suffix = common(r.iter().rev().copied(), a.iter().rev().copied());
+    let r = r.get(..r.len().saturating_sub(suffix)).unwrap_or_default();
+    let a = a.get(..a.len().saturating_sub(suffix)).unwrap_or_default();
+    let norm_start = start.saturating_add(prefix);
+    let norm_end = norm_start.saturating_add(r.len());
+    VrsAllele {
+        start: norm_start,
+        end: norm_end,
+        state: VrsState::Literal(a.to_ascii_uppercase()),
+    }
 }
 
 /// The longest unit, of a length that divides that of the inserted bases, with which the end of `old`

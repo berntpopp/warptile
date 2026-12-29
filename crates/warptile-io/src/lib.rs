@@ -28,6 +28,7 @@ pub mod bgen;
 pub mod bgen_ingest;
 mod bgen_write;
 pub mod contig;
+pub mod gbz;
 pub mod pgen;
 pub mod rgfa;
 pub mod site_list;
@@ -59,6 +60,7 @@ pub use bgen_ingest::{
     parse_bgen_sample_file, write_bgen_v12_with_compression,
 };
 pub use contig::{ContigRegistry, canonical_human_contig_id, classify_contig_ploidy};
+pub use gbz::{GBZ_HEADER_TAG, GBZ_SECTION_GBWT, GBZ_SECTION_GRAPH, GBZ_VERSION, GbzGraph, GbzTag};
 pub use pgen::{
     PGEN_DIFFLIST_GROUP_SIZE, PGEN_DOSAGE_MAX_U16, PGEN_DOSAGE_MISSING_U16, PGEN_DOSAGE_SCALE,
     PGEN_MAGIC, PGEN_MAX_SAMPLE_CT, PGEN_MAX_VARIANT_CT, PGEN_MODE_FIXED_DOSAGE,
