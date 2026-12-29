@@ -35,11 +35,13 @@ mod pieces;
 mod pipeline;
 mod record;
 mod reference;
+mod region;
 mod sample_slots;
 mod site;
 mod site_index;
 mod site_info;
 mod source;
+mod source_open;
 mod spool;
 mod sv;
 mod text_cells;
@@ -60,7 +62,10 @@ pub use self::multi_bulk::{
 pub use self::notes::IngestNotes;
 pub(crate) use self::record::ploidy_exception;
 pub use self::reference::ReferenceGenome;
-pub use self::source::{open_text, sample_count, unusual_source};
+pub use self::region::{IngestRegion, validate_regions_against_header};
+pub use self::source_open::{
+    header_contigs, is_stdin_path, open_text, sample_count, sample_names, unusual_source,
+};
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
 pub(crate) use self::sv::compute_linear_allele_flags;
 pub use self::sv::{SymbolicSvInput, normalize_alt_bytes, symbolic_span};
@@ -120,6 +125,9 @@ pub struct VcfIngestOptions {
     pub notes: Arc<IngestNotes>,
     /// Genome to compare `REF` with and to align indels to, if given.
     pub reference: Option<Arc<ReferenceGenome>>,
+    /// Optional 0-based half-open regions (`--region`) restricting ingested variants and clipping
+    /// `<NON_REF>` reference blocks to region bounds.
+    pub regions: Vec<IngestRegion>,
 }
 
 impl Default for VcfIngestOptions {
@@ -138,6 +146,7 @@ impl Default for VcfIngestOptions {
             storage_profile: StorageProfile::ClinicalDual,
             notes: Arc::default(),
             reference: None,
+            regions: Vec::new(),
         }
     }
 }

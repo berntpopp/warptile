@@ -46,23 +46,58 @@ impl SiteIndex {
         }
     }
 
+    /// Number of currently retained site entries in this cursor.
+    pub(super) const fn len(&self) -> usize {
+        self.sites.len()
+    }
+
     /// The collected alleles by contig, position, and identity.
     pub(super) fn into_sites(self) -> Vec<CohortVariantSite> {
-        let mut sites = self.sites;
-        let cmp = |a: &CohortVariantSite, b: &CohortVariantSite| {
-            a.contig
-                .cmp(&b.contig)
-                .then_with(|| a.pos_0based.cmp(&b.pos_0based))
-                .then_with(|| a.allele_uid.cmp(&b.allele_uid))
-        };
-        if sites.len() >= 4096 && rayon::current_thread_index().is_none() {
-            sites.par_sort_by(cmp);
-        } else {
-            sites.sort_by(cmp);
-        }
-        sites.dedup_by_key(|s| s.allele_uid);
-        sites
+        sort_and_dedup(self.sites)
     }
+}
+
+/// Deduplicates a pre-merged site vector in place.
+pub(super) fn dedup_sites(sites: Vec<CohortVariantSite>) -> Vec<CohortVariantSite> {
+    sort_and_dedup(sites)
+}
+
+/// Sorts and deduplicates per-cursor [`SiteIndex`] buffers in parallel (#65.2), avoiding
+/// per-step `seen` resets and single-threaded `BTreeMap` churn across 256 wave cursors.
+pub(super) fn merge_site_indices_parallel(indices: Vec<SiteIndex>) -> Vec<CohortVariantSite> {
+    let per_cursor: Vec<Vec<CohortVariantSite>> = indices
+        .into_par_iter()
+        .map(SiteIndex::into_sites)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if per_cursor.is_empty() {
+        return Vec::new();
+    }
+    if per_cursor.len() == 1 {
+        return per_cursor.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = per_cursor.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for list in per_cursor {
+        merged.extend(list);
+    }
+    sort_and_dedup(merged)
+}
+
+fn sort_and_dedup(mut sites: Vec<CohortVariantSite>) -> Vec<CohortVariantSite> {
+    let cmp = |a: &CohortVariantSite, b: &CohortVariantSite| {
+        a.contig
+            .cmp(&b.contig)
+            .then_with(|| a.pos_0based.cmp(&b.pos_0based))
+            .then_with(|| a.allele_uid.cmp(&b.allele_uid))
+    };
+    if sites.len() >= 4096 && rayon::current_thread_index().is_none() {
+        sites.par_sort_by(cmp);
+    } else {
+        sites.sort_by(cmp);
+    }
+    sites.dedup_by_key(|s| s.allele_uid);
+    sites
 }
 
 /// Site entry of one `ALT`; `None` for the spanning-deletion allele `*` and graph alleles, which

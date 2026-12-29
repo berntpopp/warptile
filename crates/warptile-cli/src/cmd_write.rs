@@ -132,7 +132,7 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
 }
 
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
-    if args.input_list.is_some() {
+    if args.input_list.is_some() || args.input.len() > 1 {
         return Box::pin(crate::cmd_ingest_multi::ingest_vcf_list(args)).await;
     }
     let input_path = args.input_path()?;
@@ -166,6 +166,7 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         ("--samples", args.samples.is_some()),
         ("--reference", args.reference.is_some()),
         ("--dosages", args.dosages),
+        ("--region", !args.regions.is_empty()),
     ];
     if let Some((option, _)) = of_vcf.iter().find(|(_, given)| *given)
         && matches!(format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf)
@@ -195,6 +196,17 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         }
         IngestFormatArg::Gaf => {
             ingest_gaf_file(&mut engine, &mut meta, cryptor_ref, args, params).await
+        }
+        IngestFormatArg::Bgen | IngestFormatArg::Pgen => {
+            crate::cmd_ingest_dosage::ingest_imputed_file(
+                &mut engine,
+                &mut meta,
+                cryptor_ref,
+                args,
+                params,
+                format,
+            )
+            .await
         }
         IngestFormatArg::Auto | IngestFormatArg::Vcf | IngestFormatArg::Bcf => {
             ingest_vcf_or_bcf_file(&mut engine, &mut meta, cryptor_ref, args, params).await

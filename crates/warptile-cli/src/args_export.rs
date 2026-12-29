@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
+use warptile_core::ConsequenceClass;
 
-use crate::args::{ConsequenceArg, StoreAccessArgs};
+use crate::args::StoreAccessArgs;
 use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile export`.
@@ -13,16 +14,16 @@ pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Output format (`vcf`, `bcf`, `arrow-json`, `pgen`, `vcz`, `vrs`).
+    /// Output format (`vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, `pgen`, `vcz`, `vrs`).
     #[arg(long, value_enum)]
     pub format: ExportFormatArg,
     /// Output file path (output prefix for `--format pgen`, or directory for `--format vcz`).
-    /// `-` streams `vcf`, `bcf` or `arrow-json` to standard output and the status to standard
-    /// error. A `.gz`/`.bgz` path makes `vcf` output `BGZF`-compressed.
+    /// `-` streams `vcf`, `bcf`, `arrow-json`, `parquet`, `arrow-ipc`, or `vrs` to standard output
+    /// and the status to standard error. A `.gz`/`.bgz` path makes `vcf` output `BGZF`-compressed.
     #[arg(long, visible_alias = "output-prefix")]
     pub output: PathBuf,
-    /// Optional `CallsetId` for single-callset `vcf`, `bcf` or `arrow-json` export (omit for
-    /// cohort export).
+    /// Optional `CallsetId` for single-callset `vcf`, `bcf`, `arrow-json`, `parquet`, or
+    /// `arrow-ipc` export (omit for cohort export).
     #[arg(long)]
     pub callset_id: Option<u64>,
     /// Do not write an index beside a compressed `vcf` or a `bcf` file. By default there is one:
@@ -72,10 +73,61 @@ pub enum ExportFormatArg {
     Bcf,
     /// Apache Arrow `RecordBatch` serialized as JSON rows.
     ArrowJson,
+    /// Streaming binary Apache Parquet (Zstd-compressed, `8,192`-row batches).
+    Parquet,
+    /// Streaming binary Apache Arrow IPC (Feather v2 `.arrow`, `8,192`-row batches).
+    ArrowIpc,
     /// PLINK 2 `.pgen` / `.pvar` / `.psam` fileset.
     Pgen,
     /// VCF Zarr v2 (`vcz`) directory store.
     Vcz,
     /// TSV of the alleles with their GA4GH `VRS` 2.0 identifiers.
     Vrs,
+}
+
+/// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConsequenceArg {
+    /// Missense substitution.
+    Missense,
+    /// Loss-of-function (stop-gained / frameshift / canonical splice).
+    LossOfFunction,
+    /// Synonymous substitution.
+    Synonymous,
+    /// Splice-region variant.
+    Splice,
+    /// Intronic variant.
+    Intronic,
+    /// Intergenic variant.
+    Intergenic,
+    /// Regulatory variant.
+    Regulatory,
+    /// Structural variant consequence.
+    Structural,
+    /// Tandem-repeat expansion.
+    RepeatExpansion,
+}
+
+impl ConsequenceArg {
+    /// Converts 1:1 to canonical [`ConsequenceClass`].
+    #[must_use]
+    pub const fn to_class(self) -> ConsequenceClass {
+        match self {
+            Self::Missense => ConsequenceClass::Missense,
+            Self::LossOfFunction => ConsequenceClass::LossOfFunction,
+            Self::Synonymous => ConsequenceClass::Synonymous,
+            Self::Splice => ConsequenceClass::Splice,
+            Self::Intronic => ConsequenceClass::Intronic,
+            Self::Intergenic => ConsequenceClass::Intergenic,
+            Self::Regulatory => ConsequenceClass::Regulatory,
+            Self::Structural => ConsequenceClass::Structural,
+            Self::RepeatExpansion => ConsequenceClass::RepeatExpansion,
+        }
+    }
+}
+
+impl From<ConsequenceArg> for ConsequenceClass {
+    fn from(value: ConsequenceArg) -> Self {
+        value.to_class()
+    }
 }

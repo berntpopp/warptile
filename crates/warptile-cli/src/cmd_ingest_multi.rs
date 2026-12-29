@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
-use rayon::prelude::*;
 use serde_json::{Value, json};
+use tracing::info;
 use warptile_catalog::{BulkWindowIngestSession, WarptileEngine};
 use warptile_core::{
     CallsetId, CoreError, EnvelopeCryptor, ModalitySlot, PartitionKind, SexKaryotype,
@@ -18,11 +18,11 @@ use warptile_io::{
 use crate::args::{CapsuleModeArg, IngestArgs, IngestFormatArg};
 use crate::cleanup;
 use crate::cmd_analytics::set;
-use crate::cmd_annotate::sha256_of;
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings, open_genome,
     planned_from_stream, upload_bulk_capsules,
 };
+use crate::cmd_ingest_chrom::{ingest_per_chrom_files, is_same_subject_chrom_split};
 use crate::cmd_write::{
     apply_scope_and_sync, finish_sites_after_commit, next_callset_id, prepare_sites_for_commit,
     refresh_summaries_for_stripes, settle_ingest_profile, stripes_of, sync_contig_ploidy_kinds,
@@ -94,13 +94,22 @@ impl MultiWaveTotals {
     }
 }
 
-/// Executes `warptile ingest --input-list <FILE>` in FD-bounded streaming waves and commits
-/// one atomic MVCC snapshot.
+/// Executes `warptile ingest --input-list <FILE>` or multi-`--input` in FD-bounded streaming
+/// waves (or fused per-chromosome same-subject ingest) and commits one atomic MVCC snapshot.
 ///
 /// # Errors
 /// Returns parse, validation, empty-genotype (#58), catalog, or storage errors without committing.
 pub(crate) async fn ingest_vcf_list(args: &IngestArgs) -> Result<Value, CoreError> {
-    let paths = parse_list_input(args)?;
+    let paths = if args.input_list.is_some() {
+        parse_list_input(args)?
+    } else {
+        validate_multi_input_flags(args)?;
+        args.input.clone()
+    };
+    Box::pin(ingest_vcf_paths(args, paths)).await
+}
+
+async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Value, CoreError> {
     let profile_override = args.profile.map(StorageProfile::from);
     let mode = WriteMode {
         bulk_load: true,
@@ -131,7 +140,27 @@ pub(crate) async fn ingest_vcf_list(args: &IngestArgs) -> Result<Value, CoreErro
     let values = ImportValues::read(&args.values, &mut meta)?;
     let genome = open_genome(args.reference.as_deref())?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
-    let options = build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone());
+    let options = build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
+
+    if is_same_subject_chrom_split(&paths)? {
+        let mut out = ingest_per_chrom_files(
+            &paths,
+            &mut engine,
+            &mut meta,
+            cap_cryptor,
+            args,
+            params,
+            &options,
+            sample_map.as_ref(),
+            values.as_ref(),
+        )
+        .await?;
+        if let Some(sv) = sample_values::settle(&engine, &mut meta)? {
+            set(&mut out, "sample_values", sv);
+        }
+        cleanup::after_change(&mut engine, &args.access).await;
+        return Ok(out);
+    }
 
     apply_scope_and_sync(&mut engine, &mut meta, args, params.modality)?;
     let planned_files =
@@ -274,7 +303,7 @@ async fn run_waves(
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
     genome: Option<&ReferenceGenome>,
 ) -> Result<MultiWaveTotals, CoreError> {
-    let spool_dir = args.access.local_state_root()?;
+    let spool_dir = held_capsules_spool_dir(&args.access);
     let handle = tokio::runtime::Handle::current();
     let cfg = StreamingBulkConfig {
         storage_profile: params.storage_profile,
@@ -287,8 +316,10 @@ async fn run_waves(
         || matches!(params.mode, warptile_capsule::CapsuleMode::QuantizedBiobank);
     let mut totals = MultiWaveTotals::default();
     let wave_limit = wave_file_limit().max(1);
+    let total_waves = planned_files.len().div_ceil(wave_limit);
 
     for wave in planned_files.chunks(wave_limit) {
+        let t_wave = Instant::now();
         totals.waves = totals.waves.saturating_add(1);
         let mut wave_compact_ms = 0.0_f64;
         let (wave_out, mut held) = stream_vcf_wave_bulk(
@@ -305,7 +336,7 @@ async fn run_waves(
                     handle.block_on(async {
                         session.record_counts(chunk.record_count, chunk.ref_block_count);
                         session
-                            .compact_and_upload_window_chunk(engine, chunk.facts_by_stripe_window)
+                            .start_window_chunk(engine, chunk.facts_by_stripe_window)
                             .await
                             .map(|_| ())
                     })
@@ -333,74 +364,91 @@ async fn run_waves(
             totals.aligned = totals.aligned.saturating_add(notes.aligned_lines());
             totals.unaligned = totals.unaligned.saturating_add(notes.unaligned_lines());
         }
-        // Overlap page-cache-hot input SHA-256 hashing on Rayon with async capsule uploads.
-        let hash_handle = spawn_wave_import_hashing(
-            wave,
-            args.label.as_deref(),
-            genome.map(ReferenceGenome::index_digest),
-        );
-        let upload_res = if params.storage_profile.is_locus_only() {
-            Ok(())
-        } else {
-            upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await
-        };
+        // #65.1: Use on-the-fly raw-file SHA-256 computed during single-pass wave streaming
+        // (zero second cohort read!).
+        if !params.storage_profile.is_locus_only() {
+            upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await?;
+        }
         drop(held);
-        let hash_res = hash_handle
-            .await
-            .map_err(|e| CoreError::Storage(format!("wave import hashing task failed: {e}")))?;
-        upload_res?;
-        totals.imports.extend(hash_res?);
+        let imported_at = timestamp(SystemTime::now());
+        let reference = genome.map(|g| g.index_digest().to_owned());
+        for (pf, sha256) in wave.iter().zip(wave_out.file_sha256) {
+            let rec = ImportRecord {
+                file: name_of(&pf.path),
+                sha256,
+                reference: reference.clone(),
+                imported: imported_at.clone(),
+                label: args.label.clone(),
+            };
+            totals.imports.push((rec, pf.callset_ids.clone()));
+        }
         totals.extend_sites(wave_out.unique_sites);
+        let elapsed_s = t_wave.elapsed().as_secs_f64();
+        info!(
+            wave = totals.waves,
+            total_waves,
+            files = wave.len(),
+            records = wave_out.total_records,
+            chunks = wave_out.chunks_emitted,
+            elapsed_s,
+            "completed multi-file ingest wave"
+        );
+        if total_waves > 1 {
+            eprintln!(
+                "warptile ingest: wave {}/{total_waves} complete ({} files, {} records, {} chunks, {elapsed_s:.1}s)",
+                totals.waves,
+                wave.len(),
+                wave_out.total_records,
+                wave_out.chunks_emitted
+            );
+        }
     }
     Ok(totals)
 }
 
-fn spawn_wave_import_hashing(
-    wave: &[PlannedFile],
-    label: Option<&str>,
-    reference: Option<&str>,
-) -> tokio::task::JoinHandle<Result<WaveImports, CoreError>> {
-    let items: Vec<(PathBuf, Vec<CallsetId>)> = wave
-        .iter()
-        .map(|pf| (pf.path.clone(), pf.callset_ids.clone()))
-        .collect();
-    let label = label.map(str::to_owned);
-    let reference = reference.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        items
-            .into_par_iter()
-            .map(|(path, callset_ids)| {
-                let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
-                let sha256 = regular.then(|| sha256_of(&path)).transpose()?;
-                let rec = ImportRecord {
-                    file: name_of(&path),
-                    sha256,
-                    reference: reference.clone(),
-                    imported: timestamp(SystemTime::now()),
-                    label: label.clone(),
-                };
-                Ok((rec, callset_ids))
-            })
-            .collect()
-    })
+/// Directory used for temporary `HeldCapsules` spill files: honors explicit `--local-state-dir`
+/// when provided, otherwise uses `$TMPDIR` / OS temp dir so network filesystems hosting `<store>`
+/// are never hit by spill I/O (#63).
+pub(crate) fn held_capsules_spool_dir(access: &crate::args::StoreAccessArgs) -> PathBuf {
+    access
+        .local_state_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
 }
 
-fn parse_list_input(args: &IngestArgs) -> Result<Vec<PathBuf>, CoreError> {
+fn validate_multi_input_flags(args: &IngestArgs) -> Result<(), CoreError> {
+    if args.input.iter().any(|p| warptile_io::is_stdin_path(p)) {
+        return Err(CoreError::Codec(
+            "stdin (`-`) cannot be used with multi-file ingest; pass a single `--input -`"
+                .to_owned(),
+        ));
+    }
     if args.keep_current || args.make_current {
         return Err(CoreError::Codec(
-            "--input-list cannot be combined with --keep-current or --make-current".to_owned(),
+            "multi-file ingest cannot be combined with --keep-current or --make-current".to_owned(),
         ));
     }
     if args.dosages {
         return Err(CoreError::Codec(
-            "--input-list does not support --dosages".to_owned(),
+            "multi-file ingest does not support --dosages".to_owned(),
         ));
     }
-    if matches!(args.format, IngestFormatArg::Rgfa | IngestFormatArg::Gaf) {
+    if matches!(
+        args.format,
+        IngestFormatArg::Rgfa
+            | IngestFormatArg::Gaf
+            | IngestFormatArg::Bgen
+            | IngestFormatArg::Pgen
+    ) {
         return Err(CoreError::Codec(
-            "--input-list supports VCF, GVCF, and BCF input only".to_owned(),
+            "multi-file ingest supports VCF, GVCF, and BCF input only".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn parse_list_input(args: &IngestArgs) -> Result<Vec<PathBuf>, CoreError> {
+    validate_multi_input_flags(args)?;
     let list_path = args.input_list.as_deref().ok_or_else(|| {
         CoreError::Codec("--input-list is required for multi-file ingest".to_owned())
     })?;
@@ -418,5 +466,34 @@ fn parse_list_input(args: &IngestArgs) -> Result<Vec<PathBuf>, CoreError> {
             list_path.display()
         )));
     }
+    if paths.iter().any(|p| warptile_io::is_stdin_path(p)) {
+        return Err(CoreError::Codec(format!(
+            "input list {} cannot contain stdin (`-`)",
+            list_path.display()
+        )));
+    }
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_capsules_spool_dir_uses_local_state_dir_or_os_temp_dir() {
+        let mut access = crate::args::StoreAccessArgs {
+            store: "/mnt/cephfs/store".to_owned(),
+            local_state_dir: None,
+            keyring: None,
+            plaintext: true,
+            wait_for_writer: 600,
+            shared: std::sync::Arc::default(),
+        };
+        assert_eq!(held_capsules_spool_dir(&access), std::env::temp_dir());
+        access.local_state_dir = Some(PathBuf::from("/nvme/local_state"));
+        assert_eq!(
+            held_capsules_spool_dir(&access),
+            PathBuf::from("/nvme/local_state")
+        );
+    }
 }

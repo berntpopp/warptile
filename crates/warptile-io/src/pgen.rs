@@ -2,7 +2,10 @@
 //! `vrtype = {4, 6, 7}` `difflist` records), `.pvar`, and `.psam` writer and bounded verification
 //! reader.
 
+mod dosage;
 mod encode;
+mod fileset;
+mod fixed;
 mod index;
 mod phase;
 mod planes;
@@ -21,6 +24,15 @@ use warptile_core::{
 
 pub use self::encode::encode_pgen_genotypes;
 use self::encode::{encode_pgen_variant_record, sample_id_byte_width};
+pub use self::fileset::{
+    ingest_pgen_fileset, parse_psam_or_fam, parse_pvar_or_bim, pgen_to_dosage_column,
+};
+pub use self::fixed::{
+    PGEN_DOSAGE_MAX_U16, PGEN_DOSAGE_MISSING_U16, PGEN_DOSAGE_SCALE, PGEN_MODE_FIXED_DOSAGE,
+    PGEN_MODE_FIXED_HARDCALL, PGEN_VRTYPE_DOSAGE_DENSE, PGEN_VRTYPE_DOSAGE_PRESENT,
+    PGEN_VRTYPE_DOSAGE_SPARSE, decode_pgen_dosage_u16, decode_pgen_variant_imputed_dosages,
+    encode_pgen_dosage_u16, write_pgen_dosage_0x03, write_pgen_dosage_0x10, write_pgen_fixed_0x02,
+};
 pub use self::index::PgenIndex;
 pub use self::phase::{PgenHetPhase, encode_pgen_phased_genotypes};
 pub use self::planes::encode_pgen_planes;
@@ -395,9 +407,14 @@ impl PgenVariantRecord {
     }
 }
 
-/// Decoded header and variant index table of a PLINK 2 mode `0x10` `.pgen` file.
+/// Decoded header and variant index table of a PLINK 2 (`.pgen` mode `0x02`, `0x03`, or `0x10`)
+/// file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgenHeader {
+    /// Raw byte 2 storage mode (`0x02`, `0x03`, or `0x10`).
+    pub storage_mode: u8,
+    /// `true` when mode `0x03` carries fixed-width 16-bit dosages after each hardcall block.
+    pub has_fixed_dosages: bool,
     /// Number of variants (`M`).
     pub variant_ct: u32,
     /// Number of samples (`N`).

@@ -3,7 +3,9 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, ErrorKind, Read};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use aws_lc_rs::digest::{Context as ShaContext, SHA256};
 use noodles::bgzf;
 use rayon::prelude::*;
 
@@ -56,18 +58,77 @@ impl Buffer {
     }
 }
 
+/// Streaming `Read` wrapper computing exact raw-file SHA-256 on the fly before decompression
+/// (#65.1: eliminates a second full-file read after ingest).
+pub(super) struct HashingReader<R> {
+    inner: R,
+    hasher: Arc<Mutex<Option<ShaContext>>>,
+}
+
+impl<R: Read> HashingReader<R> {
+    pub(super) fn new(inner: R) -> (Self, HashHandle) {
+        let hasher = Arc::new(Mutex::new(Some(ShaContext::new(&SHA256))));
+        (
+            Self {
+                inner,
+                hasher: Arc::clone(&hasher),
+            },
+            HashHandle(hasher),
+        )
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0
+            && let Some(slice) = buf.get(..n)
+            && let Some(ctx) = self
+                .hasher
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+        {
+            ctx.update(slice);
+        }
+        Ok(n)
+    }
+}
+
+/// Shared handle finalizing the lowercase hex SHA-256 computed by [`HashingReader`].
+pub(super) struct HashHandle(Arc<Mutex<Option<ShaContext>>>);
+
+impl HashHandle {
+    pub(super) fn finish(&self) -> Option<String> {
+        let ctx = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let digest = ctx.finish();
+        let mut hex = String::with_capacity(digest.as_ref().len().saturating_mul(2));
+        for &b in digest.as_ref() {
+            for nibble in [b >> 4, b & 0x0f] {
+                hex.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
+            }
+        }
+        Some(hex)
+    }
+}
+
 /// The bytes of a file after decompression. [`Read`] and [`BufRead`] are meant for its header.
 pub(super) struct Pieces<'r> {
     input: Input<'r>,
     /// Bytes for [`BufRead`], of which the first `taken` were consumed.
     ahead: Buffer,
     taken: usize,
+    hash: Option<HashHandle>,
 }
 
 enum Input<'r> {
     Plain(Box<dyn Read + Send + 'r>),
     Blocks {
-        file: File,
+        file: Box<dyn Read + Send + 'r>,
         /// Compressed bytes that were not used yet.
         packed: Vec<u8>,
     },
@@ -75,16 +136,40 @@ enum Input<'r> {
 
 impl<'r> Pieces<'r> {
     pub(super) fn plain(reader: impl Read + Send + 'r) -> Self {
-        Self::new(Input::Plain(Box::new(reader)))
+        Self::new(Input::Plain(Box::new(reader)), None)
+    }
+
+    pub(super) fn plain_hashed(reader: impl Read + Send + 'r) -> Self {
+        let (wrapped, handle) = HashingReader::new(reader);
+        Self::new(Input::Plain(Box::new(wrapped)), Some(handle))
     }
 
     /// Those of a `BGZF` file, which is read from its start.
-    pub(super) const fn compressed(file: File) -> Self {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn compressed(file: File) -> Self {
         let packed = Vec::new();
-        Self::new(Input::Blocks { file, packed })
+        Self::new(
+            Input::Blocks {
+                file: Box::new(file),
+                packed,
+            },
+            None,
+        )
     }
 
-    const fn new(input: Input<'r>) -> Self {
+    /// Those of a `BGZF` file with on-the-fly raw-file SHA-256 hashing.
+    pub(super) fn compressed_hashed(file: File) -> Self {
+        let (wrapped, handle) = HashingReader::new(file);
+        Self::new(
+            Input::Blocks {
+                file: Box::new(wrapped),
+                packed: Vec::new(),
+            },
+            Some(handle),
+        )
+    }
+
+    fn new(input: Input<'r>, hash: Option<HashHandle>) -> Self {
         Self {
             input,
             ahead: Buffer {
@@ -92,7 +177,25 @@ impl<'r> Pieces<'r> {
                 len: 0,
             },
             taken: 0,
+            hash,
         }
+    }
+
+    /// Drains any unread trailing bytes (e.g. a 0-data `BGZF` EOF block) and returns the exact
+    /// lowercase hex SHA-256 of the raw underlying file.
+    pub(super) fn finish_sha256(&mut self) -> io::Result<Option<String>> {
+        let Some(handle) = self.hash.take() else {
+            return Ok(None);
+        };
+        match &mut self.input {
+            Input::Plain(reader) => {
+                let _ = io::copy(reader, &mut io::sink())?;
+            }
+            Input::Blocks { file, .. } => {
+                let _ = io::copy(file, &mut io::sink())?;
+            }
+        }
+        Ok(handle.finish())
     }
 
     /// Appends the next bytes to `to`, about `size` of them; `false` at the end of the input.

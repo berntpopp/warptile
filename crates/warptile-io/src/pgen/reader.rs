@@ -5,6 +5,7 @@
 use warptile_core::CoreError;
 use warptile_core::wire::WireCursor;
 
+use super::fixed::{PGEN_MODE_FIXED_DOSAGE, PGEN_MODE_FIXED_HARDCALL, parse_fixed_pgen_header};
 use super::{
     PGEN_DIFFLIST_GROUP_SIZE, PGEN_MAGIC, PGEN_MAX_DIFFLIST_DIVISOR, PGEN_MAX_SAMPLE_CT,
     PGEN_MAX_VARIANT_CT, PGEN_MODE_VARIABLE, PGEN_VARIANTS_PER_BLOCK, PgenGenotype, PgenHeader,
@@ -26,7 +27,10 @@ const MAX_DENSE_DOSAGE_SAMPLES: u32 = 64 * 1024 * 1024;
 /// Returns [`CoreError::Codec`] or [`CoreError::WireEof`] on invalid magic, mode, or bounds.
 pub fn parse_pgen_header(bytes: &[u8]) -> Result<PgenHeader, CoreError> {
     let mut cur = WireCursor::new(bytes);
-    let (variant_ct, sample_ct, header_flags) = read_and_validate_fixed_prefix(&mut cur)?;
+    let (mode, variant_ct, sample_ct, header_flags) = read_and_validate_fixed_prefix(&mut cur)?;
+    if mode == PGEN_MODE_FIXED_HARDCALL || mode == PGEN_MODE_FIXED_DOSAGE {
+        return parse_fixed_pgen_header(bytes, mode, variant_ct, sample_ct, header_flags, cur);
+    }
     let vrec_len_byte_ct = (header_flags & 0x03).saturating_add(1);
     let is_8bit_vrtype = (header_flags & 0x0C) != 0;
 
@@ -57,6 +61,8 @@ pub fn parse_pgen_header(bytes: &[u8]) -> Result<PgenHeader, CoreError> {
     )?;
 
     Ok(PgenHeader {
+        storage_mode: mode,
+        has_fixed_dosages: false,
         variant_ct,
         sample_ct,
         header_flags,
@@ -68,7 +74,9 @@ pub fn parse_pgen_header(bytes: &[u8]) -> Result<PgenHeader, CoreError> {
     })
 }
 
-fn read_and_validate_fixed_prefix(cur: &mut WireCursor<'_>) -> Result<(u32, u32, u8), CoreError> {
+fn read_and_validate_fixed_prefix(
+    cur: &mut WireCursor<'_>,
+) -> Result<(u8, u32, u32, u8), CoreError> {
     let magic = cur.read_array::<2>()?;
     if magic != PGEN_MAGIC {
         return Err(CoreError::Codec(format!(
@@ -76,9 +84,12 @@ fn read_and_validate_fixed_prefix(cur: &mut WireCursor<'_>) -> Result<(u32, u32,
         )));
     }
     let mode = cur.read_u8()?;
-    if mode != PGEN_MODE_VARIABLE {
+    if mode != PGEN_MODE_VARIABLE
+        && mode != PGEN_MODE_FIXED_HARDCALL
+        && mode != PGEN_MODE_FIXED_DOSAGE
+    {
         return Err(CoreError::Codec(format!(
-            "unsupported PGEN mode {mode:#04x}, expected {PGEN_MODE_VARIABLE:#04x}"
+            "unsupported PGEN mode {mode:#04x}, expected 0x02, 0x03, or {PGEN_MODE_VARIABLE:#04x}"
         )));
     }
     let variant_ct = cur.read_u32()?;
@@ -94,12 +105,16 @@ fn read_and_validate_fixed_prefix(cur: &mut WireCursor<'_>) -> Result<(u32, u32,
         )));
     }
     let header_flags = cur.read_u8()?;
-    if (header_flags & 0x0F) >= 8 || ((header_flags >> 4) & 0x03) != 0 || (header_flags >> 6) == 3 {
+    if mode == PGEN_MODE_VARIABLE
+        && ((header_flags & 0x0F) >= 8
+            || ((header_flags >> 4) & 0x03) != 0
+            || (header_flags >> 6) == 3)
+    {
         return Err(CoreError::Codec(format!(
             "unsupported PGEN header_ctrl byte {header_flags:#04x}"
         )));
     }
-    Ok((variant_ct, sample_ct, header_flags))
+    Ok((mode, variant_ct, sample_ct, header_flags))
 }
 
 fn ensure_header_body_remaining(
@@ -237,12 +252,29 @@ pub fn decode_pgen_variant_sparse(
         .get(variant_idx)
         .copied()
         .ok_or_else(|| CoreError::NotFound(format!("PGEN variant {variant_idx}")))?;
+    let base_vrtype = vrtype & 0x07;
+    let has_aux = (vrtype & 0x78) != 0;
     let rec_slice = slice_variant_record(bytes, header, variant_idx)?;
 
-    match vrtype {
-        0 => decode_dense_genovec_sparse(rec_slice, header.sample_ct),
+    match base_vrtype {
+        0 => {
+            let hc_len = usize::try_from(header.sample_ct)
+                .map_err(|_| CoreError::IntegerOverflow {
+                    context: "PGEN sample_ct",
+                })?
+                .div_ceil(4);
+            let slice = if has_aux {
+                rec_slice.get(..hc_len).ok_or(CoreError::WireEof {
+                    needed: hc_len,
+                    remaining: rec_slice.len(),
+                })?
+            } else {
+                rec_slice
+            };
+            decode_dense_genovec_sparse(slice, header.sample_ct)
+        }
         5 => {
-            if !rec_slice.is_empty() {
+            if !has_aux && !rec_slice.is_empty() {
                 return Err(CoreError::Codec(format!(
                     "illegal non-empty PGEN vrtype 5 record ({} bytes; Het cannot use difflist)",
                     rec_slice.len()
@@ -251,11 +283,11 @@ pub fn decode_pgen_variant_sparse(
             Ok((PgenGenotype::HomRef, Vec::new()))
         }
         4 | 6 | 7 => {
-            let majority = PgenGenotype::from_code(vrtype.saturating_sub(4));
+            let majority = PgenGenotype::from_code(base_vrtype.saturating_sub(4));
             let mut cur = WireCursor::new(rec_slice);
             let raw_exc_len = cur.read_varint_u64()?;
             if raw_exc_len == 0 {
-                if cur.remaining() != 0 {
+                if !has_aux && cur.remaining() != 0 {
                     return Err(CoreError::Codec(
                         "extra trailing bytes after empty PGEN difflist".to_owned(),
                     ));
@@ -271,7 +303,8 @@ pub fn decode_pgen_variant_sparse(
             let exc_len = usize::try_from(raw_exc_len).map_err(|_| CoreError::IntegerOverflow {
                 context: "PGEN difflist length",
             })?;
-            let exceptions = decode_difflist_body(&mut cur, header.sample_ct, majority, exc_len)?;
+            let exceptions =
+                decode_difflist_body(&mut cur, header.sample_ct, majority, exc_len, has_aux)?;
             Ok((majority, exceptions))
         }
         other => Err(CoreError::Codec(format!(
@@ -280,7 +313,7 @@ pub fn decode_pgen_variant_sparse(
     }
 }
 
-fn slice_variant_record<'a>(
+pub(super) fn slice_variant_record<'a>(
     bytes: &'a [u8],
     header: &PgenHeader,
     variant_idx: usize,
@@ -349,7 +382,7 @@ pub fn decode_pgen_variant_dosages(
     Ok(dosages)
 }
 
-fn decode_dense_genovec_sparse(
+pub(super) fn decode_dense_genovec_sparse(
     rec_slice: &[u8],
     sample_ct: u32,
 ) -> Result<(PgenGenotype, Vec<(u32, PgenGenotype)>), CoreError> {
@@ -378,11 +411,22 @@ fn decode_dense_genovec_sparse(
     Ok((PgenGenotype::HomRef, exceptions))
 }
 
-fn decode_difflist_body(
+pub(super) fn decode_difflist_body(
     cur: &mut WireCursor<'_>,
     sample_ct: u32,
     majority: PgenGenotype,
     exc_len: usize,
+    allow_trailing: bool,
+) -> Result<Vec<(u32, PgenGenotype)>, CoreError> {
+    decode_difflist_entries(cur, sample_ct, exc_len, Some(majority), allow_trailing)
+}
+
+pub(super) fn decode_difflist_entries(
+    cur: &mut WireCursor<'_>,
+    sample_ct: u32,
+    exc_len: usize,
+    reject_majority: Option<PgenGenotype>,
+    allow_trailing: bool,
 ) -> Result<Vec<(u32, PgenGenotype)>, CoreError> {
     let (group_first_ids, group_byte_lens, packed_genos) =
         read_difflist_prefix_tables(cur, sample_ct, exc_len)?;
@@ -426,7 +470,9 @@ fn decode_difflist_body(
             let geno_byte = packed_genos.get(global_idx / 4).copied().unwrap_or(0);
             let shift = u32::try_from((global_idx % 4).saturating_mul(2)).unwrap_or(0);
             let geno = PgenGenotype::from_code((geno_byte >> shift) & 0x03);
-            if geno == majority {
+            if let Some(majority) = reject_majority
+                && geno == majority
+            {
                 return Err(CoreError::Codec(format!(
                     "PGEN difflist entry at sample {current_id} equals background majority {majority:?}"
                 )));
@@ -444,7 +490,7 @@ fn decode_difflist_body(
             }
         }
     }
-    if cur.remaining() != 0 {
+    if !allow_trailing && cur.remaining() != 0 {
         return Err(CoreError::Codec(format!(
             "extra {} trailing byte(s) in PGEN difflist record",
             cur.remaining()
@@ -521,7 +567,7 @@ fn verify_zero_trailing_2bit_slots(
     Ok(())
 }
 
-fn read_le_u32_n(cur: &mut WireCursor<'_>, byte_ct: u8) -> Result<u32, CoreError> {
+pub(super) fn read_le_u32_n(cur: &mut WireCursor<'_>, byte_ct: u8) -> Result<u32, CoreError> {
     let take = usize::from(byte_ct.clamp(1, 4));
     let slice = cur.read_slice(take)?;
     let mut buf = [0_u8; 4];

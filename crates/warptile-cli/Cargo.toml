@@ -21,6 +21,7 @@ mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 arrow-array.workspace = true
+arrow-ipc.workspace = true
 arrow-schema.workspace = true
 parquet.workspace = true
 aws-lc-rs.workspace = true

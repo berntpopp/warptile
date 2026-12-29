@@ -1,22 +1,29 @@
-//! Open-standard `BGEN v1.2` (Layout 2, Zstd-compressed, 8-bit probability storage) writer and
-//! OOM-hardened verification reader for imputed genotype probabilities (`GP`) and hardcall cohorts.
+//! Open-standard `BGEN v1.2` (Layout 2, uncompressed / `zlib` / `Zstd`, 8-bit & 16-bit
+//! probability storage) writer and OOM-hardened verification reader for imputed genotype
+//! probabilities (`GP`) and hardcall cohorts.
 
 use std::io::{Read, Write};
 
+use flate2::read::ZlibDecoder;
 use warptile_core::CoreError;
-use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_stripe::encode_gp;
+use warptile_core::wire::WireCursor;
+
+use crate::bgen_ingest::{BgenCompression, write_bgen_v12_with_compression};
 
 /// Official BGEN v1.2 4-byte magic signature (`"bgen"`).
 pub const BGEN_MAGIC: [u8; 4] = *b"bgen";
 /// Fixed BGEN v1.2 header block length (`L_h = 20`, zero free-data bytes).
 pub const BGEN_HEADER_LEN: u32 = 20;
+/// Flag bits `0..=1`: `CompressedSNPBlocks = 1` (`zlib`, UK Biobank standard).
+pub const BGEN_FLAG_ZLIB: u32 = 1;
 /// Flag bits `0..=1`: `CompressedSNPBlocks = 2` (Zstandard).
 pub const BGEN_FLAG_ZSTD: u32 = 2;
 /// Flag bits `2..=5`: `Layout = 2` (BGEN v1.2).
 pub const BGEN_FLAG_LAYOUT_2: u32 = 2 << 2;
 /// Flag bit `31`: `SampleIdentifiers = 1` (sample identifier block present).
 pub const BGEN_FLAG_SAMPLE_IDS: u32 = 1 << 31;
+/// Combined BGEN v1.2 flags for UK Biobank `zlib` (`Layout = 2`, `Zlib`, `SampleIds`).
+pub const BGEN_V12_ZLIB_FLAGS: u32 = BGEN_FLAG_ZLIB | BGEN_FLAG_LAYOUT_2 | BGEN_FLAG_SAMPLE_IDS;
 /// Combined BGEN v1.2 flags emitted by [`write_bgen_v12`] (`Layout = 2`, `Zstd`, `SampleIds`).
 pub const BGEN_V12_ZSTD_FLAGS: u32 = BGEN_FLAG_ZSTD | BGEN_FLAG_LAYOUT_2 | BGEN_FLAG_SAMPLE_IDS;
 /// Hard OOM cap on sample count accepted by [`read_bgen_v12`] (`16,777,216` samples).
@@ -27,7 +34,6 @@ pub const BGEN_MAX_VARIANTS: u32 = 16 * 1024 * 1024;
 pub const BGEN_MAX_BLOCK_BYTES: u32 = 64 * 1024 * 1024;
 
 const INIT_DECOMPRESS_CAP: usize = 1024 * 1024;
-const BGEN_ZSTD_LEVEL: i32 = 3;
 
 /// Per-sample genotype probability distribution for one biallelic BGEN v1.2 variant.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,54 +214,17 @@ pub fn write_bgen_v12<W: Write>(
     samples: &[String],
     variants: &[BgenVariantRecord],
 ) -> Result<(), CoreError> {
-    let n_samples = len_u32(samples.len(), "BGEN sample count")?;
-    let n_variants = len_u32(variants.len(), "BGEN variant count")?;
-
-    let mut sample_block = WireWriter::new();
-    sample_block.write_u32(0);
-    sample_block.write_u32(n_samples);
-    for sample in samples {
-        write_str_u16(&mut sample_block, sample, "BGEN sample identifier")?;
-    }
-    let l_si = len_u32(sample_block.len(), "BGEN sample block length")?;
-    let mut sample_bytes = sample_block.into_bytes();
-    if let Some(prefix) = sample_bytes.get_mut(0..4) {
-        prefix.copy_from_slice(&l_si.to_le_bytes());
-    }
-
-    let offset = BGEN_HEADER_LEN
-        .checked_add(l_si)
-        .ok_or(CoreError::IntegerOverflow {
-            context: "BGEN header offset",
-        })?;
-    let mut header = WireWriter::with_capacity(24);
-    header.write_u32(offset);
-    header.write_u32(BGEN_HEADER_LEN);
-    header.write_u32(n_variants);
-    header.write_u32(n_samples);
-    header.write_raw(&BGEN_MAGIC);
-    header.write_u32(BGEN_V12_ZSTD_FLAGS);
-
-    write_all(writer, header.as_slice())?;
-    write_all(writer, &sample_bytes)?;
-
-    for variant in variants {
-        ensure(
-            variant.calls.len() == samples.len(),
-            "BGEN variant call count does not match sample count",
-        )?;
-        ensure(
-            variant.alleles.len() == 2,
-            "BGEN v1.2 writer requires biallelic variants (K=2)",
-        )?;
-        write_all(writer, &encode_variant_id_block(variant)?)?;
-        write_all(writer, &encode_variant_prob_block(n_samples, variant)?)?;
-    }
-    Ok(())
+    write_bgen_v12_with_compression(writer, samples, variants, BgenCompression::Zstd, true)
 }
 
-/// Reads and strictly validates a `BGEN v1.2` (`Layout = 2`, 8-bit unphased) byte buffer with
-/// hard OOM caps on sample count, variant count, and per-variant decompressed payload size.
+/// Maximum `n_variants * n_samples` total calls loaded into memory by [`read_bgen_v12`] (`64M`).
+const MAX_BGEN_CALLS: u64 = 64_000_000;
+
+/// Reads and strictly validates a `BGEN v1.2` (`Layout = 2`, 8-bit or 16-bit unphased
+/// probabilities; `CompressedSNPBlocks` in `{0 (none), 1 (UKB zlib), 2 (Zstd)}`) byte buffer with
+/// hard OOM caps on sample count, variant count, total calls, and per-variant payload size.
+///
+/// Phased BGEN blocks and non-8/16-bit arbitrary bit-widths are rejected with [`CoreError::Codec`].
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`], [`CoreError::WireEof`], or [`CoreError::IntegerOverflow`] on
@@ -263,6 +232,14 @@ pub fn write_bgen_v12<W: Write>(
 pub fn read_bgen_v12(bytes: &[u8]) -> Result<BgenFile, CoreError> {
     let mut cur = WireCursor::new(bytes);
     let header = parse_header(&mut cur, bytes.len())?;
+    let total_calls = u64::from(header.n_variants).saturating_mul(u64::from(header.n_samples));
+    if total_calls > MAX_BGEN_CALLS {
+        return Err(CoreError::Codec(format!(
+            "BGEN dataset declares {total_calls} calls ({} variants x {} samples), exceeding the \
+             in-memory cap of {MAX_BGEN_CALLS}; split by chromosome or region",
+            header.n_variants, header.n_samples
+        )));
+    }
     let samples = if header.has_sample_ids() {
         parse_sample_block(&mut cur, header)?
     } else {
@@ -324,7 +301,7 @@ fn parse_header(cur: &mut WireCursor<'_>, total_len: usize) -> Result<BgenHeader
     ensure(header.layout() == 2, "unsupported BGEN layout (expected 2)")?;
     let comp = header.compression_mode();
     ensure(
-        comp == 0 || comp == BGEN_FLAG_ZSTD,
+        comp == 0 || comp == BGEN_FLAG_ZLIB || comp == BGEN_FLAG_ZSTD,
         "unsupported BGEN compression mode",
     )?;
     let data_start =
@@ -373,92 +350,6 @@ fn parse_sample_block(
     Ok(samples)
 }
 
-fn encode_variant_id_block(variant: &BgenVariantRecord) -> Result<Vec<u8>, CoreError> {
-    let mut w = WireWriter::new();
-    write_str_u16(&mut w, &variant.variant_id, "BGEN variant_id")?;
-    write_str_u16(&mut w, &variant.rsid, "BGEN rsid")?;
-    write_str_u16(&mut w, &variant.chrom, "BGEN chrom")?;
-    w.write_u32(variant.pos_1based);
-    let k = u16::try_from(variant.alleles.len()).map_err(|_| CoreError::IntegerOverflow {
-        context: "BGEN K alleles",
-    })?;
-    w.write_u16(k);
-    for allele in &variant.alleles {
-        w.write_str_u32(allele)?;
-    }
-    Ok(w.into_bytes())
-}
-
-fn encode_variant_prob_block(
-    n_samples: u32,
-    variant: &BgenVariantRecord,
-) -> Result<Vec<u8>, CoreError> {
-    let (mut p_min, mut p_max) = (u8::MAX, 0u8);
-    for call in &variant.calls {
-        let ploidy = call.ploidy();
-        ensure(ploidy <= 2, "BGEN v1.2 writer supports ploidy 0..=2")?;
-        p_min = p_min.min(ploidy);
-        p_max = p_max.max(ploidy);
-    }
-    if variant.calls.is_empty() {
-        p_min = 0;
-    }
-
-    let mut plain = WireWriter::with_capacity(10 + variant.calls.len().saturating_mul(3));
-    plain.write_u32(n_samples);
-    plain.write_u16(2);
-    plain.write_u8(p_min);
-    plain.write_u8(p_max);
-    for call in &variant.calls {
-        plain.write_u8((call.ploidy() & 0x3F) | if call.is_missing() { 0x80 } else { 0 });
-    }
-    plain.write_u8(0); // phased = 0
-    plain.write_u8(8); // B = 8 bits/prob
-
-    for call in &variant.calls {
-        match *call {
-            BgenGenotypeProb::Diploid {
-                p_hom_ref,
-                p_het,
-                p_hom_alt,
-            } => {
-                let [q0, q1, _] = encode_gp([p_hom_ref, p_het, p_hom_alt])
-                    .ok_or_else(|| codec_err("invalid diploid genotype probabilities"))?;
-                plain.write_raw(&[q0, q1]);
-            }
-            BgenGenotypeProb::Haploid { p_ref, p_alt } => {
-                let [q0, _, _] = encode_gp([p_ref, p_alt, 0.0])
-                    .ok_or_else(|| codec_err("invalid haploid genotype probabilities"))?;
-                plain.write_u8(q0);
-            }
-            BgenGenotypeProb::Missing { ploidy: 0 } => {}
-            BgenGenotypeProb::Missing { ploidy: 1 } => plain.write_u8(0),
-            BgenGenotypeProb::Missing { ploidy: 2 } => plain.write_raw(&[0, 0]),
-            BgenGenotypeProb::Missing { .. } => {
-                return Err(codec_err("unsupported missing ploidy in BGEN v1.2"));
-            }
-        }
-    }
-
-    let raw = plain.into_bytes();
-    let d_len = len_u32(raw.len(), "BGEN uncompressed block")?;
-    ensure(
-        d_len <= BGEN_MAX_BLOCK_BYTES,
-        "BGEN uncompressed block exceeds cap",
-    )?;
-    let compressed = zstd::bulk::compress(&raw, BGEN_ZSTD_LEVEL)
-        .map_err(|e| codec_err(format!("BGEN zstd compress failed: {e}")))?;
-    let c_len = len_u32(compressed.len(), "BGEN compressed block")?
-        .checked_add(4)
-        .ok_or(CoreError::IntegerOverflow { context: "BGEN C" })?;
-
-    let mut out = WireWriter::with_capacity(8 + compressed.len());
-    out.write_u32(c_len);
-    out.write_u32(d_len);
-    out.write_raw(&compressed);
-    Ok(out.into_bytes())
-}
-
 fn parse_variant(
     cur: &mut WireCursor<'_>,
     header: BgenHeader,
@@ -485,11 +376,12 @@ fn parse_variant(
     }
 
     let c_len = cur.read_u32()?;
-    let payload = if header.compression_mode() == BGEN_FLAG_ZSTD {
+    let comp = header.compression_mode();
+    let payload = if comp == BGEN_FLAG_ZLIB || comp == BGEN_FLAG_ZSTD {
         ensure(c_len >= 4, "BGEN compressed block C < 4")?;
         let d_len = cur.read_u32()?;
         let compressed = cur.read_slice(to_usize(c_len - 4, "BGEN compressed length")?)?;
-        decompress_bounded(compressed, d_len)?
+        decompress_bounded(compressed, d_len, comp)?
     } else {
         ensure(
             c_len <= BGEN_MAX_BLOCK_BYTES,
@@ -525,10 +417,14 @@ fn decode_prob_payload(
     ensure(p_min <= p_max && p_max <= 63, "invalid BGEN ploidy bounds")?;
     let n_usize = to_usize(block_n, "BGEN block N")?;
     let ploidy_bytes = cur.read_slice(n_usize)?;
+    let phased = cur.read_u8()?;
+    let bits = cur.read_u8()?;
     ensure(
-        cur.read_u8()? == 0 && cur.read_u8()? == 8,
-        "unsupported BGEN phased or bits/prob (expected unphased 8-bit)",
+        phased == 0 && (bits == 8 || bits == 16),
+        "unsupported BGEN phased or bits/prob (expected unphased 8-bit or 16-bit)",
     )?;
+    let max_q: u32 = if bits == 16 { 65_535 } else { 255 };
+    let denom = f64::from(max_q);
 
     let mut calls = Vec::with_capacity(n_usize);
     for &pbyte in ploidy_bytes {
@@ -541,28 +437,31 @@ fn decode_prob_payload(
         match ploidy {
             0 => calls.push(BgenGenotypeProb::Missing { ploidy: 0 }),
             1 => {
-                let q0 = cur.read_u8()?;
+                let q0 = read_prob_int(&mut cur, bits)?;
                 if is_missing {
                     calls.push(BgenGenotypeProb::Missing { ploidy: 1 });
                 } else {
                     calls.push(BgenGenotypeProb::Haploid {
-                        p_ref: f64::from(q0) / 255.0,
-                        p_alt: f64::from(255u8.saturating_sub(q0)) / 255.0,
+                        p_ref: f64::from(q0) / denom,
+                        p_alt: f64::from(max_q.saturating_sub(q0)) / denom,
                     });
                 }
             }
             2 => {
-                let (q0, q1) = (cur.read_u8()?, cur.read_u8()?);
+                let (q0, q1) = (
+                    read_prob_int(&mut cur, bits)?,
+                    read_prob_int(&mut cur, bits)?,
+                );
                 if is_missing {
                     calls.push(BgenGenotypeProb::Missing { ploidy: 2 });
                 } else {
-                    let sum01 = u16::from(q0) + u16::from(q1);
-                    ensure(sum01 <= 255, "BGEN diploid probabilities sum exceeds 255")?;
-                    let q2 = u8::try_from(255u16 - sum01).unwrap_or(0);
+                    let sum01 = q0.saturating_add(q1);
+                    ensure(sum01 <= max_q, "BGEN diploid probabilities sum exceeds max")?;
+                    let q2 = max_q - sum01;
                     calls.push(BgenGenotypeProb::Diploid {
-                        p_hom_ref: f64::from(q0) / 255.0,
-                        p_het: f64::from(q1) / 255.0,
-                        p_hom_alt: f64::from(q2) / 255.0,
+                        p_hom_ref: f64::from(q0) / denom,
+                        p_het: f64::from(q1) / denom,
+                        p_hom_alt: f64::from(q2) / denom,
                     });
                 }
             }
@@ -573,7 +472,19 @@ fn decode_prob_payload(
     Ok(calls)
 }
 
-fn decompress_bounded(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, CoreError> {
+fn read_prob_int(cur: &mut WireCursor<'_>, bits: u8) -> Result<u32, CoreError> {
+    if bits == 16 {
+        Ok(u32::from(cur.read_u16()?))
+    } else {
+        Ok(u32::from(cur.read_u8()?))
+    }
+}
+
+fn decompress_bounded(
+    compressed: &[u8],
+    expected_len: u32,
+    comp_mode: u32,
+) -> Result<Vec<u8>, CoreError> {
     ensure(
         expected_len <= BGEN_MAX_BLOCK_BYTES,
         "BGEN declared uncompressed length exceeds cap",
@@ -584,13 +495,21 @@ fn decompress_bounded(compressed: &[u8], expected_len: u32) -> Result<Vec<u8>, C
         .saturating_mul(4)
         .min(INIT_DECOMPRESS_CAP)
         .min(expected_usize);
-    let decoder = zstd::stream::read::Decoder::new(compressed)
-        .map_err(|e| codec_err(format!("BGEN zstd init failed: {e}")))?;
-    let mut bounded = decoder.take(u64::from(expected_len).saturating_add(1));
     let mut out = Vec::with_capacity(init_cap);
-    bounded
-        .read_to_end(&mut out)
-        .map_err(|e| codec_err(format!("BGEN zstd decompress failed: {e}")))?;
+    let limit = u64::from(expected_len).saturating_add(1);
+    if comp_mode == BGEN_FLAG_ZLIB {
+        ZlibDecoder::new(compressed)
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| codec_err(format!("BGEN zlib decompress failed: {e}")))?;
+    } else {
+        let decoder = zstd::stream::read::Decoder::new(compressed)
+            .map_err(|e| codec_err(format!("BGEN zstd init failed: {e}")))?;
+        decoder
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| codec_err(format!("BGEN zstd decompress failed: {e}")))?;
+    }
     ensure(
         out.len() == expected_usize,
         "BGEN decompressed length mismatch",
@@ -610,12 +529,6 @@ fn codec_err(msg: impl Into<String>) -> CoreError {
     CoreError::Codec(msg.into())
 }
 
-fn write_str_u16(w: &mut WireWriter, text: &str, context: &'static str) -> Result<(), CoreError> {
-    w.write_u16(u16::try_from(text.len()).map_err(|_| CoreError::IntegerOverflow { context })?);
-    w.write_raw(text.as_bytes());
-    Ok(())
-}
-
 fn read_str_u16(cur: &mut WireCursor<'_>) -> Result<String, CoreError> {
     let len = usize::from(cur.read_u16()?);
     std::str::from_utf8(cur.read_slice(len)?)
@@ -623,16 +536,6 @@ fn read_str_u16(cur: &mut WireCursor<'_>) -> Result<String, CoreError> {
         .map_err(|e| codec_err(format!("invalid BGEN UTF-8 string: {e}")))
 }
 
-fn len_u32(len: usize, context: &'static str) -> Result<u32, CoreError> {
-    u32::try_from(len).map_err(|_| CoreError::IntegerOverflow { context })
-}
-
 fn to_usize(val: u32, context: &'static str) -> Result<usize, CoreError> {
     usize::try_from(val).map_err(|_| CoreError::IntegerOverflow { context })
-}
-
-fn write_all<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
-    writer
-        .write_all(bytes)
-        .map_err(|e| CoreError::Storage(format!("BGEN write error: {e}")))
 }

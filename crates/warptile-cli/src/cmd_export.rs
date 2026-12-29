@@ -3,27 +3,23 @@
 use std::io::{self, BufReader, BufWriter, Seek as _, Write as _};
 use std::path::Path;
 
-use rayon::prelude::*;
 use serde_json::json;
 use tracing::warn;
 use warptile_capsule::WarpCapsuleReader;
-use warptile_catalog::{
-    CallsetStatus, GenotypeCell, GenotypePlanes, GwasRegion, LocusQueryResult, WarptileEngine,
-};
-use warptile_core::{CallsetId, ConsequenceClass, CoreError, EnvelopeCryptor, SexKaryotype};
+use warptile_catalog::{CallsetStatus, GenotypeCell, GenotypePlanes, GwasRegion, WarptileEngine};
+use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
-    ArrowColumn, ArrowProjectionConfig, CallsetExport, CohortSample, CohortVariantSite,
-    CohortVcfFormat, CohortVcfOptions, CohortVcfWriter, PgenGenotype, PgenIndex, PgenSample,
-    PgenSiteMeta, SiteList, VcfExportOptions, call_width, encode_pgen_planes,
-    project_capsule_to_record_batch, project_locus_results_to_record_batch,
-    record_batch_to_json_string, write_psam, write_pvar_header, write_pvar_row,
+    CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
+    CohortVcfWriter, PgenGenotype, PgenIndex, PgenSample, PgenSiteMeta, SiteList, VcfExportOptions,
+    call_width, encode_pgen_planes, write_psam, write_pvar_header, write_pvar_row,
 };
 
 use crate::args_export::{ExportArgs, ExportFormatArg};
+use crate::cmd_export_arrow::export_arrow;
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
 use crate::cmd_write::open_store_for_read;
-use crate::cohort_scan::{CohortScope, count_every_call, select_sites, site_query};
+use crate::cohort_scan::{CohortScope, count_every_call, select_sites};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::output::{OutputFile, is_bgzf_name, is_stdout, with_suffix};
@@ -76,8 +72,8 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, None) => {
             export_cohort(&engine, &meta, args, chosen)
         }
-        (ExportFormatArg::ArrowJson, _) => {
-            export_arrow_json(&engine, &meta, cryptor, args, chosen).await
+        (ExportFormatArg::ArrowJson | ExportFormatArg::Parquet | ExportFormatArg::ArrowIpc, _) => {
+            export_arrow(&engine, &meta, cryptor, args, chosen).await
         }
         (ExportFormatArg::Pgen, _) => export_pgen(&engine, &meta, args, chosen),
         (ExportFormatArg::Vrs, _) => export_vrs(&meta, args, chosen),
@@ -95,7 +91,10 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
 fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
     let format = args.format;
     let vcf = matches!(format, ExportFormatArg::Vcf | ExportFormatArg::Bcf);
-    let arrow = format == ExportFormatArg::ArrowJson;
+    let arrow = matches!(
+        format,
+        ExportFormatArg::ArrowJson | ExportFormatArg::Parquet | ExportFormatArg::ArrowIpc
+    );
     let vcz = format == ExportFormatArg::Vcz;
     let vrs = format == ExportFormatArg::Vrs;
     if args.callset_id.is_some() && args.filter.expression.is_some() {
@@ -124,6 +123,8 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
                     ExportFormatArg::Vcf => "vcf",
                     ExportFormatArg::Bcf => "bcf",
                     ExportFormatArg::ArrowJson => "arrow-json",
+                    ExportFormatArg::Parquet => "parquet",
+                    ExportFormatArg::ArrowIpc => "arrow-ipc",
                     ExportFormatArg::Pgen => "pgen",
                     ExportFormatArg::Vcz => "vcz",
                     ExportFormatArg::Vrs => "vrs",
@@ -344,67 +345,6 @@ fn write_cohort(
     Ok(status)
 }
 
-async fn export_arrow_json(
-    engine: &WarptileEngine,
-    meta: &StoreMeta,
-    cryptor: Option<&dyn EnvelopeCryptor>,
-    args: &ExportArgs,
-    selected: Option<&SelectedAlleles>,
-) -> Result<serde_json::Value, CoreError> {
-    let ann_table = meta.load_merged_annotations()?;
-    let ann_opt = (!ann_table.is_empty()).then_some(&ann_table);
-    let mut config = if !args.fields.is_empty() {
-        ArrowProjectionConfig {
-            columns: parse_arrow_columns(&args.fields)?,
-            consequence_filter: None,
-            require_all_consequences: false,
-        }
-    } else if args.callset_id.is_some() {
-        ArrowProjectionConfig::default_callset()
-    } else {
-        ArrowProjectionConfig::cohort_summary()
-    };
-    if !args.consequence.is_empty() {
-        let classes = args
-            .consequence
-            .iter()
-            .copied()
-            .map(ConsequenceClass::from)
-            .collect();
-        config = config.with_consequences(classes);
-    }
-    let batch = if let Some(cid) = args.callset_id {
-        if engine.storage_profile().is_locus_only() {
-            return Err(CoreError::Codec(format!(
-                "a store with profile {} cannot export a callset as arrow-json, because it does not \
-                 have the lines of the file; use --format vcf or bcf",
-                engine.storage_profile().as_str()
-            )));
-        }
-        let bytes = engine.read_callset_capsule(CallsetId(cid)).await?;
-        let data = WarpCapsuleReader::open(&bytes, cryptor)?.read_all()?;
-        project_capsule_to_record_batch(&data, &meta.contigs, ann_opt, &config)?
-    } else {
-        let rows: Vec<(CohortVariantSite, LocusQueryResult)> =
-            select_sites(meta, &args.regions, selected)?
-                .par_iter()
-                .map(|site| Ok((site.clone(), engine.query_locus_an(&site_query(site))?)))
-                .collect::<Result<_, CoreError>>()?;
-        project_locus_results_to_record_batch(&rows, &meta.contigs, ann_opt, &config)?
-    };
-    let mut out = OutputFile::create(&args.output)?;
-    out.write_all(record_batch_to_json_string(&batch)?.as_bytes())
-        .map_err(|e| write_error(&args.output, &e))?;
-    out.commit()?;
-    Ok(json!({
-        "status": "exported",
-        "format": "arrow-json",
-        "rows": batch.num_rows(),
-        "columns": batch.num_columns(),
-        "output": args.output.display().to_string(),
-    }))
-}
-
 fn write_error(path: &Path, e: &io::Error) -> CoreError {
     CoreError::Storage(format!("write {}: {e}", path.display()))
 }
@@ -515,42 +455,6 @@ fn pgen_code(cell: GenotypeCell, width: u8) -> PgenGenotype {
         (2, _) => PgenGenotype::Het,
         _ => PgenGenotype::Missing,
     }
-}
-
-fn parse_arrow_columns(fields: &[String]) -> Result<Vec<ArrowColumn>, CoreError> {
-    let mut cols = Vec::with_capacity(fields.len());
-    for raw in fields {
-        let col = match raw.trim().to_ascii_lowercase().as_str() {
-            "contig" => ArrowColumn::Contig,
-            "pos" | "pos_0based" => ArrowColumn::Pos0Based,
-            "allele_uid" | "uid" => ArrowColumn::AlleleUidHex,
-            "subject" | "subject_id" => ArrowColumn::SubjectId,
-            "dosage" => ArrowColumn::Dosage,
-            "gt" => ArrowColumn::Gt,
-            "filter" => ArrowColumn::Filter,
-            "pass" => ArrowColumn::Pass,
-            "gq" => ArrowColumn::Gq,
-            "dp" => ArrowColumn::Dp,
-            "vaf" => ArrowColumn::Vaf,
-            "ps" => ArrowColumn::PhaseSet,
-            "m5mc" => ArrowColumn::M5mc,
-            "m5hmc" => ArrowColumn::M5hmc,
-            "ac" => ArrowColumn::Ac,
-            "an_non_star" => ArrowColumn::AnNonStar,
-            "star_ac" => ArrowColumn::StarAc,
-            "hom_alt" => ArrowColumn::HomAlt,
-            "consequence" => ArrowColumn::Consequence,
-            other => {
-                return Err(CoreError::Codec(format!(
-                    "unknown Arrow export field {other:?}"
-                )));
-            }
-        };
-        if !cols.contains(&col) {
-            cols.push(col);
-        }
-    }
-    Ok(cols)
 }
 
 #[cfg(test)]

@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BooleanBuilder, Float32Builder, StringBuilder, UInt8Builder, UInt32Builder, UInt64Builder,
+    BooleanBuilder, Float32Builder, Float64Builder, StringBuilder, UInt8Builder, UInt32Builder,
+    UInt64Builder,
 };
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{Field, Schema, SchemaRef};
 use warptile_capsule::WarpCapsuleData;
 use warptile_catalog::{CarrierCall, LocusQueryResult};
 use warptile_core::{
@@ -16,6 +17,8 @@ use warptile_core::{
     PloidyException,
 };
 use warptile_stripe::AlleleAnnotationTable;
+
+use super::binary::{ArrowRecordBatchReader, allele_af};
 
 use super::{
     ArrowColumn, ArrowProjectionConfig, DEFAULT_ARROW_BATCH_ROWS, encode_uid_hex,
@@ -41,8 +44,11 @@ pub(super) enum ColumnAcc {
     PhaseSet(UInt32Builder),
     M5mc(UInt8Builder),
     M5hmc(UInt8Builder),
+    Ref(StringBuilder),
+    Alt(StringBuilder),
     Ac(UInt64Builder),
     AnNonStar(UInt64Builder),
+    Af(Float64Builder),
     StarAc(UInt64Builder),
     HomAlt(UInt64Builder),
     Consequence(StringBuilder),
@@ -67,8 +73,11 @@ impl ColumnAcc {
             ArrowColumn::PhaseSet => Self::PhaseSet(UInt32Builder::with_capacity(rows)),
             ArrowColumn::M5mc => Self::M5mc(UInt8Builder::with_capacity(rows)),
             ArrowColumn::M5hmc => Self::M5hmc(UInt8Builder::with_capacity(rows)),
+            ArrowColumn::Ref => Self::Ref(StringBuilder::with_capacity(rows, rows * 2)),
+            ArrowColumn::Alt => Self::Alt(StringBuilder::with_capacity(rows, rows * 2)),
             ArrowColumn::Ac => Self::Ac(UInt64Builder::with_capacity(rows)),
             ArrowColumn::AnNonStar => Self::AnNonStar(UInt64Builder::with_capacity(rows)),
+            ArrowColumn::Af => Self::Af(Float64Builder::with_capacity(rows)),
             ArrowColumn::StarAc => Self::StarAc(UInt64Builder::with_capacity(rows)),
             ArrowColumn::HomAlt => Self::HomAlt(UInt64Builder::with_capacity(rows)),
             ArrowColumn::Consequence => {
@@ -83,6 +92,8 @@ impl ColumnAcc {
             | Self::AlleleUidHex(mut b)
             | Self::Gt(mut b)
             | Self::Filter(mut b)
+            | Self::Ref(mut b)
+            | Self::Alt(mut b)
             | Self::Consequence(mut b) => Arc::new(b.finish()),
             Self::Pos0Based(mut b) | Self::Dp(mut b) | Self::PhaseSet(mut b) => {
                 Arc::new(b.finish())
@@ -96,12 +107,15 @@ impl ColumnAcc {
                 Arc::new(b.finish())
             }
             Self::Vaf(mut b) => Arc::new(b.finish()),
+            Self::Af(mut b) => Arc::new(b.finish()),
             Self::Pass(mut b) => Arc::new(b.finish()),
         }
     }
 }
 
-pub(super) fn build_projection_schema(columns: &[ArrowColumn]) -> SchemaRef {
+/// Builds the Arrow [`SchemaRef`] for the ordered `columns` projection.
+#[must_use]
+pub fn build_projection_schema(columns: &[ArrowColumn]) -> SchemaRef {
     let fields: Vec<Field> = columns.iter().map(|c| c.field()).collect();
     Arc::new(Schema::new(fields))
 }
@@ -215,8 +229,8 @@ pub(super) fn append_capsule_record_to_accs(
                 let pass = rec.filter.is_empty() || rec.filter.iter().all(|f| f == "PASS");
                 b.append_value(pass);
             }
-            ColumnAcc::Gq(b) => b.append_value(rec.gq),
-            ColumnAcc::Dp(b) => b.append_value(rec.dp),
+            ColumnAcc::Gq(b) => b.append_option(rec.gq_opt()),
+            ColumnAcc::Dp(b) => b.append_option(rec.dp_opt()),
             ColumnAcc::Vaf(b) => {
                 let vaf = rec
                     .somatic_vaf
@@ -230,10 +244,23 @@ pub(super) fn append_capsule_record_to_accs(
             ColumnAcc::PhaseSet(b) => b.append_option(rec.phase.phase_set),
             ColumnAcc::M5mc(b) => b.append_option(rec.m5mc),
             ColumnAcc::M5hmc(b) => b.append_option(rec.m5hmc),
+            ColumnAcc::Ref(b) => match &rec.payload {
+                AllelePayload::LinearAlt { ref_bases, .. } => {
+                    b.append_value(String::from_utf8_lossy(ref_bases));
+                }
+                _ => b.append_null(),
+            },
+            ColumnAcc::Alt(b) => match &rec.payload {
+                AllelePayload::LinearAlt { alt_bases, .. } => {
+                    b.append_value(String::from_utf8_lossy(alt_bases));
+                }
+                _ => b.append_null(),
+            },
             ColumnAcc::Ac(b)
             | ColumnAcc::AnNonStar(b)
             | ColumnAcc::StarAc(b)
             | ColumnAcc::HomAlt(b) => b.append_null(),
+            ColumnAcc::Af(b) => b.append_null(),
             ColumnAcc::Consequence(b) => {
                 b.append_option(lookup_consequence_label(annotations, &rec.allele_uid));
             }
@@ -262,8 +289,23 @@ pub(super) fn append_locus_row_to_accs(
             ColumnAcc::Pass(b) => b.append_value(true),
             ColumnAcc::Dp(b) | ColumnAcc::PhaseSet(b) => b.append_null(),
             ColumnAcc::Vaf(b) => b.append_null(),
+            ColumnAcc::Ref(b) => {
+                if site.ref_bases.is_empty() {
+                    b.append_null();
+                } else {
+                    b.append_value(String::from_utf8_lossy(&site.ref_bases));
+                }
+            }
+            ColumnAcc::Alt(b) => {
+                if site.alt_bases.is_empty() {
+                    b.append_null();
+                } else {
+                    b.append_value(String::from_utf8_lossy(&site.alt_bases));
+                }
+            }
             ColumnAcc::Ac(b) => b.append_value(res.ac),
             ColumnAcc::AnNonStar(b) => b.append_value(res.an.an_non_star),
+            ColumnAcc::Af(b) => b.append_option(allele_af(res.ac, res.an.an_non_star)),
             ColumnAcc::StarAc(b) => b.append_value(res.an.star_ac),
             ColumnAcc::HomAlt(b) => b.append_value(res.hom_alt_subjects),
             ColumnAcc::Consequence(b) => {
@@ -303,8 +345,10 @@ pub(super) fn append_carrier_row_to_accs(
             ColumnAcc::Dp(b) | ColumnAcc::PhaseSet(b) => b.append_null(),
             ColumnAcc::Vaf(b) => b.append_null(),
             ColumnAcc::M5mc(b) | ColumnAcc::M5hmc(b) => b.append_null(),
+            ColumnAcc::Ref(b) | ColumnAcc::Alt(b) => b.append_null(),
             ColumnAcc::Ac(b) => b.append_value(result.ac),
             ColumnAcc::AnNonStar(b) => b.append_value(result.an.an_non_star),
+            ColumnAcc::Af(b) => b.append_option(allele_af(result.ac, result.an.an_non_star)),
             ColumnAcc::StarAc(b) => b.append_value(result.an.star_ac),
             ColumnAcc::HomAlt(b) => b.append_value(result.hom_alt_subjects),
             ColumnAcc::Consequence(b) => b.append_option(consequence),
@@ -358,14 +402,11 @@ impl<'a> CapsuleArrowBatchIter<'a> {
         Arc::clone(&self.schema)
     }
 
-    /// Adapts this iterator into an Apache Arrow [`RecordBatchReader`].
+    /// Adapts this iterator into an Apache Arrow [`arrow_array::RecordBatchReader`].
     #[must_use]
     pub fn into_record_batch_reader(self) -> ArrowRecordBatchReader<Self> {
         let schema = self.schema();
-        ArrowRecordBatchReader {
-            schema,
-            inner: self,
-        }
+        ArrowRecordBatchReader::new(schema, self)
     }
 }
 
@@ -460,14 +501,11 @@ impl<'a> LocusArrowBatchIter<'a> {
         Arc::clone(&self.schema)
     }
 
-    /// Adapts this iterator into an Apache Arrow [`RecordBatchReader`].
+    /// Adapts this iterator into an Apache Arrow [`arrow_array::RecordBatchReader`].
     #[must_use]
     pub fn into_record_batch_reader(self) -> ArrowRecordBatchReader<Self> {
         let schema = self.schema();
-        ArrowRecordBatchReader {
-            schema,
-            inner: self,
-        }
+        ArrowRecordBatchReader::new(schema, self)
     }
 }
 
@@ -563,14 +601,11 @@ impl<'a> CarrierArrowBatchIter<'a> {
         Arc::clone(&self.schema)
     }
 
-    /// Adapts this iterator into an Apache Arrow [`RecordBatchReader`].
+    /// Adapts this iterator into an Apache Arrow [`arrow_array::RecordBatchReader`].
     #[must_use]
     pub fn into_record_batch_reader(self) -> ArrowRecordBatchReader<Self> {
         let schema = self.schema();
-        ArrowRecordBatchReader {
-            schema,
-            inner: self,
-        }
+        ArrowRecordBatchReader::new(schema, self)
     }
 }
 
@@ -608,34 +643,5 @@ impl Iterator for CarrierArrowBatchIter<'_> {
             );
         }
         Some(finish_batch(Arc::clone(&self.schema), accs))
-    }
-}
-
-/// Adapter implementing Apache Arrow's [`RecordBatchReader`] trait over any Warptile chunked
-/// Arrow batch iterator.
-pub struct ArrowRecordBatchReader<I> {
-    schema: SchemaRef,
-    inner: I,
-}
-
-impl<I> Iterator for ArrowRecordBatchReader<I>
-where
-    I: Iterator<Item = Result<RecordBatch, CoreError>>,
-{
-    type Item = Result<RecordBatch, ArrowError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner
-            .next()
-            .map(|res| res.map_err(|e| ArrowError::ExternalError(Box::new(e))))
-    }
-}
-
-impl<I> RecordBatchReader for ArrowRecordBatchReader<I>
-where
-    I: Iterator<Item = Result<RecordBatch, CoreError>>,
-{
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
     }
 }

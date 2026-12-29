@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use warptile_capsule::CapsuleMode;
 use warptile_core::{
-    ConsequenceClass, CoreError, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
-    VariantClass,
+    CoreError, ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass,
 };
 
 use crate::args_annotate::AnnotateArgs;
 use crate::args_catalog::{CallsetsArgs, FieldsArgs, RegionsArgs, ReplaceArgs};
+pub use crate::args_export::ConsequenceArg;
 use crate::args_filter::{FilterArgs, USES_GROUPS};
 pub use crate::args_store::StoreAccessArgs;
 use crate::sample_values::ValueArgs;
@@ -48,7 +48,7 @@ pub enum Command {
     Query(QueryArgs),
     /// Compute Three-Factor `AN`/`AC`/`*` summary and cross-technology concordance at a locus.
     An(AnArgs),
-    /// Attach or update [`ConsequenceClass`] annotations on `AlleleUid`s.
+    /// Attach or update [`warptile_core::ConsequenceClass`] annotations on `AlleleUid`s.
     Annotate(AnnotateArgs),
     /// Export `vcf`, `bcf`, `arrow-json`, `pgen` (`.pgen`/`.pvar`/`.psam`), or `vcz` (VCF Zarr v2).
     Export(crate::args_export::ExportArgs),
@@ -131,12 +131,23 @@ pub struct IngestArgs {
     /// Store location and keyring options.
     #[command(flatten)]
     pub access: StoreAccessArgs,
-    /// Path to input `VCF`, `.vcf.gz`, `.bcf`, `.rgfa`, or `.gaf` file.
+    /// Path(s) to input `VCF`, `.vcf.gz`, `.bcf`, `.bgen`, `.pgen`, `.rgfa`, or `.gaf` file(s).
+    /// Pass `-` to stream `VCF`/`BGZF`/`BCF` from standard input, or repeat `--input` for
+    /// multi-file / per-chromosome cohort ingest.
     #[arg(long, required_unless_present = "input_list")]
-    pub input: Option<PathBuf>,
-    /// Text file with one input `VCF`/`gVCF`/`BCF` path per line for streaming multi-`gVCF` ingest.
+    pub input: Vec<PathBuf>,
+    /// Text file with one input `VCF`/`gVCF`/`BCF` path per line for streaming multi-`gVCF` or
+    /// per-chromosome cohort ingest.
     #[arg(long, conflicts_with_all = ["input", "rgfa", "dosages", "keep_current", "make_current"])]
     pub input_list: Option<PathBuf>,
+    /// Optional companion Oxford `.sample` file when `--format bgen`.
+    #[arg(long)]
+    pub sample_file: Option<PathBuf>,
+    /// Restrict ingest to variants/reference blocks overlapping these comma-separated 1-based
+    /// inclusive regions (`chr`, `chr:pos`, or `chr:start-end`), clipping `<NON_REF>` blocks to
+    /// region bounds and using `.tbi`/`.csi` indexes when present.
+    #[arg(long = "region", visible_alias = "regions", value_delimiter = ',')]
+    pub regions: Vec<String>,
     /// Input format override (`auto` infers from magic bytes / extension).
     #[arg(long, value_enum, default_value_t = IngestFormatArg::Auto)]
     pub format: IngestFormatArg,
@@ -224,7 +235,8 @@ impl IngestArgs {
     /// Returns [`CoreError::Codec`] when `--input` was not supplied.
     pub fn input_path(&self) -> Result<&std::path::Path, CoreError> {
         self.input
-            .as_deref()
+            .first()
+            .map(PathBuf::as_path)
             .ok_or_else(|| CoreError::Codec("missing --input path".to_owned()))
     }
 }
@@ -383,12 +395,16 @@ pub struct BenchArgs {
 /// Input format selector for `warptile ingest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum IngestFormatArg {
-    /// Auto-detect `VCF`, `.vcf.gz`, `BCF`, `rGFA`, or `GAF`.
+    /// Auto-detect `VCF`, `.vcf.gz`, `BCF`, `BGEN`, `PGEN`, `rGFA`, or `GAF`.
     Auto,
     /// `VCFv4.2`–`v4.5` or `GVCF`.
     Vcf,
     /// `BCFv2.2`.
     Bcf,
+    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`.
+    Bgen,
+    /// PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen`/`.pvar`/`.psam`).
+    Pgen,
     /// `rGFA` pangenome graph.
     Rgfa,
     /// `GAF` graph alignment walk.
@@ -582,52 +598,5 @@ impl From<VariantClassArg> for VariantClass {
             VariantClassArg::GraphSnarl => Self::GraphSnarlAllele,
             VariantClassArg::Cnv => Self::CnvPloidy,
         }
-    }
-}
-
-/// Functional consequence class CLI enum mapping 1:1 to [`ConsequenceClass`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ConsequenceArg {
-    /// Missense substitution.
-    Missense,
-    /// Loss-of-function (stop-gained / frameshift / canonical splice).
-    LossOfFunction,
-    /// Synonymous substitution.
-    Synonymous,
-    /// Splice-region variant.
-    Splice,
-    /// Intronic variant.
-    Intronic,
-    /// Intergenic variant.
-    Intergenic,
-    /// Regulatory variant.
-    Regulatory,
-    /// Structural variant consequence.
-    Structural,
-    /// Tandem-repeat expansion.
-    RepeatExpansion,
-}
-
-impl ConsequenceArg {
-    /// Converts 1:1 to canonical [`ConsequenceClass`].
-    #[must_use]
-    pub const fn to_class(self) -> ConsequenceClass {
-        match self {
-            Self::Missense => ConsequenceClass::Missense,
-            Self::LossOfFunction => ConsequenceClass::LossOfFunction,
-            Self::Synonymous => ConsequenceClass::Synonymous,
-            Self::Splice => ConsequenceClass::Splice,
-            Self::Intronic => ConsequenceClass::Intronic,
-            Self::Intergenic => ConsequenceClass::Intergenic,
-            Self::Regulatory => ConsequenceClass::Regulatory,
-            Self::Structural => ConsequenceClass::Structural,
-            Self::RepeatExpansion => ConsequenceClass::RepeatExpansion,
-        }
-    }
-}
-
-impl From<ConsequenceArg> for ConsequenceClass {
-    fn from(value: ConsequenceArg) -> Self {
-        value.to_class()
     }
 }

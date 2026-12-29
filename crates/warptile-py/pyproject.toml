@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "warptile"
+version = "0.2.0"
+description = "Zero-copy Arrow C Stream (__arrow_c_stream__) Python bindings for Warptile genomic stores."
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[tool.maturin]
+module-name = "warptile"
+features = ["extension-module"]
+bindings = "pyo3"
