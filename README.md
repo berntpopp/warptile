@@ -53,8 +53,8 @@ warptile sql --store "$STORE" \
   SIMD (`fearless_simd`), and release `overflow-checks = true` so counts never silently wrap.
 - **Zero vendor lock-in**: Every binary wire format and statistical method is documented under
   [`docs/spec/`](docs/README.md#open-specifications), with lossless per-callset `VCF`/`BCF`
-  round-trip plus cohort export to `VCF`, `BCF`, `VCZ`, `PGEN`, `Parquet`, `Arrow`, and GA4GH
-  `VRS 2.0` identifiers.
+  round-trip (`clinical-dual`, without `--bulk-load`) plus cohort export to `VCF`, `BCF`, `VCZ`,
+  `PGEN`, `Parquet`, `Arrow`, and GA4GH `VRS 2.0` identifiers.
 - **Encrypted by default**: Per-subject `WARPENC1` `ChaCha20-Poly1305` AEAD envelopes (`0600`
   local keyring; `Crypt4GH` hooks and KMS-wrapped `WKEYENC1` per-stripe keyrings available via
   `warptile-capsule` library traits) with irreversible GDPR `--shred-subject` crypto-shredding.

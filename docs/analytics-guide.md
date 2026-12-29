@@ -29,7 +29,9 @@ warptile gwas --store "$STORE" --traits status --case-control --covariates cov.t
   (multi-allelic sites are tested one allele at a time). Constant covariates are ignored and
   reported in `constant_covariates_ignored`; collinearity (`r > 0.999` or `VIF > 50`) errors on
   covariates and yields `NA` if triggered by a site's genotypes. Use `--rank-normalize` (Blom RINT)
-  for skewed or heavy-tailed quantitative traits to prevent rare-variant inflation.
+  for skewed or heavy-tailed quantitative traits to prevent rare-variant inflation. Without
+  `--case-control`, every trait is treated as quantitative (even a two-value column), and sex is
+  not automatically added as a covariate on `chrX`.
 - **Case-control traits (`--case-control`)**: Accepts `1`/`0`, `2`/`1`, or `case`/`control`. Runs
   a logistic score test and escalates to Firth penalized likelihood-ratio regression when `P < 0.05`
   or `< 10` cases/controls per predictor (`BETA`/`SE` match `plink2 --glm firth`; `P` uses the
@@ -42,7 +44,9 @@ warptile gwas --store "$STORE" --traits status --case-control --covariates cov.t
 - **Genetic models & conditioning**: `--model additive|dominant|recessive|hetonly|genotypic`
   (2-df joint additive + dominance) and `--condition chr:pos:ref:alt,...` (1-based).
 - **Relatedness & LOCO**: Pass `--related related.tsv` (from `warptile relatedness`) for REML/GLS
-  (quantitative) or `GMMAT` penalized quasi-likelihood (case-control) mixed models. Add `--loco` for
+  (quantitative) or `GMMAT` penalized quasi-likelihood (case-control; note that `GMMAT` is known to
+  underestimate `polygenic_share` for binary traits, so `--keep` is often preferable when families
+  have multiple cases) mixed models. Add `--loco` for
   REGENIE-style Step-1 whole-genome ridge predictions (`--loco-sites 100000`, `--loco-memory GB`,
   persisted via `--save-loco`/`--load-loco` `WLOC\x01`, [spec](spec/wloc-v1.md)). A `.wloc` file
   binds its exact traits, covariates, sample set, QC filters, and store manifest (`context_digest`),

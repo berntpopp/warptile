@@ -108,10 +108,10 @@ Execute read-only Apache `DataFusion` SQL against four logical tables (`variants
 into `.wtl.ann` bitmaps (`0` tile decodes on pruned windows); DDL/DML/`COPY`/`SET` are disabled.
 
 > **Important (`annotations` table source)**: SQL `annotations` and `variants.consequence` read
-> catalog `.wtl.ann` consequence bitmaps populated by `warptile annotate --consequence ...` (or
-> `warptile diagnose --scores-tsv ... --index-scores`), **not** `.wann` VEP/SnpEff layers from
-> `annotate --vep` / `--input`. Filtering on `consequence` in SQL returns 0 rows unless `.wtl.ann`
-> tags have been attached.
+> catalog `.wtl.ann` consequence bitmaps populated by `warptile annotate --consequence ...`,
+> **not** `.wann` VEP/SnpEff layers from `annotate --vep` / `--input` (nor local sidecars from
+> `diagnose --index-scores`). Filtering on `consequence` in SQL returns 0 rows unless `.wtl.ann`
+> tags have been attached via `warptile annotate --consequence`.
 
 ```bash
 warptile sql --store "$STORE" --format parquet --out chr1_lof.parquet \

@@ -93,8 +93,10 @@ Use `--bulk-load` for multi-sample cohorts in `clinical-dual` and `biobank-dual`
 (`AD_alt < 2 && VAF < 3%`) into reference-block intervals for `~50–100x` lower RAM.
 
 What `--bulk-load` omits compared to default single-sample ingest:
-- Drops `INFO` and exact `DP`/`GQ` on plain `0/0` hom-ref calls (retaining the 4-band callability
-  tier and `AD` where `AD_alt >= 2`).
+- Drops `INFO` fields for **all** sites and calls (retaining only structural keys such as `END` and
+  `SVTYPE`).
+- Drops exact `DP` and `GQ` on plain `0/0` hom-ref calls (retaining the 4-band callability tier and
+  `AD` where `AD_alt >= 2`).
 - On alternate-carrier calls in `clinical-dual`, retains `GT`, `GQ`, `DP`, `AD`, `PL`, phase sets,
   and `VAF`, while dropping `SB`, `FT`, and custom `FORMAT` tags.
 
