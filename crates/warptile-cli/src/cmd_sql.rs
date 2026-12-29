@@ -225,6 +225,10 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
 
 /// Fallback when compiled with `--no-default-features` (without `sql`).
 #[cfg(not(feature = "sql"))]
+#[expect(
+    clippy::unused_async,
+    reason = "signature must match the `sql` build, which awaits"
+)]
 pub async fn run_sql(_args: &SqlArgs) -> Result<Value, CoreError> {
     Err(CoreError::Codec(
         "warptile was built without the `sql` (DataFusion) feature; rebuild with `--features sql`"

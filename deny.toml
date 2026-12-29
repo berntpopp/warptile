@@ -1,6 +1,10 @@
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (not a CVE); required directly by warptile-catalog for object_store::ObjectMeta and transitively by arrow-rs 60.2, parquet 60.2, datafusion 56.1, and object_store 0.14" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained notice (not a CVE); required transitively by arrow-array 60.2 and datafusion-functions 56.1" },
+]
 
 [licenses]
 version = 2
@@ -15,7 +19,6 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
-    "OpenSSL",
 ]
 
 [[licenses.clarify]]
