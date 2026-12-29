@@ -11,8 +11,8 @@ Warptile targets **Rust 1.95+** (Edition 2024) with `#![forbid(unsafe_code)]` ac
 ```bash
 git clone https://github.com/berntpopp/warptile.git
 cd warptile
-make dev               # Check toolchain and fetch locked dependencies
-cargo build --release  # Produces target/release/warptile
+make dev                                   # Check toolchain and fetch locked dependencies
+cargo install --path crates/warptile-cli   # Install `warptile` onto PATH (or `cargo build --release`)
 ```
 
 Run `warptile <subcommand> --help` for full option lists. Add `--run-record FILE` to any command
@@ -173,9 +173,10 @@ Versioning rules to keep in mind:
   `ChaCha20-Poly1305` binding `(callset_id, section_id)` in AAD) using `0600`
   `<store>/warptile_meta/keyring.wkey`. Override with `--keyring PATH` or opt out with
   `--plaintext` (which disables cryptographic key shredding on GDPR erasure).
-- **Crypt4GH & Cloud KMS**: `warptile-capsule` provides `Crypt4GH`-compatible envelope DEK hooks
-  and KMS-wrapped per-stripe keyrings (`WKEYENC1`, never cached on local NVMe; see
-  [Wave 2 Wire Formats](spec/wave2-wire-formats.md)).
+- **Crypt4GH & Cloud KMS (library API)**: `warptile-capsule` provides `Crypt4GH`-compatible
+  envelope DEK hooks and a `KmsKekProvider` Rust library trait for KMS-wrapped per-stripe keyrings
+  (`WKEYENC1`, never cached on local NVMe; see [Wave 2 Wire Formats](spec/wave2-wire-formats.md))—these
+  are library integration hooks rather than standalone CLI flags.
 - **Multi-machine `gs://` stores**: Alleles, annotations, coverage, and regions live in the bucket
   and serialize writers via CAS leases (`--wait-for-writer SECONDS`). Writing an encrypted `gs://`
   store requires `--keyring` or `--local-state-dir` so keys are never lost with `$TMPDIR`.
@@ -197,7 +198,7 @@ warptile migrate --store "$STORE" --to-v9 --backup-manifest pre-v9.manifest.bin
 warptile migrate --store "$STORE" --rollback-to-flat
 ```
 
-### Stores from Older Releases
+### Stores of Older Releases
 
 Stores created before ingest rules were recorded remain readable (`ingest_rules_version: 0` in JSON
 status), with four caveats:

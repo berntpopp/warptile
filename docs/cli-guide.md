@@ -58,8 +58,13 @@ warptile export --store "$STORE" --format vcf --where 'gene == PKD1 and af < 0.0
 
 ### `query` & `an`
 
+Coordinates passed to `--pos`, `--start`, and `--end` (on `query`, `an`, and `annotate`) are
+**0-based** (`[start, end)` half-open), whereas `--regions` (`export`, `ingest`, `stats`, `qc`,
+`pca`) uses **1-based inclusive** coordinates (`chr:start-end`, as in `bcftools -r`).
+
 - `warptile an --store "$STORE" --contig chr1 --pos 100` computes exact Three-Factor `AC`,
-  `AN_NON_STAR`, `STAR_AC`, and cross-technology concordance (`--min-gq 0|20|30`).
+  `AN_NON_STAR`, `STAR_AC`, and cross-technology concordance (`--min-gq 0|20|30`; pass `--min-gq 20`
+  on gVCF inputs where callers emit `0/0` with `GQ=0` at uncovered sites).
 - `warptile query` supports `--mode carriers` (default without `--where`), `witnesses` (`0/0`
   sub-threshold alt reads), `consequence` (`--consequence structural`, etc.), and `summary`
   (default with `--where`; `--annotation NAME` appends annotation columns; `--out FILE` writes TSV).
@@ -102,6 +107,12 @@ Execute read-only Apache `DataFusion` SQL against four logical tables (`variants
 `subjects`, `genotypes`). Window/region filters prune `.wtl` tiles and consequence filters push down
 into `.wtl.ann` bitmaps (`0` tile decodes on pruned windows); DDL/DML/`COPY`/`SET` are disabled.
 
+> **Important (`annotations` table source)**: SQL `annotations` and `variants.consequence` read
+> catalog `.wtl.ann` consequence bitmaps populated by `warptile annotate --consequence ...` (or
+> `warptile diagnose --scores-tsv ... --index-scores`), **not** `.wann` VEP/SnpEff layers from
+> `annotate --vep` / `--input`. Filtering on `consequence` in SQL returns 0 rows unless `.wtl.ann`
+> tags have been attached.
+
 ```bash
 warptile sql --store "$STORE" --format parquet --out chr1_lof.parquet \
   "SELECT v.contig, v.pos_1based, v.ref, v.alt, v.ac, v.an_non_star, v.af, a.consequence \
@@ -127,10 +138,11 @@ rewriting genotypes; multiple named layers (`--name`) can coexist.
 
 ```bash
 # Run Ensembl VEP or vep-rs directly (incremental via .vep_seen; pass --full-refresh to rebuild)
-warptile annotate --store "$STORE" --vep vep --fields gnomADe_AF,CADD_PHRED \
+warptile annotate --store "$STORE" --vep vep --fields gnomADe_AF \
   --transcripts-with CANONICAL -- --cache --offline --af_gnomade
 
 # Import VEP (VCF/JSON/tab/vep-rs Parquet), SnpEff (ANN), or TSV (CHROM POS REF ALT ...)
+# (fields such as CADD_PHRED or LOF=HC require the corresponding VEP plugins; missing fields error)
 warptile annotate --store "$STORE" --input sites.vep.vcf.gz --fields gnomADe_AF,CADD_PHRED \
   --text-fields CLIN_SIG,HGVSp
 
@@ -172,7 +184,9 @@ warptile annotate --store "$STORE" --refresh
 - **Coverage & capture kits (`warptile coverage`)**: Optional banded depth tracks (`mosdepth`
   `per-base`/`quantized`, `bedGraph`, `bigWig`, `d4tools view`; [spec](spec/wcov-layer-v1.md)) used
   when `--min-depth` is passed to analytics commands (genotypes below threshold become missing for
-  carriers and non-carriers alike; never turns missing into `0/0`).
+  carriers and non-carriers alike; never turns missing into `0/0`). `--list FILE` takes a
+  headerless tab-separated table (`sample<TAB>path`, one line per sample; samples referencing the
+  same path share one track).
   ```bash
   warptile coverage --store "$STORE" --list depth.tsv --levels 10,20 --out depth_summary.tsv
   warptile coverage --store "$STORE" --list kits.tsv --targets
@@ -209,7 +223,10 @@ warptile export --store "$STORE" --format vrs --reference GRCh38.fa.gz --output 
 - **Subject erasure (`warptile delete --shred-subject ID`)**: Destroys the subject's DEK, capsules,
   genotypes, sample name, coverage/TR/methylation tracks, all callset versions, and private-allele
   annotations/listings. If interrupted, reads fail closed until a writing command (such as
-  `warptile compact`) completes the scrub.
+  `warptile compact`) completes the scrub (if an *older* Warptile release was interrupted during a
+  shred, private alleles may remain in allele lists—re-ingest the store without the erased subject).
+  *External artifacts*: Delete any previously exported `.wloc` files (from `--save-loco`), summary
+  tables, or backups that may still reflect the erased subject.
   *Multi-sample capsule note*: Without `--bulk-load`, lossless capsules of *other* people ingested
   from the same multi-sample VCF retain source record lines (`ALT`/`INFO`, never the erased
   subject's genotype or name). With `--bulk-load`, non-carrier sites live in a shared site list

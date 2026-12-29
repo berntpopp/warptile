@@ -121,14 +121,14 @@ flowchart TB
   across `rayon` threads (**`~103 ms`** for `15,259` synthetic stripes = `1,000,013,824` slots at 4
   modalities on 4 vCPUs; **`9.67 Gelem/s`**; see [Benchmarks](benchmarks-and-gcs.md)).
 
-## Pure-Rust Zero-FFI Compression & `WSYL`
+## Pure-Rust Roaring Compression & `WSYL`
 
-- **Pure-Rust Portable Roaring**: `warptile-codec` implements a zero-unsafe, zero-FFI Portable
-  Roaring bitmap (`Array`, `Bitmap`, and `Run` containers, 100% wire-compatible with `CRoaring`)
-  alongside zero-copy `RoaringStripeView`, stack-inline `InlineRareList` (`<= 8` carriers with zero
-  heap allocation), L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s` decompress), and
-  portable 15:4 Harley-Seal Carry-Save Adder (CSA) popcount kernels via `fearless_simd` (AVX-512,
-  AVX2, NEON).
+- **Pure-Rust Portable Roaring**: `warptile-codec` implements a zero-unsafe Portable Roaring bitmap
+  (zero C/C++ `croaring` FFI; `Array`, `Bitmap`, and `Run` containers, 100% wire-compatible with
+  `CRoaring`) alongside zero-copy `RoaringStripeView`, stack-inline `InlineRareList` (`<= 8`
+  carriers with zero heap allocation), L1d-resident `14.5 KiB` `FsstSymbolTable` (`> 1.1 GiB/s`
+  decompress), and portable 15:4 Harley-Seal Carry-Save Adder (CSA) popcount kernels via
+  `fearless_simd` (AVX-512, AVX2, NEON).
 - **`WSYL` Haplotype Syllable Dictionary**: Groups up to 64 consecutive phased sites in a
   `(WindowId, SubjectStripeId)` section into `u64` biological haplotype syllables (adaptively
   splitting `64 -> 32` when unique patterns exceed `4,096`) with a Gray-rank XOR-delta Zstd
@@ -153,7 +153,7 @@ flowchart TB
 
 | Crate | Responsibility |
 | --- | --- |
-| `warptile-core` | Fixed-width wire newtypes (`ByteOffset`, `ByteLen`, `CohortCount`, `LocalSubjectId`, `SubjectStripeId`), `AlleleUid` (`sha512t24u`), unified 9-class `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, `Crypt4GH` & DUO consent primitives, panic-free `WireWriter`/`WireCursor`. |
+| `warptile-core` | Fixed-width wire newtypes (`ByteOffset`, `ByteLen`, `CohortCount`, `LocalSubjectId`, `SubjectStripeId`), `AlleleUid` (hashed with GA4GH `sha512t24u`—Warptile's internal identifier, **not** a GA4GH VRS ID; use `export --format vrs` for VRS 2.0 IDs), unified 9-class `ConsequenceClass`/`ConsequenceSet`, `VCFv4.5` `LAA`/`LAD`/`LPL`, `Crypt4GH` & DUO consent primitives, panic-free `WireWriter`/`WireCursor`. |
 | `warptile-codec` | Pure-Rust Portable Roaring & `RoaringStripeView`, 15:4 Harley-Seal CSA SIMD, `WSYL` haplotype syllables & Mailman matmul, `AlleleSnvCodec`, `EpochDeltaStream`, `FsstSymbolTable`, `CommonPlaneBlock`, `RareMiniBlock` v2, `ComplementBsiWindow`, and `SpanningDeletionPlane`. |
 | `warptile-capsule` | `.warp` v1 reader/writer, `HeaderTemplateStore`, `WARPENC1` AEAD envelopes, `FileEnvelopeKeyring`, `Crypt4GH` streaming hooks, `WKEYENC1` KMS per-stripe keyrings, bounded Zstd decoder, `PafGafAssemblyCapsule`, and `CapsuleDiffer`. |
 | `warptile-stripe` | `.wtl` `SuperTile` & `SuperTileView<B>`, `WHMD\x01` hoisted envelopes, `coitrees` `BoundaryIndex`, `.wtl.col` `DetachedColumn` + `RankCellOverlay`, `.wtl.ann` `AlleleAnnotationTable`, `SomaticPlane`, `WSYL` matmul, and `rayon` cascade kernels. |
@@ -178,4 +178,5 @@ make ci-check   # quality + full workspace tests (proptest & differential oracle
 make bench      # Quick Criterion smoke run across all benchmark suites
 ```
 
-For all 32 open binary wire specifications, see the [Documentation Hub](README.md#open-binary-specifications).
+For all 32 open specifications (binary wire formats, filter grammar, and statistical methods), see
+the [Documentation Hub](README.md#open-specifications).

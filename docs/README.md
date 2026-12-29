@@ -20,10 +20,10 @@ binary wire-format specifications.
 | [Cluster Filesystems & SLURM](CLUSTER_FILESYSTEMS.md) | Mount-option pre-flight checks (`/proc/self/mountinfo`), Lustre/NFS/BeeGFS/CephFS/GPFS locking, and SLURM deployment. |
 | [Benchmarks & Cloud (`gs://`)](benchmarks-and-gcs.md) | Criterion benchmark suites (`sfs_postings`, `capsule_differ`, `billion_subject_cascade`), GCE Spot VM scripts, and `make gcs-check` fault-injection parity tests. |
 
-## Open Binary Specifications
+## Open Specifications
 
-Warptile enforces zero vendor lock-in: every on-disk binary format and statistical method has an
-open specification under `docs/spec/`.
+Warptile enforces zero vendor lock-in: every on-disk binary wire format, filter grammar, and
+statistical method has an open specification under `docs/spec/` (32 specifications total).
 
 ### Storage, Capsules, Super-Tiles & Catalog
 

@@ -7,30 +7,34 @@ clinical trio diagnostics, somatic oncology, tandem-repeat, and methylation anal
 ## Single-Variant Association (`warptile gwas`)
 
 ```bash
-# Quantitative GWAS with covariates and REGENIE Step-1 LOCO
+# Quantitative GWAS with covariates, Blom rank-normalization, and REGENIE Step-1 LOCO
 warptile gwas --store "$STORE" --phenotypes traits.tsv --covariates cov.tsv \
-  --covar-names AGE,SEX,PC1,PC2 --rank-normalize --loco --save-loco step1.wloc --out qt_gwas.tsv.gz
+  --covar-names AGE,SEX,PC1,PC2 --rank-normalize --loco --out qt_gwas.tsv.gz
 
-# Unbalanced binary GWAS reusing Step-1 LOCO with 3-tier SPA -> exact Firth escalation
+# Unbalanced binary GWAS: fit & save Step-1 LOCO (step1.wloc) with 3-tier SPA -> exact Firth
 warptile gwas --store "$STORE" --traits status --case-control --covariates cov.tsv \
-  --loco --load-loco step1.wloc --spa --firth-p-threshold 0.01 \
+  --loco --save-loco step1.wloc --spa --firth-p-threshold 0.01 \
   --samples 'age >= 40 and batch != 3' \
   --where 'af(tested) >= 0.005 and callrate(tested) >= 0.98 and hwe(tested_controls) >= 1e-6' \
   --genotypes 'gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)' \
   --min-gq 20 --max-p 1e-4 --out cc_gwas.tsv.gz
 ```
 
+- **Phenotype & covariate table format**: Tab-separated files with sample name (or `id:<number>`)
+  in column 1 followed by numeric (or text categorical) columns. `NA`, `nan`, `.`, and empty cells
+  are missing; `-9` is treated as a number. Text covariate columns (and numeric columns named in
+  `--categorical`) are dummy-coded.
 - **Quantitative traits**: Ordinary least squares with `N - k - 2` df; `N`, `AC`, `AN`, `BETA`,
   `SE`, `T_STAT`, and `P` match `plink2 --glm hide-covar omit-ref` at biallelic autosomal sites
   (multi-allelic sites are tested one allele at a time). Constant covariates are ignored and
   reported in `constant_covariates_ignored`; collinearity (`r > 0.999` or `VIF > 50`) errors on
-  covariates and yields `NA` if triggered by a site's genotypes. Text covariate columns (and
-  numeric columns named in `--categorical`) are dummy-coded. Use `--rank-normalize` (Blom RINT) for
-  skewed or heavy-tailed quantitative traits to prevent rare-variant inflation.
+  covariates and yields `NA` if triggered by a site's genotypes. Use `--rank-normalize` (Blom RINT)
+  for skewed or heavy-tailed quantitative traits to prevent rare-variant inflation.
 - **Case-control traits (`--case-control`)**: Accepts `1`/`0`, `2`/`1`, or `case`/`control`. Runs
   a logistic score test and escalates to Firth penalized likelihood-ratio regression when `P < 0.05`
   or `< 10` cases/controls per predictor (`BETA`/`SE` match `plink2 --glm firth`; `P` uses the
-  penalized likelihood ratio). Large cohorts (`>= 1,000`) use `FIRTH_APPROX` for `P >= 0.1` unless
+  penalized likelihood ratio). For traits with `< 10` cases or controls per predictor and
+  `>= 1,000` samples, `FIRTH_APPROX` keeps covariate effects fixed where `P >= 0.1` unless
   `--exact-firth` is set (`--fast-firth` adds a second-order expansion for `<= 10%` carrier sites).
   For unbalanced biobank PheWAS, `--spa` runs a fast 3-tier cascade: Score (`|Z| <= 2`) ->
   partial-CGF Saddlepoint Approximation -> exact Firth below `--firth-p-threshold` (`0.01`). Emits
@@ -40,7 +44,13 @@ warptile gwas --store "$STORE" --traits status --case-control --covariates cov.t
 - **Relatedness & LOCO**: Pass `--related related.tsv` (from `warptile relatedness`) for REML/GLS
   (quantitative) or `GMMAT` penalized quasi-likelihood (case-control) mixed models. Add `--loco` for
   REGENIE-style Step-1 whole-genome ridge predictions (`--loco-sites 100000`, `--loco-memory GB`,
-  reusable via `--save-loco`/`--load-loco` `WLOC\x01`, [spec](spec/wloc-v1.md)).
+  persisted via `--save-loco`/`--load-loco` `WLOC\x01`, [spec](spec/wloc-v1.md)). A `.wloc` file
+  binds its exact traits, covariates, sample set, QC filters, and store manifest (`context_digest`),
+  so reuse requires matching traits/covariates on an unchanged store; any store commit invalidates
+  it, and saved `.wloc` files must be deleted after a GDPR `--shred-subject` erasure.
+- **gVCF hom-ref quality (`--min-gq`)**: Some gVCF callers write `0/0` with `GQ=0` at uncovered
+  sites, and by default such calls count as called—pass `--min-gq 20` (or `30`) to treat low-quality
+  hom-ref calls as missing (`locus-gt` stores keep no `GQ`, so `--min-gq` errors there).
 - **Survival (`SPACox`) & GxE interaction**:
   - `--survival-time TIME_COL --survival-event EVENT_COL` runs `SPACox` Cox proportional-hazards
     GWAS with saddlepoint calibration.
@@ -54,8 +64,10 @@ warptile gwas --store "$STORE" --traits status --case-control --covariates cov.t
 See [Gene Tests & Standard Formats](gene-tests-and-standards.md) for mask calibration details.
 
 ```bash
-warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --covariates cov.tsv \
-  --loco --load-loco step1.wloc --spa \
+# Reuses step1.wloc fitted above on the exact same trait (`status`), covariates, sample filter, and QC
+warptile gene-test --store "$STORE" --traits status --case-control --covariates cov.tsv \
+  --loco --load-loco step1.wloc --spa --samples 'age >= 40 and batch != 3' \
+  --genotypes 'gq >= 20 and dp >= 10 and (hom or 0.25 <= ab <= 0.75)' --min-gq 20 \
   --mask lof=HC --mask 'damaging=HC,missense_variant+CADD_PHRED>=20' \
   --control-mask syn=synonymous_variant --exclude-from-gene-p syn \
   --exclude-bed giab_segdups.bed --genes @panel_genes.txt \
@@ -131,7 +143,9 @@ warptile roh --store "$STORE" --preset exome --out roh.tsv --totals roh_totals.t
   `X_HET_PER_HOMALT`), `chrY` (`Y_CALLED`), and normalized depth (`X_DEPTH`, `Y_DEPTH`, `Y_READS`
   from `warptile coverage` or capsule median `DP`; `--no-genotype-depth` skips capsule reads).
   Detects `X0`, `XXY`, `XYY`, `XXX`, mosaics (`KARYOTYPE=NA`), and possible sample contamination
-  (`SEX=unclear`); caller-assumed haploid calls (`X_HAPLOID`) are not treated as proof of male sex.
+  (`SEX=unclear`). Caller-assumed haploid non-PAR `chrX` calls (`X_HAPLOID`) without depth or
+  `chrY` still provide strong male evidence on WES kits lacking `chrY` targets when consistent
+  across `>= 3` 5-Mb regions; weak or inconclusive haploid calls remain `unclear`.
 - **`roh`**: Multi-sample ROH calling ([spec](spec/roh.md)) with `--preset wgs|exome|short-run`
   (auto-configuring `--min-length`, `--min-sites`, `--max-gap`, and `--ld-window-bp`), `--fixed-af`
   for small cohorts, `--autosome-length`, and per-sample `F_ROH` via `--totals`.
