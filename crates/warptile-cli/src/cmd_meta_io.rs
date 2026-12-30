@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use warptile_analytics::{AnnotationScale, GeneSummary, TraitKind, VariantSummary};
@@ -73,10 +74,11 @@ pub fn format_summary_block(summary: &GeneSummary, n_anno_cols: usize) -> (Strin
             0.0
         };
         let p = chi_sq_1_tail_approx(z2);
+        let is_ctrl = u8::from(summary.is_control);
         let _ = write!(
             sum_text,
             "{}\t{}\t{}\t{}\t{trait_type}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\
-             {af:.8e}\t{:.12e}\t{:.12e}\t{:.12e}\t{se:.8e}\t{p:.6e}\t{:.12e}",
+             {af:.8e}\t{:.12e}\t{:.12e}\t{:.12e}\t{se:.8e}\t{p:.6e}\t{:.12e}\t{is_ctrl}",
             summary.gene,
             summary.gene_id,
             summary.mask,
@@ -111,8 +113,8 @@ pub fn format_summary_block(summary: &GeneSummary, n_anno_cols: usize) -> (Strin
     for vid in &summary.qc_dropped_variants {
         let _ = writeln!(
             sum_text,
-            "#QC_DROPPED\t{}\t{}\t{}\t{vid}",
-            summary.gene, summary.mask, summary.trait_name
+            "#QC_DROPPED\t{}\t{}\t{}\t{}\t{vid}",
+            summary.gene, summary.gene_id, summary.mask, summary.trait_name
         );
     }
     let mut cov_text = String::new();
@@ -149,33 +151,34 @@ fn chi_sq_1_tail_approx(x: f64) -> f64 {
 }
 
 /// Column indices parsed from a summary-statistics TSV header (`#35 Part B M11`).
-struct SumstatsCols {
-    gene: usize,
-    gene_id: Option<usize>,
-    mask: Option<usize>,
-    trait_name: Option<usize>,
-    trait_type: Option<usize>,
-    cohort_n: Option<usize>,
-    cohort_an: Option<usize>,
-    chrom: usize,
-    pos: usize,
-    ref_allele: usize,
-    alt_allele: usize,
-    vid: Option<usize>,
-    n: Option<usize>,
-    cases: Option<usize>,
-    ctrls: Option<usize>,
-    ac: usize,
-    col_an: Option<usize>,
-    score: usize,
-    var: usize,
-    excess_4: Option<usize>,
-    disp: Option<usize>,
-    anno_cols: Vec<(usize, String, Option<AnnotationScale>)>,
+pub(super) struct SumstatsCols {
+    pub(super) gene: usize,
+    pub(super) gene_id: Option<usize>,
+    pub(super) mask: Option<usize>,
+    pub(super) is_control: Option<usize>,
+    pub(super) trait_name: Option<usize>,
+    pub(super) trait_type: Option<usize>,
+    pub(super) cohort_n: Option<usize>,
+    pub(super) cohort_an: Option<usize>,
+    pub(super) chrom: usize,
+    pub(super) pos: usize,
+    pub(super) ref_allele: usize,
+    pub(super) alt_allele: usize,
+    pub(super) vid: Option<usize>,
+    pub(super) n: Option<usize>,
+    pub(super) cases: Option<usize>,
+    pub(super) ctrls: Option<usize>,
+    pub(super) ac: usize,
+    pub(super) col_an: Option<usize>,
+    pub(super) score: usize,
+    pub(super) var: usize,
+    pub(super) excess_4: Option<usize>,
+    pub(super) disp: Option<usize>,
+    pub(super) anno_cols: Vec<(usize, String, Option<AnnotationScale>)>,
 }
 
 impl SumstatsCols {
-    fn parse(header_line: &str, sum_path: &Path) -> Result<Self, CoreError> {
+    pub(super) fn parse(header_line: &str, sum_path: &Path) -> Result<Self, CoreError> {
         let cols: Vec<&str> = header_line.split('\t').map(str::trim).collect();
         let find_col = |aliases: &[&str]| -> Option<usize> {
             cols.iter()
@@ -194,6 +197,7 @@ impl SumstatsCols {
             gene: req(&["GENE", "GROUP", "SET"], "GENE")?,
             gene_id: find_col(&["GENE_ID"]),
             mask: find_col(&["MASK", "ANNO", "CATEGORY"]),
+            is_control: find_col(&["IS_CONTROL"]),
             trait_name: find_col(&["TRAIT", "PHENO"]),
             trait_type: find_col(&["TRAIT_TYPE"]),
             cohort_n: find_col(&["COHORT_N"]),
@@ -230,7 +234,7 @@ impl SumstatsCols {
     }
 }
 
-fn parse_cohort_trait_line(
+pub(super) fn parse_cohort_trait_line(
     rest: &str,
     sum_path: &Path,
     line_no: usize,
@@ -270,51 +274,42 @@ fn parse_cohort_trait_line(
     Ok(())
 }
 
-/// Reads one cohort's `sumstats.tsv` (supporting Warptile, `BRaVa`, `SAIGE`, and `MetaSTAARlite`
-/// column aliases) and companion sparse `cov.tsv`.
-pub(super) fn read_cohort_summary(
-    sum_path: &Path,
-    cov_path: Option<&Path>,
-) -> Result<(Vec<GeneSummary>, CohortTraitMap), CoreError> {
-    let text = fs::read_to_string(sum_path)
-        .map_err(|e| CoreError::Storage(format!("{}: {e}", sum_path.display())))?;
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    let header_line = lines
-        .next()
-        .ok_or_else(|| CoreError::Codec(format!("{}: empty summary file", sum_path.display())))?;
-    let cols = SumstatsCols::parse(header_line, sum_path)?;
-    let mut groups: BTreeMap<GroupKey, GeneSummary> = BTreeMap::new();
-    let mut trait_meta: CohortTraitMap = BTreeMap::new();
-    let mut qc_dropped: BTreeMap<GroupKey, Vec<String>> = BTreeMap::new();
-    for (line_idx, line) in lines.enumerate() {
-        let trimmed = line.trim();
-        let line_no = line_idx.saturating_add(2);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("#COHORT_TRAIT\t") {
-            parse_cohort_trait_line(rest, sum_path, line_no, &mut trait_meta)?;
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("#QC_DROPPED\t") {
-            let cells: Vec<&str> = rest.split('\t').collect();
-            if let [g, m, t, vid] = cells.as_slice() {
-                qc_dropped
-                    .entry(((*g).to_owned(), (*m).to_owned(), (*t).to_owned()))
-                    .or_default()
-                    .push((*vid).to_owned());
-            }
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        parse_sumstats_row(trimmed, line_no, sum_path, &cols, &mut groups)?;
+/// Parses `#QC_DROPPED` (both 5-field with `GENE_ID` and legacy 4-field without `GENE_ID`).
+pub(super) fn parse_qc_dropped_line(rest: &str) -> Option<(GroupKey, String)> {
+    let cells: Vec<&str> = rest.split('\t').collect();
+    match cells.as_slice() {
+        [g, gid, m, t, vid] => Some((
+            (
+                (*g).to_owned(),
+                (*gid).to_owned(),
+                (*m).to_owned(),
+                (*t).to_owned(),
+            ),
+            (*vid).to_owned(),
+        )),
+        [g, m, t, vid] => Some((
+            (
+                (*g).to_owned(),
+                ".".to_owned(),
+                (*m).to_owned(),
+                (*t).to_owned(),
+            ),
+            (*vid).to_owned(),
+        )),
+        _ => None,
     }
+}
+
+/// Attaches `#QC_DROPPED` entries to existing or newly synthesized `GeneSummary` blocks.
+pub(super) fn attach_qc_dropped(
+    qc_dropped: BTreeMap<GroupKey, Vec<String>>,
+    trait_meta: &CohortTraitMap,
+    groups: &mut BTreeMap<GroupKey, GeneSummary>,
+) {
     for (key, vids) in qc_dropped {
         if let Some(summary) = groups.get_mut(&key) {
             summary.qc_dropped_variants.extend(vids);
-        } else if let Some(metas) = trait_meta.get(&key.2)
+        } else if let Some(metas) = trait_meta.get(&key.3)
             && let Some(meta) =
                 select_trait_meta(metas, vids.first().and_then(|vid| vid.split(':').next()))
         {
@@ -322,9 +317,10 @@ pub(super) fn read_cohort_summary(
                 key.clone(),
                 GeneSummary {
                     gene: key.0,
-                    gene_id: ".".to_owned(),
-                    mask: key.1,
-                    trait_name: key.2,
+                    gene_id: key.1,
+                    mask: key.2,
+                    is_control: false,
+                    trait_name: key.3,
                     trait_kind: meta.trait_kind,
                     cohort_n: meta.cohort_n,
                     cohort_cases: meta.cohort_cases,
@@ -340,6 +336,64 @@ pub(super) fn read_cohort_summary(
             );
         }
     }
+}
+
+/// Streams one cohort's `sumstats.tsv` (supporting Warptile, `BRaVa`, `SAIGE`, and `MetaSTAARlite`
+/// column aliases) and companion sparse `cov.tsv` via [`BufReader`] (`#84.3`).
+pub(super) fn read_cohort_summary(
+    sum_path: &Path,
+    cov_path: Option<&Path>,
+) -> Result<(Vec<GeneSummary>, CohortTraitMap), CoreError> {
+    let file = File::open(sum_path)
+        .map_err(|e| CoreError::Storage(format!("{}: {e}", sum_path.display())))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    let header_bytes = reader
+        .read_line(&mut line)
+        .map_err(|e| CoreError::Storage(format!("{}: {e}", sum_path.display())))?;
+    if header_bytes == 0 {
+        return Err(CoreError::Codec(format!(
+            "{}: empty summary file",
+            sum_path.display()
+        )));
+    }
+    let header_line = line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    let cols = SumstatsCols::parse(header_line, sum_path)?;
+    let mut groups: BTreeMap<GroupKey, GeneSummary> = BTreeMap::new();
+    let mut trait_meta: CohortTraitMap = BTreeMap::new();
+    let mut qc_dropped: BTreeMap<GroupKey, Vec<String>> = BTreeMap::new();
+    let mut line_no = 1_usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| CoreError::Storage(format!("{}: {e}", sum_path.display())))?;
+        if n == 0 {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("#COHORT_TRAIT\t") {
+            parse_cohort_trait_line(rest, sum_path, line_no, &mut trait_meta)?;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("#QC_DROPPED\t") {
+            if let Some((key, vid)) = parse_qc_dropped_line(rest) {
+                qc_dropped.entry(key).or_default().push(vid);
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        parse_sumstats_row(trimmed, line_no, sum_path, &cols, &mut groups)?;
+    }
+    attach_qc_dropped(qc_dropped, &trait_meta, &mut groups);
     if let Some(cov_path) = cov_path {
         read_covariance_file(cov_path, &mut groups)?;
     }
@@ -413,7 +467,7 @@ fn opt_f64(
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_sumstats_row(
+pub(super) fn parse_sumstats_row(
     trimmed: &str,
     line_no: usize,
     sum_path: &Path,
@@ -510,11 +564,24 @@ fn parse_sumstats_row(
     let anno_names: Vec<String> = c.anno_cols.iter().map(|(_, n, _)| n.clone()).collect();
     let anno_scales: Vec<Option<AnnotationScale>> =
         c.anno_cols.iter().map(|(_, _, sc)| *sc).collect();
-    let key = (gene.clone(), mask.clone(), trait_name.clone());
+    let is_control = c
+        .is_control
+        .and_then(|i| cells.get(i).copied())
+        .is_some_and(|raw| {
+            let s = raw.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+        });
+    let key = (
+        gene.clone(),
+        gene_id.clone(),
+        mask.clone(),
+        trait_name.clone(),
+    );
     let entry = groups.entry(key).or_insert_with(|| GeneSummary {
         gene,
         gene_id,
         mask,
+        is_control,
         trait_name,
         trait_kind,
         cohort_n,
@@ -528,6 +595,7 @@ fn parse_sumstats_row(
         variants: Vec::new(),
         covariance: Vec::new(),
     });
+    entry.is_control |= is_control;
     if entry.trait_kind != trait_kind {
         return Err(CoreError::Codec(format!(
             "{}:{line_no}: inconsistent TRAIT_TYPE within gene block",

@@ -1,122 +1,114 @@
-//! Parallel chunked `.cov.tsv` regional LD covariance parser for `warptile meta-gene`.
+//! Streaming `.cov.tsv` regional LD covariance parser for `warptile meta-gene` (`#84.1`, `#84.3`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use rayon::prelude::*;
 use warptile_analytics::{CovEntry, GeneSummary};
 use warptile_core::CoreError;
 
 use super::GroupKey;
 
-/// Target byte chunk size (`4 MiB`) for parallel `.cov.tsv` parsing across `rayon` threads.
-const COV_CHUNK_BYTES: usize = 4 << 20;
-
-fn split_cov_chunks(body: &str, start_line: usize) -> Vec<(usize, &str)> {
-    let bytes = body.as_bytes();
-    let mut chunks = Vec::new();
-    let mut pos = 0_usize;
-    let mut line_no = start_line;
-    while pos < bytes.len() {
-        let target = pos.saturating_add(COV_CHUNK_BYTES).min(bytes.len());
-        let end = if target >= bytes.len() {
-            bytes.len()
-        } else {
-            bytes
-                .get(target..)
-                .unwrap_or_default()
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |off| {
-                    target.saturating_add(off).saturating_add(1)
-                })
-        };
-        let slice = body.get(pos..end).unwrap_or_default();
-        let line_count = slice.bytes().filter(|&b| b == b'\n').count();
-        chunks.push((line_no, slice));
-        line_no = line_no.saturating_add(line_count);
-        pos = end;
-    }
-    chunks
+/// Parses one non-empty, non-comment `.cov.tsv` line into `(GroupKey, CovEntry)`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on malformed column count or non-numeric `COV`.
+pub(super) fn parse_cov_line(
+    cov_path: &Path,
+    line_no: usize,
+    trimmed: &str,
+) -> Result<(GroupKey, CovEntry), CoreError> {
+    let cells: Vec<&str> = trimmed.split('\t').collect();
+    let [gene, gid, mask, trait_name, var1, var2, cov_s] = cells.as_slice() else {
+        return Err(CoreError::Codec(format!(
+            "{}:{line_no}: expected 7 columns in covariance TSV",
+            cov_path.display()
+        )));
+    };
+    let cov: f64 = cov_s.parse().map_err(|_| {
+        CoreError::Codec(format!(
+            "{}:{line_no}: invalid COV value",
+            cov_path.display()
+        ))
+    })?;
+    let key = (
+        (*gene).to_owned(),
+        (*gid).to_owned(),
+        (*mask).to_owned(),
+        (*trait_name).to_owned(),
+    );
+    Ok((
+        key,
+        CovEntry {
+            var1: (*var1).to_owned(),
+            var2: (*var2).to_owned(),
+            cov,
+        },
+    ))
 }
 
-/// Parses a cohort's sparse `.cov.tsv` in parallel `4 MiB` line-aligned chunks and merges entries
-/// into `groups` in deterministic file order.
+/// Inserts a parsed covariance entry into `groups`, rejecting unmatched `(gene, gene_id, mask, trait)`.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] if `key` has no matching summary block.
+pub(super) fn attach_cov_entry(
+    cov_path: &Path,
+    line_no: usize,
+    key: &GroupKey,
+    entry: CovEntry,
+    groups: &mut BTreeMap<GroupKey, GeneSummary>,
+) -> Result<(), CoreError> {
+    let Some(summary) = groups.get_mut(key) else {
+        return Err(CoreError::Codec(format!(
+            "{}:{line_no}: covariance row for ({}, {}, {}, {}) has no matching summary block",
+            cov_path.display(),
+            key.0,
+            key.1,
+            key.2,
+            key.3,
+        )));
+    };
+    summary.covariance.push(entry);
+    Ok(())
+}
+
+/// Streams a cohort's sparse `.cov.tsv` line-by-line via [`BufReader`] and attaches entries into
+/// `groups` without loading the full file into memory (`#84.3`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] on I/O errors or [`CoreError::Codec`] on malformed/unmatched rows.
 pub(super) fn read_covariance_file(
     cov_path: &Path,
     groups: &mut BTreeMap<GroupKey, GeneSummary>,
 ) -> Result<(), CoreError> {
-    let cov_text = fs::read_to_string(cov_path)
+    let file = File::open(cov_path)
         .map_err(|e| CoreError::Storage(format!("{}: {e}", cov_path.display())))?;
-    let trimmed_bom = cov_text.trim_start_matches('\u{feff}');
-    let Some(header_end) = trimmed_bom.as_bytes().iter().position(|&b| b == b'\n') else {
-        return Ok(());
-    };
-    let body = trimmed_bom
-        .get(header_end.saturating_add(1)..)
-        .unwrap_or_default();
-    if body.is_empty() {
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
+    // Skip header line.
+    let header_bytes = reader
+        .read_line(&mut line)
+        .map_err(|e| CoreError::Storage(format!("{}: {e}", cov_path.display())))?;
+    if header_bytes == 0 {
         return Ok(());
     }
-    let known_keys: BTreeSet<GroupKey> = groups.keys().cloned().collect();
-    let chunks = split_cov_chunks(body, 2);
-    let parsed_chunks: Vec<BTreeMap<GroupKey, Vec<CovEntry>>> = chunks
-        .par_iter()
-        .map(|&(start_line, chunk)| parse_cov_chunk(cov_path, &known_keys, start_line, chunk))
-        .collect::<Result<_, CoreError>>()?;
-    for chunk_map in parsed_chunks {
-        for (key, entries) in chunk_map {
-            if let Some(summary) = groups.get_mut(&key) {
-                summary.covariance.extend(entries);
-            }
+    let mut line_no = 1_usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| CoreError::Storage(format!("{}: {e}", cov_path.display())))?;
+        if n == 0 {
+            break;
         }
-    }
-    Ok(())
-}
-
-fn parse_cov_chunk(
-    cov_path: &Path,
-    known_keys: &BTreeSet<GroupKey>,
-    start_line: usize,
-    chunk: &str,
-) -> Result<BTreeMap<GroupKey, Vec<CovEntry>>, CoreError> {
-    let mut local: BTreeMap<GroupKey, Vec<CovEntry>> = BTreeMap::new();
-    for (idx, line) in chunk.lines().enumerate() {
+        line_no = line_no.saturating_add(1);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let line_no = start_line.saturating_add(idx);
-        let cells: Vec<&str> = trimmed.split('\t').collect();
-        let [gene, _gid, mask, trait_name, var1, var2, cov_s] = cells.as_slice() else {
-            return Err(CoreError::Codec(format!(
-                "{}:{line_no}: expected 7 columns in covariance TSV",
-                cov_path.display()
-            )));
-        };
-        let cov: f64 = cov_s.parse().map_err(|_| {
-            CoreError::Codec(format!(
-                "{}:{line_no}: invalid COV value",
-                cov_path.display()
-            ))
-        })?;
-        let key = (
-            (*gene).to_owned(),
-            (*mask).to_owned(),
-            (*trait_name).to_owned(),
-        );
-        if !known_keys.contains(&key) {
-            return Err(CoreError::Codec(format!(
-                "{}:{line_no}: covariance row for ({gene}, {mask}, {trait_name}) has no matching summary block",
-                cov_path.display()
-            )));
-        }
-        local.entry(key).or_default().push(CovEntry {
-            var1: (*var1).to_owned(),
-            var2: (*var2).to_owned(),
-            cov,
-        });
+        let (key, entry) = parse_cov_line(cov_path, line_no, trimmed)?;
+        attach_cov_entry(cov_path, line_no, &key, entry, groups)?;
     }
-    Ok(local)
+    Ok(())
 }

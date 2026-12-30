@@ -111,8 +111,8 @@ pub(super) fn pool_and_validate_variants(
             let (canon_key, sign) = raw_key.canonicalize();
             if !seen_in_cohort.insert(canon_key.clone()) {
                 return Err(CoreError::Codec(format!(
-                    "duplicate variant {} in cohort {} for gene {}",
-                    v.variant_id, c_idx, summary.gene
+                    "duplicate variant {} in cohort {} for gene {} ({})",
+                    v.variant_id, c_idx, summary.gene, summary.gene_id
                 )));
             }
             if vmap
@@ -120,8 +120,8 @@ pub(super) fn pool_and_validate_variants(
                 .is_some()
             {
                 return Err(CoreError::Codec(format!(
-                    "duplicate variant_id {} in cohort {} for gene {}",
-                    v.variant_id, c_idx, summary.gene
+                    "duplicate variant_id {} in cohort {} for gene {} ({})",
+                    v.variant_id, c_idx, summary.gene, summary.gene_id
                 )));
             }
             let entry = pooled.entry(canon_key).or_insert_with(|| MetaVariant {

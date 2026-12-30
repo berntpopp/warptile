@@ -83,13 +83,28 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);
     let groups = &args.filter.group;
-    let mut traits = Traits::load(&args.traits, groups, &engine, &mut meta, modality)?;
+    let (mut traits, mut skipped_traits) = Traits::load_with_skip(
+        &args.traits,
+        groups,
+        &engine,
+        &mut meta,
+        modality,
+        args.ergonomics.skip_failed_traits,
+    )?;
+    // Validate and fit all null models up front BEFORE opening tiles or scanning alleles (`#84.4`).
+    validate_traits_upfront(
+        &engine,
+        &mut traits,
+        modality,
+        args.ergonomics.skip_failed_traits,
+        &mut skipped_traits,
+    )?;
     let region = region((&args.contig, None, None), &meta)?;
     let call_filter = setup_call_filter(args, region, &mut engine, &mut meta)?;
     let tested = traits.tested(&args.traits, modality);
     let alleles = TestedAlleles::find(args, region, &tested, &engine, &mut meta)?;
     let excluded = prepared.resolve_excluded(&alleles.masks)?;
-    if args.export_summary.is_some() {
+    if args.export_summary.is_some() && !args.ergonomics.export_control_masks {
         warn_excluded_summary_export(&excluded);
     }
     // Auto-enable STAAR-O when scored BED enhancer masks are provided (`#35 Part B M5`).
@@ -193,6 +208,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
         region,
         exported_summary,
         loco_desc,
+        &skipped_traits,
         started,
     );
     if let Some(p) = &priors {
@@ -245,6 +261,7 @@ fn run_gene_table(
                 sets: alleles.sets()?,
                 masks: table.masks,
                 excluded_masks: excluded,
+                export_control_masks: args.ergonomics.export_control_masks,
                 max_af: table.max_af,
                 traits: table.traits,
                 case_control: table.case_control,
@@ -312,6 +329,7 @@ fn finalize_gene_test_result(
     region: GwasRegion,
     exported_summary: Option<(String, String, usize)>,
     loco_desc: Option<serde_json::Value>,
+    skipped_traits: &[(String, String)],
     started: Instant,
 ) -> serde_json::Value {
     let kind = match (&args.regions, &args.set_list) {
@@ -327,6 +345,13 @@ fn finalize_gene_test_result(
         "out": args.out.display().to_string(),
     });
     diagnostics.finish(&mut result, options, excluded);
+    if !skipped_traits.is_empty() {
+        let skipped: Vec<serde_json::Value> = skipped_traits
+            .iter()
+            .map(|(name, reason)| json!({ "trait": name, "reason": reason }))
+            .collect();
+        set(&mut result, "skipped_traits", json!(skipped));
+    }
     if let Some(rss_mib) = peak_rss_mib() {
         set(&mut result, "peak_rss_mib", json!(rss_mib));
     }
@@ -337,8 +362,13 @@ fn finalize_gene_test_result(
             "blocks": blocks,
         });
         if !excluded.is_empty() {
-            let omitted: Vec<&str> = excluded.iter().map(String::as_str).collect();
-            set(&mut exp, "omitted_excluded_masks", json!(omitted));
+            let list: Vec<&str> = excluded.iter().map(String::as_str).collect();
+            let key = if args.ergonomics.export_control_masks {
+                "exported_control_masks"
+            } else {
+                "omitted_excluded_masks"
+            };
+            set(&mut exp, key, json!(list));
         }
         set(&mut result, "export_summary", exp);
     }
@@ -350,6 +380,73 @@ fn finalize_gene_test_result(
     alleles.describe(&mut result, region);
     state_basis(engine, &mut result);
     finish(result, started, engine.range_fetch_stats())
+}
+
+/// Fits every trait's null model up front before opening tiles or scanning alleles (`#84.4`).
+/// Names both the trait column and offending covariate(s) on failure, and skips failed traits when
+/// `skip_failed` (`--skip-failed-traits`) is enabled.
+fn validate_traits_upfront(
+    engine: &WarptileEngine,
+    traits: &mut Traits,
+    modality: Option<ModalitySlot>,
+    skip_failed: bool,
+    skipped: &mut Vec<(String, String)>,
+) -> Result<(), CoreError> {
+    let mut keep_names = Vec::with_capacity(traits.names.len());
+    let mut keep_cols = Vec::with_capacity(traits.columns.len());
+    let mut pruned = false;
+    for (idx, (name, col)) in traits
+        .names
+        .drain(..)
+        .zip(traits.columns.drain(..))
+        .enumerate()
+    {
+        let col_num = idx.saturating_add(1);
+        match engine.gene_plan(
+            traits.kind,
+            std::slice::from_ref(&col),
+            traits.covariates.as_ref(),
+            &[],
+            modality,
+        ) {
+            Ok(_) => {
+                keep_names.push(name);
+                keep_cols.push(col);
+            }
+            Err(err) => {
+                let raw = err.to_string();
+                let detail = raw
+                    .strip_prefix("codec error: ")
+                    .unwrap_or(&raw)
+                    .strip_prefix("trait column 1: ")
+                    .unwrap_or(&raw);
+                let msg = format!("trait {name:?} (column {col_num}): {detail}");
+                if skip_failed {
+                    tracing::warn!("skipping failed {msg}");
+                    skipped.push((name, msg));
+                    pruned = true;
+                } else {
+                    return Err(CoreError::Codec(msg));
+                }
+            }
+        }
+    }
+    if keep_names.is_empty() {
+        let summary = skipped
+            .iter()
+            .map(|(_, r)| r.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(CoreError::Codec(format!(
+            "all traits failed upfront null-model validation: {summary}"
+        )));
+    }
+    traits.names = keep_names;
+    traits.columns = keep_cols;
+    if pruned {
+        traits.recompute_tested();
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

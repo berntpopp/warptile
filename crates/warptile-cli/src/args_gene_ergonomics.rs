@@ -78,6 +78,16 @@ pub struct GeneTestErgonomicsArgs {
         value_delimiter = ','
     )]
     pub exclude_from_gene_p: Vec<String>,
+    /// Export `--control-mask` / `--exclude-from-gene-p` masks in `--export-summary` output,
+    /// flagged with `IS_CONTROL=1` so `warptile meta-gene` runs calibration tests on them while
+    /// still excluding them from `MASK = ALL` omnibus combinations (`#84.2`).
+    #[arg(long = "export-control-masks")]
+    pub export_control_masks: bool,
+    /// Skip traits whose null model fails upfront validation (e.g. covariate separation or zero
+    /// cases/controls) with a warning naming the trait and offending covariate, allowing remaining
+    /// valid traits in a multi-trait batch to complete (`#84.4`).
+    #[arg(long = "skip-failed-traits")]
+    pub skip_failed_traits: bool,
     /// Convenience `--include-bed` and `--exclude-bed` 0-based BED interval filters.
     #[command(flatten)]
     pub beds: BedFilterArgs,
@@ -89,6 +99,8 @@ impl Default for GeneTestErgonomicsArgs {
             collapse_copies: DEFAULT_GENE_TEST_COLLAPSE_COPIES,
             control_masks: Vec::new(),
             exclude_from_gene_p: Vec::new(),
+            export_control_masks: false,
+            skip_failed_traits: false,
             beds: BedFilterArgs::default(),
         }
     }

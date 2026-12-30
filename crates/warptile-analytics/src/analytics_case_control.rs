@@ -37,6 +37,8 @@ const EXACT_BELOW: f64 = 0.1;
 /// With fewer subjects, the exact test is fast enough and the approximation less accurate.
 const MIN_SUBJECTS_TO_SCREEN: u64 = 1000;
 
+#[path = "analytics_case_control_sep.rs"]
+mod sep;
 #[path = "analytics_case_control_types.rs"]
 mod types;
 pub(crate) use types::Effort;
@@ -170,16 +172,27 @@ fn fit_traits_with_skip(
     let traits = phenotypes.iter().zip(&constant_covariates).enumerate();
     let traits = traits
         .map(|(i, (y, constant))| {
-            let columns = covariates.names.iter().zip(&covariates.columns);
-            let own = own.get(i).filter(|own| varies(own, y));
-            let columns: Vec<&Vec<Option<f64>>> = columns
+            let own = own.get(i).filter(|own| sep::varies(own, y));
+            let kept_covs: Vec<(&str, &Vec<Option<f64>>)> = covariates
+                .names
+                .iter()
+                .zip(&covariates.columns)
                 .filter(|(name, _)| !constant.contains(name))
-                .map(|(_, column)| column)
-                .chain(own)
+                .map(|(name, column)| (name.as_str(), column))
+                .chain(own.map(|column| ("LOCO", column)))
                 .collect();
+            let (col_names, columns): (Vec<&str>, Vec<&Vec<Option<f64>>>) =
+                kept_covs.into_iter().unzip();
             let col_num = i.saturating_add(1);
-            Trait::new_with_skip(kind, y, &covariates.columns, &columns, allow_skip)
-                .map_err(|problem| CoreError::Codec(format!("trait column {col_num}: {problem}")))
+            Trait::new_with_skip(
+                kind,
+                y,
+                &covariates.columns,
+                &columns,
+                &col_names,
+                allow_skip,
+            )
+            .map_err(|problem| CoreError::Codec(format!("trait column {col_num}: {problem}")))
         })
         .collect::<Result<_, _>>()?;
     let mut traits: Vec<Trait> = traits;
@@ -207,13 +220,6 @@ fn share_rows(traits: &mut [Trait]) {
     }
 }
 
-/// Whether a covariate has two values among the subjects of a trait.
-fn varies(column: &[Option<f64>], y: &[Option<f64>]) -> bool {
-    let mut vals = column.iter().zip(y).filter_map(|(x, y)| y.and(*x));
-    vals.next()
-        .is_some_and(|first| vals.any(|x| (x - first).abs() > 0.0))
-}
-
 impl Trait {
     #[cfg(test)]
     pub(crate) fn new(
@@ -222,7 +228,8 @@ impl Trait {
         all: &[Vec<Option<f64>>],
         used: &[&Vec<Option<f64>>],
     ) -> Result<Self, String> {
-        Self::new_with_skip(kind, y, all, used, false)
+        let names = vec!["cov"; used.len()];
+        Self::new_with_skip(kind, y, all, used, &names, false)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -231,6 +238,7 @@ impl Trait {
         y: &[Option<f64>],
         all: &[Vec<Option<f64>>],
         used: &[&Vec<Option<f64>>],
+        used_names: &[&str],
         allow_skip: bool,
     ) -> Result<Self, String> {
         let complete = |s: usize| all.iter().all(|c| matches!(c.get(s), Some(Some(_))));
@@ -310,11 +318,9 @@ impl Trait {
                     skipped
                 }
                 None => {
-                    return Err(
-                        "the covariates separate cases from controls (almost) completely, so an \
-                         association cannot be tested; remove the covariate that does"
-                            .to_owned(),
-                    );
+                    return Err(sep::format_separation_error(
+                        &y, &columns, used_names, &everyone,
+                    ));
                 }
             }
         };

@@ -203,6 +203,7 @@ impl GenePlan {
             gene: gene.to_owned(),
             gene_id: gene_id.to_owned(),
             mask: mask.to_owned(),
+            is_control: false,
             trait_name: trait_name.to_owned(),
             trait_kind: fitted.of.kind,
             cohort_n,

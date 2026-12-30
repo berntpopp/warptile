@@ -229,6 +229,7 @@ impl Table<'_> {
                     &members,
                     &labels,
                     (name, id, mask, trait_name),
+                    false,
                     &tracks,
                     &self.options,
                 )?;

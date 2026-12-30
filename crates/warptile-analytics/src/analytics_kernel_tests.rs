@@ -34,10 +34,7 @@ fn scores_that_cancel_are_tested_by_their_squares() {
 
 #[test]
 fn quantiles_are_inverted() {
-    let mixture = Mixture {
-        eigenvalues: vec![3.0, 1.0, 0.2, 1e-6],
-        freedom: 1.0,
-    };
+    let mixture = Mixture::of(vec![3.0, 1.0, 0.2, 1e-6], 0.0);
     for q in [0.1, 1.0, 20.0, 300.0, 2_000.0] {
         let start = 0.05;
         let known = (start, mixture.tail(start).unwrap());

@@ -590,10 +590,11 @@ impl SummaryExporter {
         set: &[usize],
         labels: &[(&str, &str, &str)],
         gene_info: (&str, &str, &str, &str),
+        is_control: bool,
         tracks: &[Vec<Option<f64>>],
         options: &GeneTestOptions,
     ) -> Result<(), CoreError> {
-        let Some(summary) = plan.export_set_summary(
+        let Some(mut summary) = plan.export_set_summary(
             trait_idx,
             alleles,
             set,
@@ -607,6 +608,7 @@ impl SummaryExporter {
         ) else {
             return Ok(());
         };
+        summary.is_control = is_control;
         let (sum_text, cov_text) = format_summary_block(&summary, self.track_names.len());
         self.sum_file
             .write_all(sum_text.as_bytes())

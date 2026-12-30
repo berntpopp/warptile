@@ -265,11 +265,13 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn federated_sum_harmonizes_chr_prefix_ref_alt_swap_and_monomorphic_an() {
         let c1 = GeneSummary {
             gene: "BRCA1".to_owned(),
             gene_id: "ENSG00000012048".to_owned(),
             mask: "lof".to_owned(),
+            is_control: false,
             trait_name: "height".to_owned(),
             trait_kind: TraitKind::Quantitative,
             cohort_n: 500,
@@ -294,6 +296,7 @@ mod tests {
             gene: "BRCA1".to_owned(),
             gene_id: "ENSG00000012048".to_owned(),
             mask: "lof".to_owned(),
+            is_control: false,
             trait_name: "height".to_owned(),
             trait_kind: TraitKind::Quantitative,
             cohort_n: 100_000,
@@ -348,6 +351,7 @@ mod tests {
             gene: "INDELG".to_owned(),
             gene_id: ".".to_owned(),
             mask: "lof".to_owned(),
+            is_control: false,
             trait_name: "T".to_owned(),
             trait_kind: TraitKind::Quantitative,
             cohort_n: 500,
@@ -376,6 +380,7 @@ mod tests {
             gene: "G1".to_owned(),
             gene_id: ".".to_owned(),
             mask: "lof".to_owned(),
+            is_control: false,
             trait_name: "T".to_owned(),
             trait_kind: TraitKind::Quantitative,
             cohort_n: 500,

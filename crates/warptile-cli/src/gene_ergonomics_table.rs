@@ -23,6 +23,7 @@ pub struct ExcludedTableConfig<'a> {
     pub sets: Sets<'a>,
     pub masks: &'a [&'a str],
     pub excluded_masks: &'a BTreeSet<String>,
+    pub export_control_masks: bool,
     pub max_af: &'a [f64],
     pub traits: &'a [String],
     pub case_control: bool,
@@ -193,7 +194,8 @@ fn export_gene_sets(
         .collect();
     let tracks = tracks_for(config.extra, gene, &genotypes);
     for (bit, &mask) in (0_u32..64).zip(config.masks) {
-        if config.excluded_masks.contains(mask) {
+        let is_control = config.excluded_masks.contains(mask);
+        if is_control && !config.export_control_masks {
             continue;
         }
         let members: Vec<usize> = alleles
@@ -213,6 +215,7 @@ fn export_gene_sets(
                 &members,
                 &labels,
                 (name, id, mask, trait_name),
+                is_control,
                 &tracks,
                 &config.options,
             )?;

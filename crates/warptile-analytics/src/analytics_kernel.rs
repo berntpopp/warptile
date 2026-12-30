@@ -54,33 +54,78 @@ pub(crate) struct Excess {
 /// Distribution of a sum of squares of normal variables.
 pub(crate) struct Mixture {
     eigenvalues: Vec<f64>,
-    freedom: f64,
+    /// Variance inflation factor `sqrt(1 + excess / (2 * sum(lambda_i^2))) >= 1.0`.
+    /// Chi-square degrees of freedom remain strictly `1.0` (`#85`), applying Lee et al. (2012)
+    /// shifted-and-scaled moment matching in the upper tail (`q > mean`).
+    scale: f64,
+    /// Expected value `sum(eigenvalues)` of the unadjusted mixture `W = sum(lambda_i * chi2_1)`.
+    mean: f64,
 }
 
 impl Mixture {
-    /// `excess` is the variance beyond that of the squares. Fewer degrees of freedom at the same mean
-    /// raise the variance to the right value.
+    /// `excess` is the variance beyond that of the Gaussian sum of squares.
     fn new(covariance: Vec<Vec<f64>>, excess: f64) -> Option<Self> {
         symmetric_eigenvalues(covariance).map(|values| Self::of(values, excess))
     }
 
-    fn of(mut eigenvalues: Vec<f64>, excess: f64) -> Self {
-        let mut freedom = 1.0;
-        if excess > 0.0 {
-            let ratio = 1.0 + excess / (2.0 * dot(&eigenvalues, &eigenvalues));
-            for l in &mut eigenvalues {
-                *l *= ratio;
+    fn of(eigenvalues: Vec<f64>, excess: f64) -> Self {
+        let largest = eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let active: Vec<f64> = if largest.is_finite() && largest > 0.0 {
+            eigenvalues
+                .into_iter()
+                .filter(|&l| l.is_finite() && l > 1e-12 * largest)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mean: f64 = active.iter().sum();
+        // Exact M = 1 (or rank-1) invariant (`#85`): Q_SKAT = w^2 * S^2 = Q_BURDEN, so kurtosis
+        // never collapses df < 1 or perturbs a single-variant score/SPA chi2_1 test.
+        let scale = if active.len() > 1 && excess.is_finite() && excess > 0.0 {
+            let var0 = 2.0 * dot(&active, &active);
+            if var0 > 0.0 {
+                let ratio = 1.0 + excess / var0;
+                if ratio.is_finite() && ratio > 1.0 {
+                    ratio.sqrt()
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
             }
-            freedom = ratio.recip();
-        }
+        } else {
+            1.0
+        };
         Self {
-            eigenvalues,
-            freedom,
+            eigenvalues: active,
+            scale,
+            mean,
+        }
+    }
+
+    /// Lee et al. (2012) variance-matched upper-tail transform `mean + (q - mean) / scale` for
+    /// `q > mean`, keeping `q <= mean` unshifted so excess kurtosis never drives `P_SKAT` below
+    /// the unadjusted chi-square bound (`#85`).
+    fn adjust_q(&self, q: f64, mean: f64) -> f64 {
+        if self.scale > 1.0 && q > mean {
+            mean + (q - mean) / self.scale
+        } else {
+            q
         }
     }
 
     fn tail(&self, q: f64) -> Option<f64> {
-        mixture_tail(&self.eigenvalues, self.freedom, q)
+        if !q.is_finite() {
+            return None;
+        }
+        if let &[v] = self.eigenvalues.as_slice() {
+            if !v.is_finite() || v <= 0.0 {
+                return None;
+            }
+            return Some(chi_square_1_tail((q / v).max(0.0)));
+        }
+        let q_eff = self.adjust_q(q, self.mean);
+        mixture_tail(&self.eigenvalues, 1.0, q_eff)
     }
 }
 
@@ -93,6 +138,15 @@ impl Kernel {
     /// The `share == 0.0` mixture and p-value of SKAT, reusable by [`Self::skat_o_with_zero`]
     /// whenever [`Self::raise_to`] does not rescale `self.covariance`.
     pub(crate) fn skat_with_mixture(&self) -> Option<(Mixture, f64)> {
+        if let &[s] = self.scores.as_slice() {
+            let v = self.covariance.first().and_then(|r| r.first()).copied()?;
+            if !s.is_finite() || !v.is_finite() || v <= 0.0 {
+                return None;
+            }
+            let mixture = Mixture::of(vec![v], 0.0);
+            let p = mixture.tail(s * s)?;
+            return Some((mixture, p));
+        }
         let mixture = Mixture::new(self.covariance.clone(), self.excess.aa)?;
         let p = mixture.tail(dot(&self.scores, &self.scores))?;
         Some((mixture, p))
@@ -141,6 +195,12 @@ impl Kernel {
     /// The p-value of SKAT-O, optionally reusing the precomputed `share == 0.0` `(Mixture, p)`
     /// from [`Self::skat_with_mixture`] when `self.covariance` and `self.excess` were not mutated.
     pub(crate) fn skat_o_with_zero(&self, mut cached_zero: Option<(Mixture, f64)>) -> Option<f64> {
+        if self.scores.len() == 1 {
+            return match cached_zero {
+                Some((_, p)) => Some(p),
+                None => self.skat(),
+            };
+        }
         let with_sum = self.row_sums();
         let of_sum: f64 = with_sum.iter().sum();
         let of_all: f64 = self.covariance.iter().filter_map(|row| row.last()).sum();
@@ -261,13 +321,11 @@ impl Rest {
     }
 
     fn tail(&self, sum: f64, q: f64) -> Option<f64> {
-        let shifts = self.shifts.iter().map(|(l, h)| (*l, h * sum * sum));
-        let shifts: Vec<(f64, f64)> = shifts.collect();
-        let Mixture {
-            eigenvalues,
-            freedom,
-        } = &self.mixture;
-        shifted_tail(eigenvalues, *freedom, &shifts, q)
+        let sum2 = sum * sum;
+        let shifts: Vec<(f64, f64)> = self.shifts.iter().map(|(l, h)| (*l, h * sum2)).collect();
+        let cond_mean = self.mixture.mean + shifts.iter().map(|&(_, h)| h).sum::<f64>();
+        let q_eff = self.mixture.adjust_q(q, cond_mean);
+        shifted_tail(&self.mixture.eigenvalues, 1.0, &shifts, q_eff)
     }
 }
 
@@ -405,5 +463,54 @@ mod skato_dedup_tests {
         };
         let cached = k.skat_with_mixture().unwrap();
         assert_eq!(k.skat_o_with_zero(Some(cached)), k.skat_o());
+    }
+
+    #[test]
+    fn issue85_single_variant_tiny_variance_large_excess_matches_burden() {
+        // Regression for #85: M = 1, SCORE = 9.0e-8, VAR = 9.0e-8, EXCESS_4 = 1.0.
+        let v = 9.0e-8_f64;
+        let s = 9.0e-8_f64;
+        let p_burden = chi_square_1_tail(s * s / v);
+        let k = Kernel {
+            scores: vec![s],
+            covariance: vec![vec![v]],
+            excess: Excess {
+                aa: 1.0,
+                ab: 1.0,
+                bb: 1.0,
+            },
+        };
+        let p_skat = k.skat().unwrap();
+        let p_skato = k.skat_o().unwrap();
+        assert!((p_skat - p_burden).abs() < 1e-12, "{p_skat} vs {p_burden}");
+        assert!(
+            (p_skato - p_burden).abs() < 1e-12,
+            "{p_skato} vs {p_burden}"
+        );
+        assert!(p_skat > 0.5, "null single-variant SKAT collapsed: {p_skat}");
+    }
+
+    #[test]
+    fn issue85_multi_variant_tiny_variance_null_never_collapses() {
+        // M >= 2 with one tiny-variance carrier and q <= sum(eigenvalues): P_SKAT never < 1e-3.
+        let k = Kernel {
+            scores: vec![1e-4, 0.2],
+            covariance: vec![vec![9.0e-8], vec![0.0, 0.5]],
+            excess: Excess {
+                aa: 10.0,
+                ab: 10.0,
+                bb: 10.0,
+            },
+        };
+        let q = dot(&k.scores, &k.scores);
+        let trace = 9.0e-8 + 0.5;
+        assert!(q <= trace);
+        let p_skat = k.skat().unwrap();
+        let p_skato = k.skat_o().unwrap();
+        assert!(p_skat > 0.3, "null multi-variant SKAT collapsed: {p_skat}");
+        assert!(
+            p_skato > 0.3,
+            "null multi-variant SKAT-O collapsed: {p_skato}"
+        );
     }
 }

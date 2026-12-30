@@ -135,6 +135,9 @@ pub struct GeneSummary {
     pub gene_id: String,
     /// Mask name.
     pub mask: String,
+    /// Whether this mask is a negative-control / calibration mask excluded from `MASK = ALL` (`#84.2`).
+    #[serde(default)]
+    pub is_control: bool,
     /// Trait name.
     pub trait_name: String,
     /// Whether this cohort block is quantitative or case-control (`#35 Part B M7`).
@@ -211,6 +214,9 @@ pub struct MetaGeneResult {
     pub gene_id: String,
     /// Mask name.
     pub mask: String,
+    /// Whether this mask is a negative-control / calibration mask excluded from `MASK = ALL` (`#84.2`).
+    #[serde(default)]
+    pub is_control: bool,
     /// Trait name.
     pub trait_name: String,
     /// Contig of the first variant.
@@ -289,10 +295,12 @@ pub fn meta_analyze_gene_checked(
         }
     }
 
+    let is_control = summaries.iter().any(|s| s.is_control);
     let mut out = MetaGeneResult {
         gene: first.gene.clone(),
         gene_id: first.gene_id.clone(),
         mask: first.mask.clone(),
+        is_control,
         trait_name: first.trait_name.clone(),
         cohorts: u64::try_from(summaries.len()).unwrap_or(u64::MAX),
         ..MetaGeneResult::default()
