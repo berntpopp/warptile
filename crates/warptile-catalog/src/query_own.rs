@@ -8,7 +8,7 @@ use warptile_codec::RoaringBitmap as Bitmap;
 use crate::facts::OwnFact;
 use crate::query_bits::Bits;
 use crate::query_eval::{
-    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_with_mask,
 };
 use crate::query_stripe::StripeScan;
 
@@ -169,13 +169,8 @@ impl StripeScan<'_> {
         };
         let par = self.ctx.in_par(self.contig, self.pos);
         if needs_span_promote {
-            apply_assume_hom_ref_all(
-                &mut self.evidence,
-                self.stripe,
-                self.contig,
-                self.pos,
-                self.ctx.assume_hom_ref,
-            );
+            let mask = self.has_homref_mask.then_some(self.homref_mask.as_slice());
+            apply_assume_hom_ref_with_mask(&mut self.evidence, mask);
         }
         if has_own_calls {
             for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {

@@ -139,7 +139,10 @@ fn set_assay_scope_once(
         .count();
     let current = engine.staged_snapshot().assay_scope(modality).clone();
     if in_use > 0 && normalized(&current) != normalized(&scope) {
-        if modality == ModalitySlot::SrsWes {
+        if modality == ModalitySlot::SrsWes
+            && !matches!(current, AssayScope::FullGenome)
+            && !matches!(scope, AssayScope::FullGenome)
+        {
             let merged = union_scopes(&current, &scope);
             tracing::info!(
                 modality = ?modality,

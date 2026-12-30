@@ -77,7 +77,10 @@ pub(crate) async fn ingest_paf_file(
                     .to_owned(),
             )
         })?;
-    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
+    let subject = GlobalSubjectId(
+        args.subject_id
+            .unwrap_or_else(|| crate::cmd_ingest::next_subject_id(engine)),
+    );
     let haplotype = args.paf.haplotype.clone().unwrap_or_else(|| {
         query_fasta
             .file_stem()

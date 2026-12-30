@@ -144,6 +144,24 @@ fn ingest_auto_increments_subject_id_and_forbids_sample_name_overwrite() {
         "unexpected error: {err}"
     );
 
+    // Re-ingesting Cohort 1 without `--subject-id` must refuse duplicate active sample names
+    // (both same-modality and cross-modality) instead of creating a duplicate copy under new
+    // subject IDs (audit HIGH #1).
+    let (ok_dup_same, _, err_dup_same) =
+        store.run_raw("ingest", &["--input", &c1, "--modality", "srs-wes"]);
+    assert!(
+        !ok_dup_same && err_dup_same.contains("C1_A"),
+        "same-modality duplicate must be rejected, got: {err_dup_same}"
+    );
+    let (ok_dup_mod, _, err_dup_mod) =
+        store.run_raw("ingest", &["--input", &c1, "--modality", "ont-wgs"]);
+    assert!(
+        !ok_dup_mod
+            && err_dup_mod.contains("refusing to ingest a duplicate copy")
+            && err_dup_mod.contains("C1_A"),
+        "cross-modality duplicate without --subject-id must be rejected, got: {err_dup_mod}"
+    );
+
     // Explicit `--subject-id 1` with matching sample name succeeds and attaches second modality.
     let (r4, _) = store.run(
         "ingest",
@@ -360,6 +378,7 @@ async fn multi_kit_srs_wes_and_assume_hom_ref_coverage() {
                 mask[0] |= (1_u64 << 3) | (1_u64 << 4);
             }
         }
+        Ok(())
     });
     engine.set_assume_hom_ref(Some(policy));
     let rows = engine
@@ -369,6 +388,58 @@ async fn multi_kit_srs_wes_and_assume_hom_ref_coverage() {
     let r5000 = rows.iter().find(|r| r.pos_0based == 4999).unwrap();
     assert_eq!((r1000.ac, r1000.an_non_star, r1000.hwe_hom_ref), (1, 4, 1));
     assert_eq!((r5000.ac, r5000.an_non_star, r5000.hwe_hom_ref), (1, 4, 1));
+
+    // Coverage callback errors must propagate instead of silently treating sites as uncovered
+    // (audit HIGH #3).
+    let failing = AssumeHomRef::genome_wide().with_subject_coverage(|_, _, _, _| {
+        Err(warptile_core::CoreError::Storage(
+            "simulated wcov corruption".to_owned(),
+        ))
+    });
+    engine.set_assume_hom_ref(Some(failing));
+    let err = engine
+        .query_region_summary(ContigId(1), 0, 6000, VariantClass::Snv)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("simulated wcov corruption"),
+        "expected propagated wcov error, got: {err}"
+    );
+
+    // FullGenome + BED mismatch on `srs-wes` must be refused instead of silently absorbed
+    // (audit HIGH #4).
+    let fg_store = Store::init(&["--profile", "locus-bcf"]);
+    let fg_a = fg_store.write(
+        "fg_a.vcf",
+        &format!(
+            "{}chr1\t1000\t.\tA\tG\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+            header(&["FG_A"])
+        ),
+    );
+    let fg_b = fg_store.write(
+        "fg_b.vcf",
+        &format!(
+            "{}chr1\t5000\t.\tC\tT\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
+            header(&["FG_B"])
+        ),
+    );
+    let fg_bed = fg_store.write("fg.bed", "chr1\t4000\t6000\n");
+    fg_store.run("ingest", &["--input", &fg_a, "--modality", "srs-wes"]);
+    let (ok_fg, _, err_fg) = fg_store.run_raw(
+        "ingest",
+        &[
+            "--input",
+            &fg_b,
+            "--modality",
+            "srs-wes",
+            "--assay-scope",
+            &fg_bed,
+        ],
+    );
+    assert!(
+        !ok_fg && err_fg.contains("without --assay-scope"),
+        "FullGenome + BED mismatch on srs-wes must fail, got ok={ok_fg}: {err_fg}"
+    );
 
     // Also verify CLI `--assume-hom-ref-coverage` flag is accepted and reports scoped status
     // (on a store without `.wcov` tracks, it must fail with a clear error).

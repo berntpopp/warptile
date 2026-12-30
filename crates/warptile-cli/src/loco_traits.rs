@@ -194,6 +194,14 @@ fn build_loco_extra_tag(
         } else {
             out.push(1_u8);
         }
+        if mode.has_subject_coverage() {
+            out.push(3_u8);
+            if let Some(digest) = mode.coverage_digest() {
+                out.extend_from_slice(digest);
+            } else if let Some(cov_dir) = args.context_coverage_dir.as_deref() {
+                out.extend_from_slice(&coverage_sidecar_digest(cov_dir)?);
+            }
+        }
     }
     Ok(out)
 }
@@ -222,4 +230,40 @@ fn coverage_sidecar_digest(cov_dir: &Path) -> Result<[u8; 32], CoreError> {
         }
     }
     Ok(h.finalize().into())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loco_extra_tag_distinguishes_assume_hom_ref_coverage_and_wcov_digest() {
+        let args = LocoArgs {
+            loco: true,
+            loco_sites: 100_000,
+            loco_memory: None,
+            save_loco: None,
+            load_loco: None,
+            context_min_depth: None,
+            context_coverage_dir: None,
+            context_genotypes: None,
+            context_define: Vec::new(),
+            context_definition_files: Vec::new(),
+        };
+        let plain = warptile_catalog::AssumeHomRef::genome_wide();
+        let cov_a = warptile_catalog::AssumeHomRef::genome_wide()
+            .with_coverage_digest([1_u8; 32])
+            .with_subject_coverage(|_, _, _, _| Ok(()));
+        let cov_b = warptile_catalog::AssumeHomRef::genome_wide()
+            .with_coverage_digest([2_u8; 32])
+            .with_subject_coverage(|_, _, _, _| Ok(()));
+        let t_none = build_loco_extra_tag(TraitKind::Quantitative, &args, None).unwrap();
+        let t_plain = build_loco_extra_tag(TraitKind::Quantitative, &args, Some(&plain)).unwrap();
+        let t_cov_a = build_loco_extra_tag(TraitKind::Quantitative, &args, Some(&cov_a)).unwrap();
+        let t_cov_b = build_loco_extra_tag(TraitKind::Quantitative, &args, Some(&cov_b)).unwrap();
+        assert_ne!(t_none, t_plain);
+        assert_ne!(t_plain, t_cov_a);
+        assert_ne!(t_cov_a, t_cov_b);
+    }
 }

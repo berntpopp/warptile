@@ -493,7 +493,7 @@ impl QueryContext<'_> {
                 locus.contig,
                 locus.pos,
                 self.assume_hom_ref,
-            );
+            )?;
         }
         for (ev, own) in evidence.iter_mut().zip(own_calls) {
             if let Some(own) = own {

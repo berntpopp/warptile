@@ -28,9 +28,10 @@ use crate::cmd_write::{
 use crate::dosage_import::{self, FileWithDosages, Source, prepare};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{
-    PlannedCallset, SampleMap, check_empty_genotypes, check_new_callsets, register_samples,
-    takes_all_at_once, with_callsets,
+    PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
+    check_new_callsets, register_samples, takes_all_at_once, with_callsets,
 };
+pub(crate) use crate::ingest_plan::{maybe_prune_superseded, next_subject_id};
 use crate::ingest_versions;
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
@@ -85,38 +86,6 @@ pub(super) fn check_and_register(
         .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save_without_sites()?;
     Ok(dosages)
-}
-
-/// Returns the next unused `GlobalSubjectId` (`max(callsets, shredded) + 1`, or `1` if empty).
-pub(crate) fn next_subject_id(engine: &WarptileEngine) -> u64 {
-    let max_callset = engine
-        .callsets()
-        .map(|(_, c)| c.subject.0)
-        .max()
-        .unwrap_or(0);
-    let max_shredded = engine
-        .staged_snapshot()
-        .shredded_subjects
-        .iter()
-        .next_back()
-        .map_or(0, |s| s.0);
-    max_callset.max(max_shredded).saturating_add(1)
-}
-
-/// Immediately prunes superseded generation blobs when `--prune-superseded` is set (`#83.2`).
-pub(crate) async fn maybe_prune_superseded(
-    engine: &mut WarptileEngine,
-    prune: bool,
-    report: &mut serde_json::Value,
-) -> Result<(), CoreError> {
-    if !prune {
-        return Ok(());
-    }
-    let deleted_files = engine.clean_up_superseded().await?;
-    if let Some(obj) = report.as_object_mut() {
-        obj.insert("pruned_superseded_files".to_owned(), json!(deleted_files));
-    }
-    Ok(())
 }
 
 pub(crate) fn build_vcf_options(
@@ -341,6 +310,13 @@ async fn ingest_vcf_by_callset(
     }
     let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     let touched = stripes_of(planned.iter().map(|p| p.subject));
+    check_duplicate_active_sample_names(
+        engine,
+        meta,
+        &planned,
+        args.subject_id.is_some(),
+        sample_map,
+    )?;
     meta.index_sites(incoming_sites);
     let dosages = check_and_register(
         engine,
@@ -452,6 +428,13 @@ async fn ingest_vcf_bulk_streaming(
 
     sync_contig_ploidy_kinds(engine, meta);
     let planned = planned_from_stream(&output.callsets_meta);
+    check_duplicate_active_sample_names(
+        engine,
+        meta,
+        &planned,
+        args.subject_id.is_some(),
+        sample_map,
+    )?;
     let touched = stripes_of(planned.iter().map(|p| p.subject));
     let mut active_session = if let Some(s) = session {
         s

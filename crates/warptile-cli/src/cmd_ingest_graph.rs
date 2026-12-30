@@ -33,7 +33,10 @@ async fn ingest_graph_records(
 ) -> Result<(usize, u64, u64), CoreError> {
     let input = ImportedFile::new(args.input_path()?, args.label.as_deref());
     let values = ImportValues::read(&args.values, meta)?;
-    let subject = GlobalSubjectId(args.subject_id.unwrap_or(1));
+    let subject = GlobalSubjectId(
+        args.subject_id
+            .unwrap_or_else(|| super::next_subject_id(engine)),
+    );
     let mut data = WarpCapsuleData::new(params.callset_id, subject, params.modality, params.mode);
     data.partition = params.partition;
     data.records = records;

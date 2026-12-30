@@ -30,7 +30,8 @@ use crate::cmd_write::{
 use crate::count_basis::warn_before_ingest;
 use crate::import_log::ImportRecord;
 use crate::ingest_plan::{
-    PlannedCallset, SampleMap, check_empty_genotypes, check_new_callsets, register_samples,
+    PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
+    check_new_callsets, register_samples,
 };
 use crate::run_record::{name_of, timestamp};
 use crate::sample_values::{self, ImportValues};
@@ -145,6 +146,7 @@ pub(crate) async fn ingest_vcf_list(args: &IngestArgs) -> Result<Value, CoreErro
     Box::pin(ingest_vcf_paths(args, paths)).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Value, CoreError> {
     let profile_override = args.profile.map(StorageProfile::from);
     let mode = WriteMode {
@@ -212,6 +214,13 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         .flat_map(|pf| pf.callsets_meta.iter().cloned())
         .collect();
     let planned = planned_from_stream(&metas);
+    check_duplicate_active_sample_names(
+        &engine,
+        &mut meta,
+        &planned,
+        args.subject_id.is_some(),
+        sample_map.as_ref(),
+    )?;
     check_new_callsets(
         &engine,
         sample_map.as_ref(),

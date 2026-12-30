@@ -438,13 +438,13 @@ pub fn load_assume_hom_ref_bed(
         };
         let Ok(start_u32) = u32::try_from(start) else {
             return Err(CoreError::Codec(format!(
-                "{}: BED start {start} exceeds u32::MAX",
+                "{}: BED start {start} > u32::MAX",
                 path.display()
             )));
         };
         let Ok(end_u32) = u32::try_from(end) else {
             return Err(CoreError::Codec(format!(
-                "{}: BED end {end} exceeds u32::MAX",
+                "{}: BED end {end} > u32::MAX",
                 path.display()
             )));
         };
@@ -463,8 +463,7 @@ pub fn load_assume_hom_ref_bed(
     Ok(AssumeHomRef::with_targets(intervals))
 }
 
-/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` on `engine`
-/// (`#70`, `#83.5`).
+/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` (`#70`, `#83.5`).
 ///
 /// # Errors
 /// Propagates BED reading, `.wcov` coverage loading, or validation errors.
@@ -473,19 +472,31 @@ pub fn apply_assume_hom_ref_args(
     meta: &StoreMeta,
     args: &crate::args_filter::AssumeHomRefArgs,
 ) -> Result<(), CoreError> {
-    let active =
-        args.assume_hom_ref || args.assume_hom_ref_bed.is_some() || args.assume_hom_ref_coverage;
-    if !active {
+    use warptile_core::{AssayScope, ModalitySlot};
+    if !(args.assume_hom_ref || args.assume_hom_ref_bed.is_some() || args.assume_hom_ref_coverage) {
         return Ok(());
     }
-    let mut policy = if let Some(path) = args.assume_hom_ref_bed.as_deref() {
-        load_assume_hom_ref_bed(path, &meta.contigs)?
-    } else {
-        AssumeHomRef::genome_wide()
+    let mut policy = match args.assume_hom_ref_bed.as_deref() {
+        Some(path) => load_assume_hom_ref_bed(path, &meta.contigs)?,
+        None => AssumeHomRef::genome_wide(),
     };
     if args.assume_hom_ref_coverage {
-        let cov = crate::coverage_layer::Coverage::open(&meta.coverage_dir())?;
-        policy = policy.with_subject_coverage(cov.into_homref_mask()?);
+        policy = crate::coverage_layer::Coverage::attach_to_assume_hom_ref(
+            &meta.coverage_dir(),
+            policy,
+        )?;
+    } else if args.assume_hom_ref
+        && args.assume_hom_ref_bed.is_none()
+        && matches!(
+            engine.staged_snapshot().assay_scope(ModalitySlot::SrsWes),
+            AssayScope::Intervals(_)
+        )
+    {
+        warn!(
+            "plain --assume-hom-ref on a targeted/multi-kit srs-wes store promotes absent \
+             samples across the union AssayScope; prefer --assume-hom-ref-coverage or \
+             --assume-hom-ref-bed"
+        );
     }
     engine.set_assume_hom_ref(Some(policy));
     if !engine.storage_profile().has_aux_column() {
@@ -564,7 +575,6 @@ mod tests {
         engine.flush().await.unwrap();
         meta.save().unwrap();
         let before_seq = engine.current_snapshot().seq;
-
         let anchor = LocusAnchor::Linear {
             contig: ContigId(1),
             pos_0based: 123,
@@ -592,8 +602,7 @@ mod tests {
         meta.stage_pending_sites(&engine.current_snapshot())
             .unwrap();
 
-        // Simulate `ensure_writer()` committing a header-only claim snapshot (`seq + 1`,
-        // unchanged `last_lsn`, `counts`, and `partitions`) before any callset commits.
+        // Simulate `ensure_writer()` committing a header-only claim snapshot (`seq + 1`).
         let (_store, kv) = StoreUri::parse(&access.store)
             .unwrap()
             .build_store_and_kv()
@@ -610,12 +619,9 @@ mod tests {
         let (_re, mut rmeta, _) = open_store_for_read(&access).await.unwrap();
         rmeta.ensure_alleles_loaded().unwrap();
         assert_eq!(rmeta.sorted_sites().unwrap(), []);
-
         let (_qe, mut qmeta, _) = open_store_for_query(&access).await.unwrap();
         qmeta.ensure_alleles_loaded().unwrap();
         assert_eq!(qmeta.sorted_sites().unwrap(), []);
-
-        // Crash recovery also refuses to commit the uncommitted site and clears pending_sites.
         finish_pending_erasure(&access).await.unwrap();
         assert!(load_pending_sites(dir.path()).unwrap().is_none());
         let (_ae, mut ameta, _) = open_store_for_query(&access).await.unwrap();

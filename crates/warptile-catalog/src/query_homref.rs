@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use warptile_core::{ContigId, SubjectStripeId, WindowId};
+use warptile_core::{ContigId, CoreError, SubjectStripeId, WindowId};
 
 use super::ModEvidence;
 
-type SubjectCoverageMaskFn = Arc<dyn Fn(SubjectStripeId, ContigId, u32, &mut [u64]) + Send + Sync>;
+type SubjectCoverageMaskFn =
+    Arc<dyn Fn(SubjectStripeId, ContigId, u32, &mut [u64]) -> Result<(), CoreError> + Send + Sync>;
 
 /// Opt-in policy treating absent (`Band0Uncallable`) genotypes as homozygous-reference (`0/0`),
 /// matching `bcftools merge -0` semantics genome-wide, within target BED intervals (`#70`), or
@@ -20,6 +21,8 @@ pub struct AssumeHomRef {
     targets: Option<BTreeMap<ContigId, Vec<(u32, u32)>>>,
     /// Optional per-subject coverage mask resolver for `--assume-hom-ref-coverage` (`#83.5`).
     subject_coverage: Option<SubjectCoverageMaskFn>,
+    /// Optional SHA-256 fingerprint of the `.wcov` coverage layer for cache/LOCO digests.
+    coverage_digest: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for AssumeHomRef {
@@ -27,6 +30,7 @@ impl fmt::Debug for AssumeHomRef {
         f.debug_struct("AssumeHomRef")
             .field("targets", &self.targets)
             .field("has_subject_coverage", &self.subject_coverage.is_some())
+            .field("coverage_digest", &self.coverage_digest)
             .finish()
     }
 }
@@ -34,6 +38,7 @@ impl fmt::Debug for AssumeHomRef {
 impl PartialEq for AssumeHomRef {
     fn eq(&self, other: &Self) -> bool {
         self.targets == other.targets
+            && self.coverage_digest == other.coverage_digest
             && match (&self.subject_coverage, &other.subject_coverage) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -51,6 +56,7 @@ impl AssumeHomRef {
         Self {
             targets: None,
             subject_coverage: None,
+            coverage_digest: None,
         }
     }
 
@@ -77,6 +83,7 @@ impl AssumeHomRef {
         Self {
             targets: Some(targets),
             subject_coverage: None,
+            coverage_digest: None,
         }
     }
 
@@ -85,10 +92,46 @@ impl AssumeHomRef {
     #[must_use]
     pub fn with_subject_coverage<F>(mut self, fill_mask: F) -> Self
     where
-        F: Fn(SubjectStripeId, ContigId, u32, &mut [u64]) + Send + Sync + 'static,
+        F: Fn(SubjectStripeId, ContigId, u32, &mut [u64]) -> Result<(), CoreError>
+            + Send
+            + Sync
+            + 'static,
     {
         self.subject_coverage = Some(Arc::new(fill_mask));
         self
+    }
+
+    /// Attaches the `.wcov` coverage sidecar SHA-256 fingerprint for LOCO/cache invalidation.
+    #[must_use]
+    pub const fn with_coverage_digest(mut self, digest: [u8; 32]) -> Self {
+        self.coverage_digest = Some(digest);
+        self
+    }
+
+    /// Returns the attached `.wcov` coverage sidecar SHA-256 fingerprint, if any.
+    #[must_use]
+    pub const fn coverage_digest(&self) -> Option<&[u8; 32]> {
+        self.coverage_digest.as_ref()
+    }
+
+    /// Fills `mask` with per-subject coverage bits at `(stripe, contig, pos)`. Returns `Ok(true)`
+    /// when a subject-coverage predicate is active, or `Ok(false)` when all subjects are eligible.
+    ///
+    /// # Errors
+    /// Propagates any `.wcov` I/O or decode error from the coverage callback.
+    pub(crate) fn fill_subject_coverage(
+        &self,
+        stripe: SubjectStripeId,
+        contig: ContigId,
+        pos: u32,
+        mask: &mut [u64],
+    ) -> Result<bool, CoreError> {
+        let Some(fill) = &self.subject_coverage else {
+            return Ok(false);
+        };
+        mask.fill(0);
+        fill(stripe, contig, pos, mask)?;
+        Ok(true)
     }
 
     /// Returns `true` when `(contig, pos)` lies within the assume-hom-ref scope.
@@ -149,32 +192,12 @@ impl AssumeHomRef {
     }
 }
 
-/// Promotes absent subjects to passing hom-ref (`0/0`) ONLY when *no* in-scope modality in `mods`
-/// has any evidence for that subject (called ref at any band, carrier, explicit `*`, inferred `*`,
-/// or explicit `./.` `Band0` interval), assigning the promoted subject to the highest-precedence
-/// in-scope modality (`#70` B1 + H1, `#83.5` per-subject `.wcov` mask).
-pub(crate) fn apply_assume_hom_ref_all(
-    mods: &mut [ModEvidence],
-    stripe: SubjectStripeId,
-    contig: ContigId,
-    pos: u32,
-    policy: Option<&AssumeHomRef>,
-) {
+/// Promotes absent subjects to passing hom-ref (`0/0`) using an optional precomputed per-subject
+/// coverage bitmask (`None` promotes all active subjects without evidence).
+pub(crate) fn apply_assume_hom_ref_with_mask(mods: &mut [ModEvidence], cov_mask: Option<&[u64]>) {
     let words = mods.first().map_or(0, |m| m.ref_pass.as_words().len());
-    if words == 0 {
-        return;
-    }
-    let cov_mask = policy
-        .and_then(|p| p.subject_coverage.as_ref())
-        .map(|fill| {
-            let mut mask = vec![0_u64; words];
-            fill(stripe, contig, pos, &mut mask);
-            mask
-        });
     for w in 0..words {
-        let allowed = cov_mask
-            .as_ref()
-            .map_or(u64::MAX, |mask| mask.get(w).copied().unwrap_or(0));
+        let allowed = cov_mask.map_or(u64::MAX, |mask| mask.get(w).copied().unwrap_or(0));
         if allowed == 0 {
             continue;
         }
@@ -199,4 +222,33 @@ pub(crate) fn apply_assume_hom_ref_all(
             }
         }
     }
+}
+
+/// Promotes absent subjects to passing hom-ref (`0/0`) ONLY when *no* in-scope modality in `mods`
+/// has any evidence for that subject (called ref at any band, carrier, explicit `*`, inferred `*`,
+/// or explicit `./.` `Band0` interval), assigning the promoted subject to the highest-precedence
+/// in-scope modality (`#70` B1 + H1, `#83.5` per-subject `.wcov` mask).
+///
+/// # Errors
+/// Propagates any `.wcov` I/O or decode error from `policy`.
+pub(crate) fn apply_assume_hom_ref_all(
+    mods: &mut [ModEvidence],
+    stripe: SubjectStripeId,
+    contig: ContigId,
+    pos: u32,
+    policy: Option<&AssumeHomRef>,
+) -> Result<(), CoreError> {
+    let words = mods.first().map_or(0, |m| m.ref_pass.as_words().len());
+    if words == 0 {
+        return Ok(());
+    }
+    let cov_mask = if let Some(p) = policy.filter(|p| p.has_subject_coverage()) {
+        let mut mask = vec![0_u64; words];
+        p.fill_subject_coverage(stripe, contig, pos, &mut mask)?;
+        Some(mask)
+    } else {
+        None
+    };
+    apply_assume_hom_ref_with_mask(mods, cov_mask.as_deref());
+    Ok(())
 }

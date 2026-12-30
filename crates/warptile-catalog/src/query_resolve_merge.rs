@@ -141,7 +141,7 @@ pub(super) fn collect_tiles_merged(
         locus.contig,
         locus.pos,
         ctx.assume_hom_ref,
-    );
+    )?;
     for (ev, owns) in evidence.iter_mut().zip(own_by_mod) {
         for own in owns {
             ev.apply_own_calls(Some(own), None, &[]);

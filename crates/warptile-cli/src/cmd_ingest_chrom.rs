@@ -37,7 +37,8 @@ use crate::cmd_write::{
 };
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{
-    PlannedCallset, SampleMap, check_empty_genotypes, check_new_callsets, register_samples,
+    PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
+    check_new_callsets, register_samples,
 };
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
@@ -128,6 +129,13 @@ pub(crate) async fn ingest_per_chrom_files(
     )?;
 
     let planned = assign_planned_ids(&sample_order, params.callset_id, options);
+    check_duplicate_active_sample_names(
+        engine,
+        meta,
+        &planned,
+        args.subject_id.is_some(),
+        sample_map,
+    )?;
     apply_scope_and_sync(engine, meta, args, params.modality)?;
     check_new_callsets(
         engine,

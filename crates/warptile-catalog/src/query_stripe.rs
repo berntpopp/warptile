@@ -19,7 +19,7 @@ use crate::model::SomaticHit;
 use crate::query::{QueryContext, collect_cold_somatic};
 use crate::query_bits::{Bits, words_for};
 use crate::query_eval::{
-    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_all,
+    AlleleDose, ExpectedPloidy, LocusState, ModEvidence, apply_assume_hom_ref_with_mask,
 };
 use crate::query_overlay::{HotOverlay, add_hot_calls, wal_subjects};
 use crate::query_own::SharedLocus;
@@ -80,6 +80,10 @@ pub struct StripeScan<'a> {
     pub witnesses: Witnesses,
     pub(crate) pos: u32,
     pub(crate) rejected: Option<RejectedHere>,
+    /// Reusable per-subject `.wcov` mask populated in `seek()` when `--assume-hom-ref-coverage`
+    /// is active, so `select()` reuses it infallibly without re-decoding coverage.
+    pub(crate) homref_mask: Vec<u64>,
+    pub(crate) has_homref_mask: bool,
     /// The only positions that may be asked for, if they are limited.
     pub(crate) only_at: Option<Vec<u32>>,
 }
@@ -261,6 +265,8 @@ impl<'a> StripeScan<'a> {
             witnesses: Witnesses::new(),
             pos: 0,
             rejected,
+            homref_mask: Vec::new(),
+            has_homref_mask: false,
             only_at: request.positions.clone(),
         }))
     }
@@ -329,14 +335,19 @@ impl<'a> StripeScan<'a> {
                 hot.add_to(pos, ev.modality, ev);
             }
         }
-        if assume_hom_ref {
-            apply_assume_hom_ref_all(
-                &mut self.evidence,
+        self.has_homref_mask = false;
+        if let Some(policy) = self.ctx.assume_hom_ref.filter(|p| p.has_subject_coverage()) {
+            self.homref_mask.resize(self.words, 0);
+            self.has_homref_mask = policy.fill_subject_coverage(
                 self.stripe,
                 self.contig,
                 pos,
-                self.ctx.assume_hom_ref,
-            );
+                &mut self.homref_mask,
+            )?;
+        }
+        if assume_hom_ref {
+            let mask = self.has_homref_mask.then_some(self.homref_mask.as_slice());
+            apply_assume_hom_ref_with_mask(&mut self.evidence, mask);
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);

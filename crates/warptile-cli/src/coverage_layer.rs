@@ -8,10 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use warptile_analytics::{CoverageChange, DepthFilter};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, GlobalSubjectId, SubjectStripeId, WINDOW_SIZE_BP, WindowId};
@@ -333,22 +334,67 @@ impl Coverage {
         }))
     }
 
+    /// Attaches `.wcov` per-subject coverage scoping and its SHA-256 fingerprint to `policy`.
+    ///
+    /// # Errors
+    /// Propagates coverage open, empty-store, or stripe errors.
+    pub fn attach_to_assume_hom_ref(
+        dir: &Path,
+        policy: warptile_catalog::AssumeHomRef,
+    ) -> Result<warptile_catalog::AssumeHomRef, CoreError> {
+        let cov = Self::open(dir)?;
+        let digest = cov.sidecar_digest();
+        Ok(policy
+            .with_coverage_digest(digest)
+            .with_subject_coverage(cov.into_homref_mask()?))
+    }
+
+    /// SHA-256 fingerprint of the active coverage sidecar mapping (`subject -> sha256, targets,
+    /// levels, bases`) for LOCO/cache invalidation (`#83.5`).
+    #[must_use]
+    pub fn sidecar_digest(&self) -> [u8; 32] {
+        let subjects = self.subjects();
+        let mut h = Sha256::new();
+        h.update(b"warptile-wloc-v1-coverage");
+        h.update((subjects.len() as u64).to_le_bytes());
+        for (subject, cov) in subjects {
+            h.update(subject.0.to_le_bytes());
+            h.update((cov.track.sha256.len() as u64).to_le_bytes());
+            h.update(cov.track.sha256.as_bytes());
+            h.update([u8::from(cov.track.targets)]);
+            h.update((cov.levels.len() as u64).to_le_bytes());
+            for &level in cov.levels {
+                h.update(level.to_le_bytes());
+            }
+            h.update((cov.track.bases.len() as u64).to_le_bytes());
+            for &bases in &cov.track.bases {
+                h.update(bases.to_le_bytes());
+            }
+        }
+        h.finalize().into()
+    }
+
     /// Builds a per-subject coverage mask callback for `--assume-hom-ref-coverage` (`#83.5`).
     ///
     /// A subject is covered at `(contig, pos)` iff its `.wcov` track (target BED or depth track)
     /// reaches at least its lowest stored level (`reached > 0`) at that position. Subjects without
-    /// a `.wcov` track are never promoted.
+    /// a `.wcov` track are never promoted. Uses a bounded `RwLock` multi-window cache and decodes
+    /// outside the lock so parallel scans never serialize; I/O and decode errors propagate.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if the store has no `.wcov` coverage tracks, or propagates
     /// subject stripe errors.
+    #[allow(clippy::type_complexity)]
     pub fn into_homref_mask(
         self,
     ) -> Result<
-        impl Fn(SubjectStripeId, warptile_core::ContigId, u32, &mut [u64]) + Send + Sync,
+        impl Fn(SubjectStripeId, warptile_core::ContigId, u32, &mut [u64]) -> Result<(), CoreError>
+        + Send
+        + Sync,
         CoreError,
     > {
-        type WindowTracks = (WindowId, Vec<(u32, Vec<(u32, u32)>)>);
+        const MAX_CACHED_WINDOWS: usize = 64;
+        type DecodedWindow = Vec<(u32, Vec<(u32, u32)>)>;
         let track_of = self.track_numbers();
         if track_of.is_empty() {
             return Err(CoreError::NotFound(
@@ -378,45 +424,55 @@ impl Coverage {
             .collect();
         let parts = Arc::new(parts);
         let by_stripe_track = Arc::new(by_stripe_track);
-        let cache: Arc<Mutex<Option<WindowTracks>>> = Arc::new(Mutex::new(None));
+        let cache: Arc<RwLock<BTreeMap<WindowId, Arc<DecodedWindow>>>> =
+            Arc::new(RwLock::new(BTreeMap::new()));
         Ok(
             move |stripe: SubjectStripeId,
                   contig: warptile_core::ContigId,
                   pos: u32,
-                  mask: &mut [u64]| {
+                  mask: &mut [u64]|
+                  -> Result<(), CoreError> {
                 let (window, offset) = WindowId::from_linear_pos(contig, pos);
                 let off = u32::from(offset.0);
-                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.as_ref().is_none_or(|(w, _)| *w != window) {
+                let cached = {
+                    let guard = cache.read().unwrap_or_else(PoisonError::into_inner);
+                    guard.get(&window).map(Arc::clone)
+                };
+                let tracks = if let Some(hit) = cached {
+                    hit
+                } else {
                     let mut decoded = Vec::new();
                     for (file, start) in parts.iter() {
-                        if let Ok(tracks) = read_window(file, window) {
-                            for (idx, changes) in tracks {
-                                let track =
-                                    start.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
-                                let spans = covered_spans(&changes);
-                                if !spans.is_empty() {
-                                    decoded.push((track, spans));
-                                }
+                        for (idx, changes) in read_window(file, window)? {
+                            let track =
+                                start.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+                            let spans = covered_spans(&changes);
+                            if !spans.is_empty() {
+                                decoded.push((track, spans));
                             }
                         }
                     }
-                    *guard = Some((window, decoded));
-                }
-                if let Some((_, tracks)) = guard.as_ref() {
-                    for (track, spans) in tracks {
-                        let i = spans.partition_point(|&(_, end)| end <= off);
-                        if spans.get(i).is_some_and(|&(s, _)| s <= off)
-                            && let Some(words) = by_stripe_track.get(&(stripe, *track))
-                        {
-                            for &(w, bits) in words {
-                                if let Some(slot) = mask.get_mut(w) {
-                                    *slot |= bits;
-                                }
+                    let entry = Arc::new(decoded);
+                    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+                    if guard.len() >= MAX_CACHED_WINDOWS {
+                        guard.pop_first();
+                    }
+                    guard.insert(window, Arc::clone(&entry));
+                    entry
+                };
+                for (track, spans) in tracks.iter() {
+                    let i = spans.partition_point(|&(_, end)| end <= off);
+                    if spans.get(i).is_some_and(|&(s, _)| s <= off)
+                        && let Some(words) = by_stripe_track.get(&(stripe, *track))
+                    {
+                        for &(w, bits) in words {
+                            if let Some(slot) = mask.get_mut(w) {
+                                *slot |= bits;
                             }
                         }
                     }
                 }
+                Ok(())
             },
         )
     }

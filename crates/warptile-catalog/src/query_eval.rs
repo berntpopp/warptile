@@ -27,7 +27,7 @@ use crate::query_overlay::PlaneKind;
 #[path = "query_homref.rs"]
 mod homref;
 pub use homref::AssumeHomRef;
-pub(crate) use homref::apply_assume_hom_ref_all;
+pub(crate) use homref::{apply_assume_hom_ref_all, apply_assume_hom_ref_with_mask};
 
 /// Evidence of one modality at one locus. Subjects outside `active` are ignored.
 #[derive(Debug, Clone)]

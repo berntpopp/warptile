@@ -168,6 +168,96 @@ impl SampleMap {
     }
 }
 
+/// Returns the next unused `GlobalSubjectId` (`max(callsets, shredded) + 1`, or `1` if empty).
+pub(crate) fn next_subject_id(engine: &WarptileEngine) -> u64 {
+    let max_callset = engine
+        .callsets()
+        .map(|(_, c)| c.subject.0)
+        .max()
+        .unwrap_or(0);
+    let max_shredded = engine
+        .staged_snapshot()
+        .shredded_subjects
+        .iter()
+        .next_back()
+        .map_or(0, |s| s.0);
+    max_callset.max(max_shredded).saturating_add(1)
+}
+
+/// Immediately prunes superseded generation blobs when `--prune-superseded` is set (`#83.2`).
+pub(crate) async fn maybe_prune_superseded(
+    engine: &mut WarptileEngine,
+    prune: bool,
+    report: &mut serde_json::Value,
+) -> Result<(), CoreError> {
+    if !prune {
+        return Ok(());
+    }
+    let deleted_files = engine.clean_up_superseded().await?;
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("pruned_superseded_files".to_owned(), deleted_files.into());
+    }
+    Ok(())
+}
+
+/// Refuses to ingest duplicate copies of active sample names under new auto-incremented subject
+/// IDs when neither `--subject-id` nor `--samples` was explicitly provided (`#83.1`).
+///
+/// # Errors
+/// Returns [`CoreError::Storage`] naming the colliding sample and its existing subject ID.
+pub fn check_duplicate_active_sample_names(
+    engine: &WarptileEngine,
+    meta: &mut StoreMeta,
+    planned: &[PlannedCallset],
+    explicit_subject_id: bool,
+    map: Option<&SampleMap>,
+) -> Result<(), CoreError> {
+    if explicit_subject_id || map.is_some() {
+        return Ok(());
+    }
+    let incoming: BTreeSet<&str> = planned
+        .iter()
+        .map(|p| p.sample.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    meta.samples.load_names(&incoming)?;
+    let mut active_by_name: BTreeMap<&str, u64> = BTreeMap::new();
+    for (sid, entry) in meta.samples.iter() {
+        let name = entry.name();
+        if !incoming.contains(name) || active_by_name.contains_key(name) {
+            continue;
+        }
+        let has_active = engine
+            .callsets_for_subject(GlobalSubjectId(sid))
+            .into_iter()
+            .any(|id| {
+                engine
+                    .callset(id)
+                    .is_some_and(|c| c.status == CallsetStatus::Active)
+            });
+        if has_active {
+            active_by_name.insert(name, sid);
+        }
+    }
+    for p in planned {
+        if let Some(&existing_sid) = active_by_name.get(p.sample.as_str())
+            && existing_sid != p.subject.0
+        {
+            return Err(CoreError::Storage(format!(
+                "active sample {:?} already exists as subject {existing_sid}; refusing to ingest a \
+                 duplicate copy under new subject {} (pass --subject-id {existing_sid} or \
+                 --samples to attach another modality, or use replace / --keep-current / \
+                 --make-current); nothing was ingested",
+                p.sample, p.subject.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Fails if any planned callset could not be stored, so that no part of the batch is.
 ///
 /// # Errors
