@@ -514,24 +514,26 @@ mod tests {
     fn detects_fxn_second_hit_and_unphaseable_icr_isodisomy() {
         let proband = GlobalSubjectId(10);
         let mut tr = TrCatalog::new();
+        let mk = |length_bp, units, span_reads, meth_bps| {
+            Some(TrAlleleCall {
+                length_bp,
+                motif_counts: vec![units],
+                span_reads: Some(span_reads),
+                meth_bps: Some(meth_bps),
+                repcn: None,
+                ci_lo: None,
+                ci_hi: None,
+                ap_bps: None,
+            })
+        };
         let calls = vec![TrSampleCall {
             subject_id: proband,
             sample_name: "PROBAND".to_owned(),
-            alleles: vec![
-                Some(TrAlleleCall {
-                    length_bp: 27,
-                    motif_counts: vec![9],
-                    span_reads: Some(20),
-                    meth_bps: Some(1200),
-                }),
-                Some(TrAlleleCall {
-                    length_bp: 270,
-                    motif_counts: vec![90],
-                    span_reads: Some(18),
-                    meth_bps: Some(8500),
-                }),
-            ],
+            alleles: vec![mk(27, 9, 20, 1200), mk(270, 90, 18, 8500)],
             phased: true,
+            gq: None,
+            flags: crate::analytics_tr::TrCallFlags::PASS,
+            tralala_meta: String::new(),
         }];
         tr.loci.insert(
             "FXN_GAA".to_owned(),
@@ -544,6 +546,7 @@ mod tests {
                 motifs: vec!["GAA".to_owned()],
                 pathogenic_units: Some(66),
                 calls,
+                vntr_muts: Vec::new(),
             },
         );
 

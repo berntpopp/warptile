@@ -56,7 +56,7 @@ ci-check: quality
 # 10 workspace crates with zero overlap. A new CLI test file belongs to `test-cli-1`/`test-cli-2`
 # unless listed here.
 CLI_VERSION_TESTS := versions versions_locus versions_many
-CLI_SQL_TESTS := sql_provider_tests homref_issue70_tests
+CLI_SQL_TESTS := sql_provider_tests homref_issue70_tests tr_tralala_tests meth_v2_tests
 CLI_TESTS := $(sort $(filter-out $(CLI_VERSION_TESTS) $(CLI_SQL_TESTS),$(basename $(notdir $(wildcard crates/warptile-cli/tests/*.rs)))))
 CLI_TESTS_1 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 1')
 CLI_TESTS_2 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 0')
