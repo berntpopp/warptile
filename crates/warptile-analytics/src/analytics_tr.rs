@@ -452,12 +452,59 @@ impl TrCatalog {
         self.retain_subjects_where(|sid| keep.contains(&sid))
     }
 
+    /// Appends `other` into `self` in `O(|other|)` time without re-sorting per file; callers MUST
+    /// invoke [`Self::finalize_batch`] once after all files in a batch have been appended.
+    pub fn append_batch(&mut self, other: Self) {
+        for (trid, mut incoming) in other.loci {
+            if let Some(existing) = self.loci.get_mut(&trid) {
+                remap_incoming_motifs(&mut existing.motifs, &incoming.motifs, &mut incoming.calls);
+                existing.calls.extend(incoming.calls);
+                existing.vntr_muts.extend(incoming.vntr_muts);
+                existing.pathogenic_units =
+                    known_pathogenic_units(&existing.trid, &existing.motifs)
+                        .or(existing.pathogenic_units)
+                        .or(incoming.pathogenic_units);
+            } else {
+                self.loci.insert(trid, incoming);
+            }
+        }
+    }
+
+    /// Sorts and deduplicates per-locus `calls` (keeping the last call per `subject_id`) and
+    /// `vntr_muts` once after [`Self::append_batch`].
+    pub fn finalize_batch(&mut self) {
+        for locus in self.loci.values_mut() {
+            if locus.calls.len() > 1 {
+                let mut by_sub: BTreeMap<GlobalSubjectId, TrSampleCall> = BTreeMap::new();
+                for call in locus.calls.drain(..) {
+                    by_sub.insert(call.subject_id, call);
+                }
+                locus.calls = by_sub.into_values().collect();
+            }
+            if locus.vntr_muts.len() > 1 {
+                locus.vntr_muts.sort_by(|a, b| {
+                    a.subject_id
+                        .cmp(&b.subject_id)
+                        .then_with(|| a.pos_0based.cmp(&b.pos_0based))
+                });
+                locus.vntr_muts.dedup();
+            }
+        }
+    }
+
     /// Merges `other` into `self`, remapping incoming per-motif counts by canonical motif onto
     /// the union motif list so cross-caller merges never misalign motif indices.
+    ///
+    /// Replaces both calls and `<VNTRMUT>` entries for any re-ingested subject.
     pub fn merge(&mut self, other: Self) {
         for (trid, mut incoming) in other.loci {
             if let Some(existing) = self.loci.get_mut(&trid) {
                 remap_incoming_motifs(&mut existing.motifs, &incoming.motifs, &mut incoming.calls);
+                let mut incoming_subjects: BTreeSet<GlobalSubjectId> =
+                    incoming.calls.iter().map(|c| c.subject_id).collect();
+                for m in &incoming.vntr_muts {
+                    incoming_subjects.insert(m.subject_id);
+                }
                 let mut by_sub: BTreeMap<GlobalSubjectId, TrSampleCall> = existing
                     .calls
                     .drain(..)
@@ -467,6 +514,9 @@ impl TrCatalog {
                     by_sub.insert(call.subject_id, call);
                 }
                 existing.calls = by_sub.into_values().collect();
+                existing
+                    .vntr_muts
+                    .retain(|m| !incoming_subjects.contains(&m.subject_id));
                 if !incoming.vntr_muts.is_empty() {
                     existing.vntr_muts.extend(incoming.vntr_muts);
                     existing.vntr_muts.sort_by(|a, b| {

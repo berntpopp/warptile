@@ -397,27 +397,20 @@ async fn run_ingest(args: &TrIngestArgs) -> Result<Value, CoreError> {
             }
             ingested_calls = ingested_calls.saturating_add(incoming.total_calls());
             for (trid, mut locus) in incoming.loci {
-                if let Some(canon) = meta.contigs.name_of(locus.contig_id) {
+                let cid = locus.contig_id;
+                if let Some(canon) = meta.contigs.name_of(cid) {
                     canon.clone_into(&mut locus.contig);
                 }
                 let mut single = TrCatalog::new();
                 single.loci.insert(trid, locus);
-                by_contig
-                    .entry(
-                        single
-                            .loci
-                            .values()
-                            .next()
-                            .map_or(ContigId(0), |l| l.contig_id),
-                    )
-                    .or_default()
-                    .merge(single);
+                by_contig.entry(cid).or_default().append_batch(single);
             }
         }
 
         let ingested_loci: usize = by_contig.values().map(TrCatalog::len).sum();
         let mut touched_counts: BTreeMap<ContigId, (usize, usize)> = BTreeMap::new();
-        for (cid, part) in by_contig {
+        for (cid, mut part) in by_contig {
+            part.finalize_batch();
             let path = tr_shard_path(&meta, cid);
             let mut shard = load_tr_shard(&path, keyring.as_deref())?;
             shard.merge(part);

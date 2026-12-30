@@ -8,7 +8,7 @@ use std::time::Instant;
 use clap::Args;
 use serde_json::{Value, json};
 use warptile_analytics::{TrTrioOptions, Trio, TrioPlan};
-use warptile_core::{ContigPloidyKind, CoreError, GlobalSubjectId, ParIntervals};
+use warptile_core::{ContigPloidyKind, CoreError, GlobalSubjectId};
 
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
@@ -119,7 +119,7 @@ pub(super) async fn run_trios(args: &TrTriosArgs) -> Result<Value, CoreError> {
     catalog.hydrate_sample_names(|sid| Some(name_of(&meta, sid)));
 
     let kinds = meta.contigs.ploidy_kind_map();
-    let par = ParIntervals::grch38();
+    let par = engine.par_intervals();
     let opts = TrTrioOptions {
         trid: args.trid.clone(),
         contig_id,

@@ -362,4 +362,48 @@ chr4\t39350044\t.\tT\t<TR>\t.\tPASS\tTRID=CANVAS_RFC1;END=39350100;MOTIFS=AAAAG;
     let from_v1 = TrCatalog::decode(&bytes_v1).unwrap();
     assert_eq!(from_v1.len(), 3);
     assert_eq!(from_v1.loci["HD_HTT"].start_0based, 3_074_876);
+
+    // M2 regression: re-ingesting PROBAND without `<VNTRMUT>` must drop PROBAND's stale VNTRMUT.
+    let corrected_proband = parse_trgt_vcf(
+        "##fileformat=VCFv4.2\n##source=tralala-0.4.0\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPROBAND\n\
+         chr4\t3074876\t.\tG\t<TR>\t.\tPASS\tTRID=HD_HTT;END=3074933;MOTIFS=CAG\tGT:REPCN\t1|2:18/45\n",
+        &|_| Ok(GlobalSubjectId(1)),
+        &|_| Ok(ContigId(4)),
+    )
+    .unwrap();
+    let mut merged = cat.clone();
+    merged.merge(corrected_proband);
+    assert!(
+        merged.loci["HD_HTT"].vntr_muts.is_empty(),
+        "re-ingested subject must drop stale VNTRMUT entries"
+    );
+
+    // M1 regression: `append_batch` + `finalize_batch` sorts once and preserves all calls.
+    let s1 = parse_trgt_vcf(
+        "##fileformat=VCFv4.2\n##source=tralala-0.4.0\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS2\n\
+         chr4\t3074876\t.\tG\t<TR>\t.\tPASS\tTRID=HD_HTT;END=3074933;MOTIFS=CAG\tGT:REPCN\t1|1:20/20\n",
+        &|_| Ok(GlobalSubjectId(2)),
+        &|_| Ok(ContigId(4)),
+    )
+    .unwrap();
+    let s2 = parse_trgt_vcf(
+        "##fileformat=VCFv4.2\n##source=tralala-0.4.0\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+         chr4\t3074876\t.\tG\t<TR>\t.\tPASS\tTRID=HD_HTT;END=3074933;MOTIFS=CAG\tGT:REPCN\t1|1:18/18\n",
+        &|_| Ok(GlobalSubjectId(1)),
+        &|_| Ok(ContigId(4)),
+    )
+    .unwrap();
+    let mut batch = TrCatalog::new();
+    batch.append_batch(s1);
+    batch.append_batch(s2);
+    batch.finalize_batch();
+    let ids: Vec<u64> = batch.loci["HD_HTT"]
+        .calls
+        .iter()
+        .map(|c| c.subject_id.0)
+        .collect();
+    assert_eq!(ids, vec![1, 2]);
 }
