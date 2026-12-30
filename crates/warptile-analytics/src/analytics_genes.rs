@@ -1,18 +1,8 @@
-//! Tests of all rare alleles of a gene together: a burden test, SKAT and ACAT-V, and their
-//! combination.
+//! Gene-level rare-variant tests: burden, SKAT, ACAT-V, SKAT-O, STAAR-O, and Cauchy omnibus.
 //!
-//! - **Burden**: the largest dosage over the alleles is tested like the dosage of one allele. It has
-//!   power if most alleles act in the same direction, and it gives an effect size.
-//! - **SKAT** (Wu et al. 2011): the weighted sum of squared scores. It allows opposite effects.
-//! - **ACAT-V** (Liu et al. 2019): combines the p-values of the alleles. It has power if few of them
-//!   matter.
-//!
-//! Alleles with few copies are collapsed into one marker for SKAT and ACAT-V, as in SAIGE-GENE+
-//! (Zhou et al. 2022), because their scores are far from normal. For case-control traits the
-//! variance of each marker is that implied by Firth's test (as SPA does in Zhao et al. 2020), and the
-//! null distribution of SKAT has the variance that follows from the kurtosis of the trait, as in Lee
-//! et al. (2012). Without this, few cases make rejections several times too frequent. All work is in
-//! proportion to the carriers.
+//! Alleles with few copies collapse into one marker for SKAT/ACAT-V (SAIGE-GENE+, Zhou et al.
+//! 2022). Case-control markers use Firth/SPA variance calibration and Lee et al. (2012) kurtosis
+//! adjustment; all work scales with carriers.
 
 use std::collections::BTreeSet;
 
@@ -118,16 +108,12 @@ pub struct GenePlan {
 }
 
 impl GenePlan {
-    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, treating all subjects as
-    /// contig-wide phased (callsets with no explicit `PS`/`PSL`/`PID` headers, `#71` B2 + M1).
+    /// Enables contig-wide `PhasePlane` loading for `--recessive-compound-het` (`#71`).
     pub fn enable_contig_wide_phase_all(&mut self) {
         self.phase_mode = GenePhaseMode::ContigWideAll;
     }
 
-    /// Enables tile `PhasePlane` loading for `--recessive-compound-het`, assigning the contig-wide
-    /// phase-set sentinel ONLY to subjects in `subjects` (those whose active callsets declare no
-    /// `PS`/`PSL`/`PID` headers; subjects with explicit `PS` headers remain unphased here so
-    /// cross-`PS` `0|1` pairs are never falsely excluded as cis, `#71` B2 + M1).
+    /// Enables contig-wide `PhasePlane` loading only for `subjects` without explicit `PS` (`#71`).
     pub fn enable_contig_wide_phase(&mut self, subjects: BTreeSet<GlobalSubjectId>) {
         self.phase_mode = if subjects.is_empty() {
             GenePhaseMode::Off
@@ -293,14 +279,27 @@ pub(crate) fn gene_alleles(
 }
 
 impl GeneAllele {
-    /// Frequency among all subjects of the plan with a genotype.
+    /// Frequency among the tested subjects of the plan with a genotype (`#82.1`).
     #[must_use]
     pub fn frequency(&self, plan: &GenePlan) -> f64 {
-        let without = self.missing.len().saturating_add(self.absent.len());
-        let called = plan.index.subjects.len().saturating_sub(without);
-        let number = called.saturating_mul(2).saturating_sub(self.haploid.len());
-        let copies: u64 = self.carriers.iter().map(|c| u64::from(c.1)).sum();
-        u64_to_f64(copies) / u64_to_f64(u64::try_from(number).unwrap_or(u64::MAX)).max(1.0)
+        let ok = |s: u32| plan.traits.is_empty() || plan.traits.iter().any(|t| t.y(s).is_some());
+        let n = (0..plan.index.subjects.len())
+            .filter(|&i| u32::try_from(i).is_ok_and(ok))
+            .count();
+        let miss = self.missing.iter().filter(|m| ok(m.0)).count();
+        let abs = self.absent.iter().filter(|&&s| ok(s)).count();
+        let hap = self.haploid.iter().filter(|&&s| ok(s)).count();
+        let num = n
+            .saturating_sub(miss + abs)
+            .saturating_mul(2)
+            .saturating_sub(hap);
+        let ac: u64 = self
+            .carriers
+            .iter()
+            .filter(|c| ok(c.0))
+            .map(|c| u64::from(c.1))
+            .sum();
+        u64_to_f64(ac) / u64_to_f64(u64::try_from(num).unwrap_or(u64::MAX)).max(1.0)
     }
 }
 
@@ -393,18 +392,18 @@ impl<'a> Fitted<'a> {
                 0.0
             };
         }
-        let null = out.null();
         let mut sum_k4 = 0.0_f64;
-        for (id, (&weight, &precision)) in null.weight.iter().zip(null.precisions()).enumerate() {
-            if precision <= 0.0 {
-                continue;
-            }
-            if let Ok(s) = u32::try_from(id)
-                && out.group(s).is_some()
-            {
+        for (id, (&w, &p)) in out
+            .null()
+            .weight
+            .iter()
+            .zip(out.null().precisions())
+            .enumerate()
+        {
+            if p > 0.0 && u32::try_from(id).ok().and_then(|s| out.group(s)).is_some() {
                 sum_k4 += match of.kind {
-                    TraitKind::CaseControl => weight * 6.0_f64.mul_add(-weight, 1.0),
-                    TraitKind::Quantitative => out.kurtosis * precision * precision,
+                    TraitKind::CaseControl => w * 6.0_f64.mul_add(-w, 1.0),
+                    TraitKind::Quantitative => out.kurtosis * p * p,
                 };
             }
         }

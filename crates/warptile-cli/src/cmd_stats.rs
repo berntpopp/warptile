@@ -16,8 +16,10 @@ use warptile_core::{
 use warptile_io::ContigRegistry;
 
 use crate::annotation_layer::AnnotationLayer;
+use crate::args_filter::FilterArgs;
 use crate::args_stats::{StatsArgs, StatsFormatArg};
 use crate::cmd_analytics::{finish, set};
+use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_stats_io::{
@@ -27,7 +29,7 @@ use crate::cmd_stats_io::{
 };
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
-use crate::selection::{DEFAULT_ANNOTATION, chosen_samples, with_groups};
+use crate::selection::{DEFAULT_ANNOTATION, SelectedAlleles, Tested, chosen_samples, with_groups};
 use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
 use crate::subject_table::SEX;
@@ -98,8 +100,41 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
     let groups = resolve_groups(args, &subjects, &engine, &mut meta)?;
     let private_group = resolve_private_group(args, &subjects, &groups, &engine, &mut meta)?;
 
-    // Resolve region/BED, set-list, gene, and consequence filters.
-    let region_filter = RegionFilter::parse(&args.regions, args.bed.as_deref(), &meta)?;
+    // Resolve region/BED, --exclude-bed, --where, --min-depth, set-list, gene, and consequence filters.
+    let region_filter = RegionFilter::parse_with_exclude(
+        &args.regions,
+        args.bed.as_deref(),
+        args.exclude_bed.as_deref(),
+        &meta,
+    )?;
+    let depth = args
+        .min_depth
+        .map(|d| depth_filter(&meta, d, subjects.iter().copied()))
+        .transpose()?;
+    let selected = if args.expression.is_some() {
+        let filter_args = FilterArgs {
+            expression: args.expression.clone(),
+            group: args.group.clone(),
+            define: Vec::new(),
+            definitions: Vec::new(),
+        };
+        let tested_ctx = args.min_depth.map(|d| Tested {
+            everyone: subjects.clone(),
+            by_status: None,
+            min_depth: Some(d),
+            technology: modality,
+        });
+        SelectedAlleles::find(
+            &filter_args,
+            args.annotation.as_deref(),
+            warptile_analytics::GwasRegion::default(),
+            tested_ctx.as_ref(),
+            &engine,
+            &mut meta,
+        )?
+    } else {
+        None
+    };
     let set_list_alleles: Option<BTreeSet<AlleleUid>> = match &args.set_list {
         Some(path) => Some(load_set_list_alleles(path, &args.genes, &mut meta)?),
         None => None,
@@ -168,6 +203,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         rejected_calls,
         rejected_ref_intervals,
         rejected_sites,
+        depth_filter: depth,
     };
 
     let need_consequence = args.by_consequence || !wanted_cons.is_empty();
@@ -178,13 +214,17 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
         && config.private_group.is_none()
         && config.zygosity.is_none()
         && config.rejected_calls.is_none()
-        && config.rejected_ref_intervals.is_none();
+        && config.rejected_ref_intervals.is_none()
+        && config.depth_filter.is_none();
 
     // Stream window site metadata in bounded batches (`threads * 16`) so peak RAM stays O(batch).
     let report = {
         let contigs = meta.contigs.clone();
         let mut region_sites = meta.region_sites()?;
-        let windows_vec = region_filter.admitted_windows(&region_sites, &contigs);
+        let mut windows_vec = region_filter.admitted_windows(&region_sites, &contigs);
+        if let Some(sel) = selected.as_ref().map(SelectedAlleles::by_window) {
+            windows_vec.retain(|w| sel.contains_key(w));
+        }
         let batch_windows = rayon::current_num_threads()
             .saturating_mul(STATS_WINDOWS_PER_THREAD)
             .max(1);
@@ -197,6 +237,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
                     &mut region_sites,
                     chunk,
                     &region_filter,
+                    selected.as_ref().map(SelectedAlleles::by_window),
                     set_list_alleles.as_ref(),
                     &wanted_genes,
                     &wanted_cons,
@@ -368,6 +409,7 @@ fn build_window_chunk(
     region_sites: &mut RegionSites<'_>,
     chunk: &[WindowId],
     region_filter: &RegionFilter,
+    where_alleles: Option<&warptile_analytics::AllelesByWindow>,
     set_list_alleles: Option<&BTreeSet<AlleleUid>>,
     wanted_genes: &BTreeSet<String>,
     wanted_cons: &BTreeSet<String>,
@@ -415,8 +457,14 @@ fn build_window_chunk(
             None
         };
 
+        let where_win = where_alleles.and_then(|m| m.get(&window));
         let mut sites = Vec::new();
         for (idx, site) in decoded_sites.iter().enumerate() {
+            if let Some(allowed) = where_win
+                && !allowed.contains(&site.allele_uid)
+            {
+                continue;
+            }
             if !region_filter.matches(window.contig, site.pos_0based, site_span(site)) {
                 continue;
             }

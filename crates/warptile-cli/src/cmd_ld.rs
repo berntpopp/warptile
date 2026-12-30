@@ -18,6 +18,7 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 use crate::args_pca::{CommonSiteArgs, LdArgs, LdMatrixFormatArg};
 use crate::cmd_analytics::{finish, region, set};
 use crate::cmd_clump::run_clump;
+use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::write_file;
 use crate::cmd_write::open_store_for_query;
@@ -26,7 +27,7 @@ use crate::dosage_use::warn_if_unused;
 use crate::pca_loadings::CHOICE;
 use crate::relatives_input::read_keep;
 use crate::sample_lookup::SampleLookup;
-use crate::selection::{SelectedAlleles, chosen_samples};
+use crate::selection::{SelectedAlleles, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
 
 fn bad(what: &str) -> CoreError {
@@ -225,12 +226,29 @@ pub async fn run_ld(args: &LdArgs) -> Result<serde_json::Value, CoreError> {
     let region: GwasRegion = region((&args.contig, None, None), &meta)?;
     let modality = args.sites.modality.map(ModalitySlot::from);
     let mut plan = SitePlan::new(those(&subjects, &kept, true), modality)?;
+    if let Some(depth) = args.sites.min_depth {
+        let filter = depth_filter(&meta, depth, plan.subjects().iter().copied())?;
+        plan.require_depth(filter);
+    }
     if let Some(table) = &args.clumping.clump {
         plan.restrict(region, None);
         let result = run_clump(table, args, plan, &engine, &mut meta)?;
         return Ok(finish(result, started, engine.range_fetch_stats()));
     }
-    let selected = SelectedAlleles::find(&args.filter, None, region, None, &engine, &mut meta)?;
+    let tested_ctx = args.sites.min_depth.map(|d| Tested {
+        everyone: plan.subjects().to_vec(),
+        by_status: None,
+        min_depth: Some(d),
+        technology: modality,
+    });
+    let selected = SelectedAlleles::find(
+        &args.filter,
+        None,
+        region,
+        tested_ctx.as_ref(),
+        &engine,
+        &mut meta,
+    )?;
     plan.restrict(region, selected.as_ref().map(|s| s.by_window().clone()));
     if let Some(matrix_path) = &args.matrix.export_matrix {
         let mut result = export_ld_matrix(matrix_path, args, &plan, &engine, &mut meta)?;

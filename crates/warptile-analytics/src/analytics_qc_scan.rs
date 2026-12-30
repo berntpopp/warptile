@@ -3,7 +3,9 @@
 use warptile_core::{AlleleUid, ContigId, ContigPloidyKind};
 
 use super::is_mendel_error;
-use super::types::{KinshipAcc, QcOptions, QcSiteMetrics, RohTracker, exact_hwe_mid_p, f64_u64};
+use super::types::{
+    KinshipAcc, QcOptions, QcSiteMetrics, RohTracker, exact_hwe_mid_p, f64_u64, fisher_exact_2x2,
+};
 use crate::analytics_stats_count::types::{
     GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR,
 };
@@ -79,18 +81,35 @@ impl QcScanState<'_> {
             let diploid_contig =
                 matches!(kind, ContigPloidyKind::Autosome | ContigPloidyKind::ChrX);
             let non_par_x = kind == ContigPloidyKind::ChrX && !in_par;
+            let n_groups = self.options.group_names.len();
+            let subj_groups = self.options.subject_groups.as_deref();
             for a in group {
                 let (mut n_called, mut n_miss) = (0_u64, 0_u64);
                 let (mut dip_hom_ref, mut dip_het, mut dip_hom_alt) = (0_u64, 0_u64, 0_u64);
+                let mut g_called = vec![0_u64; n_groups];
+                let mut g_miss = vec![0_u64; n_groups];
                 for (sidx, &s) in a.gt.iter().enumerate() {
                     if (s & GT_ABSENT) != 0 {
                         continue;
                     }
+                    let gid = subj_groups
+                        .and_then(|g| g.get(sidx).copied().flatten())
+                        .and_then(|g| usize::try_from(g).ok());
                     if (s & GT_MISSING) != 0 {
                         n_miss = n_miss.saturating_add(1);
+                        if let Some(g) = gid
+                            && let Some(slot) = g_miss.get_mut(g)
+                        {
+                            *slot = slot.saturating_add(1);
+                        }
                         continue;
                     }
                     n_called = n_called.saturating_add(1);
+                    if let Some(g) = gid
+                        && let Some(slot) = g_called.get_mut(g)
+                    {
+                        *slot = slot.saturating_add(1);
+                    }
                     let hwe_eligible = is_diploid_non_star(s)
                         && (!non_par_x || self.is_female_x.get(sidx).copied().unwrap_or(false));
                     if hwe_eligible {
@@ -101,6 +120,45 @@ impl QcScanState<'_> {
                         }
                     }
                 }
+                let (group_call_rates, max_call_rate_diff, diff_miss_p) = if n_groups > 0 {
+                    let rates: Vec<f64> = g_called
+                        .iter()
+                        .zip(&g_miss)
+                        .map(|(&c, &m)| {
+                            let d = c.saturating_add(m);
+                            if d > 0 {
+                                f64_u64(c) / f64_u64(d)
+                            } else {
+                                f64::NAN
+                            }
+                        })
+                        .collect();
+                    let mut max_diff: Option<f64> = None;
+                    let mut min_p: Option<f64> = None;
+                    for i in 0..n_groups {
+                        let ci = g_called.get(i).copied().unwrap_or(0);
+                        let mi = g_miss.get(i).copied().unwrap_or(0);
+                        if ci.saturating_add(mi) == 0 {
+                            continue;
+                        }
+                        let ri = rates.get(i).copied().unwrap_or(f64::NAN);
+                        for j in (i + 1)..n_groups {
+                            let cj = g_called.get(j).copied().unwrap_or(0);
+                            let mj = g_miss.get(j).copied().unwrap_or(0);
+                            if cj.saturating_add(mj) == 0 {
+                                continue;
+                            }
+                            let rj = rates.get(j).copied().unwrap_or(f64::NAN);
+                            let diff = (ri - rj).abs();
+                            max_diff = Some(max_diff.map_or(diff, |prev| prev.max(diff)));
+                            let p = fisher_exact_2x2(ci, mi, cj, mj);
+                            min_p = Some(min_p.map_or(p, |prev| prev.min(p)));
+                        }
+                    }
+                    (rates, max_diff, min_p)
+                } else {
+                    (Vec::new(), None, None)
+                };
                 let denom = n_called.saturating_add(n_miss);
                 let dip_called = dip_hom_ref
                     .saturating_add(dip_het)
@@ -141,6 +199,9 @@ impl QcScanState<'_> {
                     n_hom_alt: dip_hom_alt,
                     hwe_mid_p,
                     inbreeding_f: site_f,
+                    group_call_rates,
+                    max_call_rate_diff,
+                    diff_miss_p,
                 });
             }
         }

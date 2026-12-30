@@ -149,6 +149,66 @@ impl NumberTest<f64> {
     }
 }
 
+/// A numeric expression evaluated to `f64` for operand-vs-operand or `abs(a - b)` comparisons.
+#[derive(Debug, Clone)]
+pub(super) enum NumericExpr {
+    Field(NumberField),
+    Column(usize),
+    Count(usize),
+    Fraction(usize),
+    GroupNumber(usize, GroupNumber),
+    AbsDiff(Box<Self>, Box<Self>),
+}
+
+impl NumericExpr {
+    fn cost(&self) -> u8 {
+        match self {
+            Self::Field(NumberField::Pos) => 0,
+            Self::Column(_) => 1,
+            Self::Field(_) => 2,
+            Self::Count(_) | Self::Fraction(_) | Self::GroupNumber(..) => 3,
+            Self::AbsDiff(a, b) => a.cost().max(b.cost()),
+        }
+    }
+
+    fn uses_annotation(&self) -> bool {
+        match self {
+            Self::Column(_) => true,
+            Self::AbsDiff(a, b) => a.uses_annotation() || b.uses_annotation(),
+            _ => false,
+        }
+    }
+
+    fn uses_hets_or_homs(&self) -> bool {
+        match self {
+            Self::Field(NumberField::Hets | NumberField::Homs) => true,
+            Self::AbsDiff(a, b) => a.uses_hets_or_homs() || b.uses_hets_or_homs(),
+            _ => false,
+        }
+    }
+
+    /// Evaluates to `None` when genotype counts are not yet available or still open.
+    fn eval<S: SiteValues + ?Sized>(&self, row: &Row<'_, S>) -> Option<f64> {
+        match self {
+            Self::Field(field) => Some(field.value(row.site)),
+            Self::Column(field) => Some(f64::from(row.site.number(*field))),
+            Self::Count(test) => {
+                let c = row.counts?.get(*test)?;
+                (c.open == 0).then(|| f64::from(c.holds))
+            }
+            Self::Fraction(test) => {
+                let c = row.counts?.get(*test)?;
+                (c.open == 0).then(|| f64::from(c.holds) / f64::from(c.with_locus))
+            }
+            Self::GroupNumber(test, number) => {
+                let c = row.counts?.get(*test)?;
+                (c.open == 0).then(|| number.value(&c.alleles))
+            }
+            Self::AbsDiff(a, b) => Some((a.eval(row)? - b.eval(row)?).abs()),
+        }
+    }
+}
+
 /// A condition without parts. Texts of the annotation are compared once, for tables by index.
 #[derive(Debug, Clone)]
 pub(super) enum Leaf {
@@ -174,6 +234,10 @@ pub(super) enum Leaf {
     Fraction(usize, NumberTest<f64>),
     /// About the alleles of a sample test.
     GroupNumber(usize, GroupNumber, NumberTest<f64>),
+    /// Compound numeric expression compared with a literal (`abs(a - b) <= 0.05`).
+    NumericCompare(NumericExpr, NumberTest<f64>),
+    /// Comparison between two numeric expressions (`af(cases) > af(controls)`).
+    CompareExpr(NumericExpr, Op, NumericExpr),
     Never,
 }
 
@@ -281,7 +345,11 @@ impl Filter {
                     | Leaf::TextMissing(_)
                     | Leaf::Gene(..)
                     | Leaf::Effect(..)
-            )
+            ) || match leaf {
+                Leaf::NumericCompare(expr, _) => expr.uses_annotation(),
+                Leaf::CompareExpr(a, _, b) => a.uses_annotation() || b.uses_annotation(),
+                _ => false,
+            }
         })
     }
 
@@ -292,7 +360,11 @@ impl Filter {
                 leaf,
                 Leaf::Number(NumberField::Hets | NumberField::Homs, _)
                     | Leaf::NumberMissing(NumberField::Hets | NumberField::Homs)
-            )
+            ) || match leaf {
+                Leaf::NumericCompare(expr, _) => expr.uses_hets_or_homs(),
+                Leaf::CompareExpr(a, _, b) => a.uses_hets_or_homs() || b.uses_hets_or_homs(),
+                _ => false,
+            }
         })
     }
 
@@ -343,7 +415,7 @@ fn by_index<T: Copy>(table: &[T], index: u32) -> Option<T> {
 impl Leaf {
     /// Rank by what has to be read: the annotation is there with the sites, then come the stored
     /// counts, and last the genotypes.
-    const fn cost(&self) -> u8 {
+    fn cost(&self) -> u8 {
         match self {
             Self::Number(NumberField::Pos, _)
             | Self::NumberMissing(NumberField::Pos)
@@ -351,6 +423,8 @@ impl Leaf {
             | Self::Chrom(_) => 0,
             Self::Number(..) | Self::NumberMissing(_) => 2,
             Self::Count(..) | Self::Fraction(..) | Self::GroupNumber(..) => 3,
+            Self::NumericCompare(expr, _) => expr.cost(),
+            Self::CompareExpr(a, _, b) => a.cost().max(b.cost()),
             _ => 1,
         }
     }
@@ -415,6 +489,19 @@ impl Leaf {
                 }
                 let bounds = site.bounds(*test).and_then(|bounds| number.within(bounds));
                 bounds.map_or(Outcomes::ANY, |[first, last]| limit.between(first, last))
+            }
+            Self::NumericCompare(expr, limit) => expr
+                .eval(row)
+                .map_or(Outcomes::ANY, |val| limit.outcome(val)),
+            Self::CompareExpr(left, op, right) => {
+                let (Some(l), Some(r)) = (left.eval(row), right.eval(row)) else {
+                    return Outcomes::ANY;
+                };
+                if l.is_nan() || r.is_nan() {
+                    Outcomes::UNKNOWN
+                } else {
+                    Outcomes::of(op.holds(l, r))
+                }
             }
             Self::Never => Outcomes::FALSE,
         }

@@ -73,6 +73,10 @@ pub struct ExportArgs {
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.
     #[arg(long)]
     pub bitround: Option<u8>,
+    /// Treat genotypes at positions with fewer reads (`.wcov` coverage track) as missing when
+    /// evaluating `--where` and cohort export filters.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
 }
 
 /// Sibling index selector for `--write-index` on `warptile export`.

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::definitions::{Definition, parse_all};
 use super::error::{FilterError, Problem};
-use super::evaluate::{Filter, Leaf, NumberField, NumberTest, SampleTest, Tree};
+use super::evaluate::{Filter, Leaf, NumberField, NumberTest, NumericExpr, SampleTest, Tree};
 use super::genotype::CallCondition;
 use super::lexer::is_number;
 use super::outcomes::Outcomes;
@@ -319,30 +319,111 @@ impl<'a> Checker<'a> {
         Ok(field)
     }
 
+    fn numeric_expr(&mut self, operand: &Operand) -> Result<NumericExpr, FilterError> {
+        match operand {
+            Operand::Field(name) => match self.field(name)? {
+                Field::Number(field) => Ok(NumericExpr::Field(field)),
+                Field::Column(col) => Ok(NumericExpr::Column(col)),
+                _ => self.fail(Problem::new(
+                    name.at,
+                    format!("{name} is not a numeric field"),
+                )),
+            },
+            Operand::Count(samples) => Ok(NumericExpr::Count(self.samples(samples)?)),
+            Operand::Fraction(samples) => Ok(NumericExpr::Fraction(self.samples(samples)?)),
+            Operand::Number(number, group, technology) => {
+                let test = self.genotypes_of(group, technology.as_ref(), *number)?;
+                Ok(if *number == GroupNumber::CallRate {
+                    NumericExpr::Fraction(test)
+                } else {
+                    NumericExpr::GroupNumber(test, *number)
+                })
+            }
+            Operand::AbsDiff(a, b) => Ok(NumericExpr::AbsDiff(
+                Box::new(self.numeric_expr(a)?),
+                Box::new(self.numeric_expr(b)?),
+            )),
+        }
+    }
+
+    fn numeric_field_rhs(&self, value: &Value) -> Option<NumericExpr> {
+        if value.quoted || is_number(&value.text) {
+            return None;
+        }
+        match self.find(&value.text)? {
+            Field::Number(field) => Some(NumericExpr::Field(field)),
+            Field::Column(col) => Some(NumericExpr::Column(col)),
+            _ => None,
+        }
+    }
+
+    fn compare_numeric_or_literal(
+        &mut self,
+        lhs: NumericExpr,
+        op: Op,
+        value: &Value,
+        literal_leaf: impl FnOnce(NumberTest<f64>) -> Leaf,
+    ) -> Result<Tree, FilterError> {
+        if let Some(rhs) = self.numeric_field_rhs(value) {
+            return Ok(self.leaf(Leaf::CompareExpr(lhs, op, rhs)));
+        }
+        let limit = NumberTest::Compare(op, self.number(value)?);
+        Ok(self.leaf(literal_leaf(limit)))
+    }
+
     fn simple(&mut self, node: &Node) -> Result<Tree, FilterError> {
         match node {
+            Node::CompareOperands(left, op, right) => {
+                let l = self.numeric_expr(left)?;
+                let r = self.numeric_expr(right)?;
+                Ok(self.leaf(Leaf::CompareExpr(l, *op, r)))
+            }
+            Node::Compare(Operand::AbsDiff(a, b), op, value) => {
+                let expr = self.numeric_expr(&Operand::AbsDiff(a.clone(), b.clone()))?;
+                self.compare_numeric_or_literal(expr.clone(), *op, value, |limit| {
+                    Leaf::NumericCompare(expr, limit)
+                })
+            }
             Node::Compare(Operand::Field(name), op, value) => {
                 let field = self.field(name)?;
+                if let Some(rhs) = self.numeric_field_rhs(value) {
+                    let lhs = match field {
+                        Field::Number(f) => Some(NumericExpr::Field(f)),
+                        Field::Column(c) => Some(NumericExpr::Column(c)),
+                        _ => None,
+                    };
+                    if let Some(lhs) = lhs {
+                        return Ok(self.leaf(Leaf::CompareExpr(lhs, *op, rhs)));
+                    }
+                }
                 self.compare(field, name, *op, value)
             }
             Node::Compare(Operand::Count(samples), op, value) => {
-                let limit = NumberTest::Compare(*op, self.number(value)?);
                 let test = self.samples(samples)?;
-                Ok(self.leaf(Leaf::Count(test, limit)))
+                self.compare_numeric_or_literal(NumericExpr::Count(test), *op, value, |l| {
+                    Leaf::Count(test, l)
+                })
             }
             Node::Compare(Operand::Fraction(samples), op, value) => {
-                let limit = NumberTest::Compare(*op, self.number(value)?);
                 let test = self.samples(samples)?;
-                Ok(self.leaf(Leaf::Fraction(test, limit)))
+                self.compare_numeric_or_literal(NumericExpr::Fraction(test), *op, value, |l| {
+                    Leaf::Fraction(test, l)
+                })
             }
             Node::Compare(Operand::Number(number, group, technology), op, value) => {
-                let limit = NumberTest::Compare(*op, self.number(value)?);
                 let test = self.genotypes_of(group, technology.as_ref(), *number)?;
-                Ok(self.leaf(if *number == GroupNumber::CallRate {
-                    Leaf::Fraction(test, limit)
+                let lhs = if *number == GroupNumber::CallRate {
+                    NumericExpr::Fraction(test)
                 } else {
-                    Leaf::GroupNumber(test, *number, limit)
-                }))
+                    NumericExpr::GroupNumber(test, *number)
+                };
+                self.compare_numeric_or_literal(lhs, *op, value, |limit| {
+                    if *number == GroupNumber::CallRate {
+                        Leaf::Fraction(test, limit)
+                    } else {
+                        Leaf::GroupNumber(test, *number, limit)
+                    }
+                })
             }
             Node::Between(low, first, name, second, high) => {
                 let field = self.field(name)?;

@@ -49,6 +49,13 @@ pub struct QcArgs {
     /// Restrict QC to variants overlapping this `BED` file (plain or `.gz`) or stored region set.
     #[arg(long, value_name = "BED|NAME")]
     pub bed: Option<String>,
+    /// Exclude variants overlapping this `BED` file (plain or `.gz`) or stored region set.
+    #[arg(long, value_name = "BED|NAME")]
+    pub exclude_bed: Option<String>,
+    /// Stratify QC by a sample-table column (e.g. `cohort`, `batch`), emitting per-group
+    /// summaries and exact Fisher differential-missingness p-values per site.
+    #[arg(long, value_name = "COLUMN")]
+    pub group_by: Option<String>,
     /// Include unplaced/decoy contigs (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`) in autosomal
     /// QC metrics instead of restricting autosomal QC to primary autosomes (`1..=22`).
     #[arg(long, default_value_t = false)]
@@ -78,6 +85,9 @@ pub struct QcArgs {
     /// Treat homozygous-reference genotypes with a quality below this value as missing.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Treat genotypes at positions with fewer reads (`.wcov` coverage track) as missing.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
     /// Optional sequencing/assay modality filter.
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,

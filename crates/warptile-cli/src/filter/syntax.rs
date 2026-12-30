@@ -7,9 +7,9 @@ use super::lexer::{is_file_char, is_number, is_word_char};
 /// Words that have a meaning wherever they stand.
 pub(super) const RESERVED: [&str; 4] = ["and", "or", "not", "in"];
 /// Words that have a meaning before an opening parenthesis.
-pub(super) const FUNCTIONS: [&str; 13] = [
+pub(super) const FUNCTIONS: [&str; 14] = [
     "missing", "rare", "in_bed", "any", "all", "none", "count", "frac", "ac", "an", "af", "hwe",
-    "callrate",
+    "callrate", "abs",
 ];
 
 /// Numbers about the genotypes of a group, by the name of their function.
@@ -140,6 +140,8 @@ pub(super) enum Node {
     /// A genotype field such as `carrier`, or a definition.
     Word(String),
     Compare(Operand, Op, Value),
+    /// `left op right` comparing two numeric operands (e.g. `af(cases) > af(controls)`).
+    CompareOperands(Operand, Op, Operand),
     /// `low op field op high`
     Between(Value, Op, Name, Op, Value),
     In {
@@ -159,6 +161,8 @@ pub(super) enum Operand {
     Count(Samples),
     Fraction(Samples),
     Number(GroupNumber, GroupName, Option<Value>),
+    /// `abs(left - right)` absolute difference of two numeric operands.
+    AbsDiff(Box<Self>, Box<Self>),
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +267,7 @@ impl fmt::Display for Operand {
             Self::Number(number, group, Some(technology)) => {
                 write!(f, "{}({group}, {technology})", number.name())
             }
+            Self::AbsDiff(left, right) => write!(f, "abs({left} - {right})"),
         }
     }
 }
@@ -328,6 +333,7 @@ impl fmt::Display for Expr {
                 write!(f, "{}", Name { at, text })
             }
             Node::Compare(left, op, right) => write!(f, "{left} {op} {right}"),
+            Node::CompareOperands(left, op, right) => write!(f, "{left} {op} {right}"),
             Node::Between(low, first, field, second, high) => {
                 write!(f, "{low} {first} {field} {second} {high}")
             }

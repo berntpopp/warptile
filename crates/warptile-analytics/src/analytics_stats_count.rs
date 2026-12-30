@@ -124,8 +124,12 @@ impl<'a> StatsScanCtx<'a> {
             && config.groups.is_empty()
             && config.private_group.is_none()
             && config.zygosity.is_none()
-            && !has_capsule_filters;
-        let index = SubjectIndex::new(config.subjects.clone())?;
+            && !has_capsule_filters
+            && config.depth_filter.is_none();
+        let mut index = SubjectIndex::new(config.subjects.clone())?;
+        if let Some(depth) = &config.depth_filter {
+            index.require_depth(depth.clone());
+        }
         let private_mask = config.private_group.as_ref().map(|members| {
             let mut mask = vec![false; n_samples];
             for &idx in members {

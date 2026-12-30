@@ -22,7 +22,7 @@ use crate::carriers_json;
 use crate::cmd_write::{open_store_for_query, open_store_for_read};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::coverage_layer::Coverage;
-use crate::selection::{ChosenCounts, Selection, chosen_samples};
+use crate::selection::{ChosenCounts, Selection, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::store_open::{apply_assume_hom_ref, open_store_for_region};
 use crate::summary_tsv::{SummaryRegion, summarize_regions};
@@ -497,18 +497,38 @@ fn run_region_summary(
     });
     let regions: Vec<SummaryRegion> = regions.collect();
     let name = args.annotation.as_deref();
-    let filter = Selection::open(&args.filter, name, None, engine, meta)?;
+    let chosen = chosen_samples(&args.samples, &args.filter.group, engine, meta)?;
+    let tested_ctx = match args.min_depth {
+        Some(d) => {
+            let everyone = match &chosen {
+                Some(list) => list.clone(),
+                None => engine.live_subjects(None)?,
+            };
+            Some(Tested {
+                everyone,
+                by_status: None,
+                min_depth: Some(d),
+                technology: None,
+            })
+        }
+        None => None,
+    };
+    let filter = Selection::open(&args.filter, name, tested_ctx.as_ref(), engine, meta)?;
     let (selection, layer) = if let Some((selection, layer)) = filter {
         (Some(selection), layer)
     } else {
         let layer = name.map(|name| AnnotationLayer::require(&meta.annotations_dir(), name));
         (None, layer.transpose()?)
     };
-    let chosen = chosen_samples(&args.samples, &args.filter.group, engine, meta)?;
-    let counts = chosen
-        .as_ref()
-        .map(|chosen| ChosenCounts::new(engine, chosen));
-    let counts = counts.transpose()?;
+    let counts = match (args.min_depth, chosen.as_ref()) {
+        (Some(d), Some(list)) => Some(ChosenCounts::with_depth(engine, meta, list, d)?),
+        (Some(d), None) => {
+            let live = engine.live_subjects(None)?;
+            Some(ChosenCounts::with_depth(engine, meta, &live, d)?)
+        }
+        (None, Some(list)) => Some(ChosenCounts::new(engine, list)?),
+        (None, None) => None,
+    };
     let totals = summarize_regions(
         engine,
         meta,

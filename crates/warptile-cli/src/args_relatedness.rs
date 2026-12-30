@@ -32,9 +32,13 @@ pub struct RelatednessArgs {
     /// Annotation layer name used when `--where` refers to annotation fields (default: `default`).
     #[arg(long, value_name = "NAME")]
     pub annotation: Option<String>,
-    /// Restrict kinship sites to 0-based BED target intervals (e.g., exome capture targets).
-    #[arg(long, value_name = "FILE", visible_alias = "regions")]
-    pub bed: Option<PathBuf>,
+    /// Restrict kinship sites to 0-based BED target intervals (file path or stored `.wreg` region
+    /// name).
+    #[arg(long, value_name = "BED|NAME", visible_alias = "regions")]
+    pub bed: Option<String>,
+    /// Exclude kinship sites overlapping this 0-based BED file or stored `.wreg` region name.
+    #[arg(long, value_name = "BED|NAME")]
+    pub exclude_bed: Option<String>,
     /// Use only alleles listed in this TSV (`CHROM`, `POS`, `REF`, `ALT`), such as `warptile ld --out`.
     #[arg(long, value_name = "FILE")]
     pub alleles: Option<PathBuf>,
@@ -59,7 +63,7 @@ pub struct RelatednessArgs {
     #[arg(long, default_value_t = 0.0442, allow_negative_numbers = true)]
     pub min_kinship: f64,
     /// Use positions where the rarer allele has at least this frequency.
-    #[arg(long, default_value_t = 0.01)]
+    #[arg(long, visible_alias = "min-af", default_value_t = 0.01)]
     pub min_maf: f64,
     /// Use positions where at least this part of the samples has a genotype.
     #[arg(long, default_value_t = 0.95)]

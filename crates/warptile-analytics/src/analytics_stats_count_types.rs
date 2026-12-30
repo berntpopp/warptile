@@ -9,6 +9,7 @@ use warptile_core::{
     AlleleUid, ContigId, CoreError, GlobalSubjectId, ModalitySlot, SubjectStripeId, WindowId,
 };
 
+use crate::analytics_depth::DepthFilter;
 use crate::analytics_qc::classify_ts_tv;
 use crate::analytics_sites::SiteGenotypes;
 
@@ -285,7 +286,7 @@ pub struct StatsWindowInput {
 pub type RejectedRefIntervals = BTreeMap<(u32, ContigId), Vec<(u32, u32)>>;
 
 /// Configuration for [`crate::AnalyticsEngine::stats_counts`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent composable filter and breakdown switches"
@@ -331,6 +332,8 @@ pub struct StatsCountConfig {
     pub rejected_ref_intervals: Option<RejectedRefIntervals>,
     /// Optional alleles completely rejected at site-level (e.g. non-PASS site with `--pass-only`).
     pub rejected_sites: Option<BTreeSet<AlleleUid>>,
+    /// Optional `.wcov` coverage depth filter (`--min-depth`).
+    pub depth_filter: Option<DepthFilter>,
 }
 
 /// Core summary counts matching `bcftools stats` / `bcftools +counts`.

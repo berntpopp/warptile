@@ -17,6 +17,7 @@ use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, SexKary
 use crate::args_qc::{QcArgs, QcFormatArg};
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_ancestry::{QcAncestryCall, project_qc_ancestry_oadp};
+use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, read, write_file};
 use crate::cmd_stats_io::{
@@ -26,8 +27,9 @@ use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::pedigree::Pedigree;
 use crate::sample_lookup::SampleLookup;
-use crate::selection::{SelectedAlleles, chosen_samples};
+use crate::selection::{SelectedAlleles, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
+use crate::subject_table::is_missing;
 
 /// Executes single-pass `warptile qc`.
 ///
@@ -47,6 +49,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
 
     let modality = args.modality.map(ModalitySlot::from);
     let live = engine.live_subjects(modality)?;
+    let live_count = live.len();
     let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
     let subjects = match chosen {
         Some(mut list) => {
@@ -58,13 +61,25 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
     if subjects.is_empty() {
         return Err(CoreError::Codec("no live samples found for qc".to_owned()));
     }
+    let is_subset = subjects.len() < live_count;
 
-    let region_filter = RegionFilter::parse(&args.regions, args.bed.as_deref(), &meta)?;
+    let region_filter = RegionFilter::parse_with_exclude(
+        &args.regions,
+        args.bed.as_deref(),
+        args.exclude_bed.as_deref(),
+        &meta,
+    )?;
+    let tested_ctx = args.min_depth.map(|d| Tested {
+        everyone: subjects.clone(),
+        by_status: None,
+        min_depth: Some(d),
+        technology: modality,
+    });
     let selected = SelectedAlleles::find(
         &args.filter,
         None,
         warptile_analytics::GwasRegion::default(),
-        None,
+        tested_ctx.as_ref(),
         &engine,
         &mut meta,
     )?;
@@ -86,8 +101,24 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         (None, None)
     };
     let (region_intervals, region_windows) = region_scope.unzip();
+    let exclude_intervals = if allowed_alleles.is_none() {
+        region_filter.to_exclude_assume_hom_ref()
+    } else {
+        None
+    };
     let primary_autosomes = (!args.all_contigs && !region_filter.active)
         .then(|| primary_autosome_contigs(&meta.contigs));
+    let depth = args
+        .min_depth
+        .map(|d| depth_filter(&meta, d, subjects.iter().copied()))
+        .transpose()?;
+    let (subject_groups, group_names) = match args.group_by.as_deref() {
+        Some(col) => {
+            let (g, names) = resolve_qc_groups(col, &subjects, &meta)?;
+            (Some(g), names)
+        }
+        None => (None, Vec::new()),
+    };
 
     // Parse optional pedigree for inline trio Mendelian error checking (real FID + skipped count).
     let (trios, skipped_trios) = match &args.pedigree {
@@ -103,7 +134,8 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         );
     }
 
-    let need_site_labels = args.site_out.is_some() || args.format == QcFormatArg::Json;
+    let need_site_labels =
+        args.site_out.is_some() || args.format == QcFormatArg::Json || args.group_by.is_some();
     let options = QcOptions {
         subjects: subjects.clone(),
         modality,
@@ -116,8 +148,13 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         collect_sites: need_site_labels,
         allowed_alleles,
         region_intervals,
+        exclude_intervals,
         region_windows: region_windows.map(|w| w.into_iter().collect()),
         primary_autosomes,
+        depth_filter: depth,
+        subject_groups,
+        group_names: group_names.clone(),
+        skip_zero_carrier_sites: is_subset,
     };
 
     // Stream REF/ALT bases per window on demand (never materializing the whole site index in RAM).
@@ -162,7 +199,10 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
 
     // Write optional site QC and trio Mendelian QC tables.
     if let Some(site_path) = &args.site_out {
-        write_file(site_path, &format_site_qc_tsv(&report, &site_labels, &meta))?;
+        write_file(
+            site_path,
+            &format_site_qc_tsv(&report, &group_names, &site_labels, &meta),
+        )?;
     }
     if let Some(trio_path) = &args.trio_out {
         write_file(trio_path, &format_trio_qc_tsv(&report, &meta))?;
@@ -172,10 +212,10 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         .samples
         .iter()
         .map(|s| {
-            let k = engine
+            match engine
                 .subject_karyotype(s.subject)
-                .unwrap_or(SexKaryotype::Unknown);
-            match k {
+                .unwrap_or(SexKaryotype::Unknown)
+            {
                 SexKaryotype::XX => "XX",
                 SexKaryotype::XY => "XY",
                 SexKaryotype::XO => "XO",
@@ -351,10 +391,22 @@ fn format_sample_qc_tsv(
     out
 }
 
-fn format_site_qc_tsv(report: &QcReport, site_labels: &SiteLabelMap, meta: &StoreMeta) -> String {
+fn format_site_qc_tsv(
+    report: &QcReport,
+    group_names: &[String],
+    site_labels: &SiteLabelMap,
+    meta: &StoreMeta,
+) -> String {
     let mut out = String::from(
-        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tN_CALLED\tN_MISSING\tCALL_RATE\tGENO\tN_HOM_REF\tN_HET\tN_HOM_ALT\tHWE_MID_P\tINBREEDING_F\n",
+        "CHROM\tPOS\tREF\tALT\tAC\tAN\tAF\tN_CALLED\tN_MISSING\tCALL_RATE\tGENO\tN_HOM_REF\tN_HET\tN_HOM_ALT\tHWE_MID_P\tINBREEDING_F",
     );
+    if !group_names.is_empty() {
+        for name in group_names {
+            let _ = write!(out, "\tCR_{name}");
+        }
+        out.push_str("\tMAX_CR_DIFF\tDIFF_MISS_P");
+    }
+    out.push('\n');
     for site in &report.sites {
         let chrom = meta.contigs.name_or_fallback(site.contig);
         let (ref_s, alt_s) = site_labels
@@ -363,7 +415,7 @@ fn format_site_qc_tsv(report: &QcReport, site_labels: &SiteLabelMap, meta: &Stor
         let hwe_s = site
             .hwe_mid_p
             .map_or_else(|| "NA".to_owned(), |p| format!("{p:.6e}"));
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{chrom}\t{}\t{ref_s}\t{alt_s}\t{}\t{}\t{:.6}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{hwe_s}\t{}",
             u64::from(site.pos_0based) + 1,
@@ -379,6 +431,20 @@ fn format_site_qc_tsv(report: &QcReport, site_labels: &SiteLabelMap, meta: &Stor
             site.n_hom_alt,
             fmt_opt(site.inbreeding_f),
         );
+        if !group_names.is_empty() {
+            for &cr in &site.group_call_rates {
+                if cr.is_finite() {
+                    let _ = write!(out, "\t{cr:.6}");
+                } else {
+                    out.push_str("\tNA");
+                }
+            }
+            let p_s = site
+                .diff_miss_p
+                .map_or_else(|| "NA".to_owned(), |p| format!("{p:.6e}"));
+            let _ = write!(out, "\t{}\t{p_s}", fmt_opt(site.max_call_rate_diff));
+        }
+        out.push('\n');
     }
     out
 }
@@ -417,39 +483,24 @@ fn build_qc_json(
         .zip(stated_sex)
         .map(|(s, stated)| {
             let anc = ancestry.get(&s.subject);
-            json!({
-                "sample": name_of(meta, s.subject),
-                "subject_id": s.subject.0,
-                "n_sites": s.n_sites,
-                "n_called": s.n_called,
-                "n_missing": s.n_missing,
-                "call_rate": s.call_rate,
-                "f_miss": s.f_miss,
-                "n_hom_ref": s.n_hom_ref,
-                "n_het": s.n_het,
-                "n_hom_alt": s.n_hom_alt,
-                "n_ts": s.n_ts,
-                "n_tv": s.n_tv,
-                "ti_tv": s.ti_tv,
-                "het_hom_ratio": s.het_hom_ratio,
-                "n_singletons": s.n_singletons,
-                "inbreeding_f": s.inbreeding_f,
-                "x_called": s.x_called,
-                "x_het": s.x_het,
-                "x_f": s.x_f,
-                "y_called": s.y_called,
-                "sex_stated": stated,
-                "sex_inferred": s.inferred_sex,
-                "sex_concordant": sex_concordant(stated, &s.inferred_sex),
-                "roh_segments": s.roh_segments,
-                "roh_total_bp": s.roh_total_bp,
-                "f_roh": s.f_roh,
-                "max_kinship": s.max_kinship,
-                "n_relatives": s.n_relatives,
-                "ancestry": anc.map(|c| c.group.as_str()),
-                "ancestry_prob": anc.and_then(|c| c.probability),
-                "ancestry_basis": anc.map(|c| c.basis),
-            })
+            let mut m = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("sample".to_owned(), json!(name_of(meta, s.subject)));
+                obj.insert("subject_id".to_owned(), json!(s.subject.0));
+                obj.insert("sex_stated".to_owned(), json!(stated));
+                obj.insert("sex_inferred".to_owned(), json!(s.inferred_sex));
+                obj.insert(
+                    "sex_concordant".to_owned(),
+                    json!(sex_concordant(stated, &s.inferred_sex)),
+                );
+                obj.insert("ancestry".to_owned(), json!(anc.map(|c| c.group.as_str())));
+                obj.insert(
+                    "ancestry_prob".to_owned(),
+                    json!(anc.and_then(|c| c.probability)),
+                );
+                obj.insert("ancestry_basis".to_owned(), json!(anc.map(|c| c.basis)));
+            }
+            m
         })
         .collect();
     let sites: Vec<Value> = report
@@ -459,24 +510,26 @@ fn build_qc_json(
             let (r, a) = site_labels
                 .get(&site.allele_uid)
                 .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-            json!({
+            let mut row = json!({
                 "chrom": meta.contigs.name_or_fallback(site.contig),
-                "pos": u64::from(site.pos_0based) + 1,
-                "ref": r,
-                "alt": a,
-                "ac": site.ac,
-                "an": site.an,
-                "af": site.af,
-                "n_called": site.n_called,
-                "n_missing": site.n_missing,
-                "call_rate": site.call_rate,
-                "geno_miss": site.geno_miss,
-                "n_hom_ref": site.n_hom_ref,
-                "n_het": site.n_het,
-                "n_hom_alt": site.n_hom_alt,
-                "hwe_mid_p": site.hwe_mid_p,
-                "inbreeding_f": site.inbreeding_f,
-            })
+                "pos": u64::from(site.pos_0based) + 1, "ref": r, "alt": a,
+                "ac": site.ac, "an": site.an, "af": site.af,
+                "n_called": site.n_called, "n_missing": site.n_missing,
+                "call_rate": site.call_rate, "geno_miss": site.geno_miss,
+                "n_hom_ref": site.n_hom_ref, "n_het": site.n_het, "n_hom_alt": site.n_hom_alt,
+                "hwe_mid_p": site.hwe_mid_p, "inbreeding_f": site.inbreeding_f,
+            });
+            if !site.group_call_rates.is_empty()
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.insert("group_call_rates".to_owned(), json!(site.group_call_rates));
+                obj.insert(
+                    "max_call_rate_diff".to_owned(),
+                    json!(site.max_call_rate_diff),
+                );
+                obj.insert("diff_miss_p".to_owned(), json!(site.diff_miss_p));
+            }
+            row
         })
         .collect();
     let trios: Vec<Value> = report
@@ -494,7 +547,7 @@ fn build_qc_json(
             })
         })
         .collect();
-    json!({
+    let mut payload = json!({
         "summary": {
             "samples": report.samples.len(),
             "total_sites": report.total_sites,
@@ -509,7 +562,51 @@ fn build_qc_json(
         "samples": samples,
         "sites": sites,
         "trios": trios,
-    })
+    });
+    if !report.groups.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("groups".to_owned(), json!(report.groups));
+    }
+    payload
+}
+
+fn resolve_qc_groups(
+    col: &str,
+    subjects: &[GlobalSubjectId],
+    meta: &StoreMeta,
+) -> Result<(Vec<Option<u32>>, Vec<String>), CoreError> {
+    let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+    let raw_labels: Vec<Option<String>> = subjects
+        .iter()
+        .map(|&s| {
+            let val = meta
+                .samples
+                .get(s.0)
+                .and_then(|sample| sample.attribute(col))
+                .filter(|v| !is_missing(v))
+                .map(str::to_owned);
+            if let Some(ref v) = val {
+                name_to_id.entry(v.clone()).or_insert(0);
+            }
+            val
+        })
+        .collect();
+    if name_to_id.is_empty() {
+        return Err(CoreError::Codec(format!(
+            "no sample has a value for --group-by column {col:?}"
+        )));
+    }
+    let mut names = Vec::with_capacity(name_to_id.len());
+    for (idx, (name, slot)) in name_to_id.iter_mut().enumerate() {
+        *slot = u32::try_from(idx).unwrap_or(u32::MAX);
+        names.push(name.clone());
+    }
+    let ids = raw_labels
+        .into_iter()
+        .map(|l| l.and_then(|v| name_to_id.get(&v).copied()))
+        .collect();
+    Ok((ids, names))
 }
 
 fn sex_concordant(stated: &str, inferred: &str) -> &'static str {

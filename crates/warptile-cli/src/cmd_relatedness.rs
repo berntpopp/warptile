@@ -15,6 +15,7 @@ use crate::args_relatedness::RelatednessArgs;
 use crate::cmd_analytics::{finish, set};
 use crate::cmd_coverage::depth_filter;
 use crate::cmd_read::apply_min_gq;
+use crate::cmd_stats_io::{RegionFilter, build_filtered_alleles_by_window};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
@@ -22,9 +23,9 @@ use crate::filter::plain_chrom;
 use crate::output::OutputFile;
 use crate::pca_loadings::read_alleles;
 use crate::pedigree::{groups, stated_kinship, unlinked};
-use crate::selection::{SelectedAlleles, chosen_samples};
+use crate::selection::{SelectedAlleles, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
-use crate::store_open::{apply_assume_hom_ref, load_assume_hom_ref_bed};
+use crate::store_open::apply_assume_hom_ref;
 
 /// Smallest kinship of each degree of relatives, from identical genomes on.
 const LIMITS: [(f64, &str); 4] = [
@@ -90,25 +91,45 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     if !args.all_contigs && args.contig.is_none() && args.bed.is_none() && args.alleles.is_none() {
         plan.restrict_contigs(canonical_autosome_contigs(&meta.contigs));
     }
-    if let Some(bed_path) = &args.bed {
-        plan.restrict_intervals(load_assume_hom_ref_bed(bed_path, &meta.contigs)?);
+    let region_filter = RegionFilter::parse_with_exclude(
+        &[],
+        args.bed.as_deref(),
+        args.exclude_bed.as_deref(),
+        &meta,
+    )?;
+    if region_filter.active {
+        plan.restrict_intervals(region_filter.to_assume_hom_ref());
     }
+    let tested_ctx = args.min_depth.map(|d| Tested {
+        everyone: plan.subjects().to_vec(),
+        by_status: None,
+        min_depth: Some(d),
+        technology: args.modality.map(ModalitySlot::from),
+    });
     let selected = SelectedAlleles::find(
         &args.filter,
         args.annotation.as_deref(),
         region,
-        None,
+        tested_ctx.as_ref(),
         &engine,
         &mut meta,
     )?;
+    let selected_by_window = if region_filter.has_exclude {
+        build_filtered_alleles_by_window(
+            selected.as_ref().map(SelectedAlleles::by_window),
+            &region_filter,
+            None,
+            &mut meta,
+        )?
+    } else {
+        selected.as_ref().map(|s| s.by_window().clone())
+    };
     let listed = args
         .alleles
         .as_deref()
         .map(|p| read_alleles(p, &mut meta))
         .transpose()?;
-    if let Some(alleles) =
-        intersect_alleles(selected.as_ref().map(SelectedAlleles::by_window), listed)
-    {
+    if let Some(alleles) = intersect_alleles(selected_by_window.as_ref(), listed) {
         plan.keep_alleles(alleles);
     }
     if let Some(depth) = args.min_depth {

@@ -234,7 +234,44 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
         let columns = engine.dosages(&found, modality, filters.clone())?;
         traits.condition_on(&args.condition, columns);
     }
-    let effective_filter = crate::gene_ergonomics::filter_with_beds(&args.filter, &args.beds)?;
+    let mut effective_filter = crate::gene_ergonomics::filter_with_beds(&args.filter, &args.beds)?;
+    let mut callrate_clauses: Vec<String> = Vec::new();
+    if let Some(rate) = args.min_call_rate {
+        if !(0.0..=1.0).contains(&rate) {
+            return Err(CoreError::Codec(
+                "--min-call-rate must be between 0 and 1".to_owned(),
+            ));
+        }
+        if args.traits.case_control && traits.names.len() == 1 {
+            callrate_clauses.push(format!(
+                "callrate(tested_cases) >= {rate} and callrate(tested_controls) >= {rate}"
+            ));
+        } else {
+            callrate_clauses.push(format!("callrate(tested) >= {rate}"));
+        }
+    }
+    if let Some(diff) = args.max_call_rate_difference {
+        if !(0.0..=1.0).contains(&diff) {
+            return Err(CoreError::Codec(
+                "--max-call-rate-difference must be between 0 and 1".to_owned(),
+            ));
+        }
+        if traits.names.len() != 1 {
+            return Err(CoreError::Codec(
+                "--max-call-rate-difference requires a single --case-control trait".to_owned(),
+            ));
+        }
+        callrate_clauses.push(format!(
+            "abs(callrate(tested_cases) - callrate(tested_controls)) <= {diff}"
+        ));
+    }
+    if !callrate_clauses.is_empty() {
+        let joined = callrate_clauses.join(" and ");
+        effective_filter.expression = Some(match effective_filter.expression.take() {
+            Some(prev) => format!("({prev}) and ({joined})"),
+            None => joined,
+        });
+    }
     let selected = SelectedAlleles::find(
         &effective_filter,
         args.annotation.as_deref(),

@@ -12,6 +12,7 @@ use warptile_core::{
 };
 
 use crate::analytics::usize_to_f64;
+use crate::analytics_depth::DepthFilter;
 use crate::analytics_gwas::GwasRegion;
 use crate::analytics_loco_memory::as_u64;
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
@@ -165,6 +166,11 @@ impl SitePlan {
             allowed_windows: None,
             shared_positions: false,
         })
+    }
+
+    /// Treats genotypes without enough reads as missing.
+    pub fn require_depth(&mut self, filter: DepthFilter) {
+        self.index.require_depth(filter);
     }
 
     /// Reads only positions of `region`, and only `alleles` if they are given.

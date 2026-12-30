@@ -439,7 +439,7 @@ impl<'a> Groups<'a> {
         if tests.is_empty() {
             return Ok(None);
         }
-        let min_depth = |group: &Group| self.tested.filter(|_| group.is_tested())?.min_depth;
+        let min_depth = |_group: &Group| self.tested?.min_depth;
         let levels = tests.iter().flat_map(|t| t.condition.levels()).copied();
         let levels = levels.chain(tests.iter().filter_map(|t| min_depth(&t.group)));
         let levels: BTreeSet<u32> = levels.collect();
@@ -479,8 +479,8 @@ impl<'a> Groups<'a> {
     pub fn excluded(&self, tests: &[SampleTest]) -> Result<Vec<Option<u64>>, CoreError> {
         let excluded = tests.iter().map(|test| {
             let of_test = self.tested.filter(|_| test.group.is_tested());
-            let other_genotypes =
-                of_test.is_some_and(|t| t.technology.is_some() || t.min_depth.is_some());
+            let other_genotypes = of_test.is_some_and(|t| t.technology.is_some())
+                || self.tested.is_some_and(|t| t.min_depth.is_some());
             if !test.alleles || test.technology.is_some() || other_genotypes {
                 return Ok(None);
             }

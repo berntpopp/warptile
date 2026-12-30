@@ -78,6 +78,12 @@ pub struct StatsArgs {
     /// BED file path (plain or `.gz`) or named region set stored via `warptile regions --add`.
     #[arg(long, value_name = "BED|NAME")]
     pub bed: Option<String>,
+    /// Exclude variants overlapping this BED file (plain or `.gz`) or stored `.wreg` region name.
+    #[arg(long, value_name = "BED|NAME")]
+    pub exclude_bed: Option<String>,
+    /// Filter expression (`--where`) selecting alleles to count.
+    #[arg(long = "where", value_name = "EXPR")]
+    pub expression: Option<String>,
     /// Comma-separated gene symbols to restrict variants to (from annotation layer or `--set-list`).
     #[arg(long, value_delimiter = ',')]
     pub genes: Vec<String>,
@@ -122,6 +128,9 @@ pub struct StatsArgs {
     /// Minimum per-call read depth (`DP`; reads capsules when set).
     #[arg(long)]
     pub min_dp: Option<u32>,
+    /// Treat genotypes at positions with fewer reads (`.wcov` coverage track) as missing.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
     /// Minimum genotype quality (`GQ`; `0`/`20`/`30` use Axis-3 fast path without capsule reads).
     #[arg(long)]
     pub min_gq: Option<u8>,

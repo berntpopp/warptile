@@ -19,84 +19,127 @@ use crate::region_set::RegionSet;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
 
-/// Parsed genomic interval filter combining `--regions` and `--bed`.
+/// Parsed genomic interval filter combining `--regions`, `--bed`, and optional `--exclude-bed`.
 #[derive(Debug, Default)]
 pub(crate) struct RegionFilter {
     /// Per-contig merged 0-based half-open intervals. Empty map means unrestricted.
     pub(crate) intervals: BTreeMap<ContigId, Vec<(u32, u32)>>,
     pub(crate) active: bool,
+    /// Per-contig merged 0-based half-open excluded intervals (`--exclude-bed`).
+    pub(crate) exclude_intervals: BTreeMap<ContigId, Vec<(u32, u32)>>,
+    pub(crate) has_exclude: bool,
+}
+
+fn load_bed_spec_into(
+    bed_spec: &str,
+    meta: &StoreMeta,
+    by_contig: &mut BTreeMap<ContigId, Vec<(u32, u32)>>,
+) -> Result<(), CoreError> {
+    let path = Path::new(bed_spec);
+    let set = if path.exists() {
+        RegionSet::read_bed(path, &meta.contigs)?
+    } else if let Some(stored) = RegionSet::open(&meta.regions_dir(), bed_spec)? {
+        stored
+    } else {
+        return Err(CoreError::NotFound(format!(
+            "BED file or stored region set {bed_spec:?}"
+        )));
+    };
+    let bed_text = set.to_bed(&meta.contigs);
+    for line in bed_text.lines() {
+        let mut cols = line.split('\t');
+        let (Some(c), Some(s), Some(e)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if let (Some(cid), Ok(start), Ok(end)) =
+            (meta.contigs.id_of(c), s.parse::<u32>(), e.parse::<u32>())
+        {
+            by_contig.entry(cid).or_default().push((start, end));
+        }
+    }
+    Ok(())
+}
+
+fn merge_interval_map(by_contig: &mut BTreeMap<ContigId, Vec<(u32, u32)>>) {
+    for list in by_contig.values_mut() {
+        list.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(list.len());
+        for (s, e) in list.drain(..) {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        *list = merged;
+    }
 }
 
 impl RegionFilter {
-    /// Builds a [`RegionFilter`] from `--regions` and optional `--bed` (file path or named set).
-    pub(crate) fn parse(
+    /// Builds a [`RegionFilter`] from `--regions`, optional `--bed`, and optional `--exclude-bed`
+    /// (each accepting a BED file path or stored `.wreg` region name).
+    pub(crate) fn parse_with_exclude(
         regions: &[String],
         bed: Option<&str>,
+        exclude_bed: Option<&str>,
         meta: &StoreMeta,
     ) -> Result<Self, CoreError> {
-        if regions.is_empty() && bed.is_none() {
+        if regions.is_empty() && bed.is_none() && exclude_bed.is_none() {
             return Ok(Self::default());
         }
         let mut by_contig: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
         for raw in regions {
             let parsed = IngestRegion::parse(raw)?;
             let cid = resolve_contig_name(&parsed.contig, &meta.contigs)?;
-            let start = parsed.start_0based;
-            let end = parsed.end_0based_excl;
-            by_contig.entry(cid).or_default().push((start, end));
+            by_contig
+                .entry(cid)
+                .or_default()
+                .push((parsed.start_0based, parsed.end_0based_excl));
         }
         if let Some(bed_spec) = bed {
-            let path = Path::new(bed_spec);
-            let set = if path.exists() {
-                RegionSet::read_bed(path, &meta.contigs)?
-            } else if let Some(stored) = RegionSet::open(&meta.regions_dir(), bed_spec)? {
-                stored
-            } else {
-                return Err(CoreError::NotFound(format!(
-                    "BED file or stored region set {bed_spec:?}"
-                )));
-            };
-            let bed_text = set.to_bed(&meta.contigs);
-            for line in bed_text.lines() {
-                let mut cols = line.split('\t');
-                let (Some(c), Some(s), Some(e)) = (cols.next(), cols.next(), cols.next()) else {
-                    continue;
-                };
-                if let (Some(cid), Ok(start), Ok(end)) =
-                    (meta.contigs.id_of(c), s.parse::<u32>(), e.parse::<u32>())
-                {
-                    by_contig.entry(cid).or_default().push((start, end));
-                }
-            }
+            load_bed_spec_into(bed_spec, meta, &mut by_contig)?;
         }
-        for list in by_contig.values_mut() {
-            list.sort_unstable();
-            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(list.len());
-            for (s, e) in list.drain(..) {
-                match merged.last_mut() {
-                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                    _ => merged.push((s, e)),
-                }
-            }
-            *list = merged;
+        merge_interval_map(&mut by_contig);
+        let mut exclude_intervals: BTreeMap<ContigId, Vec<(u32, u32)>> = BTreeMap::new();
+        if let Some(excl_spec) = exclude_bed {
+            load_bed_spec_into(excl_spec, meta, &mut exclude_intervals)?;
+            merge_interval_map(&mut exclude_intervals);
         }
         Ok(Self {
             intervals: by_contig,
-            active: true,
+            active: !regions.is_empty() || bed.is_some(),
+            exclude_intervals,
+            has_exclude: exclude_bed.is_some(),
         })
     }
 
-    /// Returns `true` when `(contig, pos_0based, ref_len)` overlaps the filter (or filter inactive).
+    /// Returns `true` when `(contig, pos_0based, ref_len)` overlaps the include filter (if active)
+    /// and does NOT overlap the exclude filter (if active).
     pub(crate) fn matches(&self, contig: ContigId, pos: u32, ref_len: u32) -> bool {
-        if !self.active {
-            return true;
-        }
-        let Some(list) = self.intervals.get(&contig) else {
-            return false;
-        };
         let end = pos.saturating_add(ref_len.max(1));
-        let idx = list.partition_point(|iv| iv.1 <= pos);
-        list.get(idx).is_some_and(|iv| iv.0 < end)
+        if self.active {
+            let Some(list) = self.intervals.get(&contig) else {
+                return false;
+            };
+            let idx = list.partition_point(|iv| iv.1 <= pos);
+            if list.get(idx).is_none_or(|iv| iv.0 >= end) {
+                return false;
+            }
+        }
+        if self.has_exclude
+            && let Some(list) = self.exclude_intervals.get(&contig)
+        {
+            let idx = list.partition_point(|iv| iv.1 <= pos);
+            if list.get(idx).is_some_and(|iv| iv.0 < end) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Converts an active exclude filter into an [`AssumeHomRef`] interval mask.
+    pub(crate) fn to_exclude_assume_hom_ref(&self) -> Option<AssumeHomRef> {
+        self.has_exclude
+            .then(|| AssumeHomRef::with_targets(self.exclude_intervals.clone()))
     }
 
     /// Returns `true` if the contig has any intervals (or filter inactive).
@@ -182,7 +225,11 @@ pub(crate) fn build_filtered_alleles_by_window(
     primary_autosomes: Option<&BTreeSet<ContigId>>,
     meta: &mut StoreMeta,
 ) -> Result<Option<warptile_analytics::AllelesByWindow>, CoreError> {
-    if selected.is_none() && !region_filter.active && primary_autosomes.is_none() {
+    if selected.is_none()
+        && !region_filter.active
+        && !region_filter.has_exclude
+        && primary_autosomes.is_none()
+    {
         return Ok(None);
     }
     let contigs = meta.contigs.clone();

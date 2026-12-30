@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use warptile_catalog::AssumeHomRef;
 use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
 
+use crate::analytics_depth::DepthFilter;
 use crate::analytics_stats_count::types::{
     GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR,
 };
@@ -36,7 +37,7 @@ pub struct QcAlleleBases {
 }
 
 /// Options for [`crate::AnalyticsEngine::single_pass_qc`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QcOptions {
     /// Ordered subjects to evaluate (ascending).
     pub subjects: Vec<GlobalSubjectId>,
@@ -61,10 +62,20 @@ pub struct QcOptions {
     /// Optional genomic target intervals (`--regions`/`--bed`) streamed per window without
     /// upfront site-index materialization.
     pub region_intervals: Option<AssumeHomRef>,
+    /// Optional excluded genomic intervals (`--exclude-bed`) streamed per window.
+    pub exclude_intervals: Option<AssumeHomRef>,
     /// Windows that can hold an allele overlapping `region_intervals` (`None` admits all).
     pub region_windows: Option<BTreeSet<WindowId>>,
     /// Optional set of allowed primary autosomal contigs (`None` accepts all autosomes).
     pub primary_autosomes: Option<BTreeSet<ContigId>>,
+    /// Optional `.wcov` coverage depth filter (`--min-depth`).
+    pub depth_filter: Option<DepthFilter>,
+    /// Optional per-subject group index (`0..group_names.len()`) for `--group-by` cohort QC.
+    pub subject_groups: Option<Vec<Option<u32>>>,
+    /// Ordered group names corresponding to `subject_groups`.
+    pub group_names: Vec<String>,
+    /// Skip sites with zero carriers in the active subset (`--samples <subset>` fast path, `#82.4`).
+    pub skip_zero_carrier_sites: bool,
 }
 
 /// Per-sample QC metrics computed in one streaming scan.
@@ -155,6 +166,34 @@ pub struct QcSiteMetrics {
     pub hwe_mid_p: Option<f64>,
     /// Site-level inbreeding coefficient `1 - O_het / E_het` over diploid non-star calls.
     pub inbreeding_f: Option<f64>,
+    /// Per-group call rates in [`QcOptions::group_names`] order (`--group-by`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_call_rates: Vec<f64>,
+    /// Maximum pairwise absolute call-rate difference across `--group-by` cohorts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_call_rate_diff: Option<f64>,
+    /// Exact two-sided Fisher differential-missingness p-value across `--group-by` cohorts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_miss_p: Option<f64>,
+}
+
+/// Per-group cohort summary emitted when `warptile qc --group-by <col>` is active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QcGroupSummary {
+    /// Group label from the `--group-by` sample-table column.
+    pub group: String,
+    /// Number of evaluated samples in this group.
+    pub n_samples: u64,
+    /// Mean per-sample call rate.
+    pub mean_call_rate: f64,
+    /// Mean per-sample missingness (`F_MISS`).
+    pub mean_f_miss: f64,
+    /// Mean per-sample `Ti/Tv` over samples with non-zero transversions.
+    pub mean_ti_tv: Option<f64>,
+    /// Mean per-sample `Het/Hom` over samples with non-zero hom-alt calls.
+    pub mean_het_hom: Option<f64>,
+    /// Number of evaluated sites with differential-missingness Fisher `p < 0.05`.
+    pub sites_diff_miss_p_lt_005: u64,
 }
 
 /// Per-trio Mendelian QC summary.
@@ -197,6 +236,65 @@ pub struct QcReport {
     pub y_sites: u32,
     /// Pairwise relationships exceeding `kinship_threshold` (`None` when kinship was skipped).
     pub kinship_pairs_above_threshold: Option<u64>,
+    /// Per-group cohort QC summaries (populated when `--group-by` is set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<QcGroupSummary>,
+}
+
+/// Exact two-sided Fisher's exact test p-value for a 2×2 contingency table `[[a, b], [c, d]]`.
+#[must_use]
+pub fn fisher_exact_2x2(a: u64, b: u64, c: u64, d: u64) -> f64 {
+    let r1 = a.saturating_add(b);
+    let r2 = c.saturating_add(d);
+    let c1 = a.saturating_add(c);
+    let c2 = b.saturating_add(d);
+    let total = r1.saturating_add(r2);
+    if r1 == 0 || r2 == 0 || c1 == 0 || c2 == 0 {
+        return 1.0;
+    }
+    let ln_denom = ln_choose(total, c1);
+    let ln_p_obs = ln_choose(r1, a) + ln_choose(r2, c1.saturating_sub(a)) - ln_denom;
+    let lo = c1.saturating_sub(r2);
+    let hi = r1.min(c1);
+    let mut sum = 0.0_f64;
+    for x in lo..=hi {
+        let lp = ln_choose(r1, x) + ln_choose(r2, c1.saturating_sub(x)) - ln_denom;
+        if lp <= ln_p_obs + 1e-12 {
+            sum += lp.exp();
+        }
+    }
+    sum.min(1.0)
+}
+
+fn ln_choose(n: u64, k: u64) -> f64 {
+    if k == 0 || k >= n {
+        return 0.0;
+    }
+    ln_gamma_u64(n.saturating_add(1))
+        - ln_gamma_u64(k.saturating_add(1))
+        - ln_gamma_u64(n.saturating_sub(k).saturating_add(1))
+}
+
+fn ln_gamma_u64(n: u64) -> f64 {
+    // Lanczos approximation (g = 7, 9 coefficients), accurate to ~1e-15 for all positive integers.
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = f64_u64(n) - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (z + f64::from(u32::try_from(i).unwrap_or(u32::MAX)));
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
 }
 
 /// Classifies a single-base substitution into transition (`Some(true)`), transversion

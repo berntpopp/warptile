@@ -13,10 +13,13 @@ use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
 use crate::args_pca::PcaArgs;
 use crate::cmd_analytics::{finish, set};
+use crate::cmd_coverage::depth_filter;
 use crate::cmd_ld::{describe, people, pruning, rule, those};
 use crate::cmd_read::apply_min_gq;
 use crate::cmd_relatedness::{name_of, write_file};
-use crate::cmd_stats_io::{RegionFilter, primary_autosome_contigs};
+use crate::cmd_stats_io::{
+    RegionFilter, build_filtered_alleles_by_window, primary_autosome_contigs,
+};
 use crate::cmd_write::open_store_for_query;
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
@@ -24,7 +27,7 @@ use crate::pca_loadings::{
     Fitted, Reference, ReferencePerson, by_window, choice_of, read_alleles, read_loadings, write,
 };
 use crate::sample_lookup::SampleLookup;
-use crate::selection::SelectedAlleles;
+use crate::selection::{SelectedAlleles, Tested};
 use crate::store_meta::StoreMeta;
 use crate::store_open::apply_assume_hom_ref;
 use crate::subject_table::{SubjectTable, TableKind, read_text};
@@ -83,12 +86,27 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     } else {
         let modality = args.sites.modality.map(ModalitySlot::from);
         let mut plan = SitePlan::new(kept_people, modality)?;
-        let region_filter = RegionFilter::parse(&args.regions, args.bed.as_deref(), &meta)?;
+        if let Some(depth) = args.sites.min_depth {
+            let filter = depth_filter(&meta, depth, plan.subjects().iter().copied())?;
+            plan.require_depth(filter);
+        }
+        let region_filter = RegionFilter::parse_with_exclude(
+            &args.regions,
+            args.bed.as_deref(),
+            args.exclude_bed.as_deref(),
+            &meta,
+        )?;
+        let tested_ctx = args.sites.min_depth.map(|d| Tested {
+            everyone: plan.subjects().to_vec(),
+            by_status: None,
+            min_depth: Some(d),
+            technology: modality,
+        });
         let selected = SelectedAlleles::find(
             &args.filter,
             None,
             warptile_analytics::GwasRegion::default(),
-            None,
+            tested_ctx.as_ref(),
             &engine,
             &mut meta,
         )?;
@@ -101,7 +119,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
             if let Some(prim) = &primary_auto {
                 alleles.retain(|w, _| prim.contains(&w.contig));
             }
-            if region_filter.active {
+            if region_filter.active || region_filter.has_exclude {
                 alleles.retain(|w, uids| {
                     if !region_filter.admits_contig(w.contig) {
                         return false;
@@ -134,6 +152,14 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
                 let mut allowed = sel.clone();
                 retain_by_filters(&mut allowed);
                 plan.restrict(warptile_analytics::GwasRegion::default(), Some(allowed));
+            } else if region_filter.has_exclude {
+                let allowed = build_filtered_alleles_by_window(
+                    None,
+                    &region_filter,
+                    primary_auto.as_ref(),
+                    &mut meta,
+                )?;
+                plan.restrict(warptile_analytics::GwasRegion::default(), allowed);
             } else if region_filter.active {
                 let contigs = meta.contigs.clone();
                 let windows = region_filter.admitted_windows(&meta.region_sites()?, &contigs);

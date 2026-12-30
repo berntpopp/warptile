@@ -30,8 +30,8 @@ use crate::analytics_stats_count::types::{
 };
 use types::{KinshipAcc, f64_u64};
 pub use types::{
-    QcAlleleBases, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics, QcTrio, QcTrioMetrics,
-    classify_ts_tv, exact_hwe_mid_p,
+    QcAlleleBases, QcGroupSummary, QcOptions, QcReport, QcSampleMetrics, QcSiteMetrics, QcTrio,
+    QcTrioMetrics, classify_ts_tv, exact_hwe_mid_p, fisher_exact_2x2,
 };
 
 /// Maximum sample count for the inline dense upper-triangle KING kinship accumulator (~134 MiB).
@@ -71,7 +71,10 @@ pub(crate) fn run_single_pass_qc(
     if n == 0 {
         return Ok(QcReport::default());
     }
-    let index = SubjectIndex::new(options.subjects.clone())?;
+    let mut index = SubjectIndex::new(options.subjects.clone())?;
+    if let Some(depth) = &options.depth_filter {
+        index.require_depth(depth.clone());
+    }
     let kinship = (options.compute_kinship && (2..=MAX_INLINE_KINSHIP_SAMPLES).contains(&n))
         .then(|| KinshipAcc::new(n));
     let no_y_mask: Vec<bool> = index
@@ -172,11 +175,19 @@ pub(crate) fn run_single_pass_qc(
                     let Some(uid) = site.uid else {
                         return Ok(());
                     };
-                    if let Some(intervals) = &options.region_intervals {
-                        let ref_len = allele_linear_locus(&uid).map_or(1, |(_, _, len)| len.max(1));
-                        if !intervals.covers_span(window.contig, site.pos, ref_len) {
-                            return Ok(());
-                        }
+                    let ref_len = allele_linear_locus(&uid).map_or(1, |(_, _, len)| len.max(1));
+                    if let Some(intervals) = &options.region_intervals
+                        && !intervals.covers_span(window.contig, site.pos, ref_len)
+                    {
+                        return Ok(());
+                    }
+                    if let Some(exclude) = &options.exclude_intervals
+                        && exclude.covers_span(window.contig, site.pos, ref_len)
+                    {
+                        return Ok(());
+                    }
+                    if options.skip_zero_carrier_sites && site.carriers.is_empty() {
+                        return Ok(());
                     }
                     if let Some(prev) = pos_group.first()
                         && prev.pos != site.pos
@@ -295,15 +306,20 @@ pub(crate) fn run_single_pass_qc(
                         window,
                         &request,
                         |site: &mut SiteGenotypes| {
-                            if let Some(intervals) = &options.region_intervals {
-                                let ref_len = site
-                                    .uid
-                                    .as_ref()
-                                    .and_then(allele_linear_locus)
-                                    .map_or(1, |(_, _, len)| len.max(1));
-                                if !intervals.covers_span(window.contig, site.pos, ref_len) {
-                                    return Ok(());
-                                }
+                            let ref_len = site
+                                .uid
+                                .as_ref()
+                                .and_then(allele_linear_locus)
+                                .map_or(1, |(_, _, len)| len.max(1));
+                            if let Some(intervals) = &options.region_intervals
+                                && !intervals.covers_span(window.contig, site.pos, ref_len)
+                            {
+                                return Ok(());
+                            }
+                            if let Some(exclude) = &options.exclude_intervals
+                                && exclude.covers_span(window.contig, site.pos, ref_len)
+                            {
+                                return Ok(());
                             }
                             match kind {
                                 ContigPloidyKind::ChrX if !par.is_x_par(site.pos) => {
@@ -435,6 +451,7 @@ pub(crate) fn run_single_pass_qc(
         });
     }
 
+    let groups = summarize_qc_groups(options, &sample_rows, &scan.sites_out);
     Ok(QcReport {
         samples: sample_rows,
         sites: scan.sites_out,
@@ -445,7 +462,63 @@ pub(crate) fn run_single_pass_qc(
         x_sites: scan.x_sites,
         y_sites: scan.y_sites,
         kinship_pairs_above_threshold: kinship_pairs,
+        groups,
     })
+}
+
+fn summarize_qc_groups(
+    options: &QcOptions,
+    samples: &[QcSampleMetrics],
+    sites: &[QcSiteMetrics],
+) -> Vec<QcGroupSummary> {
+    let (Some(subject_groups), false) = (
+        options.subject_groups.as_deref(),
+        options.group_names.is_empty(),
+    ) else {
+        return Vec::new();
+    };
+    let sites_sig = sites
+        .iter()
+        .filter(|s| s.diff_miss_p.is_some_and(|p| p < 0.05))
+        .count();
+    let sites_sig = u64::try_from(sites_sig).unwrap_or(u64::MAX);
+    options
+        .group_names
+        .iter()
+        .enumerate()
+        .map(|(gid, name)| {
+            let mut n_samples = 0_u64;
+            let (mut cr_sum, mut fm_sum) = (0.0_f64, 0.0_f64);
+            let (mut tt_sum, mut tt_n) = (0.0_f64, 0_u64);
+            let (mut hh_sum, mut hh_n) = (0.0_f64, 0_u64);
+            for (row, &g) in samples.iter().zip(subject_groups) {
+                if g.and_then(|v| usize::try_from(v).ok()) != Some(gid) {
+                    continue;
+                }
+                n_samples = n_samples.saturating_add(1);
+                cr_sum += row.call_rate;
+                fm_sum += row.f_miss;
+                if let Some(tt) = row.ti_tv {
+                    tt_sum += tt;
+                    tt_n = tt_n.saturating_add(1);
+                }
+                if let Some(hh) = row.het_hom_ratio {
+                    hh_sum += hh;
+                    hh_n = hh_n.saturating_add(1);
+                }
+            }
+            let denom = f64_u64(n_samples).max(1.0);
+            QcGroupSummary {
+                group: name.clone(),
+                n_samples,
+                mean_call_rate: if n_samples > 0 { cr_sum / denom } else { 0.0 },
+                mean_f_miss: if n_samples > 0 { fm_sum / denom } else { 0.0 },
+                mean_ti_tv: (tt_n > 0).then(|| tt_sum / f64_u64(tt_n)),
+                mean_het_hom: (hh_n > 0).then(|| hh_sum / f64_u64(hh_n)),
+                sites_diff_miss_p_lt_005: sites_sig,
+            }
+        })
+        .collect()
 }
 
 fn subject_at(subjects: &[GlobalSubjectId], idx: u32) -> GlobalSubjectId {

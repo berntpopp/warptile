@@ -17,6 +17,7 @@ use warptile_io::{
 };
 
 use crate::args_export::{ExportArgs, ExportFormatArg, WriteIndexArg};
+use crate::cmd_coverage::depth_filter;
 use crate::cmd_export_arrow::export_arrow;
 use crate::cmd_export_vcz::run_export_vcz;
 use crate::cmd_export_vrs::export_vrs;
@@ -26,7 +27,7 @@ use crate::cohort_scan::{CohortScope, count_every_call, select_sites};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::output::{OutputFile, is_bgzf_name, is_stdout, with_suffix};
-use crate::selection::SelectedAlleles;
+use crate::selection::{SelectedAlleles, Tested};
 use crate::slot_view;
 use crate::store_meta::StoreMeta;
 
@@ -55,8 +56,27 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     // Before the policy changes, so that the expression means the same as in `query`.
     let annotation = args.annotation.as_deref();
     let region = GwasRegion::default();
-    let selected =
-        SelectedAlleles::find(&args.filter, annotation, region, None, &engine, &mut meta)?;
+    let tested_ctx = match args.min_depth {
+        Some(d) => {
+            let live = engine.live_subjects(None)?;
+            let _ = depth_filter(&meta, d, live.iter().copied())?;
+            Some(Tested {
+                everyone: live,
+                by_status: None,
+                min_depth: Some(d),
+                technology: None,
+            })
+        }
+        None => None,
+    };
+    let selected = SelectedAlleles::find(
+        &args.filter,
+        annotation,
+        region,
+        tested_ctx.as_ref(),
+        &engine,
+        &mut meta,
+    )?;
     let chosen = selected.as_ref();
     count_every_call(&mut engine);
     warn_about_basis(&engine, false);

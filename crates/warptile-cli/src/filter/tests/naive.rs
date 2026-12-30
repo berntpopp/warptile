@@ -203,6 +203,16 @@ impl Naive<'_> {
                 let found = self.group_number(*what, group, technology.as_ref());
                 found.map(|found| compared(&found, *op, &number(value)))
             }
+            Node::Compare(Operand::AbsDiff(left, right), op, value) => {
+                let l = self.operand_number(left)?;
+                let r = self.operand_number(right)?;
+                Some(compared(&(l - r).abs(), *op, &number(value)))
+            }
+            Node::CompareOperands(left, op, right) => {
+                let l = self.operand_number(left)?;
+                let r = self.operand_number(right)?;
+                Some(compared(&l, *op, &r))
+            }
             Node::Between(low, first, field, second, high) => and(
                 self.compare(&field.text, exchanged(*first), &low.text),
                 self.compare(&field.text, *second, &high.text),
@@ -240,6 +250,26 @@ impl Naive<'_> {
                 (Quantifier::All, (_, 0)) => None,
                 (Quantifier::All, (holds, all)) => Some(holds == all),
             },
+        }
+    }
+
+    fn operand_number(&self, operand: &Operand) -> Option<f64> {
+        match operand {
+            Operand::Field(field) => match self.content(&field.text) {
+                Content::Number(v) => Some(v),
+                _ => None,
+            },
+            Operand::Count(samples) => Some(f64::from(self.count(samples).0)),
+            Operand::Fraction(samples) => match self.count(samples) {
+                (_, 0) => None,
+                (holds, all) => Some(f64::from(holds) / f64::from(all)),
+            },
+            Operand::Number(what, group, technology) => {
+                self.group_number(*what, group, technology.as_ref())
+            }
+            Operand::AbsDiff(a, b) => {
+                Some((self.operand_number(a)? - self.operand_number(b)?).abs())
+            }
         }
     }
 

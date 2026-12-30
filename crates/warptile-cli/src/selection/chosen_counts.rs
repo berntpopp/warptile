@@ -6,6 +6,8 @@ use warptile_core::{CoreError, GlobalSubjectId, hwe_mid_p};
 
 use super::Counted;
 use super::window::{WindowCounts, WindowInput, count_samples};
+use crate::coverage_layer::Coverage;
+use crate::store_meta::StoreMeta;
 use crate::store_meta_v2::PendingSite;
 
 /// Counts the genotypes of some samples.
@@ -30,6 +32,35 @@ impl ChosenCounts {
         };
         Ok(Self {
             counted: (GroupPlan::new(engine, &[chosen.to_vec()])?, vec![test]),
+        })
+    }
+
+    /// Same as [`Self::new`], treating genotypes below `min_depth` reads (`.wcov`) as missing.
+    ///
+    /// # Errors
+    /// Returns errors of the subject registry or coverage layer.
+    pub fn with_depth(
+        engine: &WarptileEngine,
+        meta: &StoreMeta,
+        chosen: &[GlobalSubjectId],
+        min_depth: u32,
+    ) -> Result<Self, CoreError> {
+        let is_called = |genotype: AlleleGenotype| {
+            !matches!(genotype, AlleleGenotype::NoCall | AlleleGenotype::NoCopy)
+        };
+        let test = GroupTest {
+            group: 0,
+            technology: None,
+            condition: GenotypeCondition::new(|genotype, reached| {
+                reached.unwrap_or(0) >= 1 && is_called(genotype)
+            }),
+            alleles: true,
+        };
+        let mut plan = GroupPlan::new(engine, &[chosen.to_vec()])?;
+        let coverage = Coverage::open(&meta.coverage_dir())?;
+        plan.set_depth(coverage.into_levels(&[min_depth])?)?;
+        Ok(Self {
+            counted: (plan, vec![test]),
         })
     }
 

@@ -38,7 +38,7 @@ pub struct CommonSiteArgs {
     )]
     pub indep_pairwise: Vec<String>,
     /// Use positions where the rarer allele has at least this frequency.
-    #[arg(long, default_value_t = 0.01)]
+    #[arg(long, visible_alias = "min-af", default_value_t = 0.01)]
     pub min_maf: f64,
     /// Use positions where at least this part of the samples has a genotype.
     #[arg(long, default_value_t = 0.95)]
@@ -46,6 +46,9 @@ pub struct CommonSiteArgs {
     /// Treat homozygous-reference genotypes with a quality below this value as missing, as for `gwas`.
     #[arg(long, value_parser = ["0", "20", "30"])]
     pub min_gq: Option<String>,
+    /// Treat genotypes at positions with fewer reads (`.wcov` coverage track) as missing.
+    #[arg(long, value_name = "READS")]
+    pub min_depth: Option<u32>,
     /// Optional sequencing/assay modality filter, as for `gwas`.
     #[arg(long, value_enum)]
     pub modality: Option<ModalityArg>,
@@ -238,6 +241,9 @@ pub struct PcaArgs {
     /// Restrict PCA to variants overlapping this `BED` file (plain or `.gz`) or stored region set.
     #[arg(long, value_name = "BED|NAME", conflicts_with = "project")]
     pub bed: Option<String>,
+    /// Exclude variants overlapping this `BED` file (plain or `.gz`) or stored region set.
+    #[arg(long, value_name = "BED|NAME", conflicts_with = "project")]
+    pub exclude_bed: Option<String>,
     /// Include unplaced/decoy contigs (`GL*`, `KI*`, `chrUn_*`, `*_random`, `*_alt`) instead of
     /// restricting default PCA to primary autosomes (`1..=22`).
     #[arg(long, default_value_t = false, conflicts_with = "project")]

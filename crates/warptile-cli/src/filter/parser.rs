@@ -191,7 +191,7 @@ impl Parser {
             "any" => Some(Quantifier::Any),
             "all" => Some(Quantifier::All),
             "none" => Some(Quantifier::None),
-            "count" | "frac" => return Ok(None),
+            "count" | "frac" | "abs" => return Ok(None),
             _ if GroupNumber::find(word).is_some() => return Ok(None),
             _ if RESERVED.contains(&word) => return Err(self.expected("a condition")),
             _ => None,
@@ -289,6 +289,10 @@ impl Parser {
                         self.next += 1;
                         return Ok(Side::Samples(make(self.samples()?)));
                     }
+                    if text == "abs" {
+                        self.next += 1;
+                        return Ok(Side::Samples(self.abs_diff()?));
+                    }
                     if let Some(number) = GroupNumber::find(&text) {
                         self.next += 1;
                         return Ok(Side::Samples(self.group_number(number)?));
@@ -354,8 +358,23 @@ impl Parser {
     fn compared(&mut self, left: Side, op: Op) -> Result<Node, Problem> {
         let right_at = self.at();
         if self.peek_second() == Some(&Token::Open)
-            && matches!(self.peek(), Some(Token::Word(w)) if FUNCTIONS.contains(&w.as_str()))
+            && let Some(Token::Word(w)) = self.peek()
+            && FUNCTIONS.contains(&w.as_str())
         {
+            let is_numeric_fn =
+                matches!(w.as_str(), "count" | "frac" | "abs") || GroupNumber::find(w).is_some();
+            if is_numeric_fn {
+                let left_op = match left {
+                    Side::Samples(operand) => operand,
+                    Side::Word(name) | Side::Field(name) => Operand::Field(name),
+                    Side::Value(value) => {
+                        let message = "a comparison begins with the field";
+                        return Err(Problem::new(value.at, message));
+                    }
+                };
+                let right_op = self.numeric_operand()?;
+                return Ok(Node::CompareOperands(left_op, op, right_op));
+            }
             let message = "a function stands at the start of a comparison";
             let help =
                 "join two comparisons with \"and\", such as af(cases) > 0 and af(cases) < 0.1";
@@ -443,6 +462,30 @@ impl Parser {
         Err(self.expected("\",\" or \")\""))
     }
 
+    /// Reads `abs(operand - operand)`.
+    fn abs_diff(&mut self) -> Result<Operand, Problem> {
+        self.require(&Token::Open)?;
+        let left = self.numeric_operand()?;
+        if !self.take_word("-") {
+            return Err(self.expected("\"-\""));
+        }
+        let right = self.numeric_operand()?;
+        self.require(&Token::Close)?;
+        Ok(Operand::AbsDiff(Box::new(left), Box::new(right)))
+    }
+
+    fn numeric_operand(&mut self) -> Result<Operand, Problem> {
+        let at = self.at();
+        match self.side()? {
+            Side::Samples(operand) => Ok(operand),
+            Side::Word(name) | Side::Field(name) => Ok(Operand::Field(name)),
+            Side::Value(value) => Err(Problem::new(
+                at,
+                format!("{value} is a value; expected a field or function"),
+            )),
+        }
+    }
+
     /// Reads `(group[, technology])`.
     fn group_number(&mut self, number: GroupNumber) -> Result<Operand, Problem> {
         self.require(&Token::Open)?;
@@ -487,9 +530,12 @@ impl Parser {
                 if matches!(
                     test.node,
                     Node::Compare(
-                        Operand::Count(_) | Operand::Fraction(_) | Operand::Number(..),
+                        Operand::Count(_)
+                            | Operand::Fraction(_)
+                            | Operand::Number(..)
+                            | Operand::AbsDiff(..),
                         ..
-                    )
+                    ) | Node::CompareOperands(..)
                 ) {
                     let message = "a group is a name or a comparison on an attribute";
                     return Err(Problem::new(at, message));

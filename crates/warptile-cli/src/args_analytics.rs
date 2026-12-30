@@ -305,6 +305,14 @@ pub struct GwasArgs {
     /// Convenience `--include-bed` / `--exclude-bed` 0-based BED interval filters (`#76`).
     #[command(flatten)]
     pub beds: crate::args_gene_ergonomics::BedFilterArgs,
+    /// Minimum genotype call rate across tested subjects (`0.0..=1.0`; for a single case-control
+    /// trait, enforced in both cases and controls).
+    #[arg(long, value_name = "RATE")]
+    pub min_call_rate: Option<f64>,
+    /// Maximum absolute call-rate difference between tested cases and controls (`0.0..=1.0`;
+    /// requires `--case-control`).
+    #[arg(long, value_name = "DIFF", requires = "case_control")]
+    pub max_call_rate_difference: Option<f64>,
 }
 
 /// Arguments for `warptile gene-test` (tests of all rare alleles of a gene together).
