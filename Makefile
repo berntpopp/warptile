@@ -21,7 +21,7 @@ TEST_ENV := $(if $(SHM_OK),TMPDIR=/dev/shm,)
 define run-tests
 	@set -e; \
 	if [ "$(USE_NEXTEST)" = "1" ]; then \
-		$(TEST_ENV) cargo nextest run $(NEXTEST_FLAGS) --locked $(1); \
+		$(TEST_ENV) cargo nextest run --no-tests=pass $(NEXTEST_FLAGS) --locked $(1); \
 		if [ -n "$(2)" ]; then $(TEST_ENV) cargo test --locked --doc $(1); fi; \
 	else \
 		$(TEST_ENV) cargo test --locked $(1); \
