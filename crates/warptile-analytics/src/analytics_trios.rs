@@ -108,7 +108,8 @@ impl TrioPlan {
 
     /// The parents of whom the child `nth` has its copies of a locus. `None` in the pseudoautosomal
     /// regions of Y: a father can pass on what is on his X there, and callers write both to X.
-    fn sources(&self, nth: u32, kind: ContigPloidyKind, in_par: bool) -> Option<Sources> {
+    #[must_use]
+    pub fn sources(&self, nth: u32, kind: ContigPloidyKind, in_par: bool) -> Option<Sources> {
         let karyotype = usize::try_from(nth)
             .ok()
             .and_then(|nth| self.karyotypes.get(nth));

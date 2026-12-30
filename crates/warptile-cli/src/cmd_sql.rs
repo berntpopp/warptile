@@ -52,7 +52,7 @@ use crate::store_open::open_store_for_query;
 #[allow(clippy::too_many_lines)]
 pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
     let started = Instant::now();
-    let (engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
+    let (engine, mut meta, keyring) = open_store_for_query(&args.access).await?;
     warn_about_basis(&engine, false);
 
     let (legacy_sites, legacy_samples) = if engine.has_catalog_metadata() {
@@ -76,11 +76,17 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
         (Some(by_win), Some(samples))
     };
 
+    let meta_dir = meta
+        .annotations_dir()
+        .parent()
+        .map(std::path::Path::to_path_buf);
     let ctx = warptile_sql::SqlStoreContext::from_opened(
         engine,
         meta.contigs,
         legacy_sites,
         legacy_samples,
+        keyring,
+        meta_dir,
     )
     .await?;
     let session = warptile_sql::WarptileSqlSession::from_context(Arc::new(ctx))?;

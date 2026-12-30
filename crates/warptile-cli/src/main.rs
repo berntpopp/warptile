@@ -268,6 +268,7 @@ async fn async_main() -> ExitCode {
         Command::Tr(args) => match &args.command {
             cmd_tr::TrCommand::Query(q) => output::is_stdout(&q.out),
             cmd_tr::TrCommand::Stats(s) => output::is_stdout(&s.out),
+            cmd_tr::TrCommand::Trios(t) => output::is_stdout(&t.out),
             cmd_tr::TrCommand::Ingest(_) => false,
         },
         Command::Meth(args) => match &args.command {

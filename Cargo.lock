@@ -4290,6 +4290,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "warptile-analytics",
  "warptile-capsule",
  "warptile-catalog",
  "warptile-core",

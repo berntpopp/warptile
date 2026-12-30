@@ -98,6 +98,10 @@ pub struct SqlStoreContext {
     legacy_sites: Option<Arc<LegacyWindowSites>>,
     /// Session-cached legacy sample names (`None` on V9 stores with `WCSP`).
     legacy_samples: Option<Arc<LegacySampleNames>>,
+    /// Optional store envelope keyring for encrypted sidecars (`.wtr`, `.wmeth`).
+    keyring: Option<Arc<FileEnvelopeKeyring>>,
+    /// Optional `warptile_meta/` directory for sidecar shards (`.wtr`, `.wmeth`).
+    meta_dir: Option<PathBuf>,
     /// Pushdown & tile-decode telemetry.
     pub metrics: Arc<SqlScanMetrics>,
 }
@@ -123,6 +127,8 @@ impl SqlStoreContext {
         mut contigs: ContigRegistry,
         legacy_sites: Option<LegacyWindowSites>,
         legacy_samples: Option<LegacySampleNames>,
+        keyring: Option<Arc<FileEnvelopeKeyring>>,
+        meta_dir: Option<PathBuf>,
     ) -> Result<Self, CoreError> {
         let policy = QueryPolicy {
             min_ref_band: CallabilityBand::Band1Low,
@@ -137,8 +143,22 @@ impl SqlStoreContext {
             contigs: Arc::new(contigs),
             legacy_sites: legacy_sites.map(Arc::new),
             legacy_samples: legacy_samples.map(Arc::new),
+            keyring,
+            meta_dir,
             metrics: Arc::new(SqlScanMetrics::default()),
         })
+    }
+
+    /// Returns the store envelope keyring, if opened with encryption enabled.
+    #[must_use]
+    pub const fn keyring(&self) -> Option<&Arc<FileEnvelopeKeyring>> {
+        self.keyring.as_ref()
+    }
+
+    /// Returns the local `warptile_meta/` sidecar directory, if available.
+    #[must_use]
+    pub fn meta_dir(&self) -> Option<&Path> {
+        self.meta_dir.as_deref()
     }
 
     /// Opens an existing Warptile store URI for read-only `DataFusion` SQL queries.
@@ -183,12 +203,13 @@ impl SqlStoreContext {
             ..EngineConfig::default()
         };
         let mut engine = WarptileEngine::open_readonly_uri(&parsed, cfg).await?;
-        if let Some(kr) = load_keyring(
+        let keyring = load_keyring(
             meta_dir.as_deref(),
             options.keyring.as_deref(),
             options.plaintext,
-        )? {
-            let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(&kr);
+        )?;
+        if let Some(ref kr) = keyring {
+            let dyn_cryptor: Arc<dyn EnvelopeCryptor> = Arc::<FileEnvelopeKeyring>::clone(kr);
             engine.set_cryptor(Some(dyn_cryptor));
         }
 
@@ -214,7 +235,15 @@ impl SqlStoreContext {
             None
         };
 
-        Self::from_opened(engine, sidecar_contigs, legacy_sites, None).await
+        Self::from_opened(
+            engine,
+            sidecar_contigs,
+            legacy_sites,
+            None,
+            keyring,
+            meta_dir,
+        )
+        .await
     }
 
     /// Lists all linear `64 kb` windows currently populated in compacted `.wtl` tiles or live WAL.

@@ -1,314 +1,30 @@
-//! Streaming `TRGT` / `ExpansionHunter` / `GangSTR` VCF parser and bounded multi-chunk `.wtr`
-//! binary wire codec for [`TrCatalog`].
+//! Streaming `tralala` / `TRGT` / `ExpansionHunter` / `GangSTR` VCF parser for [`TrCatalog`].
+//!
+//! Handles native `tralala` semantics:
+//! - `REPCN` takes precedence over `MC` when both are present on single-motif or conflicting calls.
+//! - `<VNTRMUT>` records attach to their parent locus via `INFO/VMUT_TRID` without creating phantom loci.
+//! - `FORMAT/METH` fallback when `FORMAT/AM` is absent.
+//! - Preserves `FILTER`/`FORMAT/FT`, `REPCI`, `AP`, `GQ`, `CLASS`, `RUS` (motif switch), and
+//!   `SECOND_COPY_UNSEEN`.
+//! - Corrects VCF 4.2 1-bp anchor `POS` offset (`tralala` / `<TR>` / 1-bp padding base).
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, Cursor, Read as _};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Cursor};
 
-use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{ContigId, CoreError, GlobalSubjectId};
 
+use super::vcf_fields::{
+    allele_lengths_from_ref_alt, build_tralala_meta, contains_filter_token, detects_motif_switch,
+    gt_has_alt, has_vcf_padding_base, info_has_flag, info_value, is_pass_filter, parse_bps_pair,
+    parse_gt_opt_lengths, parse_mc_opt_pair, parse_repci_opt_pair, parse_repcn_opt_pair,
+    parse_u16_opt_pair, parse_u32_opt_pair, resolve_allele_bp_and_counts,
+};
 use super::{
-    MAGIC_TR_V1, TrAlleleCall, TrCatalog, TrLocusRecord, TrSampleCall, known_pathogenic_units,
+    TrAlleleCall, TrCallFlags, TrCatalog, TrLocusRecord, TrSampleCall, TrVntrMut,
+    known_pathogenic_units,
 };
 
-const MAX_METH_BPS: u16 = 10_000;
-const MISSING_U16: u16 = u16::MAX;
-const MISSING_U32: u32 = u32::MAX;
-/// Maximum uncompressed size of any single `.wtr` chunk (enforced on both encode and decode).
-const MAX_CHUNK_RAW_BYTES: u64 = 64 * 1024 * 1024;
-const TARGET_CHUNK_RAW_BYTES: usize = 32 * 1024 * 1024;
-
-impl TrCatalog {
-    /// Encodes the catalog into a multi-chunk Zstd-compressed binary `.wtr` payload with CRC32
-    /// checksum. Every chunk is strictly bounded to `<= 64 MiB` uncompressed before writing so
-    /// large WGS tandem-repeat cohorts always round-trip cleanly.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] or [`CoreError::Codec`] if a single locus exceeds
-    /// the chunk limit or compression fails.
-    pub fn encode(&self) -> Result<Vec<u8>, CoreError> {
-        self.encode_with_target_chunk_bytes(TARGET_CHUNK_RAW_BYTES)
-    }
-
-    pub(crate) fn encode_with_target_chunk_bytes(
-        &self,
-        target_chunk_bytes: usize,
-    ) -> Result<Vec<u8>, CoreError> {
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let mut batch: Vec<&TrLocusRecord> = Vec::new();
-        let mut est_bytes = 4_usize;
-
-        for locus in self.loci.values() {
-            let locus_est = estimate_locus_bytes(locus);
-            if !batch.is_empty() && est_bytes.saturating_add(locus_est) > target_chunk_bytes {
-                chunks.push(encode_tr_chunk(&batch)?);
-                batch.clear();
-                est_bytes = 4;
-            }
-            batch.push(locus);
-            est_bytes = est_bytes.saturating_add(locus_est);
-        }
-        if !batch.is_empty() {
-            chunks.push(encode_tr_chunk(&batch)?);
-        }
-
-        let total_cap: usize = chunks.iter().map(|c| c.len().saturating_add(4)).sum();
-        let mut framed = WireWriter::with_capacity(total_cap.saturating_add(16));
-        framed.write_raw(&MAGIC_TR_V1);
-        framed.write_u32(len_u32(chunks.len(), "TR chunk count")?);
-        for chunk in &chunks {
-            framed.write_bytes_u32(chunk)?;
-        }
-        let crc = crc32fast::hash(framed.as_slice());
-        framed.write_u32(crc);
-        Ok(framed.into_bytes())
-    }
-
-    /// Decodes a multi-chunk binary `.wtr` payload written by [`Self::encode`], verifying magic,
-    /// CRC32, bounded decompression, and bounded preallocation.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] or [`CoreError::ChecksumMismatch`] on corrupt inputs.
-    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        CoreError::reject_newer(MAGIC_TR_V1, bytes)?;
-        let payload_len = bytes
-            .len()
-            .checked_sub(4)
-            .ok_or_else(|| CoreError::Codec("truncated TR catalog".to_owned()))?;
-        let (body, crc_bytes) = bytes.split_at(payload_len);
-        let stored_crc = u32::from_le_bytes(
-            crc_bytes
-                .try_into()
-                .map_err(|_| CoreError::Codec("truncated TR CRC32".to_owned()))?,
-        );
-        let computed = crc32fast::hash(body);
-        if stored_crc != computed {
-            return Err(CoreError::ChecksumMismatch {
-                expected: stored_crc,
-                actual: computed,
-            });
-        }
-        let mut outer = WireCursor::new(body);
-        outer.expect_magic(MAGIC_TR_V1)?;
-        let chunk_count = outer.read_u32()?;
-        let mut loci = BTreeMap::new();
-        for _ in 0..chunk_count {
-            let compressed = outer.read_bytes_u32()?;
-            let raw = decompress_bounded(compressed, "TR catalog chunk")?;
-            decode_tr_chunk(&raw, &mut loci)?;
-        }
-        if outer.remaining() != 0 {
-            return Err(CoreError::Codec("trailing bytes in TR catalog".to_owned()));
-        }
-        Ok(Self { loci })
-    }
-}
-
-fn estimate_locus_bytes(locus: &TrLocusRecord) -> usize {
-    let base = 32_usize
-        .saturating_add(locus.trid.len())
-        .saturating_add(locus.contig.len())
-        .saturating_add(
-            locus
-                .motifs
-                .iter()
-                .map(|m| m.len().saturating_add(4))
-                .sum::<usize>(),
-        );
-    let calls: usize = locus
-        .calls
-        .iter()
-        .map(|c| {
-            let allele_bytes: usize = c
-                .alleles
-                .iter()
-                .map(|slot| {
-                    slot.as_ref().map_or(1, |a| {
-                        11_usize.saturating_add(a.motif_counts.len().saturating_mul(4))
-                    })
-                })
-                .sum();
-            14_usize
-                .saturating_add(c.sample_name.len())
-                .saturating_add(allele_bytes)
-        })
-        .sum();
-    base.saturating_add(calls)
-}
-
-fn encode_tr_chunk(loci: &[&TrLocusRecord]) -> Result<Vec<u8>, CoreError> {
-    let mut raw = WireWriter::new();
-    raw.write_u32(len_u32(loci.len(), "TR chunk locus count")?);
-    for locus in loci {
-        raw.write_str_u32(&locus.trid)?;
-        raw.write_str_u32(&locus.contig)?;
-        raw.write_u16(locus.contig_id.0);
-        raw.write_u32(locus.start_0based);
-        raw.write_u32(locus.end_0based_excl);
-        raw.write_u32(locus.pathogenic_units.unwrap_or(MISSING_U32));
-        raw.write_u16(len_u16(locus.motifs.len(), "TR motif count")?);
-        for motif in &locus.motifs {
-            raw.write_str_u32(motif)?;
-        }
-        raw.write_u32(len_u32(locus.calls.len(), "TR call count")?);
-        for call in &locus.calls {
-            raw.write_u64(call.subject_id.0);
-            raw.write_str_u32(&call.sample_name)?;
-            raw.write_u8(u8::from(call.phased));
-            raw.write_u8(u8::try_from(call.alleles.len()).map_err(|_| {
-                CoreError::IntegerOverflow {
-                    context: "TR allele ploidy",
-                }
-            })?);
-            for slot in &call.alleles {
-                if let Some(a) = slot {
-                    raw.write_u8(1);
-                    raw.write_u32(a.length_bp);
-                    raw.write_u16(len_u16(a.motif_counts.len(), "TR motif count vec")?);
-                    for &mc in &a.motif_counts {
-                        raw.write_u32(mc);
-                    }
-                    raw.write_u16(a.span_reads.unwrap_or(MISSING_U16));
-                    raw.write_u16(a.meth_bps.unwrap_or(MISSING_U16));
-                } else {
-                    raw.write_u8(0);
-                }
-            }
-        }
-    }
-    if u64::try_from(raw.as_slice().len()).unwrap_or(u64::MAX) > MAX_CHUNK_RAW_BYTES {
-        return Err(CoreError::Codec(format!(
-            "TR catalog chunk exceeds {MAX_CHUNK_RAW_BYTES} byte uncompressed limit"
-        )));
-    }
-    zstd::bulk::compress(raw.as_slice(), 3)
-        .map_err(|e| CoreError::Codec(format!("compress TR catalog: {e}")))
-}
-
-fn decode_tr_chunk(
-    raw: &[u8],
-    loci: &mut BTreeMap<String, TrLocusRecord>,
-) -> Result<(), CoreError> {
-    let mut cur = WireCursor::new(raw);
-    let locus_count = cur.read_u32()?;
-    for _ in 0..locus_count {
-        let trid = cur.read_str_u32()?;
-        let contig = cur.read_str_u32()?;
-        let contig_id = ContigId(cur.read_u16()?);
-        let start_0based = cur.read_u32()?;
-        let end_0based_excl = cur.read_u32()?;
-        if end_0based_excl < start_0based {
-            return Err(CoreError::Codec("TR locus end < start".to_owned()));
-        }
-        let path_raw = cur.read_u32()?;
-        let pathogenic_units = (path_raw != MISSING_U32).then_some(path_raw);
-        let motif_count = cur.read_u16()?;
-        let mut motifs = Vec::with_capacity(usize::from(motif_count).min(cur.remaining() / 4));
-        for _ in 0..motif_count {
-            motifs.push(cur.read_str_u32()?);
-        }
-        let call_count = cur.read_u32()?;
-        let cap = usize::try_from(call_count)
-            .unwrap_or(0)
-            .min(cur.remaining() / 14);
-        let mut calls = Vec::with_capacity(cap);
-        for _ in 0..call_count {
-            let subject_id = GlobalSubjectId(cur.read_u64()?);
-            let sample_name = cur.read_str_u32()?;
-            let phased = cur.read_u8()? != 0;
-            let ploidy = cur.read_u8()?;
-            let mut alleles = Vec::with_capacity(usize::from(ploidy).min(cur.remaining()));
-            for _ in 0..ploidy {
-                let present = cur.read_u8()?;
-                if present == 0 {
-                    alleles.push(None);
-                    continue;
-                }
-                if present != 1 {
-                    return Err(CoreError::Codec(
-                        "invalid TR allele presence flag".to_owned(),
-                    ));
-                }
-                let length_bp = cur.read_u32()?;
-                let mc_len = cur.read_u16()?;
-                let mut motif_counts =
-                    Vec::with_capacity(usize::from(mc_len).min(cur.remaining() / 4));
-                for _ in 0..mc_len {
-                    motif_counts.push(cur.read_u32()?);
-                }
-                let sd_raw = cur.read_u16()?;
-                let am_raw = cur.read_u16()?;
-                if am_raw != MISSING_U16 && am_raw > MAX_METH_BPS {
-                    return Err(CoreError::Codec(
-                        "TR methylation bps out of range".to_owned(),
-                    ));
-                }
-                alleles.push(Some(TrAlleleCall {
-                    length_bp,
-                    motif_counts,
-                    span_reads: (sd_raw != MISSING_U16).then_some(sd_raw),
-                    meth_bps: (am_raw != MISSING_U16).then_some(am_raw),
-                }));
-            }
-            calls.push(TrSampleCall {
-                subject_id,
-                sample_name,
-                alleles,
-                phased,
-            });
-        }
-        if loci
-            .insert(
-                trid.clone(),
-                TrLocusRecord {
-                    trid,
-                    contig,
-                    contig_id,
-                    start_0based,
-                    end_0based_excl,
-                    motifs,
-                    pathogenic_units,
-                    calls,
-                },
-            )
-            .is_some()
-        {
-            return Err(CoreError::Codec("duplicate TRID in TR catalog".to_owned()));
-        }
-    }
-    if cur.remaining() != 0 {
-        return Err(CoreError::Codec(
-            "trailing bytes in decompressed TR catalog chunk".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn decompress_bounded(compressed: &[u8], label: &str) -> Result<Vec<u8>, CoreError> {
-    let decoder = zstd::stream::read::Decoder::new(compressed)
-        .map_err(|e| CoreError::Codec(format!("decompress {label}: {e}")))?;
-    let mut raw = Vec::new();
-    decoder
-        .take(MAX_CHUNK_RAW_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| CoreError::Codec(format!("decompress {label}: {e}")))?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_CHUNK_RAW_BYTES {
-        return Err(CoreError::Codec(format!(
-            "{label} exceeds {MAX_CHUNK_RAW_BYTES} byte limit"
-        )));
-    }
-    Ok(raw)
-}
-
-fn len_u32(len: usize, context: &'static str) -> Result<u32, CoreError> {
-    u32::try_from(len).map_err(|_| CoreError::IntegerOverflow { context })
-}
-
-fn len_u16(len: usize, context: &'static str) -> Result<u16, CoreError> {
-    u16::try_from(len).map_err(|_| CoreError::IntegerOverflow { context })
-}
-
-/// Parses a `TRGT`, `ExpansionHunter`, or `GangSTR` VCF text slice into a [`TrCatalog`].
+/// Parses a `tralala`, `TRGT`, `ExpansionHunter`, or `GangSTR` VCF text slice into a [`TrCatalog`].
 ///
 /// # Errors
 /// Returns [`CoreError::Codec`] or resolver errors on malformed header, unknown contig/sample,
@@ -325,22 +41,36 @@ pub fn parse_trgt_vcf(
     )
 }
 
-/// Streams a `TRGT`, `ExpansionHunter`, or `GangSTR` VCF from `reader` line by line without
-/// materializing the full file into memory.
+/// Streams a `tralala`, `TRGT`, `ExpansionHunter`, or `GangSTR` VCF from `reader` line by line.
+///
+/// # Errors
+/// Returns I/O, [`CoreError::Codec`], or resolver errors.
+pub fn parse_trgt_vcf_reader<R: BufRead>(
+    reader: R,
+    resolve_subject: &dyn Fn(&str) -> Result<GlobalSubjectId, CoreError>,
+    resolve_contig: &dyn Fn(&str) -> Result<ContigId, CoreError>,
+) -> Result<TrCatalog, CoreError> {
+    Ok(parse_trgt_vcf_reader_with_subjects(reader, resolve_subject, resolve_contig)?.0)
+}
+
+/// Like [`parse_trgt_vcf_reader`], also returning the resolved header subject list `(name, sid)`
+/// so batched `--input-list` ingestion can reject duplicate sample IDs across files.
 ///
 /// # Errors
 /// Returns I/O, [`CoreError::Codec`], or resolver errors.
 #[expect(
     clippy::too_many_lines,
-    reason = "streaming TRGT/ExpansionHunter/GangSTR VCF parser"
+    reason = "streaming tralala/TRGT/ExpansionHunter/GangSTR VCF parser"
 )]
-pub fn parse_trgt_vcf_reader<R: BufRead>(
+pub fn parse_trgt_vcf_reader_with_subjects<R: BufRead>(
     mut reader: R,
     resolve_subject: &dyn Fn(&str) -> Result<GlobalSubjectId, CoreError>,
     resolve_contig: &dyn Fn(&str) -> Result<ContigId, CoreError>,
-) -> Result<TrCatalog, CoreError> {
+) -> Result<(TrCatalog, Vec<(String, GlobalSubjectId)>), CoreError> {
     let mut samples: Vec<(String, GlobalSubjectId)> = Vec::new();
     let mut catalog = TrCatalog::new();
+    let mut pending_vmuts: BTreeMap<String, Vec<TrVntrMut>> = BTreeMap::new();
+    let mut is_tralala_vcf = false;
     let mut buf = String::new();
     let mut line_no = 0_usize;
 
@@ -354,13 +84,30 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
         }
         line_no = line_no.saturating_add(1);
         let line = buf.trim_end_matches(['\r', '\n']);
-        if line.is_empty() || line.starts_with("##") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("##") {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("tralala")
+                || line.contains("ID=VMUT_TRID")
+                || line.contains("ID=SECOND_COPY_UNSEEN")
+            {
+                is_tralala_vcf = true;
+            }
             continue;
         }
         if let Some(header) = line.strip_prefix("#CHROM\t") {
             samples.clear();
+            let mut seen = BTreeSet::new();
             for name in header.split('\t').skip(8) {
                 let sid = resolve_subject(name)?;
+                if !seen.insert(sid) {
+                    return Err(CoreError::Codec(format!(
+                        "TR VCF header contains duplicate sample {name:?} (subject_id={})",
+                        sid.0
+                    )));
+                }
                 samples.push((name.to_owned(), sid));
             }
             continue;
@@ -368,7 +115,7 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() < 10 {
             return Err(CoreError::Codec(format!(
-                "TRGT VCF line {line_no}: expected >= 10 columns, got {}",
+                "TR VCF line {line_no}: expected >= 10 columns, got {}",
                 cols.len()
             )));
         }
@@ -377,18 +124,42 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
         let pos_1based = cols
             .get(1)
             .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| CoreError::Codec(format!("TRGT VCF line {line_no}: invalid POS")))?;
+            .ok_or_else(|| CoreError::Codec(format!("TR VCF line {line_no}: invalid POS")))?;
         let ref_seq = cols.get(3).copied().unwrap_or_default();
         let alt_col = cols.get(4).copied().unwrap_or_default();
+        let filter_col = cols.get(6).copied().unwrap_or(".");
         let info = cols.get(7).copied().unwrap_or_default();
         let fmt = cols.get(8).copied().unwrap_or_default();
 
-        let start_0based = pos_1based.saturating_sub(1);
-        let end_0based_excl = info_value(info, "END")
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                start_0based.saturating_add(u32::try_from(ref_seq.len().max(1)).unwrap_or(1))
-            });
+        // Bug 3: `<VNTRMUT>` attaches via `VMUT_TRID` rather than creating a phantom locus.
+        if alt_col.contains("<VNTRMUT>") || info_value(info, "VMUT_TRID").is_some() {
+            if let Some(parent_trid) = info_value(info, "VMUT_TRID") {
+                let fmt_keys: Vec<&str> = fmt.split(':').collect();
+                let gt_i = fmt_keys.iter().position(|&k| k == "GT");
+                let entry = pending_vmuts.entry(parent_trid.to_owned()).or_default();
+                let vmut_pos = pos_1based.saturating_sub(1);
+                for (sample_idx, cell) in cols.iter().skip(9).enumerate() {
+                    let (_, subject_id) = samples.get(sample_idx).cloned().ok_or_else(|| {
+                        CoreError::Codec(format!(
+                            "TR VCF line {line_no}: sample column {sample_idx} exceeds header"
+                        ))
+                    })?;
+                    let fields: Vec<&str> = cell.split(':').collect();
+                    let gt = gt_i.and_then(|i| fields.get(i).copied()).unwrap_or(".");
+                    if gt_has_alt(gt) {
+                        entry.push(TrVntrMut {
+                            subject_id,
+                            pos_0based: vmut_pos,
+                            gt: gt.to_owned(),
+                            filter: filter_col.to_owned(),
+                            info: info.to_owned(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
         let motifs: Vec<String> = info_value(info, "MOTIFS")
             .or_else(|| info_value(info, "MOTIF"))
             .or_else(|| info_value(info, "RU"))
@@ -402,7 +173,25 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                 },
             );
         let primary_motif = motifs.first().map_or("N", String::as_str);
-        // A-M7: coordinate + motif fallback for GangSTR records lacking TRID/VARID/REPID.
+
+        // Bug 6: VCF 4.2 1-bp anchor base precedes the repeat (`start_0based = pos_1based`),
+        // avoiding the off-by-1 bp shift on `tralala` / `<TR>` / 1-bp anchor records.
+        let has_anchor_base = is_tralala_vcf
+            || alt_col.contains("<TR>")
+            || (ref_seq.len() == 1 && primary_motif.len() > 1)
+            || has_vcf_padding_base(ref_seq, alt_col, &motifs);
+        let start_0based = if has_anchor_base {
+            pos_1based
+        } else {
+            pos_1based.saturating_sub(1)
+        };
+        let end_0based_excl = info_value(info, "END")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                start_0based.saturating_add(u32::try_from(ref_seq.len().max(1)).unwrap_or(1))
+            })
+            .max(start_0based);
+
         let trid = info_value(info, "TRID")
             .or_else(|| info_value(info, "VARID"))
             .or_else(|| info_value(info, "REPID"))
@@ -414,15 +203,40 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
         let alt_lens = allele_lengths_from_ref_alt(ref_seq, alt_col, motif_bp);
         let fmt_keys: Vec<&str> = fmt.split(':').collect();
         let idx_of = |key: &str| fmt_keys.iter().position(|&k| k == key);
-        let (gt_i, len_i, mc_i, repcn_i, sd_i, adsp_i, meth_i) = (
+        let (
+            gt_i,
+            len_i,
+            mc_i,
+            repcn_i,
+            ci_i,
+            sd_i,
+            adsp_i,
+            am_i,
+            meth_i,
+            purity_i,
+            qual_i,
+            ft_i,
+            class_i,
+            rus_i,
+        ) = (
             idx_of("GT"),
             idx_of("AL"),
             idx_of("MC"),
             idx_of("REPCN"),
+            idx_of("REPCI"),
             idx_of("SD"),
             idx_of("ADSP"),
             idx_of("AM"),
+            idx_of("METH"),
+            idx_of("AP"),
+            idx_of("GQ"),
+            idx_of("FT"),
+            idx_of("CLASS"),
+            idx_of("RUS"),
         );
+        let info_class = info_value(info, "CLASS");
+        let info_rus = info_value(info, "RUS");
+        let info_scu = info_has_flag(info, "SECOND_COPY_UNSEEN");
 
         let locus = catalog
             .loci
@@ -436,12 +250,13 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                 end_0based_excl,
                 motifs: motifs.clone(),
                 calls: Vec::new(),
+                vntr_muts: Vec::new(),
             });
 
         for (sample_idx, cell) in cols.iter().skip(9).enumerate() {
             let (sample_name, subject_id) = samples.get(sample_idx).cloned().ok_or_else(|| {
                 CoreError::Codec(format!(
-                    "TRGT VCF line {line_no}: sample column {sample_idx} exceeds header"
+                    "TR VCF line {line_no}: sample column {sample_idx} exceeds header"
                 ))
             })?;
             let fields: Vec<&str> = cell.split(':').collect();
@@ -450,19 +265,49 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
             let phased = gt.contains('|');
             let len_vals = field(len_i).map(parse_u32_opt_pair).unwrap_or_default();
             let mc_vals = field(mc_i).map(parse_mc_opt_pair).unwrap_or_default();
-            let repcn_vals = field(repcn_i).map(parse_u32_opt_pair).unwrap_or_default();
+            let repcn_vals = field(repcn_i).map(parse_repcn_opt_pair).unwrap_or_default();
+            let ci_vals = field(ci_i).map(parse_repci_opt_pair).unwrap_or_default();
             let gt_lens = parse_gt_opt_lengths(gt, &alt_lens);
-            // A-M5/M6: per-allele spanning reads from SD or ExpansionHunter ADSP (Option<u16>).
             let sd_vals = field(sd_i)
                 .or_else(|| field(adsp_i))
                 .map(parse_u16_opt_pair)
                 .unwrap_or_default();
-            let meth_vals = field(meth_i).map(parse_meth_bps_pair).unwrap_or_default();
+            // Bug 4: `FORMAT/METH` fallback when `FORMAT/AM` is absent.
+            let meth_vals = field(am_i)
+                .or_else(|| field(meth_i))
+                .map(parse_bps_pair)
+                .unwrap_or_default();
+            let ap_vals = field(purity_i).map(parse_bps_pair).unwrap_or_default();
+            let gq = field(qual_i).and_then(|s| s.parse::<u16>().ok());
+            let ft_opt = field(ft_i).filter(|&s| !s.is_empty() && s != ".");
+            let class_opt = field(class_i)
+                .filter(|&s| !s.is_empty() && s != ".")
+                .or(info_class);
+            let rus_opt = field(rus_i)
+                .filter(|&s| !s.is_empty() && s != ".")
+                .or(info_rus);
+
+            let mut flags = TrCallFlags::EMPTY;
+            if is_pass_filter(filter_col) && ft_opt.is_none_or(is_pass_filter) {
+                flags.insert(TrCallFlags::PASS);
+            }
+            if contains_filter_token(filter_col, "SECOND_COPY_UNSEEN")
+                || ft_opt.is_some_and(|ft| contains_filter_token(ft, "SECOND_COPY_UNSEEN"))
+                || info_scu
+            {
+                flags.insert(TrCallFlags::SECOND_COPY_UNSEEN);
+            }
+            if let Some(rus) = rus_opt
+                && detects_motif_switch(rus, &locus.motifs)
+            {
+                flags.insert(TrCallFlags::MOTIF_SWITCH);
+            }
+            let tralala_meta = build_tralala_meta(filter_col, ft_opt, class_opt, rus_opt);
 
             let ploidy = len_vals
                 .len()
-                .max(mc_vals.len())
                 .max(repcn_vals.len())
+                .max(mc_vals.len())
                 .max(gt_lens.len());
             if ploidy == 0 {
                 continue;
@@ -474,46 +319,18 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                 let mc_opt = mc_vals.get(h).and_then(Clone::clone);
                 let repcn_opt = repcn_vals.get(h).copied().flatten();
                 let gt_bp_opt = gt_lens.get(h).copied().flatten();
-                let (length_bp, motif_counts) = if let Some(bp) = bp_opt {
-                    let counts = mc_opt.unwrap_or_else(|| {
-                        if locus.motifs.len() == 1 {
-                            vec![repcn_opt.unwrap_or_else(|| bp / motif_bp)]
-                        } else {
-                            Vec::new()
-                        }
-                    });
-                    (bp, counts)
-                } else if let Some(counts) = mc_opt {
-                    let bp = counts
-                        .iter()
-                        .zip(locus.motifs.iter())
-                        .map(|(&c, m)| c.saturating_mul(u32::try_from(m.len().max(1)).unwrap_or(1)))
-                        .fold(0_u32, u32::saturating_add);
-                    let bp = if bp > 0 {
-                        bp
-                    } else {
-                        counts
-                            .first()
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_mul(motif_bp)
-                    };
-                    (bp, counts)
-                } else if let Some(u) = repcn_opt {
-                    let counts = if locus.motifs.len() == 1 {
-                        vec![u]
-                    } else {
-                        Vec::new()
-                    };
-                    (u.saturating_mul(motif_bp), counts)
-                } else if let Some(bp) = gt_bp_opt {
-                    let counts = if locus.motifs.len() == 1 {
-                        vec![bp / motif_bp]
-                    } else {
-                        Vec::new()
-                    };
-                    (bp, counts)
-                } else {
+                let ci_opt = ci_vals.get(h).copied().flatten();
+
+                // Bug 2: `REPCN` takes precedence over `MC` when both are present.
+                let (length_bp, motif_counts) = resolve_allele_bp_and_counts(
+                    bp_opt,
+                    repcn_opt,
+                    mc_opt,
+                    gt_bp_opt,
+                    &locus.motifs,
+                    motif_bp,
+                );
+                let Some((length_bp, motif_counts)) = length_bp.map(|bp| (bp, motif_counts)) else {
                     alleles.push(None);
                     continue;
                 };
@@ -523,6 +340,10 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                     motif_counts,
                     span_reads: sd_vals.get(h).copied().flatten(),
                     meth_bps: meth_vals.get(h).copied().flatten(),
+                    repcn: repcn_opt,
+                    ci_lo: ci_opt.map(|(lo, _)| lo),
+                    ci_hi: ci_opt.map(|(_, hi)| hi),
+                    ap_bps: ap_vals.get(h).copied().flatten(),
                 }));
             }
             if !any_called {
@@ -533,88 +354,35 @@ pub fn parse_trgt_vcf_reader<R: BufRead>(
                 sample_name,
                 alleles,
                 phased,
+                gq,
+                flags,
+                tralala_meta,
             });
         }
         locus.calls.sort_by_key(|c| c.subject_id);
     }
-    Ok(catalog)
-}
 
-fn info_value<'a>(info: &'a str, key: &str) -> Option<&'a str> {
-    info.split(';').find_map(|item| {
-        let (k, v) = item.split_once('=')?;
-        (k == key).then_some(v)
-    })
-}
-
-fn parse_u32_opt_pair(raw: &str) -> Vec<Option<u32>> {
-    raw.split([',', '/', '|'])
-        .map(|tok| tok.parse::<u32>().ok())
-        .collect()
-}
-
-/// Parses `FORMAT/MC` preserving missing alleles (`None`) and per-motif counts (`30_10` -> `vec![30, 10]`).
-fn parse_mc_opt_pair(raw: &str) -> Vec<Option<Vec<u32>>> {
-    raw.split([',', '/', '|'])
-        .map(|tok| {
-            let trimmed = tok.trim();
-            if trimmed.is_empty() || trimmed == "." {
-                return None;
+    // Attach collected `<VNTRMUT>` records to their parent loci via `VMUT_TRID`.
+    for (parent_trid, mut muts) in pending_vmuts {
+        if let Some(locus) = catalog.loci.get_mut(&parent_trid) {
+            for m in &muts {
+                if let Ok(idx) = locus
+                    .calls
+                    .binary_search_by_key(&m.subject_id, |c| c.subject_id)
+                    && let Some(call) = locus.calls.get_mut(idx)
+                {
+                    call.flags.insert(TrCallFlags::HAS_VNTR_MUT);
+                }
             }
-            let parts: Option<Vec<u32>> = trimmed
-                .split('_')
-                .map(|sub| sub.parse::<u32>().ok())
-                .collect();
-            parts.filter(|v| !v.is_empty())
-        })
-        .collect()
-}
-
-fn parse_u16_opt_pair(raw: &str) -> Vec<Option<u16>> {
-    raw.split([',', '/', '|'])
-        .map(|tok| tok.parse::<u16>().ok())
-        .collect()
-}
-
-fn parse_meth_bps_pair(raw: &str) -> Vec<Option<u16>> {
-    raw.split([',', '/', '|'])
-        .map(|tok| {
-            let val = tok.parse::<f64>().ok().filter(|v| v.is_finite())?;
-            let clamped = val.clamp(0.0, 1.0);
-            let scaled = (clamped * f64::from(MAX_METH_BPS)).round();
-            if scaled >= 0.0 && scaled <= f64::from(MAX_METH_BPS) {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped and rounded within 0..=10000"
-                )]
-                Some(scaled as u16)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-fn allele_lengths_from_ref_alt(ref_seq: &str, alt_col: &str, motif_bp: u32) -> Vec<u32> {
-    let mut lens = vec![u32::try_from(ref_seq.len()).unwrap_or(0)];
-    for alt in alt_col.split(',') {
-        if let Some(inner) = alt.strip_prefix("<STR").and_then(|s| s.strip_suffix('>'))
-            && let Ok(units) = inner.parse::<u32>()
-        {
-            lens.push(units.saturating_mul(motif_bp));
-        } else {
-            lens.push(u32::try_from(alt.len()).unwrap_or(0));
+            locus.vntr_muts.append(&mut muts);
+            locus.vntr_muts.sort_by(|a, b| {
+                a.subject_id
+                    .cmp(&b.subject_id)
+                    .then_with(|| a.pos_0based.cmp(&b.pos_0based))
+            });
+            locus.vntr_muts.dedup();
         }
     }
-    lens
-}
 
-fn parse_gt_opt_lengths(gt: &str, allele_lens: &[u32]) -> Vec<Option<u32>> {
-    gt.split(['/', '|'])
-        .map(|tok| {
-            let idx = tok.parse::<usize>().ok()?;
-            allele_lens.get(idx).copied()
-        })
-        .collect()
+    Ok((catalog, samples))
 }

@@ -235,3 +235,131 @@ fn tr_cross_caller_merge_x_linked_recessive_ar_and_unknown_locus() {
     });
     assert_eq!(ar_f[0].clinical_class, TrClinicalClass::Carrier);
 }
+
+#[test]
+fn tralala_six_bugs_wtr_v2_directory_and_v1_compat() {
+    use crate::analytics_tr::{
+        MAGIC_TR_V2, TrCallFlags, match_clinical_threshold, peek_wtr_v2_header,
+    };
+
+    // Bug 1: Pack locus names `HD_HTT`, `FXS_FMR1`, `ALS_C9ORF72`, `CANVAS_RFC1`, `FRDA_FXN`, `SBMA_AR`.
+    for (trid, motif) in [
+        ("HD_HTT", "CAG"),
+        ("FXS_FMR1", "CGG"),
+        ("ALS_C9ORF72", "GGGGCC"),
+        ("CANVAS_RFC1", "AAGGG"),
+        ("FRDA_FXN", "GAA"),
+        ("SBMA_AR", "CAG"),
+        ("DM1_DMPK", "CTG"),
+    ] {
+        assert!(
+            match_clinical_threshold(trid, &[motif.to_owned()]).is_some(),
+            "expected clinical match for {trid} ({motif})"
+        );
+    }
+    assert!(match_clinical_threshold("HTT_CCG", &["CCG".to_owned()]).is_none());
+    assert!(match_clinical_threshold("FXN_A", &["A".to_owned()]).is_none());
+
+    // Bugs 2-6 in a native `tralala` VCF:
+    // - POS is 1-bp anchor base -> start_0based == POS (no off-by-1)
+    // - REPCN overrides MC on single-motif HD_HTT (REPCN=18/45 vs MC=10/12)
+    // - FORMAT/METH fallback (no AM)
+    // - <VNTRMUT> attached via VMUT_TRID (zero phantom loci)
+    // - FILTER, REPCI, AP, GQ, CLASS, RUS (motif switch), SECOND_COPY_UNSEEN preserved
+    let vcf = "\
+##fileformat=VCFv4.2
+##source=tralala-0.4.0
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPROBAND\tCTRL
+chr4\t3074876\t.\tG\t<TR>\t.\tPASS\tTRID=HD_HTT;END=3074933;MOTIFS=CAG;CLASS=PATHOGENIC\tGT:REPCN:MC:REPCI:AP:METH:SD:GQ\t1|2:18/45:10/12:17-19/43-47:0.95,0.98:0.12,0.88:20,18:45\t1|1:17/19:10/10:16-18/18-20:0.99,0.99:0.10,0.11:22,20:50
+chr4\t3074900\t.\tC\t<VNTRMUT>\t.\tPASS\tVMUT_TRID=HD_HTT;MUT=CAA_LOSS\tGT\t0/1\t0/0
+chrX\t147912050\t.\tA\t<TR>\t.\tSECOND_COPY_UNSEEN\tTRID=FXS_FMR1;END=147912110;MOTIFS=CGG;CLASS=FULL_MUTATION\tGT:REPCN:REPCI:METH:GQ\t1|.:260/.:250-270/.:0.94/.:35\t1|1:30/30:29-31/29-31:0.09/0.10:40
+chr4\t39350044\t.\tT\t<TR>\t.\tPASS\tTRID=CANVAS_RFC1;END=39350100;MOTIFS=AAAAG;RUS=AAGGG\tGT:REPCN:REPCI:GQ\t1/1:500/500:490-510/490-510:42\t1/1:11/11:10-12/10-12:42
+";
+    let cat = parse_trgt_vcf(
+        vcf,
+        &|name| Ok(GlobalSubjectId(if name == "PROBAND" { 1 } else { 2 })),
+        &|c| Ok(ContigId(if c == "chr4" { 4 } else { 23 })),
+    )
+    .unwrap();
+
+    // Bug 3: Only 3 real loci, zero phantom `<VNTRMUT>` locus.
+    assert_eq!(cat.len(), 3);
+    let htt = &cat.loci["HD_HTT"];
+    // Bug 6: POS off-by-1 fixed (`3074876`, not `3074875`).
+    assert_eq!(htt.start_0based, 3_074_876);
+    assert_eq!(htt.end_0based_excl, 3_074_933);
+    // Bug 3: `<VNTRMUT>` attached to HD_HTT for PROBAND only.
+    assert_eq!(htt.vntr_muts.len(), 1);
+    assert_eq!(htt.vntr_muts[0].subject_id, GlobalSubjectId(1));
+
+    let proband_htt = htt
+        .calls
+        .iter()
+        .find(|c| c.subject_id == GlobalSubjectId(1))
+        .unwrap();
+    // Bug 2: REPCN (18, 45) NOT overridden by MC (10, 12).
+    assert_eq!(proband_htt.hap1().unwrap().repcn, Some(18));
+    assert_eq!(proband_htt.hap2().unwrap().repcn, Some(45));
+    assert_eq!(proband_htt.hap2().unwrap().units_for(0), Some(45));
+    assert_eq!(proband_htt.hap2().unwrap().ci_lo, Some(43));
+    assert_eq!(proband_htt.hap2().unwrap().ci_hi, Some(47));
+    assert_eq!(proband_htt.hap2().unwrap().ap_bps, Some(9800));
+    // Bug 4: FORMAT/METH preserved when AM absent.
+    assert_eq!(proband_htt.hap1().unwrap().meth_bps, Some(1200));
+    assert_eq!(proband_htt.hap2().unwrap().meth_bps, Some(8800));
+    assert_eq!(proband_htt.gq, Some(45));
+    assert!(proband_htt.flags.contains(TrCallFlags::PASS));
+    assert!(proband_htt.flags.contains(TrCallFlags::HAS_VNTR_MUT));
+    assert!(proband_htt.tralala_meta.contains("CLASS=PATHOGENIC"));
+
+    // Bug 5: SECOND_COPY_UNSEEN + non-PASS preserved on FXS_FMR1.
+    let fmr1 = &cat.loci["FXS_FMR1"];
+    assert_eq!(fmr1.start_0based, 147_912_050);
+    let proband_fmr1 = fmr1
+        .calls
+        .iter()
+        .find(|c| c.subject_id == GlobalSubjectId(1))
+        .unwrap();
+    assert!(!proband_fmr1.flags.contains(TrCallFlags::PASS));
+    assert!(proband_fmr1.flags.contains(TrCallFlags::SECOND_COPY_UNSEEN));
+    assert!(
+        proband_fmr1
+            .tralala_meta
+            .contains("FILTER=SECOND_COPY_UNSEEN")
+    );
+    assert!(proband_fmr1.tralala_meta.contains("CLASS=FULL_MUTATION"));
+
+    // Bug 5: RUS motif switch detected on CANVAS_RFC1.
+    let rfc1 = &cat.loci["CANVAS_RFC1"];
+    let proband_rfc1 = rfc1
+        .calls
+        .iter()
+        .find(|c| c.subject_id == GlobalSubjectId(1))
+        .unwrap();
+    assert!(proband_rfc1.flags.contains(TrCallFlags::MOTIF_SWITCH));
+    assert!(proband_rfc1.tralala_meta.contains("RUS=AAGGG"));
+
+    // WTRG v2 multi-chunk roundtrip + O(1) trailing directory lookup + header peek.
+    let bytes_v2 = cat.encode_with_target_chunk_bytes(64).unwrap();
+    assert!(bytes_v2.starts_with(&MAGIC_TR_V2));
+    let hdr = peek_wtr_v2_header(&bytes_v2).unwrap();
+    assert_eq!(hdr.locus_count, 3);
+    assert_eq!(hdr.call_count, 6);
+    assert!(!hdr.encrypted);
+    assert_eq!(TrCatalog::decode(&bytes_v2).unwrap(), cat);
+    let only_htt = TrCatalog::decode_locus_with_cryptor(&bytes_v2, "HD_HTT", b"", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(only_htt, *htt);
+    assert!(
+        TrCatalog::decode_locus_with_cryptor(&bytes_v2, "NO_SUCH_LOCUS", b"", None)
+            .unwrap()
+            .is_none()
+    );
+
+    // WTRG v1 backwards-compatible read.
+    let bytes_v1 = cat.encode_v1().unwrap();
+    let from_v1 = TrCatalog::decode(&bytes_v1).unwrap();
+    assert_eq!(from_v1.len(), 3);
+    assert_eq!(from_v1.loci["HD_HTT"].start_0based, 3_074_876);
+}

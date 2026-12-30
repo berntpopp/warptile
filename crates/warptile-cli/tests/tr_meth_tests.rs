@@ -380,11 +380,20 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
         }
         for f in files {
             let bytes = fs::read(&f).unwrap();
-            assert!(
-                bytes.starts_with(b"WTCE\x01\x00\x00\x00"),
-                "shard {} must be envelope-encrypted",
-                f.display()
-            );
+            if sub == "tr" {
+                assert!(
+                    bytes.starts_with(b"WTRG\x02\x00\x00\x00")
+                        && (u32::from_le_bytes(bytes[12..16].try_into().unwrap()) & 1) != 0,
+                    "TR shard {} must be WTRG v2 per-chunk AEAD encrypted",
+                    f.display()
+                );
+            } else {
+                assert!(
+                    bytes.starts_with(b"WTCE\x01\x00\x00\x00"),
+                    "shard {} must be envelope-encrypted",
+                    f.display()
+                );
+            }
             assert!(
                 !bytes.windows(7).any(|w| w == b"PROBAND"),
                 "encrypted shard {} must not contain plaintext sample name",

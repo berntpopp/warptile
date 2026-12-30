@@ -185,10 +185,12 @@ pub use analytics_svqtl::{
     SvQtlTrait, run_dark_gene_svqtl,
 };
 pub use analytics_tr::{
-    ClinicalRepeatThreshold, MAGIC_TR_V1, RepeatInheritance, TrAlleleCall, TrCatalog,
-    TrClinicalClass, TrLocusRecord, TrLocusStats, TrOutlierHit, TrOutlierQuery, TrSampleCall,
-    canonical_motif, known_pathogenic_units, match_clinical_threshold, parse_trgt_vcf,
-    parse_trgt_vcf_reader, repeat_motif_digest,
+    ClinicalRepeatThreshold, MAGIC_TR_V1, MAGIC_TR_V2, RepeatInheritance, TR_ENVELOPE_SUBJECT,
+    TrAlleleCall, TrCallFlags, TrCatalog, TrClinicalClass, TrLocusRecord, TrLocusStats,
+    TrOutlierHit, TrOutlierQuery, TrSampleCall, TrShardHeaderCounts, TrTrioHit, TrTrioOptions,
+    TrVntrMut, WTR_V2_HEADER_LEN, canonical_motif, known_pathogenic_units,
+    match_clinical_threshold, parse_trgt_vcf, parse_trgt_vcf_reader,
+    parse_trgt_vcf_reader_with_subjects, peek_wtr_v2_header, repeat_motif_digest,
 };
 pub use analytics_trios::{NewAllele, NewAlleles, Sources, Trio, TrioPlan};
 pub use analytics_upd::{TrioSites, UpdCalls, UpdCounts, UpdKind, UpdParams, UpdSegment};

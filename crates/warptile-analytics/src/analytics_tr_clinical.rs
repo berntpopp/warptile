@@ -164,32 +164,30 @@ pub fn canonical_motif(motif: &str) -> String {
 }
 
 /// Returns the matching [`ClinicalRepeatThreshold`] and its index in `motifs` if `trid` and
-/// `motifs` match a known pathogenic locus without prefix/motif collisions (rejecting `HTT_CCG`,
-/// `FXN_A`, or `RFC1` carrying only benign `AAAAG`).
+/// `motifs` match a known pathogenic locus without prefix/motif collisions (matching `HD_HTT`,
+/// `FXS_FMR1`, `C9orf72_GGGGCC`, `FMR1_CGG`, while rejecting `HTT_CCG`, `FXN_A`, or `RFC1`
+/// carrying only benign `AAAAG`).
 #[must_use]
 pub fn match_clinical_threshold(
     trid: &str,
     motifs: &[String],
 ) -> Option<(ClinicalRepeatThreshold, usize)> {
     let upper = trid.trim().to_ascii_uppercase();
+    let tokens: Vec<&str> = upper.split(['_', '-', ':']).collect();
     for &t in CLINICAL_TR_THRESHOLDS {
         let want_canon = canonical_motif(t.motif);
-        let id_matches = if upper == t.gene {
-            true
-        } else if let Some(rest) = upper.strip_prefix(t.gene)
-            && let Some(suffix) = rest
-                .strip_prefix('_')
-                .or_else(|| rest.strip_prefix('-'))
-                .or_else(|| rest.strip_prefix(':'))
-        {
-            let is_dna = !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'));
-            !is_dna || canonical_motif(suffix) == want_canon
-        } else {
-            false
-        };
+        let id_matches =
+            tokens
+                .iter()
+                .position(|&tok| tok == t.gene)
+                .is_some_and(|pos| match tokens.get(pos + 1) {
+                    None => true,
+                    Some(next) => {
+                        let is_dna = !next.is_empty()
+                            && next.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+                        !is_dna || canonical_motif(next) == want_canon
+                    }
+                });
         if !id_matches {
             continue;
         }

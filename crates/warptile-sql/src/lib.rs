@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod provider_genotypes;
+mod provider_repeats;
 mod provider_tables;
 mod provider_variants;
 mod pushdown;
@@ -31,6 +32,7 @@ use datafusion::prelude::{SQLOptions, SessionContext};
 use warptile_core::CoreError;
 
 pub use provider_genotypes::GenotypesTableProvider;
+pub use provider_repeats::RepeatsTableProvider;
 pub use provider_tables::{AnnotationsTableProvider, SubjectsTableProvider};
 pub use provider_variants::VariantsTableProvider;
 pub use pushdown::{ExtractedPredicates, parse_consequence_name};
@@ -112,6 +114,10 @@ impl WarptileSqlSession {
         register(
             "genotypes",
             Arc::new(GenotypesTableProvider::new(Arc::clone(&store))),
+        )?;
+        register(
+            "repeats",
+            Arc::new(RepeatsTableProvider::new(Arc::clone(&store))),
         )?;
         Ok(Self { ctx, store })
     }
