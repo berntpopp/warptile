@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline pre-flight CI guard for Warptile.
-# Catches workflow/Makefile drift, uncovered CLI tests, missing --locked flags,
+# Catches workflow/Makefile drift, test files that never run, missing --locked flags,
 # cache misconfiguration, feature-unification double-compiles, and single-threaded
 # release LTO regressions locally in <2s before pushing.
 
@@ -28,7 +28,7 @@ def err(msg: str) -> None:
 
 # 1. Every `make <target>` invoked by `.github/workflows/*.yml` exists in `Makefile`.
 make_targets = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:", makefile, re.MULTILINE))
-matrix_targets = set(re.findall(r"^\s*target:\s*([A-Za-z0-9_.-]+)\s*$", ci_yml, re.MULTILINE))
+matrix_targets = set(re.findall(r"^\s*(?:- )?target:\s*([A-Za-z0-9_.-]+)\s*$", ci_yml, re.MULTILINE))
 for wf in workflows:
     text = wf.read_text(encoding="utf-8")
     for line_no, line in enumerate(text.splitlines(), 1):
@@ -48,46 +48,19 @@ for target in sorted(matrix_targets):
     if target not in make_targets:
         err(f"[1] ci.yml matrix target `{target}` not defined in Makefile")
 
-# 2. Every `crates/warptile-cli/tests/*.rs` is covered by exactly ONE of
-#    CLI_TESTS_1, CLI_TESTS_2, CLI_VERSION_TESTS, CLI_SQL_TESTS.
-cli_test_files = sorted(p.stem for p in (root / "crates/warptile-cli/tests").glob("*.rs"))
-var_out = subprocess.check_output(
-    [
-        "make",
-        "-s",
-        "-f",
-        "Makefile",
-        "-f",
-        "-",
-        "__print_cli_tests",
-    ],
-    input=(
-        "__print_cli_tests:\n"
-        "\t@printf 'V:%s\\n' $(CLI_VERSION_TESTS)\n"
-        "\t@printf 'S:%s\\n' $(CLI_SQL_TESTS)\n"
-        "\t@printf '1:%s\\n' $(CLI_TESTS_1)\n"
-        "\t@printf '2:%s\\n' $(CLI_TESTS_2)\n"
-    ),
-    text=True,
-)
-buckets: dict[str, list[str]] = {"V": [], "S": [], "1": [], "2": []}
-for line in var_out.splitlines():
-    if ":" in line:
-        k, v = line.split(":", 1)
-        if v.strip():
-            buckets[k].append(v.strip())
-counts: dict[str, list[str]] = {}
-for bname, items in buckets.items():
-    for item in items:
-        counts.setdefault(item, []).append(bname)
-for stem in cli_test_files:
-    seen = counts.get(stem, [])
-    if len(seen) == 0:
-        err(f"[2] crates/warptile-cli/tests/{stem}.rs is not covered by any CLI test shard")
-    elif len(seen) > 1:
-        err(f"[2] crates/warptile-cli/tests/{stem}.rs is duplicated across shards {seen}")
-for stem in sorted(set(counts) - set(cli_test_files)):
-    err(f"[2] Makefile references missing CLI test `{stem}` (shards {counts[stem]})")
+# 2. A crate that merges its integration tests into `tests/all.rs` (`autotests = false`) declares
+#    every test file there; Cargo does not run a forgotten one and says nothing.
+merged = 0
+for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+    if not re.search(r"^autotests = false$", manifest.read_text(encoding="utf-8"), re.MULTILINE):
+        continue
+    tests = manifest.parent / "tests"
+    declared = set(re.findall(r"^mod (\w+);$", (tests / "all.rs").read_text(encoding="utf-8"), re.MULTILINE))
+    for path in sorted(tests.glob("*.rs")):
+        if path.stem != "all":
+            merged += 1
+            if path.stem not in declared:
+                err(f"[2] {path} is not declared in {tests}/all.rs, so its tests never run")
 
 # 3. Every `Swatinem/rust-cache` entry sets `cache-on-failure: false` and has a valid/unique key.
 lines = ci_yml.splitlines()
@@ -120,29 +93,6 @@ while i < len(lines):
                     err(f"[3] ci.yml:{i+1} ({current_job}): duplicate rust-cache shared-key `{key}` (also in {seen_job_keys[key]})")
                 seen_job_keys[key] = current_job
     i += 1
-matrix_sec = re.search(r"^\s*matrix:\n(.*?)(?=^\s*steps:)", ci_yml, re.MULTILINE | re.DOTALL)
-matrix_blocks = (
-    re.findall(
-        r"^\s*- name:\s*(.+?)\n(.*?)(?=^\s*- name:|\Z)",
-        matrix_sec.group(1),
-        re.MULTILINE | re.DOTALL,
-    )
-    if matrix_sec
-    else []
-)
-if not matrix_blocks:
-    err("[3] ci.yml: no matrix entries found")
-matrix_savers: dict[str, list[str]] = {}
-for mname, mbody in matrix_blocks:
-    km = re.search(r"cache_key:\s*(\S+)", mbody)
-    sm = re.search(r"save_cache:\s*(true|false)", mbody)
-    if not km or not sm:
-        err(f"[3] ci.yml matrix `{mname.strip()}` must define both `cache_key` and `save_cache`")
-    elif sm.group(1) == "true":
-        matrix_savers.setdefault(km.group(1), []).append(mname.strip())
-for k, savers in matrix_savers.items():
-    if len(savers) > 1:
-        err(f"[3] ci.yml matrix cache_key `{k}` has multiple save_cache=true jobs: {savers}")
 
 # 4. Every cargo invocation in Makefile and ci.yml passes `--locked` (except fmt / version checks).
 exempt_subcmds = {"fmt", "--version", "-V"}
@@ -178,7 +128,7 @@ def recipe_lines(target: str) -> list[str]:
     return out
 
 
-for target in ("test-release", "test-sql", "test-catalog-analytics"):
+for target in ("test-libs", "test-cli", "test-release"):
     rec = recipe_lines(target)
     cargo_calls = [l for l in rec if re.search(r"\bcargo\b|run-tests", l)]
     if len(cargo_calls) != 1:
@@ -216,16 +166,16 @@ full_tree = subprocess.run(
 if full_tree.returncode != 0 or "datafusion" not in full_tree.stdout:
     err("[5] default warptile-cli must depend on datafusion so `test-release` verifies full SQL build")
 
-# 6. Release CI parallelism guard: release-check and parity must override codegen-units >= 8
-#    and disable cross-crate LTO (avoiding 30m+ multi-binary ThinLTO link storms on 4-core runners).
-for job in ("release-check", "parity"):
+# 6. Release CI parallelism guard: the job `release` must override codegen-units >= 8
+#    and disable cross-crate LTO (avoiding 30m+ multi-binary ThinLTO link storms on 2-core runners).
+for job in ("release",):
     jm = re.search(rf"^  {job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", ci_yml, re.MULTILINE | re.DOTALL)
     if not jm:
         err(f"[6] ci.yml missing `{job}` job")
         continue
     cg = re.search(r'CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*"?(\d+)"?', jm.group(1))
     if not cg or int(cg.group(1)) < 8:
-        err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS >= 8 to avoid 4-core LTO timeouts")
+        err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS >= 8 to avoid LTO timeouts")
     if not re.search(r'CARGO_PROFILE_RELEASE_LTO:\s*"?off"?', jm.group(1)):
         err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_LTO: \"off\" to avoid multi-binary ThinLTO storms")
 
@@ -237,6 +187,6 @@ if errors:
 
 print(
     f"CI pre-flight guard PASSED "
-    f"({len(cli_test_files)} CLI tests sharded cleanly, 0 double-compile targets, release CGU>=8)."
+    f"({merged} merged test files declared, 0 double-compile targets, release CGU>=8)."
 )
 PY

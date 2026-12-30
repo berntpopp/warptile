@@ -2,9 +2,8 @@
 //! its line without a genotype, at a position that a reference block calls.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod durability;
-#[path = "../../warptile-core/tests/support/pieces.rs"]
-mod pieces;
+use crate::durability;
+use crate::pieces;
 
 use std::collections::BTreeSet;
 use std::path::Path;

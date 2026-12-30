@@ -2,7 +2,7 @@
 //! version 1) must open with everything it acknowledged, and WAL segments must stay compact.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod durability;
+use crate::durability;
 
 use std::collections::BTreeMap;
 use std::path::Path as FsPath;

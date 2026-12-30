@@ -8,8 +8,7 @@ use warptile_catalog::{BlobPackReader, WalRecord};
 use warptile_core::{GlobalSubjectId, PackSlot};
 use warptile_stripe::SuperTile;
 
-#[path = "../../../warptile-core/tests/support/pieces.rs"]
-pub mod pieces;
+pub(crate) use crate::pieces;
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)

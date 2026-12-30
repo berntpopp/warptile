@@ -1,13 +1,24 @@
 name: CI
 
+# A private repository pays for every started minute of every job on 2 vCPUs. Therefore: few jobs,
+# one build per profile, and no run for changes that only touch documentation.
+#   lint, test   every pull request and push to main
+#   release      pushes to main and manual runs (`gh workflow run CI --ref <branch>`)
+
 on:
   push:
     branches: [main]
-    paths-ignore:
+    paths-ignore: &docs-only
       - ".planning/**"
+      - "docs/**"
+      - "*.md"
+      - "CITATION.cff"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
   pull_request:
-    paths-ignore:
-      - ".planning/**"
+    paths-ignore: *docs-only
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,10 +42,10 @@ env:
   TMPDIR: /dev/shm
 
 jobs:
-  ci-check:
-    name: Quality, Features, Docs & Base Tests
+  lint:
+    name: Lint, docs, MSRV & supply chain
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -43,123 +54,66 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          tool: cargo-deny
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: v3-dev-base-1.100.1
+          shared-key: lint
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format, clippy, <650 lines, no-default-features, docs
+        run: make quality check-features docs
+      - name: Licenses, advisories and sources of dependencies
+        run: cargo deny --locked check
+      - name: Check workspace on MSRV
+        run: |
+          rustup toolchain install 1.95 --profile minimal --no-self-update
+          cargo +1.95 check --locked --workspace --all-targets
+
+  test:
+    name: Tests (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: test-libs
+          - target: test-cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.target }}
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The durability tests abort a command at each of its writes. Ubuntu hands every abort to its
       # crash reporter, which reads the memory of the process and takes about a second.
       - name: No crash reports
         run: sudo sysctl -w kernel.core_pattern=core
-      - name: Format, clippy, <650 lines, no-default-features, docs, base tests
-        run: make quality check-features docs test-base
-
-  # Together with `ci-check`, these sharded jobs run every test in `make ci-check` with zero overlap.
-  tests:
-    name: Tests (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.timeout_minutes }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: catalog & analytics
-            target: test-catalog-analytics
-            cache_key: v4-dev-catalog-analytics-1.100.1
-            save_cache: true
-            timeout_minutes: 30
-          - name: sql
-            target: test-sql
-            cache_key: v3-dev-sql-1.100.1
-            save_cache: true
-            timeout_minutes: 45
-          - name: cli (1/2)
-            target: test-cli-1
-            cache_key: v3-dev-cli-lean-1.100.1
-            save_cache: true
-            timeout_minutes: 30
-          - name: cli (2/2)
-            target: test-cli-2
-            cache_key: v3-dev-cli-lean-1.100.1
-            save_cache: false
-            timeout_minutes: 30
-          - name: cli-versions
-            target: test-cli-versions
-            cache_key: v3-dev-cli-lean-1.100.1
-            save_cache: false
-            timeout_minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
-        with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ${{ matrix.cache_key }}
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.save_cache }}
-      - name: No crash reports
-        run: |
-          cat /proc/sys/kernel/core_pattern
-          sudo sysctl -w kernel.core_pattern=core
-      - name: Run ${{ matrix.name }} tests
+      - name: Run ${{ matrix.target }}
         run: make ${{ matrix.target }}
-
-  parity:
-    name: Genotype parity with bcftools
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      # Keep `[profile.release] lto = "thin", codegen-units = 1` in Cargo.toml for shipping builds,
-      # but parallelize LLVM codegen and disable cross-crate ThinLTO on 4-vCPU/16 GiB CI runners.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      CARGO_PROFILE_RELEASE_LTO: "off"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: v5-release-lean-1.100.1
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install bcftools
+        if: matrix.target == 'test-cli'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
-      - name: Compare allele counts on synthetic VCFs
-        run: make parity
-      - name: Compare gs:// with a local store, with injected network faults
-        run: make gcs-check
+      # With the binary that the tests have built; `make parity` would compile a release build.
+      - name: Compare allele counts with bcftools on synthetic VCFs
+        if: matrix.target == 'test-cli'
+        run: ./scripts/parity/run_synthetic.sh target/debug/warptile target/parity
 
-  msrv-check:
-    name: MSRV 1.95 Check
+  release:
+    name: Release build, gs:// & Python bindings
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with:
-          toolchain: "1.95"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: v3-msrv-1.95
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check workspace on MSRV
-        run: cargo check --locked --workspace --all-targets
-
-  release-check:
-    name: Release Build & Cluster Smoke Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
-      # Parallelize LLVM codegen and disable cross-crate ThinLTO across 12 test+bin link targets on
-      # 4-vCPU/16 GiB CI runners (keeps opt-level=3 + overflow-checks=true; Cargo.toml keeps ThinLTO).
+      # Parallelize LLVM codegen and disable cross-crate ThinLTO across 12 test+bin link targets
+      # (keeps opt-level=3 + overflow-checks=true; Cargo.toml keeps ThinLTO for shipping builds).
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
@@ -170,96 +124,12 @@ jobs:
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: v5-release-1.100.1
+          shared-key: release
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install tabix for HTSlib index parity
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends tabix
-      - name: Run release-mode tests and cluster lock smoke check
-        run: make test-release
-
-  python-bindings:
-    name: Python Bindings (warptile-py & PyArrow)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: v3-py-1.100.1
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build warptile-py wheel and run PyArrow Arrow C Stream round-trip
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/py-venv"
-          "$RUNNER_TEMP/py-venv/bin/pip" install --upgrade pip "maturin>=1.7,<2.0" pyarrow
-          "$RUNNER_TEMP/py-venv/bin/maturin" build \
-            --manifest-path crates/warptile-py/Cargo.toml \
-            --locked \
-            --out "$RUNNER_TEMP/wheels"
-          "$RUNNER_TEMP/py-venv/bin/pip" install --force-reinstall "$RUNNER_TEMP/wheels/"warptile-*.whl
-          cargo build --locked -p warptile-cli --no-default-features --features mimalloc
-          WARPTILE_BIN="${CARGO_TARGET_DIR:-target}/debug/warptile" "$RUNNER_TEMP/py-venv/bin/python" - <<'PY'
-          import os, subprocess, tempfile
-          import pyarrow as pa
-          import warptile
-
-          cli = os.environ["WARPTILE_BIN"]
-          vcf = (
-              "##fileformat=VCFv4.2\n"
-              "##contig=<ID=chr1,length=248956422>\n"
-              "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n"
-              "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n"
-              "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n"
-              "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
-              "chr1\t100\trs1\tA\tG\t50\tPASS\t.\tGT:GQ:DP\t0/1:50:30\t0/0:45:28\n"
-              "chr1\t70000\trs2\tC\tT\t55\tPASS\t.\tGT:GQ:DP\t1/1:60:32\t0/1:55:29\n"
-          )
-          with tempfile.TemporaryDirectory() as tmp:
-              store_dir = os.path.join(tmp, "store")
-              vcf_path = os.path.join(tmp, "cohort.vcf")
-              with open(vcf_path, "w", encoding="utf-8") as fh:
-                  fh.write(vcf)
-              subprocess.run([cli, "init", "--store", store_dir, "--plaintext"], check=True)
-              subprocess.run([cli, "ingest", "--store", store_dir, "--plaintext", "--input", vcf_path], check=True)
-              store = warptile.open(store_dir, plaintext=True)
-              summary = store.summary()
-              assert summary["callset_count"] == 2, summary
-              assert summary["window_count"] == 2, summary
-
-              # Zero-copy Arrow C Stream (__arrow_c_stream__) via PyArrow RecordBatchReader.
-              tbl = pa.RecordBatchReader.from_stream(store.scan(batch_size=1)).read_all()
-              assert tbl.num_rows == 2, tbl
-              assert set(tbl.column_names) >= {"contig", "pos_0based", "ac", "an_non_star"}
-
-              # Region-pruned projection via to_pyarrow().
-              reg = store.scan(
-                  region="chr1:65537-80000",
-                  fields=["contig", "pos_0based", "ac"],
-              ).to_pyarrow().read_all()
-              assert reg.num_rows == 1, reg
-              assert reg.column("contig").to_pylist() == ["chr1"]
-              assert reg.column("pos_0based").to_pylist() == [69999]
-              assert reg.column("ac").to_pylist() == [3]
-
-              # Single-callset capsule scan.
-              cap = store.scan_callset(1).to_pyarrow().read_all()
-              assert cap.num_rows == 2, cap
-          PY
-
-  supply-chain:
-    name: Supply Chain (cargo-deny)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-        with:
-          rust-version: "1.100.1"
-          command: check
+      - name: Release-mode tests, cluster locks, gs:// with network faults, Python wheel
+        run: make release-check

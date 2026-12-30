@@ -7,7 +7,7 @@
     clippy::cast_possible_truncation
 )]
 
-mod durability;
+use crate::durability;
 
 use std::path::Path;
 use std::time::Duration;

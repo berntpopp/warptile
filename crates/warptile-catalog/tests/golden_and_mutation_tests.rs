@@ -11,8 +11,7 @@
     clippy::ptr_arg
 )]
 
-#[path = "../../warptile-core/tests/support/mutate.rs"]
-mod mutate;
+use crate::mutate;
 
 use mutate::{check_never_panics, fix_trailing_crc, no_repair};
 use warptile_catalog::{BlobPackBuilder, BlobPackReader, TileAuxData};

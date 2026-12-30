@@ -1,4 +1,4 @@
-.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-catalog-analytics test-sql test-cli-1 test-cli-2 test-cli-versions test-release ci-sim-release parity gcs-check bench
+.PHONY: dev check-fast check-features quality test-fast test-libs test-cli ci-check docs test-release release-check ci-sim-release parity gcs-check bench
 
 # Auto-detect cargo-nextest (set USE_NEXTEST=0 to force plain `cargo test`).
 USE_NEXTEST ?= $(if $(shell cargo nextest --version >/dev/null 2>&1 && echo 1),1,0)
@@ -49,50 +49,21 @@ quality:
 test-fast:
 	$(call run-tests,--workspace --lib --bins,)
 
-ci-check: quality
+ci-check: quality docs
 	$(call run-tests,--workspace,doc)
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
-# The parts of `ci-check` that CI runs at the same time; together they run every test across all
-# 10 workspace crates with zero overlap. A new CLI test file belongs to `test-cli-1`/`test-cli-2`
-# unless listed here.
-CLI_VERSION_TESTS := versions versions_locus versions_many
-CLI_SQL_TESTS := sql_provider_tests homref_issue70_tests tr_tralala_tests meth_v2_tests
-CLI_TESTS := $(sort $(filter-out $(CLI_VERSION_TESTS) $(CLI_SQL_TESTS),$(basename $(notdir $(wildcard crates/warptile-cli/tests/*.rs)))))
-CLI_TESTS_1 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 1')
-CLI_TESTS_2 := $(shell printf '%s\n' $(CLI_TESTS) | awk 'NR % 2 == 0')
+# The two halves of the tests in `ci-check`, which CI runs at the same time. Each is ONE Cargo
+# invocation: another selection of packages compiles the workspace crates again.
+test-libs:
+	$(call run-tests,--workspace --exclude warptile-cli,doc)
+
+test-cli:
+	$(call run-tests,-p warptile-cli,)
+
 CLI_LEAN_FLAGS := --no-default-features --features mimalloc
 
 docs:
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
-
-test-base:
-	$(call run-tests,--workspace --exclude warptile-catalog --exclude warptile-analytics --exclude warptile-sql --exclude warptile-cli,doc)
-
-test-catalog:
-	$(call run-tests,-p warptile-catalog,doc)
-
-test-analytics:
-	$(call run-tests,-p warptile-analytics,doc)
-
-# Run catalog and analytics in a single Cargo invocation in CI so their shared dependency graph
-# (warptile-core/codec/capsule/stripe/io/arrow/parquet/object_store/noodles) compiles once.
-test-catalog-analytics:
-	$(call run-tests,-p warptile-catalog -p warptile-analytics,doc)
-
-# Unify feature resolution across warptile-sql and warptile-cli in a single Cargo invocation so
-# DataFusion/Arrow/regex-automata are compiled once instead of twice with different feature hashes.
-test-sql:
-	$(call run-tests,-p warptile-sql -p warptile-cli --features warptile-cli/sql --lib $(addprefix --test ,$(CLI_SQL_TESTS)),)
-
-test-cli-1:
-	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) --bins $(addprefix --test ,$(CLI_TESTS_1)),)
-
-test-cli-2:
-	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_TESTS_2)),)
-
-test-cli-versions:
-	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_VERSION_TESTS)),)
 
 # Release-build verification (#42): builds the full-feature (`mimalloc` + `sql`) optimized binary
 # and runs release-mode unit & integration smoke tests in ONE unified Cargo invocation so dev-dep
@@ -102,23 +73,32 @@ test-release:
 	$(call run-tests,--release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io -p warptile-cli --lib --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests,)
 	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
 
-# Cold 4-vCPU CI simulator for `release-check` (ubuntu-latest parity). Uses an isolated temp
-# CARGO_TARGET_DIR and deletes it automatically on exit.
+# The CI job `release`, which does not run on pull requests: run this before merging a change that
+# affects it. CI's codegen settings; `[profile.release]` keeps ThinLTO for shipping builds.
+release-check: export CARGO_PROFILE_RELEASE_CODEGEN_UNITS = 16
+release-check: export CARGO_PROFILE_RELEASE_LTO = off
+release-check: test-release
+	./scripts/gcs/run.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
+	./scripts/gcs/machines.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
+	./scripts/python/wheel_check.sh "$${CARGO_TARGET_DIR:-target}/release/warptile"
+
+# Cold 2-vCPU simulator for the CI job `release` (ubuntu-latest in a private repository). Uses an
+# isolated temp CARGO_TARGET_DIR and deletes it automatically on exit.
 ci-sim-release:
 	@set -euo pipefail; \
 	SIM_TARGET="$$(mktemp -d "$${TMPDIR:-/tmp}/warptile-ci-sim-release.XXXXXX")"; \
 	trap 'rm -rf "$$SIM_TARGET"' EXIT; \
-	echo "[ci-sim-release] Simulating 4-vCPU cold CI runner in $$SIM_TARGET"; \
+	echo "[ci-sim-release] Simulating 2-vCPU cold CI runner in $$SIM_TARGET"; \
 	START=$$(date +%s); \
 	CARGO_TARGET_DIR="$$SIM_TARGET" \
-	CARGO_BUILD_JOBS=4 \
+	CARGO_BUILD_JOBS=2 \
 	CARGO_INCREMENTAL=0 \
 	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 	CARGO_PROFILE_RELEASE_LTO=off \
 	NEXTEST_PROFILE=ci \
 	$(MAKE) test-release; \
 	END=$$(date +%s); \
-	echo "[ci-sim-release] PASS in $$((END - START))s (cold 4-vCPU release-check)"
+	echo "[ci-sim-release] PASS in $$((END - START))s (cold 2-vCPU release job)"
 
 # Needs bcftools with the fill-tags plugin.
 parity:

@@ -10,8 +10,7 @@
     clippy::too_many_lines
 )]
 
-#[path = "../../warptile-core/tests/support/pieces.rs"]
-mod pieces;
+use crate::pieces;
 
 use std::collections::VecDeque;
 use std::sync::Arc;

@@ -8,7 +8,7 @@
     clippy::indexing_slicing
 )]
 
-mod durability;
+use crate::durability;
 
 use std::path::Path;
 

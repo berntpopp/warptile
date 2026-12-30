@@ -15,8 +15,7 @@
     clippy::too_many_lines
 )]
 
-#[path = "../../warptile-core/tests/support/pieces.rs"]
-mod pieces;
+use crate::pieces;
 
 use std::collections::BTreeMap;
 use warptile_analytics::AnalyticsEngine;
