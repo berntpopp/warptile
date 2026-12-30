@@ -308,11 +308,12 @@ fn a_comparison_counts_and_lists_the_differences() {
         assert_eq!(report["callset_2"]["label"], "dv");
         let text = fs::read_to_string(&table).unwrap();
         let rows: Vec<&str> = text.lines().skip(1).collect();
-        let missing = if profile == "clinical-dual" {
-            "missing"
-        } else {
-            // The tiles do not tell a missing genotype from a position that the file does not have.
+        let missing = if profile == "locus-gt" {
+            // `locus-gt` omits the aux column, so it cannot tell explicit `./.` from absent sites.
             "NA"
+        } else {
+            // Both `clinical-dual` and `locus-bcf` store 1-bp Band0Uncallable for explicit `./.` (#83.4).
+            "missing"
         };
         let no_call = format!("chr1\t600\tA\tG\tsnv\tonly_2\t{missing}\t0/1");
         assert_eq!(

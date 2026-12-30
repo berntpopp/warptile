@@ -449,16 +449,26 @@ fn register_keeping_names(
 ) -> Result<(), CoreError> {
     meta.samples
         .load_subjects(new.iter().map(|p| p.subject.0))?;
-    let names = new.iter().filter_map(|p| {
-        let known = meta.samples.get(p.subject.0)?;
-        Some((p.subject, known.name().to_owned()))
-    });
-    let names: Vec<(GlobalSubjectId, String)> = names.collect();
-    register_samples(engine, meta, map, karyotype, new)?;
-    for (subject, name) in names {
-        meta.register_sample(subject.0, &name, engine.subject_karyotype(subject)?)?;
+    let mut fresh = Vec::new();
+    let karyotypes = map.map(SampleMap::karyotypes).unwrap_or_default();
+    for p in new {
+        if let Some(existing) = meta.samples.get(p.subject.0).map(|s| s.name().to_owned()) {
+            let given = karyotypes.get(&p.sample).copied().unwrap_or(karyotype);
+            let known = engine.subject_karyotype(p.subject)?;
+            let settled = if given == SexKaryotype::Unknown {
+                known
+            } else {
+                given
+            };
+            if settled != known {
+                engine.register_subject_karyotype(p.subject, settled)?;
+            }
+            meta.register_sample(p.subject.0, &existing, settled)?;
+        } else {
+            fresh.push(p.clone());
+        }
     }
-    Ok(())
+    register_samples(engine, meta, map, karyotype, &fresh)
 }
 
 async fn store(
