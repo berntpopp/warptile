@@ -58,14 +58,26 @@ impl WarptileEngine {
         modality: ModalitySlot,
         partition: PartitionKind,
     ) -> bool {
-        // Deleting a somatic callset retracts its facts.
-        partition == PartitionKind::GermlineDiploid
-            && self.partitions.callsets_of(subject).iter().any(|cid| {
-                self.partitions.callsets.get(cid).is_some_and(|c| {
-                    matches!(c.status, CallsetStatus::Deleted | CallsetStatus::Kept)
-                        && c.modality == modality
-                        && c.partition == partition
-                })
-            })
+        // Deleting a somatic callset retracts its facts. When another domain already has an active
+        // callset on `(subject, modality, partition)`, its facts are live and must not be hidden.
+        if partition != PartitionKind::GermlineDiploid {
+            return false;
+        }
+        let mut has_inactive = false;
+        for cid in self.partitions.callsets_of(subject) {
+            let Some(c) = self.partitions.callsets.get(&cid) else {
+                continue;
+            };
+            if c.modality != modality || c.partition != partition {
+                continue;
+            }
+            if c.status == CallsetStatus::Active {
+                return false;
+            }
+            if matches!(c.status, CallsetStatus::Deleted | CallsetStatus::Kept) {
+                has_inactive = true;
+            }
+        }
+        has_inactive
     }
 }

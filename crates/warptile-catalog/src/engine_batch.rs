@@ -124,6 +124,7 @@ impl WarptileEngine {
             witnesses: Vec::new(),
             ploidy_exceptions: Vec::new(),
             min_witness_ad: 1,
+            domain: desc.domain,
         };
         Ok(PlannedChange {
             header,
@@ -395,6 +396,7 @@ impl WarptileEngine {
             status: CallsetStatus::Active,
             header_template_sha256: n.header_template_sha256,
             ingest_rules: INGEST_RULES_VERSION,
+            domain: n.domain,
         });
         out.callsets = callsets.collect();
         Ok(())

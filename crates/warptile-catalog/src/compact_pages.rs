@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
-    BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CallsetId, CoreError, GlobalSubjectId,
-    ModalitySlot, PackSlot, PartitionKind, SexKaryotype,
+    BlobPackId, ByteLen, ByteOffset, CAPSULES_PER_BLOB_PACK, CallsetDomain, CallsetId, CoreError,
+    GlobalSubjectId, ModalitySlot, PackSlot, PartitionKind, SexKaryotype,
 };
 
 use crate::blob_pack::{BlobPackDescriptor, BlobSlotEntry, CapsuleLocation};
@@ -30,6 +30,8 @@ pub(crate) const KIND_ANNOTATIONS: u8 = 6;
 
 const FLAG_SOMATIC: u8 = 1 << 3;
 const FLAG_LOCATION: u8 = 1 << 4;
+const DOMAIN_SHIFT: u8 = 5;
+const DOMAIN_MASK: u8 = 0b11;
 const MODALITY_BITS: u8 = FLAG_SOMATIC - 1;
 
 pub(crate) fn seal(w: &WireWriter) -> Result<Vec<u8>, CoreError> {
@@ -147,6 +149,7 @@ pub(crate) fn encode_callsets(id: u64, page: &CallsetPage) -> Result<Vec<u8>, Co
         if first.location.is_some() {
             flags |= FLAG_LOCATION;
         }
+        flags |= (first.domain.as_u8() & DOMAIN_MASK) << DOMAIN_SHIFT;
         w.write_u8(flags);
     }
     for (_, run) in &runs {
@@ -266,6 +269,7 @@ impl CallsetPage {
                     status,
                     header_template_sha256: header,
                     ingest_rules: u16::try_from(*rules).map_err(|_| damaged("ingest rules"))?,
+                    domain: CallsetDomain::from_u8((flags >> DOMAIN_SHIFT) & DOMAIN_MASK)?,
                 },
             };
             out.put(*place, run);

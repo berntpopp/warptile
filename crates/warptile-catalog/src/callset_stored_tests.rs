@@ -34,6 +34,7 @@ fn callset(rng: &mut fastrand::Rng, id: u64) -> CallsetDescriptor {
         status: *rng.choice(&status).unwrap(),
         header_template_sha256: None,
         ingest_rules: rng.u16(0..2),
+        domain: warptile_core::CallsetDomain::All,
     }
 }
 

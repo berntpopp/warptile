@@ -2,6 +2,7 @@
 
 use clap::ValueEnum;
 use warptile_capsule::CapsuleMode;
+use warptile_core::modality::CallsetDomain;
 use warptile_core::{ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass};
 
 /// Input format selector for `warptile ingest`.
@@ -44,6 +45,22 @@ pub enum ModalityArg {
     DeNovoAssembly,
     /// Pangenome graph caller.
     GraphGiraffe,
+    /// Read-depth CNV/SV overlay on `srs-wes` (e.g., GATK gCNV; coexists without masking SNVs).
+    SvRd,
+    /// Split-read / discordant-pair SV overlay on `srs-wes` (e.g., Manta/Delly2; coexists without masking SNVs).
+    SvSr,
+}
+
+impl ModalityArg {
+    /// Variant-domain track within the underlying [`ModalitySlot`].
+    #[must_use]
+    pub const fn domain(self) -> CallsetDomain {
+        match self {
+            Self::SvRd => CallsetDomain::SvReadDepth,
+            Self::SvSr => CallsetDomain::SvSplitRead,
+            _ => CallsetDomain::All,
+        }
+    }
 }
 
 impl From<ModalityArg> for ModalitySlot {
@@ -52,7 +69,7 @@ impl From<ModalityArg> for ModalitySlot {
             ModalityArg::HifiWgs => Self::HiFiWgs,
             ModalityArg::OntWgs => Self::OntWgs,
             ModalityArg::SrsWgs => Self::SrsWgs,
-            ModalityArg::SrsWes => Self::SrsWes,
+            ModalityArg::SrsWes | ModalityArg::SvRd | ModalityArg::SvSr => Self::SrsWes,
             ModalityArg::TargetedAmplicon => Self::TargetedAmplicon,
             ModalityArg::SnpArray => Self::SnpArray,
             ModalityArg::DeNovoAssembly => Self::DeNovoAssembly,

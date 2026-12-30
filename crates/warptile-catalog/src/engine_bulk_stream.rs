@@ -137,12 +137,15 @@ pub(super) fn begin_session<M: Into<BulkCallsetMeta>>(
                     c.status == CallsetStatus::Active
                         && c.modality == meta.modality
                         && c.partition == meta.partition
+                        && c.domain == meta.domain
                 })
             });
-        if slot_active || !seen_slots.insert((meta.subject, meta.modality, meta.partition)) {
+        if slot_active
+            || !seen_slots.insert((meta.subject, meta.modality, meta.partition, meta.domain))
+        {
             return Err(CoreError::Storage(format!(
-                "active {:?} slot exists for subject {} modality {:?}",
-                meta.partition, meta.subject.0, meta.modality
+                "active {:?} slot exists for subject {} modality {:?} domain {:?}",
+                meta.partition, meta.subject.0, meta.modality, meta.domain
             )));
         }
         callset_subjects.insert(meta.callset_id, meta.subject);
@@ -388,6 +391,7 @@ impl BulkWindowIngestSession {
                 status: CallsetStatus::Active,
                 header_template_sha256: meta.header_template_sha256,
                 ingest_rules: INGEST_RULES_VERSION,
+                domain: meta.domain,
             });
         }
         self.report.seal_and_pack_ms += t_pack.elapsed().as_secs_f64() * 1000.0;
@@ -420,6 +424,7 @@ impl BulkWindowIngestSession {
                 status: CallsetStatus::Active,
                 header_template_sha256: meta.header_template_sha256,
                 ingest_rules: INGEST_RULES_VERSION,
+                domain: meta.domain,
             })
             .collect();
         self.finalize_and_commit(engine, descs).await

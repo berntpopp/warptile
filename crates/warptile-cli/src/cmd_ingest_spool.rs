@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_catalog::{Fact, WarptileEngine, WindowFact, derive_callset_facts};
+use warptile_catalog::{BulkCallsetMeta, Fact, WarptileEngine, WindowFact, derive_callset_facts};
 use warptile_core::{
     CoreError, EnvelopeCryptor, SexKaryotype, StorageProfile, SubjectStripeId, WindowId,
 };
@@ -26,11 +26,10 @@ pub(super) async fn ingest_spooled_bulk(
     params: ResolvedIngestParams,
     min_witness_ad: u16,
 ) -> Result<(u64, Vec<serde_json::Value>), CoreError> {
-    let (m, part) = (params.modality, params.partition);
-    let metas = planned
-        .iter()
-        .zip(header_digests)
-        .map(|(p, d)| (p.callset, p.subject, m, part, Some(*d)));
+    let (m, part, dom) = (params.modality, params.partition, params.domain);
+    let metas = planned.iter().zip(header_digests).map(|(p, d)| {
+        BulkCallsetMeta::from((p.callset, p.subject, m, part, Some(*d))).with_domain(dom)
+    });
     let mut session = engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?;
     let batch_size = (MAX_WAVE_RECORDS / callsets.avg_records_per_callset().max(1))
         .clamp(1, callset_batch().min(64));
@@ -56,6 +55,7 @@ pub(super) async fn ingest_spooled_bulk(
                 let mut receipt = callset_receipt(&item, 0);
                 let mut sub = into_callset_submission(item);
                 sub.min_witness_ad = min_witness_ad;
+                sub.domain = params.domain;
                 let facts = derive_callset_facts(&sub, min_dp)?;
                 if let Some(obj) = receipt.as_object_mut() {
                     obj.insert("added_events".to_owned(), facts.len().into());
@@ -118,6 +118,7 @@ pub(super) async fn stream_ingested_callsets(
         let mut entry = callset_receipt(&item, 0);
         let mut sub = into_callset_submission(item);
         sub.min_witness_ad = min_witness_ad;
+        sub.domain = params.domain;
         if skip_caps {
             sub.capsule_bytes.clear();
         }

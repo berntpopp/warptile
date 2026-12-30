@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use serde_json::json;
 use warptile_capsule::CapsuleMode;
-use warptile_catalog::{BulkIngestReport, BulkWindowIngestSession, WarptileEngine};
+use warptile_catalog::{
+    BulkCallsetMeta, BulkIngestReport, BulkWindowIngestSession, WarptileEngine,
+};
 use warptile_core::{
-    CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
-    PartitionKind, SexKaryotype, StorageProfile,
+    CallsetDomain, CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId,
+    ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
 };
 use warptile_io::{
     HeldCapsules, IngestRegion, IngestedCallset, ReferenceGenome, StreamedCallsetMeta,
@@ -29,7 +31,7 @@ use crate::dosage_import::{self, FileWithDosages, Source, prepare};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
-    check_new_callsets, register_samples, takes_all_at_once, with_callsets,
+    check_new_callsets_in_domain, register_samples, takes_all_at_once, with_callsets,
 };
 pub(crate) use crate::ingest_plan::{maybe_prune_superseded, next_subject_id};
 use crate::ingest_versions;
@@ -51,6 +53,7 @@ pub(super) fn callset_batch() -> usize {
 pub(crate) struct ResolvedIngestParams {
     pub(crate) callset_id: CallsetId,
     pub(crate) modality: ModalitySlot,
+    pub(crate) domain: CallsetDomain,
     pub(crate) partition: PartitionKind,
     pub(crate) mode: CapsuleMode,
     pub(crate) karyotype: SexKaryotype,
@@ -71,7 +74,8 @@ pub(super) fn check_and_register(
     planned: &[PlannedCallset],
     (input, dosages, values): Input<'_>,
 ) -> Result<Option<serde_json::Value>, CoreError> {
-    check_new_callsets(engine, map, planned, params.modality, params.partition)?;
+    let (m, p, d) = (params.modality, params.partition, params.domain);
+    check_new_callsets_in_domain(engine, map, planned, m, p, d)?;
     if let Some(values) = values {
         values.plan(&meta.samples, planned)?.save(meta)?;
     }
@@ -118,6 +122,8 @@ pub(crate) fn build_vcf_options(
         reference,
         regions,
         min_witness_ad: args.min_witness_ad,
+        max_spanning_del_bp: args.max_spanning_del_bp,
+        sv_cluster_map: None,
     })
 }
 
@@ -137,7 +143,16 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     }
     let input = ImportedFile::new(input_path, args.label.as_deref()).aligned_to(genome.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
-    let options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome)?;
+    let mut options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome)?;
+    if let Some(ro) = args.sv_cluster_ro {
+        let map = warptile_io::build_sv_cluster_map(
+            &[input_path],
+            &options.regions,
+            &mut meta.contigs,
+            ro,
+        )?;
+        options.sv_cluster_map = Some(Arc::new(map));
+    }
     let file = args.dosages.then_some((input_path, &options));
     let how = (
         &options,
@@ -310,13 +325,8 @@ async fn ingest_vcf_by_callset(
     }
     let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     let touched = stripes_of(planned.iter().map(|p| p.subject));
-    check_new_callsets(
-        engine,
-        sample_map,
-        &planned,
-        params.modality,
-        params.partition,
-    )?;
+    let (m, p, d) = (params.modality, params.partition, params.domain);
+    check_new_callsets_in_domain(engine, sample_map, &planned, m, p, d)?;
     check_duplicate_active_sample_names(
         engine,
         meta,
@@ -375,6 +385,7 @@ pub(super) const MAX_WAITING_BYTES: usize = 256 * 1024 * 1024;
 /// Cap on spooled records materialized in one `ingest_spooled_bulk` wave.
 pub(super) const MAX_WAVE_RECORDS: usize = 4_000_000;
 
+#[allow(clippy::too_many_lines)]
 async fn ingest_vcf_bulk_streaming(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -395,8 +406,11 @@ async fn ingest_vcf_bulk_streaming(
         .bulk_load
         .then(|| meta.site_lists().next_id())
         .transpose()?;
-    let (sample_count, stream_cfg) =
+    let (sample_count, mut stream_cfg) =
         build_bulk_stream_cfg(input_path, params.storage_profile, list_id)?;
+    if options.sv_cluster_map.is_some() {
+        stream_cfg.columnar = false;
+    }
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
     let spool_dir = crate::cmd_ingest_multi::held_capsules_spool_dir(&args.access);
     let (output, mut held) = stream_vcf_bulk(
@@ -446,12 +460,12 @@ async fn ingest_vcf_bulk_streaming(
     let mut active_session = if let Some(s) = session {
         s
     } else {
-        let (m, p) = (params.modality, params.partition);
-        check_new_callsets(engine, sample_map, &planned, m, p)?;
+        let (m, p, d) = (params.modality, params.partition, params.domain);
+        check_new_callsets_in_domain(engine, sample_map, &planned, m, p, d)?;
         let metas = output
             .callsets_meta
             .iter()
-            .map(StreamedCallsetMeta::as_meta_tuple);
+            .map(|c| BulkCallsetMeta::from(c.as_meta_tuple()).with_domain(d));
         engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?
     };
     if !params.storage_profile.is_locus_only() {
@@ -499,13 +513,8 @@ async fn push_stream_chunk(
         s
     } else {
         let planned = planned_from_stream(chunk.callsets_meta.iter().flatten());
-        check_new_callsets(
-            engine,
-            sample_map,
-            &planned,
-            params.modality,
-            params.partition,
-        )?;
+        let (m, p, d) = (params.modality, params.partition, params.domain);
+        check_new_callsets_in_domain(engine, sample_map, &planned, m, p, d)?;
         if let Some(vals) = values {
             vals.plan(samples, &planned)?;
         }
@@ -513,7 +522,7 @@ async fn push_stream_chunk(
             .callsets_meta
             .iter()
             .flatten()
-            .map(StreamedCallsetMeta::as_meta_tuple);
+            .map(|c| BulkCallsetMeta::from(c.as_meta_tuple()).with_domain(d));
         session.insert(engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?)
     };
     sess.record_counts(chunk.record_count, chunk.ref_block_count);

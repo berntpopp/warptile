@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use warptile_core::wire::{MAGIC_MANIFEST_V1, WireCursor, WireWriter, verify_crc32};
 use warptile_core::{
-    AssayScope, CallabilityBand, CallsetId, CatalogEpochId, ContigId, ContigPloidyKind, CoreError,
-    FieldId, GlobalSubjectId, ModalitySlot, ParIntervals, PartitionKind, SnapshotSeq,
-    StorageProfile, SubjectStripeId, SuperTileId, WindowId,
+    AssayScope, CallabilityBand, CallsetDomain, CallsetId, CatalogEpochId, ContigId,
+    ContigPloidyKind, CoreError, FieldId, GlobalSubjectId, ModalitySlot, ParIntervals,
+    PartitionKind, SnapshotSeq, StorageProfile, SubjectStripeId, SuperTileId, WindowId,
 };
 
 use crate::blob_pack::CapsuleLocation;
@@ -127,6 +127,10 @@ pub struct CallsetDescriptor {
     /// [`INGEST_RULES_VERSION`] of the release that read the input (`0` if it recorded none).
     #[serde(default)]
     pub ingest_rules: u16,
+    /// Variant-domain track within [`Self::modality`] (`All` by default; `SvReadDepth` /
+    /// `SvSplitRead` for non-masking SV overlays).
+    #[serde(default)]
+    pub domain: CallsetDomain,
 }
 
 /// Version of the rules that turn input records into stored genotypes. Increase it when a release

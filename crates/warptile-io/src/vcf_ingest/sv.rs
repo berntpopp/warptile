@@ -13,6 +13,10 @@ use super::site::{PrecomputedAlt, SiteContext};
 
 /// Minimum deleted base count (`ref_len - alt_len`) triggering a [`SpanningDeletionInterval`].
 const SPANNING_DEL_MIN_BP: usize = 1;
+/// Default maximum symbolic `<DEL>` span (`1 Mb`) that emits inferred `Fact::Star` intervals
+/// across covered windows (`#86.2`). Larger symbolic `<DEL>`s still store the full `<DEL>` allele
+/// with its true `END`/`symbolic_span`.
+pub const DEFAULT_MAX_SPANNING_DEL_BP: u32 = 1_000_000;
 /// Minimum length delta classifying a linear indel as a structural variant (`>= 50 bp`).
 pub(super) const SV_MIN_BP: usize = 50;
 
@@ -249,7 +253,9 @@ pub(super) fn compute_spanning_deletion(
             .filter(|&len| len != 0)
             .map(i32::unsigned_abs)
             .or_else(|| site.info_end.and_then(|end| end.checked_sub(start)))?;
-        if usize::try_from(del_bp).unwrap_or(usize::MAX) < SPANNING_DEL_MIN_BP {
+        if usize::try_from(del_bp).unwrap_or(usize::MAX) < SPANNING_DEL_MIN_BP
+            || del_bp > site.max_spanning_del_bp
+        {
             return None;
         }
         return Some(SpanningDeletionInterval {

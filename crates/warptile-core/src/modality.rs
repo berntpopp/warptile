@@ -77,6 +77,50 @@ impl ModalitySlot {
     }
 }
 
+/// Variant-domain track within a [`ModalitySlot`], allowing orthogonal structural-variant
+/// callsets (`sv-rd`, `sv-sr`) to coexist alongside primary SNV/indel callsets on the same
+/// `(subject, modality)` plane without masking SNV genotypes or callability (`#87.1`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum CallsetDomain {
+    /// Primary/full variant callset (SNVs, indels, and any co-called SVs).
+    #[default]
+    All = 0,
+    /// Read-depth CNV/SV overlay track (`--modality sv-rd`, e.g., GATK gCNV).
+    SvReadDepth = 1,
+    /// Split-read / discordant-pair SV overlay track (`--modality sv-sr`, e.g., Manta, Delly2).
+    SvSplitRead = 2,
+}
+
+impl CallsetDomain {
+    /// Converts a raw 2-bit code (`0..=2`) into a [`CallsetDomain`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if `value > 2`.
+    pub fn from_u8(value: u8) -> Result<Self, CoreError> {
+        match value {
+            0 => Ok(Self::All),
+            1 => Ok(Self::SvReadDepth),
+            2 => Ok(Self::SvSplitRead),
+            other => Err(CoreError::Codec(format!("unknown callset domain {other}"))),
+        }
+    }
+
+    /// Returns the `u8` discriminant (`0..=2`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` for orthogonal SV/CNV overlay tracks (`sv-rd`, `sv-sr`).
+    #[must_use]
+    pub const fn is_sv_overlay(self) -> bool {
+        !matches!(self, Self::All)
+    }
+}
+
 /// Broad variant class used to select modality precedence $\pi(k)$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VariantClass {

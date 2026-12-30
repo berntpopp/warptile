@@ -209,6 +209,7 @@ async fn run_locus_only_profile_e2e(profile: StorageProfile) {
             modality: ModalitySlot::SrsWgs,
             partition: PartitionKind::GermlineDiploid,
             header_template_sha256: None,
+            domain: warptile_core::CallsetDomain::All,
         })
         .collect();
 

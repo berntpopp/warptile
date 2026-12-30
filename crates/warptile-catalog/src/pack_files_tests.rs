@@ -66,6 +66,7 @@ fn register(engine: &mut WarptileEngine, pack: BlobPackDescriptor) {
         status: CallsetStatus::Active,
         header_template_sha256: None,
         ingest_rules: INGEST_RULES_VERSION,
+        domain: warptile_core::CallsetDomain::All,
     };
     let dirty = &mut engine.dirty_partitions;
     engine.partitions.upsert_callset(callset, dirty);

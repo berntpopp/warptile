@@ -91,10 +91,11 @@ impl WarptileEngine {
             submission.subject,
             submission.modality,
             submission.partition,
+            submission.domain,
         ) {
             return Err(CoreError::Storage(format!(
-                "active {:?} callset already exists for subject {} modality {:?}; use replace_callset",
-                submission.partition, submission.subject.0, submission.modality
+                "active {:?} callset already exists for subject {} modality {:?} domain {:?}; use replace_callset",
+                submission.partition, submission.subject.0, submission.modality, submission.domain
             )));
         }
         let hidden = if self.may_hide_facts(
@@ -238,6 +239,7 @@ impl WarptileEngine {
         result
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn register_and_persist(
         &mut self,
         submission: &CallsetSubmission,
@@ -282,6 +284,11 @@ impl WarptileEngine {
             self.partitions
                 .upsert_callset(old, &mut self.dirty_partitions);
         }
+        let status = if kept {
+            CallsetStatus::Kept
+        } else {
+            CallsetStatus::Active
+        };
         self.partitions.upsert_callset(
             CallsetDescriptor {
                 callset_id,
@@ -289,13 +296,10 @@ impl WarptileEngine {
                 modality: submission.modality,
                 partition: submission.partition,
                 location,
-                status: if kept {
-                    CallsetStatus::Kept
-                } else {
-                    CallsetStatus::Active
-                },
+                status,
                 header_template_sha256: submission.header_template_sha256,
                 ingest_rules: INGEST_RULES_VERSION,
+                domain: submission.domain,
             },
             &mut self.dirty_partitions,
         );
@@ -312,6 +316,7 @@ impl WarptileEngine {
                 ingest_rules: INGEST_RULES_VERSION,
                 unsealed_capsule,
                 kept,
+                domain: submission.domain,
             }),
         );
         self.log_sealed_pack(catalog_shard, sealed.as_ref());
@@ -526,12 +531,14 @@ impl WarptileEngine {
         subject: GlobalSubjectId,
         modality: ModalitySlot,
         partition: PartitionKind,
+        domain: warptile_core::CallsetDomain,
     ) -> bool {
         self.partitions.callsets_of(subject).iter().any(|cid| {
             self.partitions.callsets.get(cid).is_some_and(|c| {
                 c.status == CallsetStatus::Active
                     && c.modality == modality
                     && c.partition == partition
+                    && c.domain == domain
             })
         })
     }

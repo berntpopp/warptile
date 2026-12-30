@@ -31,6 +31,13 @@ fn callset(rng: &mut fastrand::Rng, id: u64) -> CallsetDescriptor {
             .unwrap(),
         header_template_sha256: rng.bool().then(|| [rng.u8(0..3); 32]),
         ingest_rules: rng.u16(0..=INGEST_RULES_VERSION),
+        domain: *rng
+            .choice(&[
+                CallsetDomain::All,
+                CallsetDomain::SvReadDepth,
+                CallsetDomain::SvSplitRead,
+            ])
+            .unwrap(),
     }
 }
 

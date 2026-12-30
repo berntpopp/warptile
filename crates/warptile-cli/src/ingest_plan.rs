@@ -5,8 +5,8 @@ use std::path::Path;
 
 use warptile_catalog::{CallsetStatus, WarptileEngine};
 use warptile_core::{
-    CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind, SexKaryotype,
-    StorageProfile,
+    CallsetDomain, CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind,
+    SexKaryotype, StorageProfile,
 };
 use warptile_io::{is_stdin_path, sample_count};
 
@@ -270,6 +270,30 @@ pub fn check_new_callsets(
     modality: ModalitySlot,
     partition: PartitionKind,
 ) -> Result<(), CoreError> {
+    check_new_callsets_in_domain(
+        engine,
+        map,
+        planned,
+        modality,
+        partition,
+        CallsetDomain::All,
+    )
+}
+
+/// Fails if any planned callset could not be stored in `(modality, partition, domain)`, so that
+/// no part of the batch is.
+///
+/// # Errors
+/// Returns [`CoreError::CryptoShredded`] for an erased subject and [`CoreError::Storage`] or
+/// [`CoreError::Codec`] for used, repeated or unmapped identifiers.
+pub fn check_new_callsets_in_domain(
+    engine: &WarptileEngine,
+    map: Option<&SampleMap>,
+    planned: &[PlannedCallset],
+    modality: ModalitySlot,
+    partition: PartitionKind,
+    domain: CallsetDomain,
+) -> Result<(), CoreError> {
     if let Some(map) = map {
         map.check_matches(planned)?;
     }
@@ -281,11 +305,12 @@ pub fn check_new_callsets(
                 c.status == CallsetStatus::Active
                     && c.modality == modality
                     && c.partition == partition
+                    && c.domain == domain
             })
         });
         if let Some(active) = active.max() {
             return Err(CoreError::Storage(format!(
-                "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?}; use replace, or ingest with --keep-current or --make-current to store both; nothing was ingested",
+                "active {partition:?} callset {} already exists for subject {} (sample {}) modality {modality:?} domain {domain:?}; use replace, or ingest with --keep-current or --make-current to store both; nothing was ingested",
                 active.0, p.subject.0, p.sample
             )));
         }

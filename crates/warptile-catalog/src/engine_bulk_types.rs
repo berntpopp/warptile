@@ -1,6 +1,6 @@
 //! Lightweight callset metadata and capsule payload DTOs for [`super::BulkWindowIngestSession`].
 
-use warptile_core::{CallsetId, GlobalSubjectId, ModalitySlot, PartitionKind};
+use warptile_core::{CallsetDomain, CallsetId, GlobalSubjectId, ModalitySlot, PartitionKind};
 
 use crate::model::CallsetSubmission;
 
@@ -41,6 +41,17 @@ pub struct BulkCallsetMeta {
     pub partition: PartitionKind,
     /// Optional 32-byte SHA-256 of the deduplicated VCF header template.
     pub header_template_sha256: Option<[u8; 32]>,
+    /// Variant-domain track within [`Self::modality`].
+    pub domain: CallsetDomain,
+}
+
+impl BulkCallsetMeta {
+    /// Sets the variant-domain track (`All`, `SvReadDepth`, or `SvSplitRead`).
+    #[must_use]
+    pub const fn with_domain(mut self, domain: CallsetDomain) -> Self {
+        self.domain = domain;
+        self
+    }
 }
 
 type MetaTuple = (
@@ -59,6 +70,7 @@ impl From<MetaTuple> for BulkCallsetMeta {
             modality,
             partition,
             header_template_sha256,
+            domain: CallsetDomain::All,
         }
     }
 }
@@ -72,6 +84,7 @@ impl From<&CallsetSubmission> for BulkCallsetMeta {
             s.partition,
             s.header_template_sha256,
         ))
+        .with_domain(s.domain)
     }
 }
 

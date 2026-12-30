@@ -12,8 +12,8 @@ use super::VcfIngestOptions;
 use super::notes::RepeatedAlleles;
 use super::own_calls::OpenBlocks;
 use super::sv::{
-    SymbolicSvInput, build_symbolic_sv_allele, compute_linear_allele_flags, is_gvcf_symbolic_alt,
-    is_symbolic_sv_alt, normalize_alt_bytes,
+    DEFAULT_MAX_SPANNING_DEL_BP, SymbolicSvInput, build_symbolic_sv_allele,
+    compute_linear_allele_flags, is_gvcf_symbolic_alt, is_symbolic_sv_alt, normalize_alt_bytes,
 };
 use crate::contig::ContigRegistry;
 use crate::site_list::ListedSite;
@@ -134,6 +134,7 @@ pub(super) struct SiteContext {
     pub(super) info_m5hmc: Option<u8>,
     pub(super) info_ext_tags: Vec<(String, ExtTagValue)>,
     pub(super) is_mito: bool,
+    pub(super) max_spanning_del_bp: u32,
 }
 
 impl SiteContext {
@@ -292,6 +293,7 @@ pub(super) fn stage_line<'a>(
         info_m5hmc: None,
         info_ext_tags: Vec::new(),
         is_mito: contigs.is_mitochondrial(contig),
+        max_spanning_del_bp: DEFAULT_MAX_SPANNING_DEL_BP,
     };
     Ok(StagedLine {
         site,
@@ -327,6 +329,7 @@ pub(super) fn precompute_site_alts(
     site: &mut SiteContext,
     options: &VcfIngestOptions,
 ) -> Result<(), CoreError> {
+    site.max_spanning_del_bp = options.max_spanning_del_bp;
     let mut out = Vec::with_capacity(site.real_alts.len());
     for (idx_0, alt_str) in site.real_alts.iter().enumerate() {
         let alt_idx_1based =
@@ -344,7 +347,16 @@ pub(super) fn precompute_site_alts(
             twice.alt_str
         )));
     }
-    let mut positions: Vec<u32> = out.iter().map(|a| a.pos_0based).collect();
+    let mut positions: Vec<u32> = out
+        .iter()
+        .map(|a| {
+            if a.is_sym_sv {
+                site.pos_0based
+            } else {
+                a.pos_0based
+            }
+        })
+        .collect();
     if positions.is_empty() {
         positions.push(site.pos_0based);
     }
@@ -404,7 +416,7 @@ fn resolve_alt_allele(
     let source_bases = normalize_alt_bytes(alt_str);
     let is_sym_sv = is_symbolic_sv_alt(alt_str);
     let (pos_0based, anchor, payload, flags) = if is_sym_sv {
-        let (anchor, payload, flags) = build_symbolic_sv_allele(&SymbolicSvInput {
+        let mut sv_input = SymbolicSvInput {
             contig: site.contig,
             pos_0based: site.pos_0based,
             ref_bases: &site.ref_bases,
@@ -413,8 +425,25 @@ fn resolve_alt_allele(
             info_svlen: site.svlen(alt_idx_1based),
             info_svtype: site.info_svtype.as_deref(),
             info_svclaim: site.info_svclaim,
-        });
-        (site.pos_0based, anchor, payload, flags)
+        };
+        let eff_pos = if let Some(rep) = options
+            .sv_cluster_map
+            .as_deref()
+            .and_then(|m| m.lookup(&sv_input))
+        {
+            sv_input.pos_0based = rep.pos_0based;
+            sv_input.ref_bases = &rep.ref_bases;
+            sv_input.alt_str = &rep.alt_str;
+            sv_input.info_end = rep.info_end;
+            sv_input.info_svlen = rep.info_svlen;
+            sv_input.info_svtype = Some(&rep.info_svtype);
+            sv_input.info_svclaim = rep.info_svclaim;
+            rep.pos_0based
+        } else {
+            site.pos_0based
+        };
+        let (anchor, payload, flags) = build_symbolic_sv_allele(&sv_input);
+        (eff_pos, anchor, payload, flags)
     } else {
         let (pos, ref_bases, alt_bases) =
             normalize_linear_allele(site.pos_0based, &site.ref_bases, &source_bases);

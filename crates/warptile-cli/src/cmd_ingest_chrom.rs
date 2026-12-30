@@ -38,7 +38,7 @@ use crate::cmd_write::{
 use crate::import_log::{ImportRecord, ImportedFile};
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
-    check_new_callsets, register_samples,
+    check_new_callsets_in_domain, register_samples,
 };
 use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
@@ -137,12 +137,13 @@ pub(crate) async fn ingest_per_chrom_files(
         sample_map,
     )?;
     apply_scope_and_sync(engine, meta, args, params.modality)?;
-    check_new_callsets(
+    check_new_callsets_in_domain(
         engine,
         sample_map,
         &planned,
         params.modality,
         params.partition,
+        params.domain,
     )?;
     if let Some(vals) = values {
         vals.plan(&meta.samples, &planned)?.save(meta)?;
@@ -174,6 +175,7 @@ pub(crate) async fn ingest_per_chrom_files(
         (
             params.storage_profile.is_locus_only(),
             options.effective_min_witness_ad(),
+            params.domain,
         ),
         cap_cryptor,
     )
@@ -334,7 +336,7 @@ async fn stream_merged_callsets_to_engine(
     planned: &[PlannedCallset],
     same_order: bool,
     merged_header_sha: Option<[u8; 32]>,
-    (skip_caps, min_witness_ad): (bool, u16),
+    (skip_caps, min_witness_ad, domain): (bool, u16, warptile_core::CallsetDomain),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Vec<Value>, CoreError> {
     let mut per_callset = Vec::with_capacity(planned.len());
@@ -367,7 +369,7 @@ async fn stream_merged_callsets_to_engine(
                     p,
                     data,
                     merged_header_sha,
-                    (skip_caps, min_witness_ad),
+                    (skip_caps, min_witness_ad, domain),
                     cap_cryptor,
                 )
                 .await?;
@@ -406,7 +408,7 @@ async fn stream_merged_callsets_to_engine(
                 p,
                 data,
                 merged_header_sha,
-                (skip_caps, min_witness_ad),
+                (skip_caps, min_witness_ad, domain),
                 cap_cryptor,
             )
             .await?;
@@ -445,7 +447,7 @@ async fn submit_merged_sample(
     p: &PlannedCallset,
     mut data: WarpCapsuleData,
     merged_header_sha: Option<[u8; 32]>,
-    (skip_caps, min_witness_ad): (bool, u16),
+    (skip_caps, min_witness_ad, domain): (bool, u16, warptile_core::CallsetDomain),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
 ) -> Result<Value, CoreError> {
     sort_capsule_by_contig(&mut data);
@@ -470,6 +472,7 @@ async fn submit_merged_sample(
     };
     let mut sub = into_callset_submission(item);
     sub.min_witness_ad = min_witness_ad;
+    sub.domain = domain;
     if skip_caps {
         sub.capsule_bytes.clear();
     }

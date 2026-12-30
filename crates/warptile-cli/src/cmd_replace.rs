@@ -261,6 +261,8 @@ fn options_for(
         reference: genome,
         regions: Vec::new(),
         min_witness_ad: args.min_witness_ad,
+        max_spanning_del_bp: warptile_io::DEFAULT_MAX_SPANNING_DEL_BP,
+        sv_cluster_map: None,
     }
 }
 

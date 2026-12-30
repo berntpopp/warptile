@@ -115,7 +115,8 @@ pub use vcf_export::{
     site_batches,
 };
 pub use vcf_ingest::{
-    AlleleDosages, DOSAGE_UNITS, DosageCounts, DosageField, dosage_field, read_dosages,
+    AlleleDosages, DEFAULT_MAX_SPANNING_DEL_BP, DOSAGE_UNITS, DosageCounts, DosageField,
+    SvClusterMap, build_sv_cluster_map, dosage_field, read_dosages, validate_sv_cluster_ro,
 };
 pub use vcf_ingest::{
     DEFAULT_WAVE_FILES, HeldCapsules, IngestNotes, IngestedCallset, MAX_VCF_HEADER_BYTES,

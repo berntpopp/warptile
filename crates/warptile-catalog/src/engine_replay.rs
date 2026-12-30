@@ -140,6 +140,7 @@ impl OpenedState {
                         },
                         header_template_sha256: reg.header_template_sha256,
                         ingest_rules: reg.ingest_rules,
+                        domain: reg.domain,
                     },
                     &mut self.dirty_partitions,
                 );

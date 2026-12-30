@@ -187,6 +187,7 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
     let params = ResolvedIngestParams {
         callset_id: CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine))),
         modality: ModalitySlot::from(args.modality),
+        domain: args.modality.domain(),
         partition: PartitionKind::from(args.partition),
         mode: if args.keep_current || args.make_current {
             // The callsets are to be exchanged later, for which rounded values are not enough.

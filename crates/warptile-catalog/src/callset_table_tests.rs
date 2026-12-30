@@ -21,6 +21,7 @@ fn desc(id: u64, subject: u64, status: CallsetStatus, place: Option<u64>) -> Cal
         status,
         header_template_sha256: Some([7; 32]),
         ingest_rules: 1,
+        domain: warptile_core::CallsetDomain::All,
     }
 }
 

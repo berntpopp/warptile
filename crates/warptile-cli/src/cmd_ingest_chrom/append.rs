@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use warptile_capsule::{WarpCapsuleReader, WarpCapsuleWriter};
 use warptile_catalog::{CallsetStatus, CallsetSubmission, WarptileEngine};
 use warptile_core::{
-    CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot, PartitionKind,
+    CallsetDomain, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
+    PartitionKind,
 };
 use warptile_io::{CohortVariantSite, SpooledCallsets};
 
@@ -32,7 +33,7 @@ use crate::store_meta::StoreMeta;
 /// ingest proceeds. Verifies stored sample identity, absence of stored `WDOS` dosages (which are
 /// keyed by `CallsetId` and would otherwise be orphaned), `--samples` matches/karyotypes, and
 /// strictly disjoint contigs before replacing each callset via `change_callsets`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn try_append_disjoint_chromosomes(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
@@ -61,16 +62,25 @@ pub(crate) async fn try_append_disjoint_chromosomes(
     for (name, _, planned_sub) in &planned_raw {
         let subject = if sample_map.is_some() || args.subject_id.is_some() {
             *planned_sub
-        } else if let Some(found) =
-            find_active_subject_by_name(engine, meta, name, params.modality, params.partition)
-        {
+        } else if let Some(found) = find_active_subject_by_name(
+            engine,
+            meta,
+            name,
+            params.modality,
+            params.partition,
+            params.domain,
+        ) {
             found
         } else {
             return Ok(Err(input));
         };
-        let Some(active_cid) =
-            active_callset_for(engine, subject, params.modality, params.partition)
-        else {
+        let Some(active_cid) = active_callset_for(
+            engine,
+            subject,
+            params.modality,
+            params.partition,
+            params.domain,
+        ) else {
             return Ok(Err(input));
         };
         // Never silently merge two different people into one subject ID.
@@ -225,6 +235,7 @@ async fn build_appended_changes(
         merged.subject = *subject;
         let capsule_bytes = WarpCapsuleWriter::write(&merged, cap_cryptor)?;
         let mut sub = CallsetSubmission::new(new_cid, *subject, params.modality, params.partition);
+        sub.domain = params.domain;
         sub.header_template_sha256 = Some(merged.header_template_sha256);
         sub.min_witness_ad = min_witness_ad;
         sub.capsule_bytes = capsule_bytes;
@@ -255,12 +266,13 @@ fn find_active_subject_by_name(
     name: &str,
     modality: ModalitySlot,
     partition: PartitionKind,
+    domain: CallsetDomain,
 ) -> Option<GlobalSubjectId> {
     let mut matched = None;
     for (sid_raw, entry) in meta.samples.iter() {
         if entry.name() == name {
             let sid = GlobalSubjectId(sid_raw);
-            if active_callset_for(engine, sid, modality, partition).is_some() {
+            if active_callset_for(engine, sid, modality, partition, domain).is_some() {
                 if matched.is_some() {
                     return None;
                 }
@@ -276,6 +288,7 @@ fn active_callset_for(
     subject: GlobalSubjectId,
     modality: ModalitySlot,
     partition: PartitionKind,
+    domain: CallsetDomain,
 ) -> Option<CallsetId> {
     engine
         .callsets_for_subject(subject)
@@ -285,6 +298,7 @@ fn active_callset_for(
                 c.status == CallsetStatus::Active
                     && c.modality == modality
                     && c.partition == partition
+                    && c.domain == domain
             })
         })
         .max()

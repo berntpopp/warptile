@@ -41,7 +41,8 @@ pub use ids::{
     SnapshotSeq, SubjectStripeId, SuperTileId, WINDOW_SIZE_BP, WindowId, WindowOffset,
 };
 pub use modality::{
-    AssayScope, LogMicroVaf, ModalitySlot, PartitionKind, PrecedenceOrder, VariantClass,
+    AssayScope, CallsetDomain, LogMicroVaf, ModalitySlot, PartitionKind, PrecedenceOrder,
+    VariantClass,
 };
 pub use ploidy::{
     CallabilityBand, ContigPloidyKind, LogHeteroplasmy, ParIntervals, PloidyException,

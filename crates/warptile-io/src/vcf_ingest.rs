@@ -47,6 +47,7 @@ pub(crate) mod source;
 mod source_open;
 mod spool;
 mod sv;
+mod sv_cluster;
 pub(crate) mod swar_transpose;
 mod text_cells;
 
@@ -75,7 +76,13 @@ pub use self::source_open::{
 };
 pub use self::spool::{SpooledCallsets, spool_vcf_or_bcf_path};
 pub(crate) use self::sv::compute_linear_allele_flags;
-pub use self::sv::{SymbolicSvInput, normalize_alt_bytes, symbolic_span};
+pub use self::sv::{
+    DEFAULT_MAX_SPANNING_DEL_BP, SymbolicSvInput, normalize_alt_bytes, symbolic_span,
+};
+pub use self::sv_cluster::{
+    ClusterCanonical, RawSvSite, SvClusterMap, build_sv_cluster_map, cluster_sv_sites,
+    reciprocal_overlap, validate_sv_cluster_ro,
+};
 pub use held_capsules::HeldCapsules;
 
 use std::collections::BTreeMap;
@@ -139,6 +146,12 @@ pub struct VcfIngestOptions {
     /// When `None`, defaults to `2` on `StorageProfile::LocusBcf` (#69) and `1` on dual-axis
     /// profiles (`clinical-dual`, `biobank-dual`).
     pub min_witness_ad: Option<u16>,
+    /// Maximum symbolic `<DEL>` span in base pairs that emits inferred `Fact::Star` intervals
+    /// (`DEFAULT_MAX_SPANNING_DEL_BP = 1_000_000`; `0` disables symbolic `<DEL>` `Fact::Star`
+    /// expansion while preserving the `<DEL>` allele itself; `#86.2`).
+    pub max_spanning_del_bp: u32,
+    /// Optional deterministic reciprocal-overlap cohort SV cluster map (`--sv-cluster-ro`, `#87.2`).
+    pub sv_cluster_map: Option<Arc<SvClusterMap>>,
 }
 
 impl VcfIngestOptions {
@@ -177,6 +190,8 @@ impl Default for VcfIngestOptions {
             reference: None,
             regions: Vec::new(),
             min_witness_ad: None,
+            max_spanning_del_bp: DEFAULT_MAX_SPANNING_DEL_BP,
+            sv_cluster_map: None,
         }
     }
 }

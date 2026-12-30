@@ -1,11 +1,12 @@
 //! Native streaming multi-file `VCF`/`GVCF`/`BCF` cohort ingest via `--input-list`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tracing::info;
-use warptile_catalog::{BulkWindowIngestSession, WarptileEngine};
+use warptile_catalog::{BulkCallsetMeta, BulkWindowIngestSession, WarptileEngine};
 use warptile_core::{
     CallsetId, CoreError, EnvelopeCryptor, ModalitySlot, PartitionKind, SexKaryotype,
     StorageProfile,
@@ -31,7 +32,7 @@ use crate::count_basis::warn_before_ingest;
 use crate::import_log::ImportRecord;
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
-    check_new_callsets, register_samples,
+    check_new_callsets_in_domain, register_samples,
 };
 use crate::run_record::{name_of, timestamp};
 use crate::sample_values::{self, ImportValues};
@@ -166,6 +167,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
     let params = ResolvedIngestParams {
         callset_id: CallsetId(args.callset_id.unwrap_or_else(|| next_callset_id(&engine))),
         modality: ModalitySlot::from(args.modality),
+        domain: args.modality.domain(),
         partition: PartitionKind::from(args.partition),
         mode: CapsuleModeArg::resolve(args.mode, storage_profile),
         karyotype: SexKaryotype::from(args.karyotype),
@@ -181,7 +183,14 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         crate::cmd_ingest::record_and_verify_seqcol(&meta, ref_path)?;
     }
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
-    let options = build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
+    let mut options =
+        build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
+    if let Some(ro) = args.sv_cluster_ro {
+        let path_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let map =
+            warptile_io::build_sv_cluster_map(&path_refs, &options.regions, &mut meta.contigs, ro)?;
+        options.sv_cluster_map = Some(Arc::new(map));
+    }
 
     if is_same_subject_chrom_split(&paths)? {
         let mut out = ingest_per_chrom_files(
@@ -221,19 +230,23 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         args.subject_id.is_some(),
         sample_map.as_ref(),
     )?;
-    check_new_callsets(
+    check_new_callsets_in_domain(
         &engine,
         sample_map.as_ref(),
         &planned,
         params.modality,
         params.partition,
+        params.domain,
     )?;
     if let Some(vals) = &values {
         vals.plan(&meta.samples, &planned)?;
     }
 
+    let dom = params.domain;
     let mut session = engine.begin_bulk_window_ingest(
-        metas.iter().map(StreamedCallsetMeta::as_meta_tuple),
+        metas
+            .iter()
+            .map(|m| BulkCallsetMeta::from(m.as_meta_tuple()).with_domain(dom)),
         SexKaryotype::Unknown,
     )?;
     let t_stream = Instant::now();

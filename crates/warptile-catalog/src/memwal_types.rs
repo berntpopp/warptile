@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, CallsetId, CapsuleDeltaEvent, ConsequenceSet, FieldId, GlobalSubjectId,
-    ModalitySlot, PartitionKind, PloidyException, SexKaryotype, SubjectStripeId, SuperTileId,
-    WindowId,
+    AlleleUid, CallsetDomain, CallsetId, CapsuleDeltaEvent, ConsequenceSet, FieldId,
+    GlobalSubjectId, ModalitySlot, PartitionKind, PloidyException, SexKaryotype, SubjectStripeId,
+    SuperTileId, WindowId,
 };
 
 use super::ENTRY_BASE_BYTES;
@@ -52,6 +52,9 @@ pub struct CallsetRegistration {
     /// Stored beside the current callset of its slot, without facts. Needs `MAGIC_WAL_V3`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
+    /// Variant-domain track within [`Self::modality`].
+    #[serde(default)]
+    pub domain: CallsetDomain,
 }
 
 /// Reason a callset stopped contributing.

@@ -258,6 +258,15 @@ pub struct IngestArgs {
     /// when no concurrent readers are active on the store (`#83.2`).
     #[arg(long, default_value_t = false)]
     pub prune_superseded: bool,
+    /// Maximum symbolic `<DEL>` span in base pairs that emits inferred `Fact::Star` spanning-deletion
+    /// intervals across covered windows (`0` disables `Fact::Star` expansion for symbolic `<DEL>`s
+    /// while preserving the `<DEL>` allele and its true `END`/`symbolic_span`; `#86.2`).
+    #[arg(long, default_value_t = warptile_io::DEFAULT_MAX_SPANNING_DEL_BP)]
+    pub max_spanning_del_bp: u32,
+    /// Opt-in deterministic ingest-time reciprocal-overlap cohort SV clustering threshold in
+    /// `(0.0, 1.0]` (e.g., `0.5` for `>= 50%` RO per `(contig, SVTYPE)`; `#87.2`).
+    #[arg(long, value_parser = parse_sv_cluster_ro)]
+    pub sv_cluster_ro: Option<f64>,
     /// Tags and values of the persons.
     #[command(flatten)]
     pub values: ValueArgs,
@@ -437,6 +446,13 @@ pub struct BenchArgs {
     /// Accepted for script ergonomics when benchmarking `--store` without envelope encryption.
     #[arg(long, default_value_t = false)]
     pub plaintext: bool,
+}
+
+fn parse_sv_cluster_ro(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --sv-cluster-ro value {raw:?}"))?;
+    warptile_io::validate_sv_cluster_ro(val).map_err(|e| e.to_string())
 }
 
 #[path = "args_enums.rs"]

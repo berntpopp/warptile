@@ -216,12 +216,15 @@ impl WarptileEngine {
                     c.status == CallsetStatus::Active
                         && c.modality == sub.modality
                         && c.partition == sub.partition
+                        && c.domain == sub.domain
                 })
             });
-            if slot_active || !seen_slots.insert((sub.subject, sub.modality, sub.partition)) {
+            if slot_active
+                || !seen_slots.insert((sub.subject, sub.modality, sub.partition, sub.domain))
+            {
                 return Err(CoreError::Storage(format!(
-                    "active {:?} callset already exists for subject {} modality {:?}; use replace_callset",
-                    sub.partition, sub.subject.0, sub.modality
+                    "active {:?} callset already exists for subject {} modality {:?} domain {:?}; use replace_callset",
+                    sub.partition, sub.subject.0, sub.modality, sub.domain
                 )));
             }
             total_records = total_records.saturating_add(sub.records.len());
@@ -348,6 +351,7 @@ fn build_locus_only_descriptors(submissions: &[CallsetSubmission]) -> Vec<Callse
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
             ingest_rules: INGEST_RULES_VERSION,
+            domain: sub.domain,
         })
         .collect()
 }
@@ -375,6 +379,7 @@ fn build_callset_descriptors(
             status: CallsetStatus::Active,
             header_template_sha256: sub.header_template_sha256,
             ingest_rules: INGEST_RULES_VERSION,
+            domain: sub.domain,
         })
         .collect())
 }

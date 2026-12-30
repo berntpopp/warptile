@@ -6,10 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, BlobPackId, COMMON_PLANE_THRESHOLD, CallsetId, CapsuleVariantRecord, ContigId,
-    GlobalSubjectId, LocusAnSummary, LogMicroVaf, ModalitySlot, PartitionKind, PloidyException,
-    PrecedenceOrder, ReferenceBlockInterval, SnapshotSeq, SpanningDeletionInterval,
-    SubthresholdWitness, VariantClass,
+    AlleleUid, BlobPackId, COMMON_PLANE_THRESHOLD, CallsetDomain, CallsetId, CapsuleVariantRecord,
+    ContigId, GlobalSubjectId, LocusAnSummary, LogMicroVaf, ModalitySlot, PartitionKind,
+    PloidyException, PrecedenceOrder, ReferenceBlockInterval, SnapshotSeq,
+    SpanningDeletionInterval, SubthresholdWitness, VariantClass,
 };
 pub use warptile_core::{CONSEQUENCE_CLASS_COUNT, ConsequenceClass, ConsequenceSet};
 use warptile_stripe::PlaneKind;
@@ -96,6 +96,8 @@ pub struct CallsetSubmission {
     /// Minimum alternate-read count required to synthesize a `SubthresholdWitness` from a `0/0`
     /// record (`1` by default for v0.2–v0.4 compatibility; `2` on `locus-bcf` unless overridden).
     pub min_witness_ad: u16,
+    /// Variant-domain track within [`Self::modality`] (`CallsetDomain::All` by default).
+    pub domain: CallsetDomain,
 }
 
 impl CallsetSubmission {
@@ -120,6 +122,7 @@ impl CallsetSubmission {
             witnesses: Vec::new(),
             ploidy_exceptions: Vec::new(),
             min_witness_ad: 1,
+            domain: CallsetDomain::All,
         }
     }
 }
