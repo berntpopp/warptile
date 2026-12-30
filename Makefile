@@ -74,9 +74,10 @@ test-catalog:
 test-analytics:
 	$(call run-tests,-p warptile-analytics,doc)
 
+# Unify feature resolution across warptile-sql and warptile-cli in a single Cargo invocation so
+# DataFusion/Arrow/regex-automata are compiled once instead of twice with different feature hashes.
 test-sql:
-	$(call run-tests,-p warptile-sql,doc)
-	$(call run-tests,-p warptile-cli --features sql $(addprefix --test ,$(CLI_SQL_TESTS)),)
+	$(call run-tests,-p warptile-sql -p warptile-cli --features warptile-cli/sql --lib $(addprefix --test ,$(CLI_SQL_TESTS)),)
 
 test-cli-1:
 	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) --bins $(addprefix --test ,$(CLI_TESTS_1)),)
@@ -88,10 +89,10 @@ test-cli-versions:
 	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_VERSION_TESTS)),)
 
 # Release-build verification (#42): builds optimized binary + runs release-mode unit & integration smoke tests.
+# Keep warptile-cli in the same test invocation as the library crates so Cargo unifies features once.
 test-release:
 	cargo build --locked --release -p warptile-cli
-	$(call run-tests,--release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io --lib,)
-	$(call run-tests,--release -p warptile-cli --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests,)
+	$(call run-tests,--release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io -p warptile-cli --lib --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests,)
 	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
 
 # Needs bcftools with the fill-tags plugin.

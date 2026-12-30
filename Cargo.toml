@@ -92,34 +92,51 @@ debug-assertions = true
 overflow-checks = true
 
 # Compile external dependencies once at opt-level 2 without DWARF bloat: 5-15x faster Zstd,
-# AEAD crypto, Arrow/DataFusion, noodles, and proptest with zero penalty on workspace edits.
-[profile.dev.package."*"]
-opt-level = 2
-debug = 0
+# AEAD crypto, Arrow, noodles, and proptest with zero penalty on workspace edits.
+# Keep DataFusion and sqlparser at opt-level 0 in dev/test builds: optimizing 29 SQL crates
+# at -O2 dominates cold CI builds, while SQL integration tests still execute in <2s at -O0.
+[profile.dev.package]
+"*" = { opt-level = 2, debug = 0 }
+datafusion = { opt-level = 0, debug = 0 }
+datafusion-catalog = { opt-level = 0, debug = 0 }
+datafusion-catalog-listing = { opt-level = 0, debug = 0 }
+datafusion-common = { opt-level = 0, debug = 0 }
+datafusion-common-runtime = { opt-level = 0, debug = 0 }
+datafusion-datasource = { opt-level = 0, debug = 0 }
+datafusion-datasource-arrow = { opt-level = 0, debug = 0 }
+datafusion-datasource-csv = { opt-level = 0, debug = 0 }
+datafusion-datasource-json = { opt-level = 0, debug = 0 }
+datafusion-execution = { opt-level = 0, debug = 0 }
+datafusion-expr = { opt-level = 0, debug = 0 }
+datafusion-expr-common = { opt-level = 0, debug = 0 }
+datafusion-functions = { opt-level = 0, debug = 0 }
+datafusion-functions-aggregate = { opt-level = 0, debug = 0 }
+datafusion-functions-aggregate-common = { opt-level = 0, debug = 0 }
+datafusion-functions-nested = { opt-level = 0, debug = 0 }
+datafusion-functions-table = { opt-level = 0, debug = 0 }
+datafusion-functions-window = { opt-level = 0, debug = 0 }
+datafusion-functions-window-common = { opt-level = 0, debug = 0 }
+datafusion-optimizer = { opt-level = 0, debug = 0 }
+datafusion-physical-expr = { opt-level = 0, debug = 0 }
+datafusion-physical-expr-adapter = { opt-level = 0, debug = 0 }
+datafusion-physical-expr-common = { opt-level = 0, debug = 0 }
+datafusion-physical-optimizer = { opt-level = 0, debug = 0 }
+datafusion-physical-plan = { opt-level = 0, debug = 0 }
+datafusion-pruning = { opt-level = 0, debug = 0 }
+datafusion-session = { opt-level = 0, debug = 0 }
+datafusion-sql = { opt-level = 0, debug = 0 }
+sqlparser = { opt-level = 0, debug = 0 }
 
 # Optimize the pure-Rust bitplane/codec/cascade/capsule/IO hot kernels in dev/test builds while
 # keeping debug-assertions and overflow-checks enabled and leaving warptile-cli + integration
 # test harnesses at opt-level 0 for fast incremental edit-compile-test loops.
-[profile.dev.package.warptile-core]
-opt-level = 2
-
-[profile.dev.package.warptile-codec]
-opt-level = 2
-
-[profile.dev.package.warptile-capsule]
-opt-level = 2
-
-[profile.dev.package.warptile-stripe]
-opt-level = 2
-
-[profile.dev.package.warptile-catalog]
-opt-level = 2
-
-[profile.dev.package.warptile-io]
-opt-level = 2
-
-[profile.dev.package.warptile-analytics]
-opt-level = 2
+warptile-core = { opt-level = 2 }
+warptile-codec = { opt-level = 2 }
+warptile-capsule = { opt-level = 2 }
+warptile-stripe = { opt-level = 2 }
+warptile-catalog = { opt-level = 2 }
+warptile-io = { opt-level = 2 }
+warptile-analytics = { opt-level = 2 }
 
 [profile.release]
 # A wrapped count would be a silently wrong AC/AN; stop instead. Instructions executed rise by 0%
