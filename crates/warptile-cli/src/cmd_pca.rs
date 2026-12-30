@@ -29,7 +29,7 @@ use crate::pca_loadings::{
 use crate::sample_lookup::SampleLookup;
 use crate::selection::{SelectedAlleles, Tested};
 use crate::store_meta::StoreMeta;
-use crate::store_open::apply_assume_hom_ref;
+use crate::store_open::apply_assume_hom_ref_args;
 use crate::subject_table::{SubjectTable, TableKind, read_text};
 
 /// People with fewer genotypes than this part are named in a warning.
@@ -60,12 +60,7 @@ pub async fn run_pca(args: &PcaArgs) -> Result<serde_json::Value, CoreError> {
     }
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.sites.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.hom_ref.assume_hom_ref,
-        args.hom_ref.assume_hom_ref_bed.as_deref(),
-    )?;
+    apply_assume_hom_ref_args(&mut engine, &meta, &args.hom_ref)?;
     warn_about_basis(&engine, args.sites.min_gq.is_some());
     warn_if_unused(&meta, "pca compares")?;
     let (subjects, kept) = people(&args.sites, &args.filter.group, &engine, &mut meta)?;

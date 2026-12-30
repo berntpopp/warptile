@@ -27,7 +27,7 @@ use crate::gwas_summary::TestSummary;
 use crate::gwas_table::{GwasOutput, Layout, Plans, Results, test_region};
 use crate::selection::{SelectedAlleles, chosen_samples, describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
-use crate::store_open::apply_assume_hom_ref;
+use crate::store_open::apply_assume_hom_ref_args;
 use crate::traits::Traits;
 
 #[path = "cmd_analytics_special.rs"]
@@ -207,12 +207,7 @@ pub async fn run_gwas(args: &GwasArgs) -> Result<serde_json::Value, CoreError> {
     let (mut engine, mut meta, _keyring) =
         dosage_use::open_store(&args.access, args.hard_calls).await?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.hom_ref.assume_hom_ref,
-        args.hom_ref.assume_hom_ref_bed.as_deref(),
-    )?;
+    apply_assume_hom_ref_args(&mut engine, &meta, &args.hom_ref)?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     let modality = args.modality.map(ModalitySlot::from);
     let groups = &args.filter.group;

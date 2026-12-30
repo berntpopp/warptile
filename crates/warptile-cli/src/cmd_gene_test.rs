@@ -33,7 +33,7 @@ use crate::loco_traits::LocoTraits;
 use crate::output::OutputFile;
 use crate::selection::{describe_rejected, reject_genotypes};
 use crate::store_meta::StoreMeta;
-use crate::store_open::{apply_assume_hom_ref, open_store_for_read};
+use crate::store_open::{apply_assume_hom_ref_args, open_store_for_read};
 use crate::traits::Traits;
 
 /// Genotypes read so far of a gene.
@@ -73,12 +73,7 @@ pub async fn run_gene_test(args: &mut GeneTestArgs) -> Result<serde_json::Value,
     };
     let priors = load_priors(&args.priors, &meta.annotations_dir(), &args.annotation)?;
     apply_min_gq(&mut engine, args.traits.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.hom_ref.assume_hom_ref,
-        args.hom_ref.assume_hom_ref_bed.as_deref(),
-    )?;
+    apply_assume_hom_ref_args(&mut engine, &meta, &args.hom_ref)?;
     warn_about_basis(&engine, args.traits.min_gq.is_some());
     warn_if_unused(&meta, "gene-test counts")?;
     let modality = args.modality.map(ModalitySlot::from);

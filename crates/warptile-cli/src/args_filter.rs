@@ -38,7 +38,7 @@ pub struct FilterArgs {
 }
 
 /// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` options
-/// flattened ONLY into commands that wire [`crate::store_open::apply_assume_hom_ref`] (`#70` B3,
+/// flattened ONLY into commands that wire [`crate::store_open::apply_assume_hom_ref_args`] (`#70` B3,
 /// `#83.5`).
 #[derive(Debug, Clone, Default, Args)]
 #[allow(clippy::struct_field_names)]

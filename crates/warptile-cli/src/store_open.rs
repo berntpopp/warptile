@@ -463,24 +463,6 @@ pub fn load_assume_hom_ref_bed(
     Ok(AssumeHomRef::with_targets(intervals))
 }
 
-/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` on `engine` (`#70`).
-///
-/// # Errors
-/// Propagates BED reading or validation errors from [`load_assume_hom_ref_bed`].
-pub fn apply_assume_hom_ref(
-    engine: &mut WarptileEngine,
-    meta: &StoreMeta,
-    enabled: bool,
-    bed_path: Option<&Path>,
-) -> Result<(), CoreError> {
-    let args = crate::args_filter::AssumeHomRefArgs {
-        assume_hom_ref: enabled,
-        assume_hom_ref_bed: bed_path.map(Path::to_path_buf),
-        assume_hom_ref_coverage: false,
-    };
-    apply_assume_hom_ref_args(engine, meta, &args)
-}
-
 /// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` on `engine`
 /// (`#70`, `#83.5`).
 ///

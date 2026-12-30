@@ -25,7 +25,7 @@ use crate::pca_loadings::read_alleles;
 use crate::pedigree::{groups, stated_kinship, unlinked};
 use crate::selection::{SelectedAlleles, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
-use crate::store_open::apply_assume_hom_ref;
+use crate::store_open::apply_assume_hom_ref_args;
 
 /// Smallest kinship of each degree of relatives, from identical genomes on.
 const LIMITS: [(f64, &str); 4] = [
@@ -60,12 +60,7 @@ pub async fn run_relatedness(args: &RelatednessArgs) -> Result<serde_json::Value
     }
     let (mut engine, mut meta, _keyring) = open_store_for_query(&args.access).await?;
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.hom_ref.assume_hom_ref,
-        args.hom_ref.assume_hom_ref_bed.as_deref(),
-    )?;
+    apply_assume_hom_ref_args(&mut engine, &meta, &args.hom_ref)?;
     warn_about_basis(&engine, args.min_gq.is_some());
     warn_if_unused(&meta, "relatedness compares")?;
     meta.ensure_samples_loaded()?;
