@@ -18,7 +18,7 @@ use warptile_core::{
 };
 use warptile_io::meth_v2::MethV2Site;
 
-use super::{ModKindArg, load_region_v2_and_legacy, parse_bed_regions};
+use super::{MethRegionReader, ModKindArg, parse_bed_regions};
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
 use crate::cmd_relatedness::write_file;
@@ -259,13 +259,14 @@ pub(super) async fn run_assoc(args: &MethAssocArgs) -> Result<Value, CoreError> 
         }
     }
 
-    // 5. Load methylation data, mask CpG-SNPs, and assemble loci.
+    // 5. Load methylation data (reusing open WMTHv2 readers across regions), mask CpG-SNPs,
+    //    and assemble loci.
     let mod_kind: MethModKind = args.mod_kind.into();
+    let mut meth_reader = MethRegionReader::open(&meta, &live_set)?;
     let mut loci: Vec<(String, String, u32, u32, Vec<MethSubjectCounts>)> = Vec::new();
 
     for (cid, reg) in &test_regions {
-        let raw = load_region_v2_and_legacy(
-            &meta,
+        let raw = meth_reader.read_region(
             *cid,
             &reg.contig,
             reg.start_0based,

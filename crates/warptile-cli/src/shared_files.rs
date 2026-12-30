@@ -291,6 +291,18 @@ pub fn name_files(meta_root: &Path) -> Result<BTreeMap<String, FileId>, CoreErro
     look_at_all(meta_root, &NAME_FILES, &NAME_DIRS)
 }
 
+/// Whether `name` is a legacy v0.5 `meth/<file>` entry from an older remote `HEAD` that `v0.6.0+`
+/// skips on read (instead of rejecting or eagerly downloading).
+pub fn is_legacy_skipped_shared(name: &str, with_names: bool) -> bool {
+    !with_names
+        && name.split_once('/').is_some_and(|(dir, file)| {
+            dir == crate::cmd_meth::METH_DIR
+                && !file.is_empty()
+                && !file.starts_with('.')
+                && !file.contains(['/', '\\'])
+        })
+}
+
 /// Whether the head may ask this machine to write the file `name`.
 pub fn is_expected(name: &str, with_names: bool) -> bool {
     let (files, dirs): (&[&str], &[&str]) = if with_names {
@@ -514,5 +526,14 @@ mod tests {
             "plaintext shared names must stay encrypted: false even when coverage is encrypted"
         );
         assert!(shared_names.files.contains_key(HEADERS_FILE));
+    }
+
+    #[test]
+    fn legacy_v051_head_meth_entries_are_skipped_not_rejected() {
+        assert!(!is_expected("meth/c1_s1.wmeth", false));
+        assert!(is_legacy_skipped_shared("meth/c1_s1.wmeth", false));
+        assert!(!is_legacy_skipped_shared("meth/c1_s1.wmeth", true));
+        assert!(!is_legacy_skipped_shared("meth/../escape", false));
+        assert!(!is_legacy_skipped_shared("future/unknown.bin", false));
     }
 }

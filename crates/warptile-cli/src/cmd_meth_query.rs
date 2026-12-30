@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::BufRead as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -28,6 +28,121 @@ use crate::sample_lookup::SampleLookup;
 use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_read;
 
+/// Reusable multi-region reader keeping `WMTH\x02` file handles & indexes open across regions.
+pub(crate) struct MethRegionReader {
+    v2: Vec<(GlobalSubjectId, MethV2Reader)>,
+    v2_subjects: BTreeSet<GlobalSubjectId>,
+    legacy: Vec<(PathBuf, MethFileKind)>,
+}
+
+impl MethRegionReader {
+    /// Opens all `WMTH\x02` files for `live` subjects once and indexes any legacy `WMTH\x01` files.
+    pub(crate) fn open(
+        meta: &StoreMeta,
+        live: &BTreeSet<GlobalSubjectId>,
+    ) -> Result<Self, CoreError> {
+        let dir = meth_dir(meta);
+        let mut v2 = Vec::new();
+        let mut v2_subjects = BTreeSet::new();
+        let mut legacy = Vec::new();
+        if dir.exists() {
+            for (path, kind) in list_meth_files(&dir)? {
+                match kind {
+                    MethFileKind::V2Subject(sid) => {
+                        if live.contains(&sid) {
+                            v2.push((sid, MethV2Reader::open(&path)?));
+                            v2_subjects.insert(sid);
+                        }
+                    }
+                    MethFileKind::LegacyContigSubject(_, sid) => {
+                        if live.contains(&sid) {
+                            legacy.push((path, kind));
+                        }
+                    }
+                    MethFileKind::LegacyContigOrSentinel(_) => {
+                        legacy.push((path, kind));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            v2,
+            v2_subjects,
+            legacy,
+        })
+    }
+
+    /// Reads `[start_0based, end_0based_excl)` on `contig` reusing already-open `WMTH\x02` readers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal v2 + legacy v1 region loader"
+    )]
+    pub(crate) fn read_region(
+        &mut self,
+        cid: ContigId,
+        contig: &str,
+        start_0based: u32,
+        end_0based_excl: u32,
+        mod_kind: MethModKind,
+        live: &BTreeSet<GlobalSubjectId>,
+        keyring: Option<&FileEnvelopeKeyring>,
+    ) -> Result<BTreeMap<(GlobalSubjectId, HaplotypeTrack), Vec<MethV2Site>>, CoreError> {
+        let mut out: BTreeMap<(GlobalSubjectId, HaplotypeTrack), Vec<MethV2Site>> = BTreeMap::new();
+        let cryptor: Option<&dyn EnvelopeCryptor> = keyring.map(|k| k as &dyn EnvelopeCryptor);
+        let target_mod = to_v2_mod(mod_kind);
+
+        for (sid, reader) in &mut self.v2 {
+            let blocks = reader.read_region(
+                contig,
+                start_0based,
+                end_0based_excl,
+                Some(target_mod),
+                None,
+                cryptor,
+            )?;
+            for ((_, hap), sites) in blocks {
+                if !sites.is_empty() {
+                    out.insert((*sid, from_v2_hap(hap)), sites);
+                }
+            }
+        }
+        for (path, kind) in &self.legacy {
+            match *kind {
+                MethFileKind::LegacyContigSubject(fcid, sid)
+                    if fcid == cid && !self.v2_subjects.contains(&sid) =>
+                {
+                    merge_legacy_file_region(
+                        path,
+                        contig,
+                        start_0based,
+                        end_0based_excl,
+                        target_mod,
+                        live,
+                        &self.v2_subjects,
+                        keyring,
+                        &mut out,
+                    )?;
+                }
+                MethFileKind::LegacyContigOrSentinel(fcid) if fcid == cid => {
+                    merge_legacy_file_region(
+                        path,
+                        contig,
+                        start_0based,
+                        end_0based_excl,
+                        target_mod,
+                        live,
+                        &self.v2_subjects,
+                        keyring,
+                        &mut out,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Loads methylation sites in `[start_0based, end_0based_excl)` on `contig` across `live` subjects
 /// from both `WMTH\x02` (`O(1)` seek) and legacy `WMTH\x01` shards.
 #[expect(
@@ -44,68 +159,16 @@ pub(crate) fn load_region_v2_and_legacy(
     live: &BTreeSet<GlobalSubjectId>,
     keyring: Option<&FileEnvelopeKeyring>,
 ) -> Result<BTreeMap<(GlobalSubjectId, HaplotypeTrack), Vec<MethV2Site>>, CoreError> {
-    let dir = meth_dir(meta);
-    let mut out: BTreeMap<(GlobalSubjectId, HaplotypeTrack), Vec<MethV2Site>> = BTreeMap::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    let cryptor: Option<&dyn EnvelopeCryptor> = keyring.map(|k| k as &dyn EnvelopeCryptor);
-    let target_mod = to_v2_mod(mod_kind);
-
-    for (path, kind) in list_meth_files(&dir)? {
-        match kind {
-            MethFileKind::V2Subject(sid) => {
-                if !live.contains(&sid) {
-                    continue;
-                }
-                let mut reader = MethV2Reader::open(&path)?;
-                let blocks = reader.read_region(
-                    contig,
-                    start_0based,
-                    end_0based_excl,
-                    Some(target_mod),
-                    None,
-                    cryptor,
-                )?;
-                for ((_, hap), sites) in blocks {
-                    if !sites.is_empty() {
-                        out.insert((sid, from_v2_hap(hap)), sites);
-                    }
-                }
-            }
-            MethFileKind::LegacyContigSubject(fcid, sid) => {
-                if fcid != cid || !live.contains(&sid) {
-                    continue;
-                }
-                merge_legacy_file_region(
-                    &path,
-                    contig,
-                    start_0based,
-                    end_0based_excl,
-                    target_mod,
-                    live,
-                    keyring,
-                    &mut out,
-                )?;
-            }
-            MethFileKind::LegacyContigOrSentinel(fcid) => {
-                if fcid != cid {
-                    continue;
-                }
-                merge_legacy_file_region(
-                    &path,
-                    contig,
-                    start_0based,
-                    end_0based_excl,
-                    target_mod,
-                    live,
-                    keyring,
-                    &mut out,
-                )?;
-            }
-        }
-    }
-    Ok(out)
+    let mut reader = MethRegionReader::open(meta, live)?;
+    reader.read_region(
+        cid,
+        contig,
+        start_0based,
+        end_0based_excl,
+        mod_kind,
+        live,
+        keyring,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal legacy v1 fallback")]
@@ -116,6 +179,7 @@ fn merge_legacy_file_region(
     end_0based_excl: u32,
     target_mod: MethV2ModKind,
     live: &BTreeSet<GlobalSubjectId>,
+    v2_subjects: &BTreeSet<GlobalSubjectId>,
     keyring: Option<&FileEnvelopeKeyring>,
     out: &mut BTreeMap<(GlobalSubjectId, HaplotypeTrack), Vec<MethV2Site>>,
 ) -> Result<(), CoreError> {
@@ -128,7 +192,7 @@ fn merge_legacy_file_region(
     let plain = open_sidecar(&stored, &shard_aad(name), keyring)?;
     let decoded = decode_legacy_v1_payload(&plain)?;
     for (sid, tracks) in decoded {
-        if !live.contains(&sid) {
+        if !live.contains(&sid) || v2_subjects.contains(&sid) {
             continue;
         }
         for ((c, mk, hap), sites) in tracks {

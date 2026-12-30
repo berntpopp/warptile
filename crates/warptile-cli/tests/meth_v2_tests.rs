@@ -418,13 +418,22 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
         "sql_s1.bed",
         "chr15\t25200100\t25200101\tm,CG,0\t20\t+\t25200100\t25200101\t255,0,0\t20\t90.00\t18\t2\t0\t0\t0\t0\t0\n",
     );
+    let s1_hp1 = store.write(
+        "sql_s1_hp1.bed",
+        "chr15\t25200100\t25200101\tm,CG,0\t10\t+\t25200100\t25200101\t255,0,0\t10\t90.00\t9\t1\t0\t0\t0\t0\t0\n",
+    );
     let s2 = store.write(
         "sql_s2.bed",
         "chr15\t25200100\t25200101\tm,CG,0\t20\t+\t25200100\t25200101\t255,0,0\t20\t10.00\t2\t18\t0\t0\t0\t0\t0\n",
     );
     let list = store.write(
         "sql_list.tsv",
-        &format!("sample\thaplotype\tpath\nS1\tcombined\t{s1}\nS2\tcombined\t{s2}\n"),
+        &format!(
+            "sample\thaplotype\tpath\n\
+             S1\tcombined\t{s1}\n\
+             S1\thap1\t{s1_hp1}\n\
+             S2\tcombined\t{s2}\n"
+        ),
     );
     run_json(&[
         "meth",
@@ -434,6 +443,31 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
         "--input-list",
         &list,
     ]);
+    // H2: drop a stale legacy v1 shard for S1; `methylation_sites` must prefer v2 `combined`
+    // and NOT double-count `hap1` or legacy v1.
+    let mut stale_v1 = MethCatalog::new();
+    stale_v1.upsert_track(MethSampleTrack {
+        subject_id: GlobalSubjectId(1),
+        sample_name: String::new(),
+        mod_kind: MethModKind::M5mC,
+        haplotype: HaplotypeTrack::Unphased,
+        contigs: BTreeMap::from([(
+            "chr15".to_owned(),
+            vec![MethSite {
+                pos_0based: 25_200_100,
+                valid_cov: 99,
+                mod_bps: 5000,
+            }],
+        )]),
+    });
+    fs::write(
+        PathBuf::from(&store_path)
+            .join("warptile_meta")
+            .join("meth")
+            .join("c15_s1.wmeth"),
+        stale_v1.encode().unwrap(),
+    )
+    .unwrap();
 
     let meta_dir = PathBuf::from(&store_path).join("warptile_meta");
     let keyring =
@@ -449,10 +483,16 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
     )
     .unwrap();
 
-    // Unbounded queries MUST fail closed.
+    // Unbounded AND half-bounded (`pos_0based >= 0`) queries MUST fail closed (M3).
     assert!(
         session
             .execute_sql("SELECT * FROM methylation")
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .execute_sql("SELECT * FROM methylation WHERE contig = 'chr15' AND pos_0based >= 0")
             .await
             .is_err()
     );
@@ -462,8 +502,17 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
             .await
             .is_err()
     );
+    assert!(
+        session
+            .execute_sql(
+                "SELECT * FROM methylation_sites WHERE contig = 'chr15' AND pos_0based >= 0"
+            )
+            .await
+            .is_err()
+    );
 
-    // Bounded region query on `methylation`.
+    // Bounded region query on `methylation` (S1 combined + S1 hap1 + S2 combined = 3 rows;
+    // stale legacy v1 for S1 suppressed).
     let batches = session
         .execute_sql(
             "SELECT subject_id, valid_cov, mod_count, beta FROM methylation \
@@ -473,9 +522,9 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
         .await
         .unwrap();
     let total_rows: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, 2);
+    assert_eq!(total_rows, 3);
 
-    // Bounded `methylation_sites` query (weighted_beta = (18 + 2) / 40 = 0.5).
+    // Bounded `methylation_sites` query (H2: total_cov = 20 + 20 = 40, NOT 50 or 149).
     let site_batches = session
         .execute_sql(
             "SELECT n_subjects, total_cov, total_mod, weighted_beta FROM methylation_sites \
@@ -488,6 +537,12 @@ async fn sql_methylation_and_methylation_sites_bounded_encrypted_and_gdpr() {
         .map(arrow_array::RecordBatch::num_rows)
         .sum();
     assert_eq!(site_rows, 1);
+    let total_cov_arr = site_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow_array::UInt64Array>()
+        .unwrap();
+    assert_eq!(total_cov_arr.value(0), 40);
 
     // Fail-closed encryption without keyring.
     let nokey_session = WarptileSqlSession::open(&store_path, SqlOpenOptions::default())

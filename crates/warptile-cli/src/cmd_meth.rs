@@ -42,7 +42,8 @@ use crate::store_meta::StoreMeta;
 use crate::store_open::open_store_for_write;
 
 pub use assoc::MethAssocArgs;
-pub(crate) use query::{load_region_v2_and_legacy, parse_bed_regions};
+#[allow(unused_imports, reason = "used by cmd_diagnose on merged main")]
+pub(crate) use query::{MethRegionReader, load_region_v2_and_legacy, parse_bed_regions};
 
 /// Subdirectory under `warptile_meta/` holding `.wmeth` files.
 pub(crate) const METH_DIR: &str = "meth";
@@ -465,6 +466,10 @@ async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
         let dir = meth_dir(&meta);
         fs::create_dir_all(&dir)
             .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", dir.display())))?;
+        // Write `c0.wmeth` sentinel BEFORE writing any `s<sid>.wmeth` so even a crash mid-ingest
+        // leaves the fail-closed v0.5 GDPR erasure guard in place.
+        let sentinel = dir.join(METH_V2_SENTINEL_NAME);
+        atomic_write_private_bytes(&sentinel, &v2_sentinel_bytes())?;
         let parse_opts = BedMethylParseOptions {
             combine_strands: args.combine_strands,
         };
@@ -559,11 +564,6 @@ async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
         let counts = results?;
         let ingested_tracks: usize = counts.iter().map(|c| c.0).sum();
         let ingested_sites: usize = counts.iter().map(|c| c.1).sum();
-
-        // Write `c0.wmeth` sentinel so v0.5 binaries fail closed on GDPR erasure instead of
-        // silently skipping `s<sid>.wmeth`.
-        let sentinel = dir.join(METH_V2_SENTINEL_NAME);
-        atomic_write_private_bytes(&sentinel, &v2_sentinel_bytes())?;
 
         Ok(finish(
             json!({

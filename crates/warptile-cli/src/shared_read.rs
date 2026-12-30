@@ -17,8 +17,8 @@ use warptile_core::{CoreError, EnvelopeCryptor as _, GlobalSubjectId};
 use crate::args::StoreAccessArgs;
 use crate::erasure::PendingErasure;
 use crate::shared_files::{
-    HEAD, Head, Known, Record, StoredFile, are_known, is_expected, is_named_by_content, name_files,
-    names_aad, now_known, shared_files,
+    HEAD, Head, Known, Record, StoredFile, are_known, is_expected, is_legacy_skipped_shared,
+    is_named_by_content, name_files, names_aad, now_known, shared_files,
 };
 use crate::shared_state::NAMES_SUBJECT;
 use crate::store_lock::{
@@ -228,6 +228,9 @@ async fn download(
     let mut parts = 0_usize;
     // Files in directories come first, as the samples do before the file that lists them.
     for (name, file) in wanted.iter().rev() {
+        if is_legacy_skipped_shared(name, with_names) {
+            continue;
+        }
         if !is_expected(name, with_names) {
             return Err(CoreError::Codec(format!(
                 "the shared state names the unknown file {name:?}; a newer version of warptile may \
