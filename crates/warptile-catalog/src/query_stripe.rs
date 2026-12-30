@@ -330,7 +330,13 @@ impl<'a> StripeScan<'a> {
             }
         }
         if assume_hom_ref {
-            apply_assume_hom_ref_all(&mut self.evidence);
+            apply_assume_hom_ref_all(
+                &mut self.evidence,
+                self.stripe,
+                self.contig,
+                pos,
+                self.ctx.assume_hom_ref,
+            );
         }
         let par = self.ctx.in_par(self.contig, pos);
         self.state.evaluate(&self.evidence, &self.expected, par);

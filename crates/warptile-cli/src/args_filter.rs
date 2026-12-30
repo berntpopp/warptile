@@ -37,15 +37,22 @@ pub struct FilterArgs {
     pub definitions: Vec<PathBuf>,
 }
 
-/// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` options flattened ONLY into commands that
-/// wire [`crate::store_open::apply_assume_hom_ref`] (`#70` B3).
+/// Opt-in `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` options
+/// flattened ONLY into commands that wire [`crate::store_open::apply_assume_hom_ref`] (`#70` B3,
+/// `#83.5`).
 #[derive(Debug, Clone, Default, Args)]
+#[allow(clippy::struct_field_names)]
 pub struct AssumeHomRefArgs {
     /// Opt in to treating absent (`Band0Uncallable`) sites as homozygous-reference (`0/0`) on
-    /// variant-only stores (`total_ref_blocks == 0`, matching `bcftools merge -0`).
+    /// variant-only stores (`total_ref_blocks == 0`, matching `bcftools merge -0`). Explicit
+    /// `./.` no-calls on VCF variant lines stay missing (`#83.4`).
     #[arg(long, default_value_t = false)]
     pub assume_hom_ref: bool,
     /// Scope `--assume-hom-ref` to 0-based target BED intervals (implies `--assume-hom-ref`).
     #[arg(long, value_name = "BED")]
     pub assume_hom_ref_bed: Option<PathBuf>,
+    /// Scope `--assume-hom-ref` per subject to each sample's stored `.wcov` target/depth track
+    /// (`warptile coverage --targets` / `--input`), keeping explicit `./.` as missing (`#83.5`).
+    #[arg(long, default_value_t = false)]
+    pub assume_hom_ref_coverage: bool,
 }

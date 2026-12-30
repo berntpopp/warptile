@@ -473,12 +473,40 @@ pub fn apply_assume_hom_ref(
     enabled: bool,
     bed_path: Option<&Path>,
 ) -> Result<(), CoreError> {
-    if let Some(path) = bed_path {
-        engine.set_assume_hom_ref(Some(load_assume_hom_ref_bed(path, &meta.contigs)?));
-    } else if enabled {
-        engine.set_assume_hom_ref(Some(AssumeHomRef::genome_wide()));
+    let args = crate::args_filter::AssumeHomRefArgs {
+        assume_hom_ref: enabled,
+        assume_hom_ref_bed: bed_path.map(Path::to_path_buf),
+        assume_hom_ref_coverage: false,
+    };
+    apply_assume_hom_ref_args(engine, meta, &args)
+}
+
+/// Applies `--assume-hom-ref` / `--assume-hom-ref-bed` / `--assume-hom-ref-coverage` on `engine`
+/// (`#70`, `#83.5`).
+///
+/// # Errors
+/// Propagates BED reading, `.wcov` coverage loading, or validation errors.
+pub fn apply_assume_hom_ref_args(
+    engine: &mut WarptileEngine,
+    meta: &StoreMeta,
+    args: &crate::args_filter::AssumeHomRefArgs,
+) -> Result<(), CoreError> {
+    let active =
+        args.assume_hom_ref || args.assume_hom_ref_bed.is_some() || args.assume_hom_ref_coverage;
+    if !active {
+        return Ok(());
     }
-    if (enabled || bed_path.is_some()) && !engine.storage_profile().has_aux_column() {
+    let mut policy = if let Some(path) = args.assume_hom_ref_bed.as_deref() {
+        load_assume_hom_ref_bed(path, &meta.contigs)?
+    } else {
+        AssumeHomRef::genome_wide()
+    };
+    if args.assume_hom_ref_coverage {
+        let cov = crate::coverage_layer::Coverage::open(&meta.coverage_dir())?;
+        policy = policy.with_subject_coverage(cov.into_homref_mask()?);
+    }
+    engine.set_assume_hom_ref(Some(policy));
+    if !engine.storage_profile().has_aux_column() {
         warn!(
             "--assume-hom-ref on this storage profile cannot distinguish explicit `./.` no-calls \
              from absent sites because Band0 no-call intervals are not stored without an aux column"

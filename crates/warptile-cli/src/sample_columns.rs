@@ -153,27 +153,42 @@ impl SampleColumns {
         used.map(|(name, _)| name.as_str())
     }
 
-    /// Adds a sample without attributes, or changes the name and karyotype of the one there is.
+    /// Adds a sample without attributes, or updates the karyotype of an existing subject.
+    ///
+    /// Refuses to silently overwrite an existing non-empty `sample_name` with a different name
+    /// (`#83.1`).
     ///
     /// # Errors
-    /// Returns [`CoreError::IntegerOverflow`] if the names get too long.
+    /// Returns [`CoreError::Storage`] if `local` is already registered under a different sample
+    /// name, or [`CoreError::IntegerOverflow`] if the names get too long.
     pub fn set(
         &mut self,
         local: u16,
         name: &str,
         karyotype: SexKaryotype,
     ) -> Result<(), CoreError> {
-        let span = self.names.store(name)?;
         match self.locals.binary_search(&local) {
             Ok(row) => {
-                if let Some(slot) = self.names.rows.get_mut(row) {
-                    *slot = span;
+                if let Some(existing) = self.names.get(row)
+                    && !existing.is_empty()
+                    && existing != name
+                {
+                    return Err(CoreError::Storage(format!(
+                        "subject already registered as sample {existing:?}; refusing to overwrite with {name:?}"
+                    )));
+                }
+                if self.names.get(row).is_none_or(str::is_empty) {
+                    let span = self.names.store(name)?;
+                    if let Some(slot) = self.names.rows.get_mut(row) {
+                        *slot = span;
+                    }
                 }
                 if let Some(slot) = self.karyotypes.get_mut(row) {
                     *slot = karyotype;
                 }
             }
             Err(row) => {
+                let span = self.names.store(name)?;
                 self.locals.insert(row, local);
                 self.names.rows.insert(row, span);
                 self.karyotypes.insert(row, karyotype);
@@ -244,10 +259,21 @@ mod tests {
                 0 => assert_eq!(columns.remove(local), map.remove(&local).is_some()),
                 1..=4 => {
                     let karyotype = [SexKaryotype::XX, SexKaryotype::XY][rng.usize(0..2)];
-                    columns.set(local, &text, karyotype).unwrap();
-                    let row = map.entry(local);
-                    let row = row.or_insert((String::new(), karyotype, BTreeMap::new()));
-                    (row.0, row.1) = (text, karyotype);
+                    let res = columns.set(local, &text, karyotype);
+                    if let Some(existing) = map.get_mut(&local) {
+                        if !existing.0.is_empty() && existing.0 != text {
+                            assert!(res.is_err());
+                        } else {
+                            res.unwrap();
+                            if existing.0.is_empty() {
+                                existing.0 = text;
+                            }
+                            existing.1 = karyotype;
+                        }
+                    } else {
+                        res.unwrap();
+                        map.insert(local, (text, karyotype, BTreeMap::new()));
+                    }
                 }
                 _ => {
                     let name = ["batch", "age", "site"][rng.usize(0..3)];

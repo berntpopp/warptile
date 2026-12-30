@@ -120,11 +120,14 @@ pub fn apply_modality_scope_and_qc(
     apply_qc_overrides(engine, contigs, modality, site_qc_fail, resolution_pass)
 }
 
-/// Sets the assay scope of `modality` unless active callsets already rely on a different one.
+/// Sets the assay scope of `modality`, or widens it to the union of capture kits for `SrsWes`
+/// (`#83.5`).
 ///
-/// A modality has a single scope that applies to all its callsets, also retroactively: replacing it
-/// would hide calls outside the new scope, and widening it would claim the earlier samples were
-/// assayed there.
+/// For `ModalitySlot::SrsWes`, cohorts sequenced on distinct capture kits (e.g. IDT `xGen` +
+/// Agilent `SureSelect`) share the `srs-wes` modality; their target BEDs are unioned into the
+/// modality's `AssayScope` so variants from every kit stay visible, while per-sample `.wcov`
+/// tracks + `--assume-hom-ref-coverage` enforce kit-specific hom-ref promotion. Other modalities
+/// keep a single immutable scope while active callsets rely on it.
 fn set_assay_scope_once(
     engine: &mut WarptileEngine,
     modality: ModalitySlot,
@@ -134,8 +137,20 @@ fn set_assay_scope_once(
         .callsets()
         .filter(|(_, c)| c.status == CallsetStatus::Active && c.modality == modality)
         .count();
-    let current = engine.staged_snapshot().assay_scope(modality);
-    if in_use > 0 && normalized(current) != normalized(&scope) {
+    let current = engine.staged_snapshot().assay_scope(modality).clone();
+    if in_use > 0 && normalized(&current) != normalized(&scope) {
+        if modality == ModalitySlot::SrsWes {
+            let merged = union_scopes(&current, &scope);
+            tracing::info!(
+                modality = ?modality,
+                active_callsets = in_use,
+                "widening srs-wes AssayScope to the union of capture kits; register per-sample \
+                 .wcov target tracks (`warptile coverage --targets`) and use \
+                 `--assume-hom-ref-coverage` for kit-specific hom-ref promotion"
+            );
+            engine.set_assay_scope(modality, merged);
+            return Ok(());
+        }
         let has = match current {
             AssayScope::FullGenome => "were ingested without --assay-scope",
             AssayScope::Intervals(_) | AssayScope::Empty => "use a different assay scope",
@@ -146,6 +161,19 @@ fn set_assay_scope_once(
     }
     engine.set_assay_scope(modality, scope);
     Ok(())
+}
+
+/// Union of two [`AssayScope`] values (sorted, merged intervals; `FullGenome` absorbs anything).
+fn union_scopes(a: &AssayScope, b: &AssayScope) -> AssayScope {
+    let (Some(mut left), Some(right)) = (normalized(a), normalized(b)) else {
+        return AssayScope::FullGenome;
+    };
+    left.extend(right);
+    match normalized(&AssayScope::Intervals(left)) {
+        Some(merged) if merged.is_empty() => AssayScope::Empty,
+        Some(merged) => AssayScope::Intervals(merged),
+        None => AssayScope::FullGenome,
+    }
 }
 
 /// Sorted, merged intervals (`None` for the whole genome).

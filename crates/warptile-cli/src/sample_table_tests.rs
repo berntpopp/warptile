@@ -183,7 +183,9 @@ fn a_reader_follows_a_writer_that_replaces_its_files() {
     let mut writer = table(dir.path());
     let mut reader = opened(dir.path());
     reader.load_subjects([1]).unwrap();
+    writer.remove(1);
     set(&mut writer, 1, "emma");
+    writer.remove(70_000);
     set(&mut writer, 70_000, "fritz");
     writer.save().unwrap();
     // The reader never mixes the states before and after.

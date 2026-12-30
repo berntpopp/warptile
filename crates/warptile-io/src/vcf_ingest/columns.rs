@@ -13,7 +13,7 @@ use warptile_catalog::{
     cut_stars_at_no_calls, is_explicit_star, settle_phase,
 };
 use warptile_codec::bitmap_from_u16s;
-use warptile_core::bits::{has_bit, set_bit};
+use warptile_core::bits::set_bit;
 use warptile_core::{
     AlleleFlags, AlleleUidHashMap, AlleleUidHashSet, CallabilityBand, CoreError, GlobalSubjectId,
     LocalSubjectId, SubjectStripeId, WindowId,
@@ -22,13 +22,12 @@ use warptile_core::{
 use super::bulk::{LineContext, ParsedLine, process_one_sample};
 use super::bulk_chunks::{SampleChunkBuffer, drain_sample_chunk};
 use super::bulk_runs::CallabilityRun;
-use super::columns_calls::{Plain, add_line, diploid_carrier};
+use super::columns_calls::{Plain, add_line};
 use super::columns_coverage::Coverage;
 use super::columns_phase::add_phase;
 use super::genotype::GtKind;
 use super::held_capsules::HeldParts;
 use super::sample_slots::SampleSlots;
-use super::sv::compute_spanning_deletion;
 use super::swar_transpose::sort_samples_swar;
 
 /// Facts of windows that are still being read, by stripe.
@@ -416,8 +415,9 @@ fn take_stars_of_no_calls(
     shared.retain(|s| !s.subjects.is_empty());
 }
 
-/// Adds the uncallable positions of no-calls inside a deletion of the same sample, so that no `*` is
-/// inferred there; same rule as [`CallabilityRun::no_call`]. Returns the end of each subject's deletions from earlier windows.
+/// Emits 1-bp `Band0Uncallable` facts for every explicit no-call (`./.`) so neither `*` inference
+/// nor `--assume-hom-ref` promotes explicit missing genotypes (`#83.4`). Returns the end of each
+/// subject's deletions from earlier windows (for replayed samples).
 fn mark_no_calls_in_deletions(
     lines: &[ParsedLine<'_>],
     no_calls: &[(u32, usize)],
@@ -438,24 +438,6 @@ fn mark_no_calls_in_deletions(
     if no_calls.is_empty() {
         return earlier;
     }
-    let last = no_calls.last().map_or(0, |(sample, _)| *sample);
-    let mut asked = vec![0; usize::try_from(last / 64).unwrap_or(0).saturating_add(1)];
-    for (sample, _) in no_calls {
-        set_bit(&mut asked, *sample);
-    }
-    // (sample, line, end) of the deletions in this window, of samples with a no-call.
-    let mut deletions: Vec<(u32, usize, u32)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        for alt in &line.site.precomputed_alts {
-            if let Some(span) = compute_spanning_deletion(&line.site, alt, false, 2) {
-                let cells = line.all_cells();
-                let cells = cells.iter().filter(|cell| has_bit(&asked, cell.sample));
-                let carriers = cells.filter_map(|c| diploid_carrier(*c, alt.alt_idx_1based));
-                deletions.extend(carriers.map(|c| (c.sample, idx, span.end_0based_excl)));
-            }
-        }
-    }
-    deletions.sort_unstable();
     for group in no_calls.chunk_by(|a, b| a.0 == b.0) {
         let Some(&(sample, _)) = group.first() else {
             continue;
@@ -466,18 +448,11 @@ fn mark_no_calls_in_deletions(
         let Some(builder) = build.get_mut(index) else {
             continue;
         };
-        let mut end = earlier.get(&(index, subject)).copied().unwrap_or(0);
-        let from = deletions.partition_point(|d| d.0 < sample);
-        let mut own = deletions.get(from..).unwrap_or(&[]).iter().peekable();
         for &(_, idx) in group {
-            while let Some(d) = own.next_if(|d| d.0 == sample && d.1 < idx) {
-                end = end.max(d.2);
-            }
             let Some(site) = lines.get(idx).map(|l| &l.site) else {
                 continue;
             };
-            let is_kept = |pos: u32| pos < end || pos > site.pos_0based;
-            for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
+            for &pos in &site.call_positions {
                 builder.facts.push(Fact::Band(BandFact {
                     subject,
                     modality: slots.modality,

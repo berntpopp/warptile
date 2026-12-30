@@ -463,12 +463,17 @@ chr22\t200\trs3\tG\tA\t99\tPASS\tAC_afr=3;VQSLOD=6.1\tGT:AD:DP:GQ:PL\t0/0:35,0:3
         let span = |b: &warptile_core::ReferenceBlockInterval| (b.start_0based, b.end_0based_excl);
         blocks.iter().map(span).collect()
     };
-    // S1 is 0/0 at 100, 150 and 200, S4 is ./. at 150. Nothing is known between the records.
+    // S1 is 0/0 at 100, 150 and 200; S4 is 0/0 at 100/200 and explicit ./. at 150 (stored as
+    // 1-bp Band0Uncallable so --assume-hom-ref never promotes explicit missing calls, #83.4).
     assert_eq!(bulk_ingested[0].data.records.len(), 0);
     assert_eq!(starts(0), [(99, 100), (149, 150), (199, 200)]);
-    assert_eq!(starts(3), [(99, 100), (199, 200)]);
+    assert_eq!(starts(3), [(99, 100), (149, 150), (199, 200)]);
     assert_eq!(bulk_ingested[3].data.records.len(), 0);
-    assert_eq!(bulk_ingested[3].data.ref_blocks.len(), 2);
+    assert_eq!(bulk_ingested[3].data.ref_blocks.len(), 3);
+    assert_eq!(
+        bulk_ingested[3].data.ref_blocks[1].band,
+        warptile_core::CallabilityBand::Band0Uncallable
+    );
     // Cohort INFO tags stripped on S2's ALT records!
     assert_eq!(bulk_ingested[1].data.records[0].ext_tags.len(), 0);
 

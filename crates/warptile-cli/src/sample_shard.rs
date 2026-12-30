@@ -263,6 +263,9 @@ mod tests {
             let mut samples = SampleColumns::default();
             for _ in 0..dice.below(200) {
                 let local = u16::try_from(dice.below(1 << SHARD_BITS)).unwrap();
+                if samples.get(local).is_some() {
+                    continue;
+                }
                 let name = (0..dice.below(8)).map(|_| dice.of(&['a', 'é', '1', '𝛼']));
                 let name: String = name.collect();
                 samples.set(local, &name, dice.of(&KARYOTYPES)).unwrap();

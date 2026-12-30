@@ -20,7 +20,7 @@ use crate::coverage_layer::Coverage;
 use crate::selection::{SelectedAlleles, chosen_samples};
 use crate::sex_estimate::{Cohort, Estimate, RelativeDepth, Sex, het_ratio, part};
 use crate::store_open::{
-    apply_assume_hom_ref, existing_manifest, load_assume_hom_ref_bed, open_store_for_query,
+    apply_assume_hom_ref_args, existing_manifest, load_assume_hom_ref_bed, open_store_for_query,
     open_store_for_read,
 };
 
@@ -46,12 +46,7 @@ pub async fn run_sex_check(args: &SexCheckArgs) -> Result<serde_json::Value, Cor
         open_store_for_read(&args.access).await?
     };
     apply_min_gq(&mut engine, args.min_gq.as_deref())?;
-    apply_assume_hom_ref(
-        &mut engine,
-        &meta,
-        args.hom_ref.assume_hom_ref,
-        args.hom_ref.assume_hom_ref_bed.as_deref(),
-    )?;
+    apply_assume_hom_ref_args(&mut engine, &meta, &args.hom_ref)?;
     warn_about_basis(&engine, args.min_gq.is_some());
     meta.ensure_samples_loaded()?;
     let modality = args.modality.map(ModalitySlot::from);

@@ -112,7 +112,17 @@ fn unknown_karyotype_keeps_the_registered_one() {
     let store = Store::init(&["--plaintext"]);
     let vcf = store.write("a.vcf", &one_site_vcf("A", 100));
     store.run("ingest", &["--input", &vcf, "--karyotype", "xy"]);
-    store.run("ingest", &["--input", &vcf, "--modality", "ont-wgs"]);
+    store.run(
+        "ingest",
+        &[
+            "--input",
+            &vcf,
+            "--modality",
+            "ont-wgs",
+            "--subject-id",
+            "1",
+        ],
+    );
     let prefix = store.path("p");
     store.run("export", &["--format", "pgen", "--output", &prefix]);
     let psam = fs::read_to_string(format!("{prefix}.psam")).unwrap();
@@ -185,12 +195,12 @@ fn a_modality_keeps_its_assay_scope() {
     let bed_a = store.write("a.bed", "chr1\t0\t1000\n");
     let bed_a_split = store.write("a2.bed", "chr1\t500\t1000\nchr1\t0\t500\n");
     let bed_b = store.write("b.bed", "chr1\t4000\t6000\n");
-    let ingest = |vcf: &str, id: &str, bed: Option<&str>| {
+    let ingest = |vcf: &str, id: &str, modality: &str, bed: Option<&str>| {
         let mut args = vec![
             "--input",
             vcf,
             "--modality",
-            "srs-wes",
+            modality,
             "--callset-id",
             id,
             "--subject-id",
@@ -201,18 +211,32 @@ fn a_modality_keeps_its_assay_scope() {
         }
         store.output("ingest", &args)
     };
-    assert!(ingest(&a, "1", Some(&bed_a)).status.success());
-    let refused = ingest(&b, "2", Some(&bed_b));
+    // Non-WES modalities (e.g. targeted-amplicon) reject silently changing AssayScope.
+    assert!(
+        ingest(&a, "1", "targeted-amplicon", Some(&bed_a))
+            .status
+            .success()
+    );
+    let refused = ingest(&b, "2", "targeted-amplicon", Some(&bed_b));
     assert!(!refused.status.success());
     assert!(
         String::from_utf8(refused.stderr)
             .unwrap()
             .contains("different assay scope")
     );
-    let an = store.run("an", &["--contig", "chr1", "--pos", "99"]);
-    assert_eq!(an["ac"], 1, "sample A must stay visible");
     // The same intervals written differently are the same scope.
-    assert!(ingest(&a, "3", Some(&bed_a_split)).status.success());
+    assert!(
+        ingest(&a, "3", "targeted-amplicon", Some(&bed_a_split))
+            .status
+            .success()
+    );
+    // Multiple distinct capture kits under `srs-wes` widen the AssayScope to their union (#83.5).
+    assert!(ingest(&a, "4", "srs-wes", Some(&bed_a)).status.success());
+    assert!(ingest(&b, "5", "srs-wes", Some(&bed_b)).status.success());
+    let an_a = store.run("an", &["--contig", "chr1", "--pos", "99"]);
+    assert_eq!(an_a["ac"], 1, "sample A (kit 1) must stay visible");
+    let an_b = store.run("an", &["--contig", "chr1", "--pos", "4999"]);
+    assert_eq!(an_b["ac"], 1, "sample B (kit 2) must stay visible");
 }
 
 #[test]

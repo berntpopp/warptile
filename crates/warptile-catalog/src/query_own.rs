@@ -169,7 +169,13 @@ impl StripeScan<'_> {
         };
         let par = self.ctx.in_par(self.contig, self.pos);
         if needs_span_promote {
-            apply_assume_hom_ref_all(&mut self.evidence);
+            apply_assume_hom_ref_all(
+                &mut self.evidence,
+                self.stripe,
+                self.contig,
+                self.pos,
+                self.ctx.assume_hom_ref,
+            );
         }
         if has_own_calls {
             for (ev, cold) in self.evidence.iter_mut().zip(&self.cold) {

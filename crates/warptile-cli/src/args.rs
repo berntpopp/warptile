@@ -185,7 +185,8 @@ pub struct IngestArgs {
     /// TSV (`sample`, `subject_id`, `sex`: `M`/`F`/`unknown`) mapping every `VCF`/`BCF` sample.
     #[arg(long, conflicts_with_all = ["subject_id", "karyotype"])]
     pub samples: Option<PathBuf>,
-    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially; default `1`).
+    /// Starting `GlobalSubjectId` (multi-sample inputs increment sequentially; defaults to the
+    /// next unused subject ID in the store).
     #[arg(long)]
     pub subject_id: Option<u64>,
     /// Sequencing/assay modality slot.
@@ -252,6 +253,11 @@ pub struct IngestArgs {
     /// (defaults to `2` on `locus-bcf` to avoid 1-read WES explosion, `1` on dual-axis profiles).
     #[arg(long)]
     pub min_witness_ad: Option<u16>,
+    /// Immediately prune superseded generation blobs after commit (even on NFS/CephFS/Lustre
+    /// where automatic post-change GC defers cleanup to protect concurrent readers). Only use
+    /// when no concurrent readers are active on the store (`#83.2`).
+    #[arg(long, default_value_t = false)]
+    pub prune_superseded: bool,
     /// Tags and values of the persons.
     #[command(flatten)]
     pub values: ValueArgs,

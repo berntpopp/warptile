@@ -135,7 +135,13 @@ pub(super) fn collect_tiles_merged(
         merged_sites.push(combined);
         own_by_mod.push(mod_owns);
     }
-    apply_assume_hom_ref_all(&mut evidence);
+    apply_assume_hom_ref_all(
+        &mut evidence,
+        stripe,
+        locus.contig,
+        locus.pos,
+        ctx.assume_hom_ref,
+    );
     for (ev, owns) in evidence.iter_mut().zip(own_by_mod) {
         for own in owns {
             ev.apply_own_calls(Some(own), None, &[]);

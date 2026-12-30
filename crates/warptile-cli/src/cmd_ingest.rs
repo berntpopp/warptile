@@ -87,6 +87,38 @@ pub(super) fn check_and_register(
     Ok(dosages)
 }
 
+/// Returns the next unused `GlobalSubjectId` (`max(callsets, shredded) + 1`, or `1` if empty).
+pub(crate) fn next_subject_id(engine: &WarptileEngine) -> u64 {
+    let max_callset = engine
+        .callsets()
+        .map(|(_, c)| c.subject.0)
+        .max()
+        .unwrap_or(0);
+    let max_shredded = engine
+        .staged_snapshot()
+        .shredded_subjects
+        .iter()
+        .next_back()
+        .map_or(0, |s| s.0);
+    max_callset.max(max_shredded).saturating_add(1)
+}
+
+/// Immediately prunes superseded generation blobs when `--prune-superseded` is set (`#83.2`).
+pub(crate) async fn maybe_prune_superseded(
+    engine: &mut WarptileEngine,
+    prune: bool,
+    report: &mut serde_json::Value,
+) -> Result<(), CoreError> {
+    if !prune {
+        return Ok(());
+    }
+    let deleted_files = engine.clean_up_superseded().await?;
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("pruned_superseded_files".to_owned(), json!(deleted_files));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_vcf_options(
     engine: &WarptileEngine,
     args: &IngestArgs,
@@ -102,7 +134,9 @@ pub(crate) fn build_vcf_options(
     Ok(VcfIngestOptions {
         coord_system: CoordSystemDigest::from_descriptor(coord_system_of(engine)),
         base_callset_id: params.callset_id,
-        base_subject_id: GlobalSubjectId(args.subject_id.unwrap_or(1)),
+        base_subject_id: GlobalSubjectId(
+            args.subject_id.unwrap_or_else(|| next_subject_id(engine)),
+        ),
         subject_overrides: sample_map.map(SampleMap::subjects).unwrap_or_default(),
         catalog_epoch: engine.staged_snapshot().epoch,
         modality: params.modality,
@@ -149,6 +183,7 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
     };
     report_notes(input_path, &options, &mut report)?;
+    maybe_prune_superseded(engine, args.prune_superseded, &mut report).await?;
     Ok(report)
 }
 

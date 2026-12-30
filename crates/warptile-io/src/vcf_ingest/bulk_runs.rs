@@ -173,10 +173,12 @@ impl CallabilityRun {
         self.deleted_until = Some((contig, end));
     }
 
-    /// Records a no-call. Inside a deletion of the same sample it is stored as an uncallable block,
-    /// because no `*` may be inferred where the file says that the genotype is unknown. Right of
-    /// `POS`, that deletion may still follow on a later line. A phased
-    /// no-call (`.|.`) is always stored, because nothing else tells it from `./.`.
+    /// Records an explicit no-call (`./.` or `.|.`) as a 1-bp `Band0Uncallable` block at every
+    /// call position of `site` (`#83.4`).
+    ///
+    /// Storing the explicit no-call prevents both `*` inference inside a deletion and silent
+    /// promotion to `0/0` under `--assume-hom-ref` / `--assume-hom-ref-bed` /
+    /// `--assume-hom-ref-coverage`, while preserving `.|.` phase.
     pub(super) fn no_call(
         &mut self,
         site: &SiteContext,
@@ -194,12 +196,7 @@ impl CallabilityRun {
         blocks: &mut Vec<ReferenceBlockInterval>,
     ) {
         self.stop();
-        let end = match self.deleted_until {
-            Some((contig, end)) if contig == site.contig => end,
-            _ => 0,
-        };
-        let is_kept = |pos: u32| phased || pos < end || pos > site.pos_0based;
-        for &pos in site.call_positions.iter().filter(|p| is_kept(**p)) {
+        for &pos in &site.call_positions {
             let block = uncallable_block(site.contig, pos, pos.saturating_add(1), phased);
             blocks.push(self.marked(block));
         }

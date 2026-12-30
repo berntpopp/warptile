@@ -487,7 +487,13 @@ impl QueryContext<'_> {
             own_calls.push(own);
         }
         if assume_hom_ref {
-            apply_assume_hom_ref_all(&mut evidence);
+            apply_assume_hom_ref_all(
+                &mut evidence,
+                stripe,
+                locus.contig,
+                locus.pos,
+                self.assume_hom_ref,
+            );
         }
         for (ev, own) in evidence.iter_mut().zip(own_calls) {
             if let Some(own) = own {

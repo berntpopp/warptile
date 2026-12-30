@@ -249,12 +249,18 @@ chr1\t600\t.\tC\tG\t90\tPASS\t.\tGT:DP:GQ\t0/0:15:12
                 .collect()
         })
         .unwrap_or_default();
-    // Every called genotype is callable at its own position, whatever its GQ and DP; `./.` at 500
-    // is not.
-    let called = [99, 199, 299, 399, 599];
+    // Every called genotype is callable at its own position, whatever its GQ and DP; explicit `./.`
+    // at 500 is stored as 1-bp Band0Uncallable so --assume-hom-ref never promotes it (#83.4).
     assert_eq!(
         rbs,
-        called.map(|p| (p, p + 1, CallabilityBand::Band3HighPass))
+        [
+            (99, 100, CallabilityBand::Band3HighPass),
+            (199, 200, CallabilityBand::Band3HighPass),
+            (299, 300, CallabilityBand::Band3HighPass),
+            (399, 400, CallabilityBand::Band3HighPass),
+            (499, 500, CallabilityBand::Band0Uncallable),
+            (599, 600, CallabilityBand::Band3HighPass),
+        ]
     );
     Ok(())
 }
@@ -293,13 +299,14 @@ chr1\t700\ts5\tT\tC\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:20:24:20,0\t0/0:30:45:30,0\t0
             .unwrap_or_default()
     };
 
-    let (b1, b2, b3) = (
+    let (b0, b1, b2, b3) = (
+        CallabilityBand::Band0Uncallable,
         CallabilityBand::Band1Low,
         CallabilityBand::Band2Medium,
         CallabilityBand::Band3HighPass,
     );
-    // Nothing is claimed between the records. S0 has an ALT at 550, S1 `./.` at 250 and a called
-    // 0/0 with GQ=0 at 550, S2 ALTs at 250 and 400.
+    // Nothing is claimed between the records. S0 has an ALT at 550, S1 explicit `./.` at 250
+    // (1-bp Band0Uncallable, #83.4) and a called 0/0 with GQ=0 at 550, S2 ALTs at 250 and 400.
     assert_eq!(
         block_tuples(0),
         [
@@ -313,6 +320,7 @@ chr1\t700\ts5\tT\tC\t90\tPASS\t.\tGT:DP:GQ:AD\t0/0:20:24:20,0\t0/0:30:45:30,0\t0
         block_tuples(1),
         [
             (99, 100, b3),
+            (249, 250, b0),
             (399, 400, b2),
             (549, 550, b1),
             (699, 700, b3)

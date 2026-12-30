@@ -19,8 +19,8 @@ use crate::args::{CapsuleModeArg, IngestArgs, IngestFormatArg};
 use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
-    ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings, open_genome,
-    planned_from_stream, upload_bulk_capsules,
+    ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings,
+    maybe_prune_superseded, open_genome, planned_from_stream, upload_bulk_capsules,
 };
 use crate::cmd_ingest_chrom::{ingest_per_chrom_files, is_same_subject_chrom_split};
 use crate::cmd_write::{
@@ -197,6 +197,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         if let Some(sv) = sample_values::settle(&engine, &mut meta)? {
             set(&mut out, "sample_values", sv);
         }
+        maybe_prune_superseded(&mut engine, args.prune_superseded, &mut out).await?;
         cleanup::after_change(&mut engine, &args.access).await;
         return Ok(out);
     }
@@ -325,6 +326,7 @@ async fn commit_multi_waves(
     if let Some(sv) = sample_values::settle(engine, meta)? {
         set(&mut out, "sample_values", sv);
     }
+    maybe_prune_superseded(engine, args.prune_superseded, &mut out).await?;
     cleanup::after_change(engine, &args.access).await;
     Ok(out)
 }

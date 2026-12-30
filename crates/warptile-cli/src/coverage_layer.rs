@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_analytics::{CoverageChange, DepthFilter};
 use warptile_core::wire::{WireCursor, WireWriter};
-use warptile_core::{CoreError, GlobalSubjectId, WINDOW_SIZE_BP, WindowId};
+use warptile_core::{CoreError, GlobalSubjectId, SubjectStripeId, WINDOW_SIZE_BP, WindowId};
 
 use crate::chromosome_depth::ChromosomeDepth;
 use crate::coverage_input::Track;
@@ -332,6 +332,118 @@ impl Coverage {
             Ok(out)
         }))
     }
+
+    /// Builds a per-subject coverage mask callback for `--assume-hom-ref-coverage` (`#83.5`).
+    ///
+    /// A subject is covered at `(contig, pos)` iff its `.wcov` track (target BED or depth track)
+    /// reaches at least its lowest stored level (`reached > 0`) at that position. Subjects without
+    /// a `.wcov` track are never promoted.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] if the store has no `.wcov` coverage tracks, or propagates
+    /// subject stripe errors.
+    pub fn into_homref_mask(
+        self,
+    ) -> Result<
+        impl Fn(SubjectStripeId, warptile_core::ContigId, u32, &mut [u64]) + Send + Sync,
+        CoreError,
+    > {
+        type WindowTracks = (WindowId, Vec<(u32, Vec<(u32, u32)>)>);
+        let track_of = self.track_numbers();
+        if track_of.is_empty() {
+            return Err(CoreError::NotFound(
+                "--assume-hom-ref-coverage requires stored .wcov coverage tracks \
+                 (`warptile coverage --targets` or `--input`); none found in this store"
+                    .to_owned(),
+            ));
+        }
+        let mut by_stripe_track: BTreeMap<(SubjectStripeId, u32), Vec<(usize, u64)>> =
+            BTreeMap::new();
+        for (subject, track) in track_of {
+            let stripe = subject.stripe_id()?;
+            let local = subject.local_id().0;
+            let (word, bit) = (usize::from(local >> 6), 1_u64 << (local & 63));
+            let words = by_stripe_track.entry((stripe, track)).or_default();
+            match words.last_mut() {
+                Some((last, bits)) if *last == word => *bits |= bit,
+                _ => words.push((word, bit)),
+            }
+        }
+        let starts = self.first_tracks();
+        let parts: Vec<(Mutex<SiteFile>, u32)> = self
+            .parts
+            .into_iter()
+            .zip(starts)
+            .map(|(part, start)| (Mutex::new(part.blocks), start))
+            .collect();
+        let parts = Arc::new(parts);
+        let by_stripe_track = Arc::new(by_stripe_track);
+        let cache: Arc<Mutex<Option<WindowTracks>>> = Arc::new(Mutex::new(None));
+        Ok(
+            move |stripe: SubjectStripeId,
+                  contig: warptile_core::ContigId,
+                  pos: u32,
+                  mask: &mut [u64]| {
+                let (window, offset) = WindowId::from_linear_pos(contig, pos);
+                let off = u32::from(offset.0);
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.as_ref().is_none_or(|(w, _)| *w != window) {
+                    let mut decoded = Vec::new();
+                    for (file, start) in parts.iter() {
+                        if let Ok(tracks) = read_window(file, window) {
+                            for (idx, changes) in tracks {
+                                let track =
+                                    start.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+                                let spans = covered_spans(&changes);
+                                if !spans.is_empty() {
+                                    decoded.push((track, spans));
+                                }
+                            }
+                        }
+                    }
+                    *guard = Some((window, decoded));
+                }
+                if let Some((_, tracks)) = guard.as_ref() {
+                    for (track, spans) in tracks {
+                        let i = spans.partition_point(|&(_, end)| end <= off);
+                        if spans.get(i).is_some_and(|&(s, _)| s <= off)
+                            && let Some(words) = by_stripe_track.get(&(stripe, *track))
+                        {
+                            for &(w, bits) in words {
+                                if let Some(slot) = mask.get_mut(w) {
+                                    *slot |= bits;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Converts window-local `(offset, reached_level)` transitions into covered `[start, end)` spans.
+fn covered_spans(changes: &[(u32, u8)]) -> Vec<(u32, u32)> {
+    let mut spans = Vec::new();
+    let mut open: Option<u32> = None;
+    for &(offset, reached) in changes {
+        match (open, reached > 0) {
+            (None, true) => open = Some(offset),
+            (Some(start), false) => {
+                if offset > start {
+                    spans.push((start, offset));
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = open
+        && WINDOW_SIZE_BP > start
+    {
+        spans.push((start, WINDOW_SIZE_BP));
+    }
+    spans
 }
 
 /// Appends where the tracks of a file start or stop to reach `level`. Their numbers begin at
