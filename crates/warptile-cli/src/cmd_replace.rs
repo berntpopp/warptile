@@ -118,6 +118,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
     sub.min_witness_ad = options.effective_min_witness_ad();
+    sub.domain = old_desc.domain;
     if storage_profile.is_locus_only() {
         sub.capsule_bytes = Vec::new();
     }

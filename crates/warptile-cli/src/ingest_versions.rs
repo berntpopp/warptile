@@ -147,7 +147,7 @@ pub async fn ingest(
             meta,
             &mut callsets,
             &steps,
-            options.effective_min_witness_ad(),
+            (options.effective_min_witness_ad(), params.domain),
             (cryptor, tiles.as_mut()),
         );
         report = out.await?;
@@ -309,7 +309,7 @@ fn steps(
         .filter_map(|id| Some((*id, engine.callset(*id)?)))
     {
         let is_current = c.status == CallsetStatus::Active;
-        if (c.modality, c.partition) != (params.modality, params.partition)
+        if (c.modality, c.partition, c.domain) != (params.modality, params.partition, params.domain)
             || !(is_current || is_set_aside(c.status, c.location.is_some()))
         {
             continue;
@@ -476,7 +476,7 @@ async fn store(
     meta: &StoreMeta,
     callsets: &mut SpooledCallsets,
     steps: &BTreeMap<CallsetId, Step>,
-    min_witness_ad: u16,
+    (min_witness_ad, domain): (u16, warptile_core::CallsetDomain),
     (cryptor, mut tiles): (Option<&dyn EnvelopeCryptor>, Option<&mut TilesPlan>),
 ) -> Result<Vec<Value>, CoreError> {
     let mut out = Vec::new();
@@ -492,6 +492,7 @@ async fn store(
             Some(step) => {
                 let mut sub = into_callset_submission(callset);
                 sub.min_witness_ad = min_witness_ad;
+                sub.domain = domain;
                 if tiles.is_some() {
                     sub.capsule_bytes = Vec::new();
                 }

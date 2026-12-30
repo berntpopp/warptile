@@ -158,12 +158,14 @@ impl WarptileEngine {
         if new_submission.subject != old.subject
             || new_submission.modality != old.modality
             || new_submission.partition != old.partition
+            || new_submission.domain != old.domain
         {
             return Err(CoreError::Storage(format!(
-                "replacement callset {} does not match subject/modality/partition of callset {}",
+                "replacement callset {} does not match subject/modality/partition/domain of callset {}",
                 new_submission.callset_id.0, old_callset.0
             )));
         }
+        self.ensure_no_active_sibling_domain(&old, "replace")?;
         Ok(old)
     }
 
@@ -408,6 +410,7 @@ impl WarptileEngine {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
+        self.ensure_no_active_sibling_domain(desc, "retire")?;
         let retract_records = match slot {
             SlotKind::Germline => Vec::new(),
             SlotKind::Somatic => encode_fact_deltas(

@@ -197,12 +197,22 @@ impl OpenedState {
                 };
                 if let Some(desc) = self.set_status(*callset_id, status)
                     && let Ok(stripe) = desc.subject.stripe_id()
-                    && let Some(vec) = self.vectors.get_mut(&stripe)
                 {
-                    if SlotKind::of(desc.partition) == SlotKind::Germline {
-                        vec.deactivate(desc.subject.local_id(), desc.modality);
+                    let has_sibling = self.partitions.callsets_of(desc.subject).iter().any(|cid| {
+                        *cid != desc.callset_id
+                            && self.partitions.callsets.get(cid).is_some_and(|c| {
+                                c.status == CallsetStatus::Active
+                                    && c.modality == desc.modality
+                                    && c.partition == desc.partition
+                                    && c.domain != desc.domain
+                            })
+                    });
+                    if let Some(vec) = self.vectors.get_mut(&stripe) {
+                        if SlotKind::of(desc.partition) == SlotKind::Germline && !has_sibling {
+                            vec.deactivate(desc.subject.local_id(), desc.modality);
+                        }
+                        self.dirty_vectors.insert(stripe);
                     }
-                    self.dirty_vectors.insert(stripe);
                 }
             }
             WalRecord::TombstoneSubject { subject, shredded } => {

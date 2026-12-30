@@ -52,6 +52,39 @@ impl HiddenSlots {
 impl WarptileEngine {
     /// Whether facts of a deleted callset, or of one that was set aside, may be stored for a slot
     /// without an active callset.
+    pub(crate) fn has_active_sibling_domain(
+        &self,
+        desc: &crate::manifest::CallsetDescriptor,
+    ) -> bool {
+        self.partitions.callsets_of(desc.subject).iter().any(|cid| {
+            *cid != desc.callset_id
+                && self.partitions.callsets.get(cid).is_some_and(|c| {
+                    c.status == CallsetStatus::Active
+                        && c.modality == desc.modality
+                        && c.partition == desc.partition
+                        && c.domain != desc.domain
+                })
+        })
+    }
+
+    /// Refuses slot-wide germline retirement/replacement/switch when another active
+    /// [`warptile_core::CallsetDomain`] shares the same `(subject, modality, partition)` slot.
+    pub(crate) fn ensure_no_active_sibling_domain(
+        &self,
+        desc: &crate::manifest::CallsetDescriptor,
+        action: &str,
+    ) -> Result<(), warptile_core::CoreError> {
+        if desc.partition == PartitionKind::GermlineDiploid && self.has_active_sibling_domain(desc)
+        {
+            return Err(warptile_core::CoreError::Storage(format!(
+                "cannot {action} callset {} (subject {} modality {:?} domain {:?}) while another \
+                 active domain callset shares the same modality slot",
+                desc.callset_id.0, desc.subject.0, desc.modality, desc.domain
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn may_hide_facts(
         &self,
         subject: GlobalSubjectId,

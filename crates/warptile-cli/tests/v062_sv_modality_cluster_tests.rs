@@ -312,6 +312,32 @@ chr4\t60000000\t.\tN\t<INV>\t99\tPASS\tSVTYPE=INV;END=60020000;SVLEN=20000;CSQ=i
         gt_text.contains("GENEA") && gt_text.contains("GENEB"),
         "expected GENEA and GENEB in unified gene-test output:\n{gt_text}"
     );
+
+    // 7. Sibling-domain protection (B1/B2): deleting an `sv-rd` callset while `srs-wes` is active
+    // on the same subject MUST be refused and leave `srs-wes` SNV AN completely unmasked.
+    let del_sv = warptile(&[
+        "delete",
+        "--store",
+        store_s,
+        "--callset-id",
+        "5",
+        "--plaintext",
+    ]);
+    assert!(
+        !del_sv.status.success(),
+        "deleting sv-rd callset while sibling srs-wes callset is active must be refused"
+    );
+    let after_refused_del = run_json(&[
+        "an",
+        "--store",
+        store_s,
+        "--contig",
+        "chr2",
+        "--pos",
+        "50504999",
+        "--plaintext",
+    ]);
+    assert_eq!(after_refused_del["an_total_with_star"], 8);
 }
 
 #[test]

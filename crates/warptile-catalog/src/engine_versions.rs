@@ -40,6 +40,7 @@ impl WarptileEngine {
                 c.status == CallsetStatus::Active
                     && c.modality == like.modality
                     && c.partition == like.partition
+                    && c.domain == like.domain
             })
     }
 
@@ -111,11 +112,15 @@ impl WarptileEngine {
         content: &CallsetSubmission,
     ) -> Result<CallsetDescriptor, CoreError> {
         let desc = self.usable_callset(content.callset_id)?;
-        if (content.subject, content.modality, content.partition)
-            != (desc.subject, desc.modality, desc.partition)
+        if (
+            content.subject,
+            content.modality,
+            content.partition,
+            content.domain,
+        ) != (desc.subject, desc.modality, desc.partition, desc.domain)
         {
             return Err(CoreError::Storage(format!(
-                "the capsule of callset {} belongs to another subject, modality or partition",
+                "the capsule of callset {} belongs to another subject, modality, partition or domain",
                 desc.callset_id.0
             )));
         }
@@ -136,6 +141,7 @@ impl WarptileEngine {
                 }
             )));
         }
+        self.ensure_no_active_sibling_domain(&desc, "switch")?;
         Ok(desc)
     }
 

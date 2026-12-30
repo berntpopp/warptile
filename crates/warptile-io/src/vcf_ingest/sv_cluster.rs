@@ -377,7 +377,19 @@ fn resolve_svtype_upper(alt_str: &str, info_svtype: Option<&str>) -> String {
     let raw_sym = alt_str
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(alt_str);
+        .unwrap_or("");
+    if !raw_sym.is_empty() {
+        let upper = raw_sym.to_ascii_uppercase();
+        if upper.starts_with("DEL")
+            || upper.starts_with("DUP")
+            || upper.starts_with("INV")
+            || upper.starts_with("INS")
+            || upper.starts_with("BND")
+            || upper.starts_with("CNV")
+        {
+            return upper;
+        }
+    }
     info_svtype
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_sym)
@@ -472,6 +484,21 @@ mod tests {
         let rep = map.lookup(&q).unwrap();
         assert_eq!(rep.pos_0based, 10_000);
         assert_eq!(rep.info_end, Some(20_000));
+    }
+
+    #[test]
+    fn symbolic_alt_takes_precedence_over_generic_info_svtype_cnv() {
+        let mut del = del_site(0, 10_000, 20_000);
+        del.svtype_upper = resolve_svtype_upper("<DEL>", Some("CNV"));
+        let mut dup = del_site(0, 10_000, 20_000);
+        dup.alt_str = "<DUP>".to_owned();
+        dup.svtype_upper = resolve_svtype_upper("<DUP>", Some("CNV"));
+        dup.info_svlen = Some(9_999);
+        assert_eq!(del.svtype_upper, "DEL");
+        assert_eq!(dup.svtype_upper, "DUP");
+        let map = cluster_sv_sites(vec![del, dup], 0.5).unwrap();
+        assert_eq!(map.clusters_formed(), 2);
+        assert_eq!(map.remapped_sites(), 0);
     }
 
     #[test]
