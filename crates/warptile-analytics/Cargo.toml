@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+autotests = false
 description = "Native biobank analytics over .wtl Super-Tiles: GWAS, SPA, LOCO, PRS, ROH, PCA, kinship, gene tests, tandem repeats, methylation, somatic oncology, and clinical diagnostics."
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true

@@ -8,9 +8,8 @@
     clippy::cast_possible_truncation
 )]
 
-mod durability;
-#[path = "durability/erasure.rs"]
-mod erasure;
+use crate::durability;
+use crate::erasure;
 
 use std::path::Path;
 

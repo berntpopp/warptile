@@ -5,6 +5,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **CI builds once per profile**: `lint`, `test-libs`, `test-cli` and `release` replace eleven jobs that
+  mostly compiled the same crates again. `release` (release-mode tests, `gs://` fault injection, Python
+  wheel) runs on pushes to `main` and on demand, no longer on pull requests; `make release-check` runs
+  the same locally; bcftools parity runs on
+  both. Changes that only touch documentation start no run.
+- **Faster test builds**: the integration tests of `warptile-catalog`, `warptile-analytics` and
+  `warptile-io` are one binary per crate (`tests/all.rs`) instead of 53. A new test file there needs
+  a `mod` line; `make quality` reports a missing one. Dev and test builds of the library crates use
+  `opt-level = 1`. Select a file with
+  `cargo nextest run -p warptile-catalog cleanup::`.
+
 ## [0.6.2] - 2026-12-30
 
 ### Added

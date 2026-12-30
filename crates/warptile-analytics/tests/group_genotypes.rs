@@ -9,7 +9,7 @@
 )]
 
 #[allow(dead_code)]
-mod oracle_model;
+use crate::oracle_model;
 #[path = "group_genotypes/stores.rs"]
 mod stores;
 

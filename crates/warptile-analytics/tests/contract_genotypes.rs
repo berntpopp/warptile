@@ -3,8 +3,7 @@
 //! is the same before and after compaction.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-#[path = "../../warptile-core/tests/support/pieces.rs"]
-mod pieces;
+use crate::pieces;
 
 use std::collections::BTreeMap;
 use warptile_analytics::AnalyticsEngine;

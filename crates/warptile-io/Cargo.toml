@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+autotests = false
 description = "noodles VCF/GVCF/BCF ingest and export, rGFA snarl mapper, Arrow RecordBatch projection, and PLINK 2 PGEN difflist writer."
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true

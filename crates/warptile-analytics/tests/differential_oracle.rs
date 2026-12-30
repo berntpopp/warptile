@@ -8,8 +8,6 @@
     clippy::cast_possible_truncation
 )]
 
-mod oracle_model;
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;

@@ -5,8 +5,7 @@
 //! - Hom-ref calls that are callable at their own records and nowhere else
 //! - Batch KEK provisioning via `FileEnvelopeKeyring` before streaming encryption
 
-#[path = "../../warptile-core/tests/support/pieces.rs"]
-mod pieces;
+use crate::pieces;
 
 use std::io::Cursor;
 use std::path::Path;

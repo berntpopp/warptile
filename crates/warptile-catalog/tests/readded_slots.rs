@@ -3,7 +3,7 @@
 //! store is compared with one that never held the deleted callset.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod durability;
+use crate::durability;
 
 use std::collections::BTreeMap;
 

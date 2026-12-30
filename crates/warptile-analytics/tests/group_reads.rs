@@ -8,7 +8,7 @@
 )]
 
 #[allow(dead_code)]
-mod oracle_model;
+use crate::oracle_model;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

@@ -27,6 +27,13 @@ make parity        # Synthetic parity suite (requires bcftools + fill-tags)
 
 For crate-scoped iteration, run `cargo test --locked -p <crate>` before running `make ci-check`.
 
+In `warptile-catalog`, `warptile-analytics` and `warptile-io`, declare a new integration test file in
+`tests/all.rs`.
+
+CI runs `lint` and `test` for every pull request. Release-mode tests, `gs://` fault injection and the
+Python wheel run only after the merge to `main`. When a change affects them, run `make release-check`
+before merging: it is the same command as in CI (needs `tabix`, Python 3 and network access for pip).
+
 ## Workspace layout
 
 | Crate | Responsibility |
