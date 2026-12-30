@@ -5,6 +5,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+### Added
+
+- **Non-masking SV modalities (`sv-rd`, `sv-sr`) and reciprocal-overlap clustering (#87)**:
+  Added `CallsetDomain` (`All`, `SvReadDepth`, `SvSplitRead`) and `--modality sv-rd` / `sv-sr`
+  so read-depth and split-read structural-variant callsets can be co-ingested alongside `srs-wes`
+  SNVs for the same subject without masking SNV callability or allele numbers, enabling native
+  SNV + CNV `compound-het` detection while protecting active sibling domains on retire/replace.
+  Added opt-in `--sv-cluster-ro <f64>` deterministic reciprocal-overlap clustering per
+  `(contig, SVTYPE)` (preferring informative symbolic ALT tokens over generic `INFO/SVTYPE=CNV`)
+  across single-file, `--bulk-load`, and `--input-list` ingest.
+- **Per-sample SV `FORMAT` metrics in `--where` (#87)**: Parsed `CN`, `QS`, `NP`, `PE`/`PR`,
+  and `SR` across `locus-bcf`, `clinical-dual`, and `biobank-dual`, persisted carrier metrics in
+  AEAD-encrypted/Zstd `warptile_meta/sv_format.wsv` (0 bytes on SNV-only stores, synchronized via
+  shared store files and pruned on subject erasure/replace), and exposed `cn`, `qs`, `np`, `pe`,
+  and `sr` in `--where` with joint per-carrier conjunction evaluation across `query`, `gene-test`,
+  `compound-het`, and `export`.
+- **Cross-kit SV `meta-gene --mode gene-burden` and `--max-spanning-del-bp` (#86)**: Added
+  `meta-gene --mode variant|gene-burden` computing per-cohort LD-adjusted gene burden `(U_k, V_k)`
+  pooled by fixed-effect inverse-variance weighting for cross-kit SV cohorts with shifted exon
+  boundaries, and `--max-spanning-del-bp` (default `1_000_000` bp) to prevent multi-Mb `<DEL>`
+  calls from generating millions of `Fact::Star` records while preserving their full allele span.
+
+### Fixed
+
+- **Symbolic `VARIANT_ID` disambiguation, `Fact::Star` SV unmasking, and export caching (#86)**:
+  Formatted exported symbolic `VARIANT_ID`s with `END` (`chrom:pos-end:ref:alt`) and `<INS>`
+  `SVLEN` (`chrom:pos+svlen:ref:<INS>`) across `.sumstats.tsv`, `.cov.tsv`, and `#QC_DROPPED`
+  (with legacy v0.6.1 harmonization and per-gene collision disambiguation) so co-located nested
+  SVs no longer collide in `meta-gene`. Cleared inferred `Fact::Star` on structural variants
+  (`span >= 50 bp` or `|svlen| >= 50`) in `gene-test`, and cached null models, marker projections,
+  and pairwise covariances in `GeneExportCache` to eliminate redundant $O(G \cdot V^2)$ work.
+- **Signed `<INS>` `SVLEN` persistence and span-aware `--regions` / `--mask-bed` (#86)**:
+  Preserved signed `SVLEN` in `alleles.wmeta` v2 (`FLAG_HAS_SVLEN = 0x04`, decoded by both CLI
+  and `warptile-py`, 0 bytes on SNVs) and in VEP export for `<INS>` records; fixed `gene-test`
+  `--regions` and `--mask-bed` to match flanking SVs across window boundaries by `[pos, pos + span)`.
+- **GATK gCNV autosomal `GT` normalization (#87)**: Normalized single-digit autosomal gCNV `GT`
+  and `./.` + explicit `FORMAT/CN` calls (`CN=0` `<DEL>` / `CN>=4` `<DUP>` -> `1/1`, `CN=1`
+  `<DEL>` / `CN=3` `<DUP>` -> `0/1`) to diploid while keeping non-PAR `chrX`/`chrY` haploid calls
+  and missing `CN=.` no-calls intact.
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
@@ -269,7 +311,8 @@ These fixes address #20, #53, #54, #55, and #58.
   `*` and `Beta(<1)` `NaN` handling, and SBAT collinear exclusion.
 - Cgroup page-cache accounting and all-`./.` `CombineGVCFs` guard with `--allow-empty-genotypes`.
 
-[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/berntpopp/warptile/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/berntpopp/warptile/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/berntpopp/warptile/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/berntpopp/warptile/compare/v0.5.0...v0.5.1
