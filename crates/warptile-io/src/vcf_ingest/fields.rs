@@ -4,7 +4,12 @@
 //! hold them exactly (missing entries, `PL` above `65,535`, unexpected arity), the source text is
 //! kept verbatim in a `FORMAT:` tag instead of being rounded, clamped, or shifted.
 
-use warptile_core::{CoreError, ExtTagValue, GenotypeCall, LocalAlleleProjection, PhaseInfo};
+use warptile_core::{
+    ContigPloidyKind, CoreError, ExtTagValue, GenotypeCall, LocalAlleleProjection, PhaseInfo,
+};
+
+use super::notes::SvFormatMetrics;
+use super::site::{PrecomputedAlt, SiteContext};
 
 /// Allele-indexed integers with missing entries preserved.
 pub(super) type IntList = Vec<Option<u32>>;
@@ -33,6 +38,7 @@ pub(super) struct SampleFields {
     /// `FORMAT/HF`, one value per `ALT`.
     pub(super) heteroplasmy: Vec<Option<f64>>,
     pub(super) somatic_flag: bool,
+    pub(super) sv_metrics: SvFormatMetrics,
     pub(super) ext_tags: Vec<(String, ExtTagValue)>,
 }
 
@@ -55,6 +61,84 @@ impl SampleFields {
             phase,
             ..Self::default()
         }
+    }
+
+    /// Normalizes GATK `PostprocessGermlineCNVCalls` genotypes on symbolic CNV records (`<DEL>`,
+    /// `<DUP>`, `<CNV>`) when `FORMAT/CN` is present (#87.3):
+    /// - Single-digit autosomal `GT` (`0` -> `0/0`, `1` -> `0/1`, `2` -> `1/1`) becomes diploid so
+    ///   it does not trigger false `PloidyException::Haploid` (`AN=1`), while keeping true non-PAR
+    ///   sex-chromosome haploid calls intact.
+    /// - Missing `GT` (`./.` or `.`) with explicit non-missing `FORMAT/CN` is rescued:
+    ///   - On `<DUP>`/`<CNV>`: `CN == 3` -> `0/1`, `CN >= 4` -> `1/1`.
+    ///   - On `<DEL>`: `CN == 1` -> `0/1`, `CN == 0` -> `1/1`.
+    ///   - When `FORMAT/CN` is also missing (`.`), `./.` remains missing (`Band0Uncallable`).
+    ///
+    /// Returns `true` when a previously uncalled (`./.`) genotype was rescued into a called `GT`.
+    pub(super) fn normalize_gcnv_gt(&mut self, site: &SiteContext) -> bool {
+        if !site
+            .precomputed_alts
+            .iter()
+            .any(|a| cnv_alt_kind(a).is_some())
+        {
+            return false;
+        }
+        if site.contig_kind == ContigPloidyKind::Autosome && self.gt.alleles.len() == 1 {
+            let phased = self.gt.phased;
+            match self.gt.alleles.first().copied().flatten() {
+                Some(0) => {
+                    self.gt = GenotypeCall::diploid(Some(0), Some(0), phased);
+                    return false;
+                }
+                Some(1) => {
+                    self.gt = GenotypeCall::diploid(Some(0), Some(1), phased);
+                    return false;
+                }
+                Some(2) => {
+                    self.gt = if site.real_alts.len() == 1 {
+                        GenotypeCall::diploid(Some(1), Some(1), phased)
+                    } else if self.sv_metrics.cn.is_some_and(|cn| cn >= 3.5) {
+                        GenotypeCall::diploid(Some(2), Some(2), phased)
+                    } else {
+                        GenotypeCall::diploid(Some(0), Some(2), phased)
+                    };
+                    return false;
+                }
+                Some(_) => return false,
+                None => {}
+            }
+        }
+        if self.gt.called_ploidy() > 0 {
+            return false;
+        }
+        let Some(cn) = self.sv_metrics.cn.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return false;
+        };
+        let find_alt = |matches_kind: fn(CnvKind) -> bool| {
+            site.precomputed_alts
+                .iter()
+                .find(|a| cnv_alt_kind(a).is_some_and(matches_kind))
+                .map(|a| a.alt_idx_1based)
+        };
+        let rescued = if cn >= 3.5 {
+            find_alt(|k| matches!(k, CnvKind::Dup | CnvKind::Cnv))
+                .map(|idx| GenotypeCall::diploid(Some(idx), Some(idx), false))
+        } else if cn >= 2.5 {
+            find_alt(|k| matches!(k, CnvKind::Dup | CnvKind::Cnv))
+                .map(|idx| GenotypeCall::diploid(Some(0), Some(idx), false))
+        } else if (0.5..1.5).contains(&cn) {
+            find_alt(|k| matches!(k, CnvKind::Del))
+                .map(|idx| GenotypeCall::diploid(Some(0), Some(idx), false))
+        } else if cn < 0.5 {
+            find_alt(|k| matches!(k, CnvKind::Del))
+                .map(|idx| GenotypeCall::diploid(Some(idx), Some(idx), false))
+        } else {
+            None
+        };
+        if let Some(gt) = rescued {
+            self.gt = gt;
+            return true;
+        }
+        false
     }
 
     /// Depth that qualifies the call: `MIN_DP` of a reference block, else `DP`.
@@ -193,6 +277,30 @@ impl SampleFields {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CnvKind {
+    Del,
+    Dup,
+    Cnv,
+}
+
+fn cnv_alt_kind(alt: &PrecomputedAlt) -> Option<CnvKind> {
+    if !alt.is_sym_sv {
+        return None;
+    }
+    let inner = alt.alt_str.trim_start_matches('<').trim_end_matches('>');
+    let head = inner.split(':').next().unwrap_or(inner);
+    if head.eq_ignore_ascii_case("DEL") {
+        Some(CnvKind::Del)
+    } else if head.eq_ignore_ascii_case("DUP") {
+        Some(CnvKind::Dup)
+    } else if head.eq_ignore_ascii_case("CNV") {
+        Some(CnvKind::Cnv)
+    } else {
+        None
     }
 }
 

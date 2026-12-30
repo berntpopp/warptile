@@ -13,6 +13,7 @@ mod open_calls;
 mod other_reads;
 mod people;
 mod reads;
+mod sv_metrics;
 mod window;
 
 use std::collections::BTreeSet;
@@ -35,6 +36,7 @@ pub use self::other_reads::OtherReads;
 pub use self::people::{Chosen, LeftOut, Tested, choose};
 pub use self::reads::Scope;
 use self::reads::SettledCounts;
+pub(crate) use self::sv_metrics::{SvMetricStore, persist_sv_metrics};
 pub use self::window::WindowInput;
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
 use crate::annotation_source::warn_if_outdated;
@@ -70,6 +72,8 @@ pub struct Selection {
     without_coverage: Option<usize>,
     /// Tell which genotypes had reads.
     lists: SiteLists,
+    /// Carrier SV `FORMAT` metrics, loaded only when the expression references them.
+    sv_metrics: Option<SvMetricStore>,
     /// Counts that took reads.
     settled: OnceLock<SettledCounts>,
 }
@@ -302,6 +306,7 @@ impl Selection {
     ) -> Result<Self, CoreError> {
         let text_fields = annotation.map(|header| header.text_fields.clone());
         let lists = meta.site_lists();
+        let meta_for_sv = meta.clone();
         with_names(args, tested, engine, meta, annotation, |names| {
             let filter = Filter::compile(origin, text, &names.schema, &names.sources)?;
             check_gq(engine, filter.uses_gq())?;
@@ -313,6 +318,10 @@ impl Selection {
             let excluded = groups.excluded(filter.sample_tests())?;
             let without_coverage = groups.without_coverage(filter.sample_tests())?;
             let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
+            let sv_metrics = filter
+                .uses_sv_metrics()
+                .then(|| SvMetricStore::load(&meta_for_sv))
+                .transpose()?;
             Ok(Self {
                 text_fields: text_fields.unwrap_or_default(),
                 regions: filter.regions(),
@@ -322,6 +331,7 @@ impl Selection {
                 excluded,
                 without_coverage,
                 lists,
+                sv_metrics,
                 settled: OnceLock::new(),
             })
         })

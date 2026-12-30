@@ -11,6 +11,7 @@ use warptile_core::{
 use super::VcfIngestOptions;
 use super::bulk_runs::{BlockMerge, CallabilityRun, RefEvidence};
 use super::fields::{SampleFields, SiteProjection, fraction_for_alt};
+use super::notes::SvCallMetric;
 use super::own_calls::OwnCall;
 use super::site::{PrecomputedAlt, SiteContext};
 use super::sv::{build_witness, compute_spanning_deletion, compute_vaf_bps};
@@ -161,6 +162,8 @@ fn emit_call_records(
     let deletions = sink.capsule.spanning_deletions.len();
     let mut projection = None;
     for alt in &site.precomputed_alts {
+        let dosage = fields.gt.alt_dosage_for(alt.alt_idx_1based);
+        record_carrier_sv_metrics(mode, alt, dosage, fields, sink.capsule);
         emit_alt_record(
             site,
             fields,
@@ -510,6 +513,22 @@ fn emit_alt_record(
         ext_tags: build_record_ext_tags(site, fields, alt, raw),
     });
     Ok(())
+}
+
+fn record_carrier_sv_metrics(
+    mode: EmitMode<'_>,
+    alt: &PrecomputedAlt,
+    dosage: u8,
+    fields: &SampleFields,
+    capsule: &WarpCapsuleData,
+) {
+    if dosage > 0 && fields.sv_metrics.any_present() {
+        mode.options.notes.record_sv_metric(SvCallMetric {
+            allele_uid: alt.allele_uid,
+            subject: capsule.subject,
+            metrics: fields.sv_metrics,
+        });
+    }
 }
 
 fn depth_fraction(alt_depth: Option<u32>, dp: u32) -> Option<f64> {

@@ -167,6 +167,9 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
     };
     report_notes(input_path, &options, &mut report)?;
+    if options.notes.has_sv_metrics() {
+        crate::selection::persist_sv_metrics(meta, options.notes.take_sv_metrics())?;
+    }
     maybe_prune_superseded(engine, args.prune_superseded, &mut report).await?;
     Ok(report)
 }

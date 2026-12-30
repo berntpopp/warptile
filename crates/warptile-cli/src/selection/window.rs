@@ -8,14 +8,15 @@ use tracing::debug;
 use warptile_analytics::{OpenSubjects, allele_window};
 use warptile_catalog::{SiteCounts, WarptileEngine};
 use warptile_core::{AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, VariantClass, WindowId};
-use warptile_io::ContigRegistry;
+use warptile_io::{ContigRegistry, SvFormatMetrics};
 
 use super::other_reads::OtherReads;
+use super::sv_metrics::SvMetricStore;
 use super::{Counted, Selection};
 use crate::annotation_layer::LayerWindow;
 use crate::annotation_text::TextField;
 use crate::filter::{AlleleBounds, Outcomes, SampleCount, SiteValues, StoredCounts};
-use crate::store_meta_v2::PendingSite;
+use crate::store_meta_v2::{PendingSite, materialize_site};
 use crate::store_sites::SiteBlock;
 
 /// An allele for which the expression holds.
@@ -164,6 +165,8 @@ struct Site<'a> {
     text_fields: &'a [TextField],
     /// Position of the gene in the row of the annotation.
     entry: Option<usize>,
+    /// Carrier-level SV `FORMAT` metrics, if loaded for this filter.
+    sv_metrics: Option<&'a SvMetricStore>,
 }
 
 /// Hets and homs by index of the allele.
@@ -300,6 +303,15 @@ impl SiteValues for Site<'_> {
     fn symbolic_span(&self) -> Option<u32> {
         self.label.symbolic_span()
     }
+
+    fn sv_metrics(&self) -> &[SvFormatMetrics] {
+        let Some(store) = self.sv_metrics.filter(|s| !s.is_empty()) else {
+            return &[];
+        };
+        materialize_site(self.label)
+            .ok()
+            .map_or(&[], |site| store.get(&site.allele_uid))
+    }
 }
 
 /// Truth for an allele from the truths for its genes.
@@ -406,6 +418,7 @@ impl Selection {
             text_fields: &self.text_fields,
             entry: None,
             annotation: input.annotation.zip(located.get(index).copied().flatten()),
+            sv_metrics: self.sv_metrics.as_ref(),
         };
         let mut settle = |site: usize, verdict: Verdict| {
             if verdict.is_true {

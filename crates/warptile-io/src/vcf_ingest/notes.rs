@@ -1,13 +1,52 @@
 //! Counts of values that ingest could not store as written, for the caller to report.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
-use warptile_core::{AlleleUidHashMap, ContigId};
+use warptile_core::{AlleleUid, AlleleUidHashMap, ContigId, GlobalSubjectId};
 
 use super::bulk::ParsedLine;
 use super::cells::Cells;
 use super::genotype::Gt;
+
+/// Per-sample structural variant `FORMAT` quality metrics (`CN`, `QS`, `NP`, `PE`/`PR`, `SR`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SvFormatMetrics {
+    /// Copy number (`FORMAT/CN`).
+    pub cn: Option<f32>,
+    /// Quality score (`FORMAT/QS`).
+    pub qs: Option<f32>,
+    /// Number of points / targets / exons (`FORMAT/NP`).
+    pub np: Option<u32>,
+    /// Paired-end discordant read-pair support (`FORMAT/PE`, or Manta `FORMAT/PR` alt count).
+    pub pe: Option<u32>,
+    /// Split-read support (`FORMAT/SR`, alt count if `ref,alt` pair).
+    pub sr: Option<u32>,
+}
+
+impl SvFormatMetrics {
+    /// `true` if at least one SV `FORMAT` metric is populated.
+    #[must_use]
+    pub const fn any_present(self) -> bool {
+        self.cn.is_some()
+            || self.qs.is_some()
+            || self.np.is_some()
+            || self.pe.is_some()
+            || self.sr.is_some()
+    }
+}
+
+/// Carrier-level SV `FORMAT` metrics emitted during ingest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvCallMetric {
+    /// Canonical allele identifier.
+    pub allele_uid: AlleleUid,
+    /// Carrier subject identifier.
+    pub subject: GlobalSubjectId,
+    /// Parsed SV `FORMAT` metrics for this carrier call.
+    pub metrics: SvFormatMetrics,
+}
 
 /// Counters filled while a file is read.
 #[derive(Debug, Default)]
@@ -20,6 +59,7 @@ pub struct IngestNotes {
     called_genotypes: AtomicU64,
     gvcf_non_ref_lines: AtomicU64,
     uncalled_with_evidence: AtomicU64,
+    sv_metrics: Mutex<Vec<SvCallMetric>>,
 }
 
 impl IngestNotes {
@@ -107,6 +147,40 @@ impl IngestNotes {
 
     pub(super) fn add_capped_gq(&self) {
         self.capped_gq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_called_genotypes(&self, count: u64) {
+        if count > 0 {
+            self.called_genotypes.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_sv_metric(&self, entry: SvCallMetric) {
+        let mut guard = self
+            .sv_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(entry);
+    }
+
+    /// `true` if any carrier SV `FORMAT` metrics were collected during ingest.
+    #[must_use]
+    pub fn has_sv_metrics(&self) -> bool {
+        let guard = self
+            .sv_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.is_empty()
+    }
+
+    /// Drains and returns all collected carrier SV `FORMAT` metrics.
+    #[must_use]
+    pub fn take_sv_metrics(&self) -> Vec<SvCallMetric> {
+        let mut guard = self
+            .sv_metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
     }
 }
 

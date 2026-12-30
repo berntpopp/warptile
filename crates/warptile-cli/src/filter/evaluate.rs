@@ -1,5 +1,8 @@
 //! A checked expression and its truth for one allele and one gene.
 
+#[path = "evaluate_sv.rs"]
+mod evaluate_sv;
+
 use std::collections::BTreeSet;
 
 use super::bed::{Bed, plain_chrom};
@@ -12,6 +15,7 @@ use super::schema::{Group, Schema, Sources};
 use super::syntax::{GroupNumber, Op};
 use warptile_analytics::AlleleTally;
 use warptile_core::popgen::hwe_mid_p;
+use warptile_io::SvFormatMetrics;
 
 /// Counts over all samples of the store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,6 +69,10 @@ pub trait SiteValues {
     fn symbolic_span(&self) -> Option<u32> {
         None
     }
+    /// Carrier-level SV `FORMAT` metrics (`CN`, `QS`, `NP`, `PE`/`PR`, `SR`), if stored.
+    fn sv_metrics(&self) -> &[SvFormatMetrics] {
+        &[]
+    }
 }
 
 /// Result of a [`SampleTest`] for one allele.
@@ -101,6 +109,11 @@ pub(super) enum NumberField {
     Hets,
     Homs,
     Hwe,
+    Cn,
+    Qs,
+    Np,
+    Pe,
+    Sr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +196,14 @@ impl NumericExpr {
         match self {
             Self::Field(NumberField::Hets | NumberField::Homs) => true,
             Self::AbsDiff(a, b) => a.uses_hets_or_homs() || b.uses_hets_or_homs(),
+            _ => false,
+        }
+    }
+
+    fn uses_sv_metrics(&self) -> bool {
+        match self {
+            Self::Field(f) => f.is_sv_metric(),
+            Self::AbsDiff(a, b) => a.uses_sv_metrics() || b.uses_sv_metrics(),
             _ => false,
         }
     }
@@ -368,6 +389,16 @@ impl Filter {
         })
     }
 
+    /// Whether the expression references SV `FORMAT` metrics (`cn`, `qs`, `np`, `pe`, `sr`).
+    pub fn uses_sv_metrics(&self) -> bool {
+        self.leaves.iter().any(|leaf| match leaf {
+            Leaf::Number(f, _) | Leaf::NumberMissing(f) => f.is_sv_metric(),
+            Leaf::NumericCompare(expr, _) => expr.uses_sv_metrics(),
+            Leaf::CompareExpr(a, _, b) => a.uses_sv_metrics() || b.uses_sv_metrics(),
+            _ => false,
+        })
+    }
+
     /// Where selected alleles can be, or `None` if anywhere. An allele that no region
     /// [admits](Region::admits) is never selected, and the expression is not unknown for it.
     pub fn regions(&self) -> Option<Vec<Region>> {
@@ -445,8 +476,8 @@ impl Leaf {
                     .any(|(name, on)| *on && *name == kind);
                 Outcomes::of(wanted)
             }
-            Self::Number(field, test) => test.outcome(field.value(site)),
-            Self::NumberMissing(field) => Outcomes::of(field.value(site).is_nan()),
+            Self::Number(field, test) => field.outcome(site, test),
+            Self::NumberMissing(field) => field.is_missing(site),
             Self::Column(field, test) => test.outcome(site.number(*field)),
             Self::ColumnMissing(field) => Outcomes::of(site.number(*field).is_nan()),
             Self::Text(field, wanted) => {
@@ -543,7 +574,7 @@ impl GroupNumber {
 
 impl NumberField {
     /// Value of the field, `NaN` if missing.
-    fn value<S: SiteValues + ?Sized>(self, site: &S) -> f64 {
+    pub(super) fn value<S: SiteValues + ?Sized>(self, site: &S) -> f64 {
         // Exact up to 2^53, far above any count of alleles.
         #[allow(clippy::cast_precision_loss)]
         let float = |count: u64| count as f64;
@@ -562,6 +593,12 @@ impl NumberField {
             Self::Hets => float(site.hets_and_homs().0),
             Self::Homs => float(site.hets_and_homs().1),
             Self::Hwe => rounded(site.hwe()),
+            Self::Cn | Self::Qs | Self::Np | Self::Pe | Self::Sr => site
+                .sv_metrics()
+                .iter()
+                .filter_map(|&m| self.sv_value(m))
+                .reduce(f64::max)
+                .unwrap_or(f64::NAN),
         }
     }
 }

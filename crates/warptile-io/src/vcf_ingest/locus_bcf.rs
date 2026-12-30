@@ -485,7 +485,12 @@ fn apply_line_direct(
 
     // Lines carrying local-allele fields (`LAA`/`LAD`/`LPL`) always route through the full
     // parser so `LAD`-derived sub-threshold witnesses and qualities match `clinical-dual` (H3).
-    if line.fast_eligible && kept.is_empty() && !line.format.has_local_alleles() {
+    if line.fast_eligible
+        && kept.is_empty()
+        && !line.format.has_local_alleles()
+        && !line.format.has_cn()
+        && !line.format.has_sv_metrics()
+    {
         if cell.gt.is_no_call() {
             state
                 .run

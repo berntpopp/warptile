@@ -50,7 +50,7 @@ pub(super) enum Field {
     Text(usize),
 }
 
-const FIELDS: [(&str, Field); 17] = [
+const FIELDS: [(&str, Field); 22] = [
     ("chrom", Field::Chrom),
     ("pos", Field::Number(NumberField::Pos)),
     ("ref", Field::Ref),
@@ -63,6 +63,11 @@ const FIELDS: [(&str, Field); 17] = [
     ("hets", Field::Number(NumberField::Hets)),
     ("homs", Field::Number(NumberField::Homs)),
     ("hwe", Field::Number(NumberField::Hwe)),
+    ("cn", Field::Number(NumberField::Cn)),
+    ("qs", Field::Number(NumberField::Qs)),
+    ("np", Field::Number(NumberField::Np)),
+    ("pe", Field::Number(NumberField::Pe)),
+    ("sr", Field::Number(NumberField::Sr)),
     ("gene", Field::Gene),
     ("gene_id", Field::GeneId),
     ("impact", Field::Impact),

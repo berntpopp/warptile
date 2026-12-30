@@ -359,6 +359,8 @@ fn finish_line<'a>(
         && site.info_m5mc.is_none()
         && site.info_m5hmc.is_none()
         && !format.has_special_flags
+        && !format.has_cn()
+        && !format.has_sv_metrics()
         && site.old_to_new_allele.is_none();
     let is_gt_only = options.storage_profile.is_gt_only();
     let has_one_field = format.gt == Some(0) && format.roles.len() == 1;
@@ -370,6 +372,8 @@ fn finish_line<'a>(
         .iter()
         .any(|role| matches!(role, Role::Gq | Role::Dp | Role::MinDp | Role::Ad))
         && !format.has_local_alleles()
+        && !format.has_cn()
+        && !format.has_sv_metrics()
         && format.dp.is_none()
         && site.info_dp.is_none();
     let keeps_genotypes_only = ctx.list_cells

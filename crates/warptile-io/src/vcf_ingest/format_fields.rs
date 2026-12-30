@@ -11,6 +11,9 @@ use super::genotype::Gt;
 use super::notes::IngestNotes;
 use crate::vcf_tags::FORMAT_EXT_PREFIX;
 
+const SV_HAS_CN: u8 = 1 << 0;
+const SV_HAS_METRICS: u8 = 1 << 1;
+
 #[derive(Debug, Default)]
 pub(super) struct FormatLayout {
     pub(super) keys: usize,
@@ -26,6 +29,7 @@ pub(super) struct FormatLayout {
     pub(super) has_special_flags: bool,
     pub(super) has_no_extra_tags: bool,
     pub(super) has_no_phase_tags: bool,
+    sv_flags: u8,
 }
 
 /// What a `FORMAT` column is for in a [`Cell`](super::cells::Cell).
@@ -37,6 +41,17 @@ pub(super) enum Role {
     MinDp,
     Ad,
     Unused,
+}
+
+/// Per-sample SV `FORMAT` quality metric keys (`#87.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvMetricKind {
+    Cn,
+    Qs,
+    Np,
+    Pe,
+    Pr,
+    Sr,
 }
 
 /// What a `FORMAT` column holds.
@@ -60,6 +75,7 @@ enum Field {
     M5mc,
     M5hmc,
     Somatic,
+    SvMetric(SvMetricKind, Option<(String, Option<TagType>)>),
     Extra(String, Option<TagType>),
     Ignored,
 }
@@ -72,6 +88,16 @@ impl HeaderInfo {
 }
 
 impl FormatLayout {
+    /// `FORMAT/CN` is present on this line (triggers GATK gCNV `GT` normalization on symbolic CNVs).
+    pub(super) const fn has_cn(&self) -> bool {
+        self.sv_flags & SV_HAS_CN != 0
+    }
+
+    /// One or more SV `FORMAT` metrics (`CN`, `QS`, `NP`, `PE`, `PR`, `SR`) are present.
+    pub(super) const fn has_sv_metrics(&self) -> bool {
+        self.sv_flags & SV_HAS_METRICS != 0
+    }
+
     /// `AD` is among the fields.
     pub(super) fn has_reads(&self) -> bool {
         self.kinds.contains(&Field::Ad)
@@ -134,6 +160,27 @@ impl FormatLayout {
                 "M5mC" | "M5MC" => Field::M5mc,
                 "M5hmC" | "M5HMC" => Field::M5hmc,
                 "SOMATIC" => Field::Somatic,
+                "CN" | "QS" | "NP" | "PE" | "PR" | "SR" => {
+                    let sv_kind = match key {
+                        "CN" => SvMetricKind::Cn,
+                        "QS" => SvMetricKind::Qs,
+                        "NP" => SvMetricKind::Np,
+                        "PE" => SvMetricKind::Pe,
+                        "PR" => SvMetricKind::Pr,
+                        _ => SvMetricKind::Sr,
+                    };
+                    if sv_kind == SvMetricKind::Cn {
+                        out.sv_flags |= SV_HAS_CN;
+                    }
+                    out.sv_flags |= SV_HAS_METRICS;
+                    let extra = (!strip_vendor_format).then(|| {
+                        (
+                            format!("{FORMAT_EXT_PREFIX}{key}"),
+                            header.format_types.get(key).copied(),
+                        )
+                    });
+                    Field::SvMetric(sv_kind, extra)
+                }
                 "PGT" | "PID"
                     if strip_vendor_format && !options.storage_profile.is_locus_only() =>
                 {
@@ -172,12 +219,12 @@ impl FormatLayout {
         ]);
         out.has_no_phase_tags =
             !has(&[Field::PhaseSet, Field::PhaseSetList, Field::PhaseSetOrdinal]);
-        out.has_no_extra_tags =
-            out.has_no_phase_tags
-                && !out.has_local_alleles()
-                && out.kinds.iter().enumerate().all(|(idx, k)| {
-                    !matches!(k, Field::Extra(..)) || out.shared_reads.contains(&idx)
-                });
+        out.has_no_extra_tags = out.has_no_phase_tags
+            && !out.has_local_alleles()
+            && out.kinds.iter().enumerate().all(|(idx, k)| {
+                !matches!(k, Field::Extra(..) | Field::SvMetric(_, Some(..)))
+                    || out.shared_reads.contains(&idx)
+            });
         Ok(out)
     }
 }
@@ -291,6 +338,21 @@ fn set_integers(
         Field::Lad => out.lad = list()?,
         Field::Lpl => out.lpl = list()?,
         Field::PhaseSet => out.phase.phase_set = Some(one()?),
+        Field::SvMetric(sv_kind, extra) => {
+            apply_sv_metric_ints(out, *sv_kind, values);
+            if let Some((key, _)) = extra {
+                let value = match values {
+                    [Some(value)] => ExtTagValue::Int(i64::from(*value)),
+                    _ => ExtTagValue::IntVec(
+                        values
+                            .iter()
+                            .map(|v| v.map(i64::from))
+                            .collect::<Option<_>>()?,
+                    ),
+                };
+                out.ext_tags.push((key.clone(), value));
+            }
+        }
         Field::Extra(key, _) => {
             let value = match values {
                 [Some(value)] => ExtTagValue::Int(i64::from(*value)),
@@ -341,6 +403,12 @@ fn apply_sample_subfield(
         Field::M5hmc => out.m5hmc = parse_mod_u8(val),
         Field::Somatic => {
             out.somatic_flag = val != "0" && !val.eq_ignore_ascii_case("false");
+        }
+        Field::SvMetric(sv_kind, extra) => {
+            apply_sv_metric_str(out, *sv_kind, val);
+            if let Some((key, ty)) = extra {
+                out.ext_tags.push((key.clone(), raw_to_ext(val, *ty)));
+            }
         }
         Field::Extra(key, ty) => out.ext_tags.push((key.clone(), raw_to_ext(val, *ty))),
         Field::Ignored => {}
@@ -414,6 +482,116 @@ pub(super) fn parse_gt_str(s: &str) -> Result<GenotypeCall, CoreError> {
         alleles,
         phased: body.contains('|'),
     })
+}
+
+#[allow(clippy::cast_precision_loss)]
+const fn i32_to_f32(v: i32) -> f32 {
+    v as f32
+}
+
+fn alt_count_from_ints(values: &[Option<i32>]) -> Option<u32> {
+    let raw = match values {
+        [Some(single)] => *single,
+        [_, Some(alt), ..] => *alt,
+        _ => return None,
+    };
+    u32::try_from(raw).ok()
+}
+
+fn apply_sv_metric_ints(out: &mut SampleFields, kind: SvMetricKind, values: &[Option<i32>]) {
+    let single_i32 = || match values {
+        [Some(v)] => Some(*v),
+        _ => None,
+    };
+    match kind {
+        SvMetricKind::Cn => {
+            if let Some(v) = single_i32() {
+                out.sv_metrics.cn = Some(i32_to_f32(v));
+            }
+        }
+        SvMetricKind::Qs => {
+            if let Some(v) = single_i32() {
+                out.sv_metrics.qs = Some(i32_to_f32(v));
+            }
+        }
+        SvMetricKind::Np => {
+            if let Some(v) = single_i32().and_then(|v| u32::try_from(v).ok()) {
+                out.sv_metrics.np = Some(v);
+            }
+        }
+        SvMetricKind::Pe => {
+            if let Some(v) = alt_count_from_ints(values) {
+                out.sv_metrics.pe = Some(v);
+            }
+        }
+        SvMetricKind::Pr => {
+            if out.sv_metrics.pe.is_none()
+                && let Some(v) = alt_count_from_ints(values)
+            {
+                out.sv_metrics.pe = Some(v);
+            }
+        }
+        SvMetricKind::Sr => {
+            if let Some(v) = alt_count_from_ints(values) {
+                out.sv_metrics.sr = Some(v);
+            }
+        }
+    }
+}
+
+fn parse_sv_f32(val: &str) -> Option<f32> {
+    let tok = val.split(',').next()?;
+    if tok.is_empty() || tok == "." {
+        return None;
+    }
+    tok.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_sv_alt_u32(val: &str) -> Option<u32> {
+    let mut parts = val.split(',');
+    let first = parts.next()?;
+    let target = parts.next().unwrap_or(first);
+    if target.is_empty() || target == "." {
+        return None;
+    }
+    target.parse::<u32>().ok()
+}
+
+fn apply_sv_metric_str(out: &mut SampleFields, kind: SvMetricKind, val: &str) {
+    match kind {
+        SvMetricKind::Cn => {
+            if let Some(v) = parse_sv_f32(val) {
+                out.sv_metrics.cn = Some(v);
+            }
+        }
+        SvMetricKind::Qs => {
+            if let Some(v) = parse_sv_f32(val) {
+                out.sv_metrics.qs = Some(v);
+            }
+        }
+        SvMetricKind::Np => {
+            if let Ok(v) = val.parse::<u32>() {
+                out.sv_metrics.np = Some(v);
+            }
+        }
+        SvMetricKind::Pe => {
+            if let Some(v) = parse_sv_alt_u32(val) {
+                out.sv_metrics.pe = Some(v);
+            }
+        }
+        SvMetricKind::Pr => {
+            if out.sv_metrics.pe.is_none()
+                && let Some(v) = parse_sv_alt_u32(val)
+            {
+                out.sv_metrics.pe = Some(v);
+            }
+        }
+        SvMetricKind::Sr => {
+            if let Some(v) = parse_sv_alt_u32(val) {
+                out.sv_metrics.sr = Some(v);
+            }
+        }
+    }
 }
 
 fn parse_int_list(key: &str, s: &str) -> Result<IntList, CoreError> {

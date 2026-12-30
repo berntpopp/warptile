@@ -156,6 +156,9 @@ pub(super) fn process_full_sample(
     let site = &line.site;
     let notes = &mode.options.notes;
     let mut fields = line.samples.fields(sample, &line.format, notes)?;
+    if line.format.has_cn() && fields.normalize_gcnv_gt(site) {
+        notes.add_called_genotypes(1);
+    }
     let allele_count = site.alts.len();
     let too_large = |a: &u16| usize::from(*a) > allele_count;
     if let Some(bad) = fields.gt.alleles.iter().flatten().find(|a| too_large(a)) {

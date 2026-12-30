@@ -67,7 +67,7 @@ pub use self::multi_bulk::{
 pub use self::normalize::{
     NormalizedVariant, normalize_indel_with_ref, normalize_variant_on_genome,
 };
-pub use self::notes::IngestNotes;
+pub use self::notes::{IngestNotes, SvCallMetric, SvFormatMetrics};
 pub(crate) use self::record::ploidy_exception;
 pub use self::reference::ReferenceGenome;
 pub use self::region::{IngestRegion, validate_regions_against_header};
