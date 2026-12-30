@@ -261,7 +261,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
     )
     .await?;
     let parse_ms = (t_stream.elapsed().as_secs_f64() * 1_000.0 - totals.stream_compact_ms).max(0.0);
-    commit_multi_waves(
+    let report = commit_multi_waves(
         args,
         params,
         (&mut engine, &mut meta, session),
@@ -269,7 +269,12 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         (planned_files.len(), totals, parse_ms),
         (cap_cryptor.is_some(), genome.is_some()),
     )
-    .await
+    .await?;
+    if options.notes.has_sv_metrics() {
+        let cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
+        crate::selection::persist_sv_metrics(&meta, options.notes.take_sv_metrics(), cryptor)?;
+    }
+    Ok(report)
 }
 
 async fn commit_multi_waves(

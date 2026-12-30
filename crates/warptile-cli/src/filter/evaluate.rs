@@ -433,7 +433,11 @@ impl Filter {
                 leaf.map_or(Outcomes::UNKNOWN, |leaf| leaf.outcome(row))
             }
             Tree::Not(part) => self.outcome(part, row).not(),
-            Tree::And(parts) => Outcomes::all(parts.iter().map(|part| self.outcome(part, row))),
+            Tree::And(parts) => {
+                evaluate_sv::eval_and_tree(parts, &self.leaves, row.site.sv_metrics(), |part| {
+                    self.outcome(part, row)
+                })
+            }
             Tree::Or(parts) => Outcomes::any(parts.iter().map(|part| self.outcome(part, row))),
         }
     }

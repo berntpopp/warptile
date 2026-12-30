@@ -75,14 +75,15 @@ impl SampleFields {
     ///
     /// Returns `true` when a previously uncalled (`./.`) genotype was rescued into a called `GT`.
     pub(super) fn normalize_gcnv_gt(&mut self, site: &SiteContext) -> bool {
-        if !site
-            .precomputed_alts
-            .iter()
-            .any(|a| cnv_alt_kind(a).is_some())
+        if site.contig_kind != ContigPloidyKind::Autosome
+            || !site
+                .precomputed_alts
+                .iter()
+                .any(|a| cnv_alt_kind(a).is_some())
         {
             return false;
         }
-        if site.contig_kind == ContigPloidyKind::Autosome && self.gt.alleles.len() == 1 {
+        if self.gt.alleles.len() == 1 {
             let phased = self.gt.phased;
             match self.gt.alleles.first().copied().flatten() {
                 Some(0) => {
@@ -90,7 +91,21 @@ impl SampleFields {
                     return false;
                 }
                 Some(1) => {
-                    self.gt = GenotypeCall::diploid(Some(0), Some(1), phased);
+                    let first_kind = site.precomputed_alts.first().and_then(cnv_alt_kind);
+                    let is_hom = self
+                        .sv_metrics
+                        .cn
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .is_some_and(|cn| match first_kind {
+                            Some(CnvKind::Del) => cn < 0.5,
+                            Some(CnvKind::Dup | CnvKind::Cnv) => cn >= 3.5,
+                            None => false,
+                        });
+                    self.gt = if is_hom {
+                        GenotypeCall::diploid(Some(1), Some(1), phased)
+                    } else {
+                        GenotypeCall::diploid(Some(0), Some(1), phased)
+                    };
                     return false;
                 }
                 Some(2) => {

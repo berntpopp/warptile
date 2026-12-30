@@ -358,3 +358,110 @@ fn snv_only_ingest_writes_zero_sv_format_sidecar_bytes() {
     );
     assert_eq!(read_tsv(&out_tsv).len(), 0);
 }
+
+#[test]
+fn audit_h2_h3_h5_m2_hom_cn_sex_chrom_per_carrier_and_encrypted_erasure() {
+    // Encrypted clinical-dual store (no --plaintext) verifying H2, H3, M2, and H5 (encrypted sidecar + erasure).
+    let store = Store(tempfile::tempdir().unwrap());
+    store.run("init", &["--profile", "clinical-dual"]);
+    let vcf = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##contig=<ID=chr2,length=242193529>\n",
+        "##contig=<ID=chrX,length=156040895>\n",
+        "##contig=<ID=chrY,length=57227415>\n",
+        "##ALT=<ID=DEL,Description=\"Deletion\">\n",
+        "##ALT=<ID=DUP,Description=\"Duplication\">\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type\">\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n",
+        "##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n",
+        "##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n",
+        // H2: autosomal GT=1 with CN=0 on <DEL> -> 1/1 (AC=2), GT=1 with CN=4 on <DUP> -> 1/1 (AC=2)
+        "chr2\t10000\tDEL_HOM\tN\t<DEL>\t.\tPASS\tEND=20000;SVTYPE=DEL\tGT:CN:NP:QS\t1:0:5:400\t0:2:5:500\n",
+        "chr2\t30000\tDUP_HOM\tN\t<DUP>\t.\tPASS\tEND=40000;SVTYPE=DUP\tGT:CN:NP:QS\t1:4:5:450\t0:2:5:500\n",
+        // M2: S1 has NP=5,QS=40; S2 has NP=1,QS=450 -> neither carrier satisfies BOTH np>=3 and qs>=200!
+        "chr2\t50000\tSPLIT_FP\tN\t<DEL>\t.\tPASS\tEND=60000;SVTYPE=DEL\tGT:CN:NP:QS\t0/1:1:5:40\t0/1:1:1:450\n",
+        // H3: sex-chromosome ./. with CN=1 (chrX) or CN=0 (chrY) must NOT be rescued as diploid CNVs!
+        "chrX\t50000000\tCHRX_NOCALL\tN\t<DEL>\t.\tPASS\tEND=50010000;SVTYPE=DEL\tGT:CN:NP:QS\t./.:1:4:300\t0:1:4:300\n",
+        "chrY\t10000000\tCHRY_NOCALL\tN\t<DEL>\t.\tPASS\tEND=10010000;SVTYPE=DEL\tGT:CN:NP:QS\t./.:0:4:300\t0:1:4:300\n",
+    );
+    let vcf_path = store.write("audit.vcf", vcf);
+    store.run(
+        "ingest",
+        &["--input", &vcf_path, "--modality", "srs-wes", "--bulk-load"],
+    );
+
+    // H5: sv_format.wsv must be encrypted (`WTSV\x02`), not plaintext (`WTSV\x01`).
+    let wsv_path = store
+        .store_dir()
+        .join("warptile_meta")
+        .join("sv_format.wsv");
+    let raw = std::fs::read(&wsv_path).unwrap();
+    assert!(
+        raw.starts_with(b"WTSV\x02"),
+        "expected encrypted WTSV\\x02 sidecar"
+    );
+
+    let all_tsv = store.path("audit_all.tsv");
+    store.run("query", &["--mode", "summary", "--out", &all_tsv]);
+    let by_pos: BTreeMap<String, Row> = read_tsv(&all_tsv)
+        .into_iter()
+        .map(|r| (format!("{}:{}", r["CHROM"], r["POS"]), r))
+        .collect();
+    assert_eq!(by_pos["chr2:10000"]["AC"], "2", "H2: GT=1 CN=0 DEL -> 1/1");
+    assert_eq!(by_pos["chr2:30000"]["AC"], "2", "H2: GT=1 CN=4 DUP -> 1/1");
+    assert_eq!(
+        by_pos["chrX:50000000"]["AC"], "0",
+        "H3: chrX ./. CN=1 not rescued"
+    );
+    assert_eq!(
+        by_pos["chrY:10000000"]["AC"], "0",
+        "H3: chrY ./. CN=0 not rescued"
+    );
+
+    // M2: SPLIT_FP must NOT pass `np >= 3 and qs >= 200` (disjoint carriers).
+    let hq_tsv = store.path("audit_hq.tsv");
+    store.run(
+        "query",
+        &[
+            "--mode",
+            "summary",
+            "--out",
+            &hq_tsv,
+            "--where",
+            "np >= 3 and qs >= 200",
+        ],
+    );
+    let hq_pos: Vec<String> = read_tsv(&hq_tsv)
+        .into_iter()
+        .map(|r| r["POS"].clone())
+        .collect();
+    assert!(hq_pos.contains(&"10000".to_owned()));
+    assert!(hq_pos.contains(&"30000".to_owned()));
+    assert!(
+        !hq_pos.contains(&"50000".to_owned()),
+        "M2: split-carrier NP/QS must fail `np >= 3 and qs >= 200`: {hq_pos:?}"
+    );
+
+    // H5: shredding S1 removes S1's SV metrics from sv_format.wsv.
+    store.run("delete", &["--shred-subject", "1"]);
+    let after_shred = store.path("after_shred.tsv");
+    store.run(
+        "query",
+        &[
+            "--mode",
+            "summary",
+            "--out",
+            &after_shred,
+            "--where",
+            "cn >= 4",
+        ],
+    );
+    assert_eq!(
+        read_tsv(&after_shred).len(),
+        0,
+        "H5: S1 CN=4 scrubbed on shred"
+    );
+}

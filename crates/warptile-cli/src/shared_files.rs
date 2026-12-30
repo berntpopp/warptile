@@ -33,7 +33,12 @@ pub const HEAD_MAGIC_V2: [u8; 8] = *b"WSTH\x02\x00\x00\x00";
 const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
-const SHARED_FILES: [&str; 3] = [CONTIGS_FILE, ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE];
+const SHARED_FILES: [&str; 4] = [
+    CONTIGS_FILE,
+    ALLELES_WMETA_FILE,
+    LEGACY_ALLELES_JSON_FILE,
+    crate::selection::SV_FORMAT_FILE,
+];
 const SHARED_DIRS: [&str; 8] = [
     PARTS_DIR,
     ANNOTATIONS_DIR,
@@ -390,6 +395,9 @@ pub fn is_named_by_content(name: &str) -> bool {
 /// Whether a shared file holds per-subject data (`coverage/`, `dosages/`, `tr/`, or `meth/`)
 /// that must be encrypted in the bucket whenever the store is encrypted.
 pub fn is_encrypted_shared(name: &str) -> bool {
+    if name == crate::selection::SV_FORMAT_FILE {
+        return true;
+    }
     let dir = name.split_once('/').map(|(dir, _)| dir);
     dir.is_some_and(|dir| {
         dir == COVERAGE_DIR

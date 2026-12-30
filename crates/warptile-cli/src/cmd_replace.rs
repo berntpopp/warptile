@@ -47,6 +47,7 @@ pub async fn run_replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreEr
     changing(&args.access, Box::pin(replace(args))).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     let state_root = args.access.local_state_root()?;
     let (mut engine, mut meta, keyring) = open_store_for_write(&args.access).await?;
@@ -144,6 +145,13 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         dosages,
         values,
         &options,
+    )?;
+    let sv_cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
+    crate::selection::replace_subject_sv_metrics(
+        &meta,
+        old_desc.subject,
+        options.notes.take_sv_metrics(),
+        sv_cryptor,
     )?;
     Ok(report)
 }

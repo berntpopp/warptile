@@ -312,6 +312,10 @@ impl PendingErasure {
         let keep = |subject: GlobalSubjectId| !meta.samples.was_removed(subject.0);
         crate::cmd_tr::erase_subjects(meta, &keep, keyring.as_deref())?;
         crate::cmd_meth::erase_subjects(meta, &keep, keyring.as_deref())?;
+        let sv_cryptor = keyring
+            .as_deref()
+            .map(|k| k as &dyn warptile_core::EnvelopeCryptor);
+        crate::selection::erase_sv_metrics(meta, &keep, sv_cryptor)?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars.clone()).await?;
