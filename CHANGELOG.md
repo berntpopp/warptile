@@ -5,6 +5,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+
+- **SKAT / SKAT-O kurtosis degrees-of-freedom collapse (#85)**: Fixed `Mixture::tail` and
+  `Kernel::skat_with_mixture` / `skat_o_with_zero` so single-variant (`M = 1`) gene tests always
+  evaluate the exact $\chi^2_1$ tail (`P_SKAT == P_SKATO == P_BURDEN`), degrees of freedom stay
+  bounded at `>= 1.0`, and Lee et al. (2012) upper-tail kurtosis scaling applies only when
+  $Q > \mathbb{E}[Q]$ (retaining kurtosis conservatism on `M >= 2` SKAT-O conditional remainders).
+- **Explicit `./.` preservation under `--assume-hom-ref` (#83)**: Variant-only VCF ingest across
+  `clinical-dual` and `locus-bcf` now records 1-bp `Band0Uncallable` intervals for explicit `./.`
+  and `.|.` genotypes so `--assume-hom-ref`, `--assume-hom-ref-bed`, and
+  `--assume-hom-ref-coverage` never promote explicit no-calls to `0/0`.
+- **`ingest` subject IDs & duplicate protection (#83)**: Omitting `--subject-id` now auto-increments
+  from the store's highest active/shredded subject ID across VCF, PAF, and graph ingest, refuses
+  duplicate active sample names unless `--subject-id` or `--samples` is passed, and prevents silent
+  `SampleTable` name overwrites while preserving explicit `replace --allow-sample-rename` and
+  interrupted-replace recovery.
+- **Multi-cohort AF, depth filtering & QC parity (#82)**: `gene-test --max-af` now computes allele
+  frequencies over the tested subject subset in $O(1)$ / bitplane time rather than whole-store `N`;
+  `--min-depth` propagates to named cohort tags in `--where` (e.g. `callrate(cohort)`,
+  `af(cohort)`) and is wired across `pca`, `ld`, `qc`, `stats`, `query --mode summary`, and
+  `export`; `qc` on a sample subset preserves exact callability, missingness, hom-ref, and ROH
+  counts.
+- **VEP incremental annotation hardening (#83)**: Changing VEP flags, plugins, `--custom` sources,
+  or transcript options on an existing layer now refuses silent full rebuilds with the exact
+  parameter diff unless `--force-full-refresh` (alias `--full-refresh`) is passed; fast pre-flight
+  checks validate VEP executables, `--custom` indices (`.tbi`/`.csi`, skipping `###CHR###`
+  templates), and plugin paths (supporting LOFTEE `key:value` syntax and `--skip-preflight` for
+  containerized VEP); incremental `--vep` after `--merge` preserves merged columns; streaming
+  `StreamJoin` bounds annotation ingest memory.
+
+### Added
+
+- **Meta-analysis & gene-test ergonomics (#84)**: `meta-gene` keys blocks by normalized
+  `(gene, gene_id, mask, trait)` (stripping Ensembl version suffixes and handling legacy `.`
+  `GENE_ID` / 4-field `#QC_DROPPED` lines without over-padding), streams large inputs through
+  FNV-1a hash-partitioned buckets for bounded RSS, and tests `IS_CONTROL=1` calibration masks
+  exported by `gene-test --export-control-masks` while excluding them from `MASK = ALL`.
+  `gene-test` performs upfront quasi-complete separation diagnosis naming the offending trait and
+  covariate(s) and supports `--skip-failed-traits`.
+- **Multi-kit `srs-wes` & per-subject coverage hom-ref (#83)**: `srs-wes` `AssayScope` widens to
+  the union of explicit capture-kit BEDs (refusing `FullGenome` + BED mismatches), and
+  `--assume-hom-ref-coverage` restricts absent-site `0/0` promotion per subject using `.wcov`
+  tracks (propagating I/O errors, caching windows concurrently, and invalidating LOCO `.wloc`
+  digests). Added `ingest --prune-superseded` for immediate reclamation of superseded generation
+  blobs.
+- **Multi-cohort `--where`, `gwas`, `qc --group-by`, and CLI ergonomics (#82)**: `--where` now
+  supports operand-vs-operand comparisons (`af(c1) > af(c2)`) and `abs(a - b) op literal`; `gwas`
+  adds `--min-call-rate` and `--max-call-rate-difference`; `qc --group-by <col>` emits per-group
+  summaries and exact two-sided Fisher differential-missingness `DIFF_MISS_P` (Bonferroni-corrected
+  for `K >= 3` groups); `--exclude-bed` is available across `qc`, `stats`, `pca`, and `relatedness`
+  (which also accepts `--min-af` and stored `.wreg` region names); `coverage` bigWig depth failures
+  report sample names, paths, and `min`/`max`/`mean` summary statistics.
+
+### Changed
+
+- **CI & SQL test build optimization**: Unified `make test-sql` and `make test-release` feature
+  resolution (eliminating duplicate DataFusion compilation) and set dev-profile `opt-level = 0` for
+  DataFusion/sqlparser crates, cutting cold `make test-sql` time by `3.06x` (`386s -> 126s`) and
+  giving the CI `sql` job a 45-minute timeout.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
@@ -207,7 +269,8 @@ These fixes address #20, #53, #54, #55, and #58.
   `*` and `Beta(<1)` `NaN` handling, and SBAT collinear exclusion.
 - Cgroup page-cache accounting and all-`./.` `CombineGVCFs` guard with `--allow-empty-genotypes`.
 
-[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/berntpopp/warptile/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/berntpopp/warptile/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/berntpopp/warptile/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/berntpopp/warptile/compare/v0.4.0...v0.5.0

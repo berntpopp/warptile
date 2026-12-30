@@ -22,7 +22,7 @@ authors:
     given-names: Bernt
 license: MIT
 repository-code: https://github.com/berntpopp/warptile
-version: "0.6.0"
+version: "0.6.1"
 date-released: "2026-12-30"
 keywords:
   - genomics
