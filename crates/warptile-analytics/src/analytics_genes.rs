@@ -240,7 +240,7 @@ pub(crate) fn gene_alleles(
     let ctx = engine.query_context();
     let phased_hets = engine.leaving_tile_cache(window, || {
         for_each_site(ctx, &plan.index, window, &request, |site| {
-            export::clear_sv_stars(site);
+            export::clear_sv_stars(site, None);
             let copies = |s: u32| {
                 let id = plan.index.subjects.get(usize::try_from(s).ok()?)?;
                 Some((s, expected_copies(ctx, window, site.pos, *id)))

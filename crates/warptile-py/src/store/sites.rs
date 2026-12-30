@@ -20,6 +20,8 @@ const MAGIC_V3: [u8; 8] = *b"WMTA\x03\x00\x00\x00";
 const MAGIC_V4: [u8; 8] = *b"WMTA\x04\x00\x00\x00";
 const FLAG_COMPUTED_UID: u8 = 0x01;
 const FLAG_HAS_RECORD_ID: u8 = 0x02;
+const FLAG_HAS_SVLEN: u8 = 0x04;
+const RESERVED_FLAGS_MASK: u8 = 0x08;
 const DIGEST_LEN: usize = 32;
 const V3_ENTRY_LEN: usize = 22;
 const V4_ENTRY_LEN: usize = 38;
@@ -242,9 +244,15 @@ fn decode_v2_payload(
         let p_delta = u32::try_from(cur.read_varint_u64()?).unwrap_or(0);
         let pos_0based = prev_pos.saturating_add(p_delta);
         let flags = cur.read_u8()?;
+        if (flags & RESERVED_FLAGS_MASK) != 0 {
+            return Err(CoreError::Codec(format!(
+                "alleles.wmeta v2 unknown reserved flag bits: 0x{flags:02x}"
+            )));
+        }
         let variant_class = variant_class_from_u8(flags >> 4)?;
         let is_computed = (flags & FLAG_COMPUTED_UID) != 0;
         let has_record_id = (flags & FLAG_HAS_RECORD_ID) != 0;
+        let has_svlen = (flags & FLAG_HAS_SVLEN) != 0;
         let computed_coord = if is_computed {
             let idx = usize::try_from(cur.read_varint_u64()?).unwrap_or(usize::MAX);
             Some(coords.get(idx).copied().ok_or_else(|| {
@@ -268,6 +276,11 @@ fn decode_v2_payload(
             let rlen = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
             let raw = cur.read_slice(rlen)?;
             Some(String::from_utf8_lossy(raw).into_owned())
+        } else {
+            None
+        };
+        let svlen = if has_svlen {
+            Some(i32::from_le_bytes(cur.read_array::<4>()?))
         } else {
             None
         };
@@ -298,7 +311,7 @@ fn decode_v2_payload(
             alt_bases,
             allele_uid,
             variant_class,
-            svlen: None,
+            svlen,
         });
     }
     Ok(out)
@@ -315,5 +328,68 @@ fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
         other => Err(CoreError::Codec(format!(
             "alleles.wmeta unknown VariantClass tag {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use warptile_core::wire::WireWriter;
+
+    #[test]
+    fn decode_v2_payload_reads_svlen_flag_and_rejects_reserved_bit() {
+        let coord = CoordSystemDigest::from_descriptor("GRCh38");
+        let ins_uid = AlleleUid::compute(
+            coord,
+            &LocusAnchor::Linear {
+                contig: ContigId(1),
+                pos_0based: 50_000,
+                ref_len: 1,
+            },
+            &AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"<INS>".to_vec(),
+            },
+        );
+        let mut w = WireWriter::new();
+        w.write_varint_u64(1);
+        w.write_raw(&coord.0);
+        // Entry 1: <INS> with exact UID + FLAG_HAS_SVLEN (0x04) = 500
+        w.write_varint_u64(1); // contig delta = 1
+        w.write_varint_u64(50_000); // pos delta
+        w.write_u8((2 << 4) | FLAG_HAS_SVLEN); // StructuralVariant | FLAG_HAS_SVLEN
+        w.write_raw(&ins_uid.to_bytes());
+        w.write_varint_u64(1);
+        w.write_raw(b"A");
+        w.write_varint_u64(5);
+        w.write_raw(b"<INS>");
+        w.write_i32(500);
+        // Entry 2: subsequent SNV with computed UID (verifies cursor alignment after svlen)
+        w.write_varint_u64(0);
+        w.write_varint_u64(100);
+        w.write_u8(FLAG_COMPUTED_UID);
+        w.write_varint_u64(0);
+        w.write_varint_u64(1);
+        w.write_raw(b"C");
+        w.write_varint_u64(1);
+        w.write_raw(b"T");
+
+        let sites = decode_v2_payload(w.as_slice(), 2).unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].svlen, Some(500));
+        assert_eq!(sites[0].alt_bases, b"<INS>");
+        assert_eq!(sites[1].pos_0based, 50_100);
+        assert_eq!(sites[1].ref_bases, b"C");
+        assert_eq!(sites[1].alt_bases, b"T");
+        assert_eq!(sites[1].svlen, None);
+
+        // Reserved bit 0x08 must be rejected.
+        let mut bad = WireWriter::new();
+        bad.write_varint_u64(0);
+        bad.write_varint_u64(1);
+        bad.write_varint_u64(10);
+        bad.write_u8(RESERVED_FLAGS_MASK);
+        assert!(decode_v2_payload(bad.as_slice(), 1).is_err());
     }
 }

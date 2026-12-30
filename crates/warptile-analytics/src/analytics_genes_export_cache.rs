@@ -58,16 +58,33 @@ pub fn format_export_variant_id(
     format!("{chrom}:{pos_1based}:{ref_allele}:{alt_allele}")
 }
 
-/// Clears inferred `Fact::Star` masks on structural variants (`span >= 50 bp`) during `gene-test`
-/// so overlapping giant `<DEL>` calls do not erase non-carriers of other SVs to missing (`#86.2`),
-/// while preserving `1/*` hemizygosity for SNVs and small indels.
-pub(crate) fn clear_sv_stars(site: &mut crate::analytics_sites::SiteGenotypes) {
+/// Disambiguates `base_id` within a gene block when two distinct [`AlleleUid`]s share identical
+/// `(chrom, pos, end, ref, alt)` (e.g. `SVCLAIM=D` vs `J`, `#86` M5).
+pub(super) fn disambiguate_variant_id(
+    base_id: String,
+    uid: &AlleleUid,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> String {
+    if seen.insert(base_id.clone()) {
+        return base_id;
+    }
+    let d = uid.vrs_digest;
+    let candidate = format!("{base_id}#{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]);
+    seen.insert(candidate.clone());
+    candidate
+}
+
+/// Clears inferred `Fact::Star` masks on structural variants (`span >= 50 bp` or `|svlen| >= 50`)
+/// during `gene-test` so overlapping giant `<DEL>` calls do not erase non-carriers of other SVs
+/// to missing (`#86.2`, M5), while preserving `1/*` hemizygosity for SNVs and small indels.
+pub(crate) fn clear_sv_stars(site: &mut crate::analytics_sites::SiteGenotypes, svlen: Option<i32>) {
     if !site.star.is_empty()
-        && site
-            .uid
-            .as_ref()
-            .and_then(allele_linear_locus)
-            .is_some_and(|(_, _, span)| span >= 50)
+        && (svlen.is_some_and(|l| l.unsigned_abs() >= 50)
+            || site
+                .uid
+                .as_ref()
+                .and_then(allele_linear_locus)
+                .is_some_and(|(_, _, span)| span >= 50))
     {
         site.star.clear();
     }

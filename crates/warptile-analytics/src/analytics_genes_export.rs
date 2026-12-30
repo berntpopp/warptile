@@ -16,8 +16,8 @@ use warptile_catalog::engine::WarptileEngine;
 
 #[path = "analytics_genes_export_cache.rs"]
 mod cache;
-use self::cache::CachedExportAllele;
 pub(super) use self::cache::clear_sv_stars;
+use self::cache::{CachedExportAllele, disambiguate_variant_id};
 pub use self::cache::{GeneExportCache, format_export_variant_id};
 
 /// Variant metadata `(chrom, ref_allele, alt_allele)` used when exporting federated summaries.
@@ -142,13 +142,14 @@ impl GenePlan {
         let mut uids: Vec<AlleleUid> = Vec::new();
         let mut variants: Vec<VariantSummary> = Vec::new();
         let mut qc_dropped_variants: Vec<String> = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
         let mut max_haploid = 0_u64;
         for &idx in set {
             let allele = *alleles.get(idx)?;
             let &(chrom, ref_a, alt_a) = labels.get(idx)?;
             let svlen = svlens.get(idx).copied().flatten();
             let pos_1based = allele.pos_0based.saturating_add(1);
-            let variant_id = format_export_variant_id(
+            let base_id = format_export_variant_id(
                 chrom,
                 allele.pos_0based,
                 ref_a,
@@ -156,6 +157,7 @@ impl GenePlan {
                 &allele.allele_uid,
                 svlen,
             );
+            let variant_id = disambiguate_variant_id(base_id, &allele.allele_uid, &mut seen_ids);
             let entry = cache.get_or_compute_allele(fitted_id, &fitted, allele, options);
             let CachedExportAllele::Ready {
                 marker,

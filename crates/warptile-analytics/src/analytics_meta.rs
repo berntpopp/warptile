@@ -45,14 +45,17 @@ pub(crate) enum SvSpanKey {
     InsLen(u32),
 }
 
-/// Canonical normalized variant key `(plain_chrom, pos_1based, span, ref_upper, alt_upper)`.
+/// Canonical normalized variant key `(plain_chrom, pos_1based, span, ref_upper, alt_upper, disambig)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VariantKey {
-    chrom: String,
-    pos_1based: u32,
-    span: SvSpanKey,
-    ref_allele: String,
-    alt_allele: String,
+    pub(super) chrom: String,
+    pub(super) pos_1based: u32,
+    pub(super) span: SvSpanKey,
+    pub(super) ref_allele: String,
+    pub(super) alt_allele: String,
+    /// Optional `#<hex>` disambiguator for distinct `AlleleUid`s sharing identical coordinates
+    /// (e.g. `SVCLAIM=D` vs `J` at the exact same `(chrom, pos, end, ref, alt)`, `#86` M5).
+    pub(super) disambig: Option<String>,
 }
 
 impl VariantKey {
@@ -62,6 +65,7 @@ impl VariantKey {
         span: SvSpanKey,
         ref_a: &str,
         alt_a: &str,
+        disambig: Option<String>,
     ) -> Self {
         let plain = chrom
             .strip_prefix("chr")
@@ -73,29 +77,50 @@ impl VariantKey {
             span,
             ref_allele: ref_a.to_ascii_uppercase(),
             alt_allele: alt_a.to_ascii_uppercase(),
+            disambig,
         }
     }
 
-    /// Builds a [`VariantKey`] from a [`VariantSummary`], extracting any `pos-end` or `pos+svlen`
-    /// span discriminator embedded in `variant_id` while staying compatible with legacy
-    /// `chrom:pos:ref:alt` files (`#86.1`).
-    pub(crate) fn from_summary(v: &VariantSummary) -> Self {
-        let span = parse_pos_token_span(v.variant_id.split(':').nth(1).unwrap_or(""));
-        Self::with_span(&v.chrom, v.pos_1based, span, &v.ref_allele, &v.alt_allele)
+    /// Base locus key `(plain_chrom, pos_1based, ref_upper, alt_upper)` without span or disambiguator.
+    pub(super) fn base_key(&self) -> (&str, u32, &str, &str) {
+        (
+            self.chrom.as_str(),
+            self.pos_1based,
+            self.ref_allele.as_str(),
+            self.alt_allele.as_str(),
+        )
     }
 
-    /// Parses a `VARIANT_ID` (`chrom:pos[:ref:alt]`, `chrom:pos-end:ref:alt`, or
-    /// `chrom:pos+svlen:ref:<INS>`) into a [`VariantKey`], supporting colons inside symbolic ALTs
-    /// such as `<DUP:TANDEM>`.
+    /// Builds a [`VariantKey`] from a [`VariantSummary`], extracting any `pos-end`, `pos+svlen`,
+    /// or `#<hex>` disambiguator embedded in `variant_id` while staying compatible with legacy
+    /// `chrom:pos:ref:alt` files (`#86.1`, M5).
+    pub(crate) fn from_summary(v: &VariantSummary) -> Self {
+        let (core_id, disambig) = split_disambig(&v.variant_id);
+        let span = parse_pos_token_span(core_id.split(':').nth(1).unwrap_or(""));
+        Self::with_span(
+            &v.chrom,
+            v.pos_1based,
+            span,
+            &v.ref_allele,
+            &v.alt_allele,
+            disambig,
+        )
+    }
+
+    /// Parses a `VARIANT_ID` (`chrom:pos:ref:alt`, `chrom:pos-end:ref:alt`, or
+    /// `chrom:pos+svlen:ref:<INS>`, with optional `#<hex>` suffix) into a [`VariantKey`],
+    /// supporting colons inside symbolic ALTs such as `<DUP:TANDEM>`.
     pub(crate) fn parse_variant_id(vid: &str) -> Option<Self> {
-        let mut parts = vid.splitn(4, ':');
+        let (core_id, disambig) = split_disambig(vid);
+        let mut parts = core_id.splitn(4, ':');
         let (ch, pos_s, r, a) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
         let (pos, span) = parse_pos_and_span(pos_s)?;
-        Some(Self::with_span(ch, pos, span, r, a))
+        Some(Self::with_span(ch, pos, span, r, a, disambig))
     }
 
     fn is_snv(&self) -> bool {
         self.span == SvSpanKey::None
+            && self.disambig.is_none()
             && self.ref_allele.len() == 1
             && self.alt_allele.len() == 1
             && self.ref_allele != self.alt_allele
@@ -119,7 +144,15 @@ impl VariantKey {
             span: self.span,
             ref_allele: self.alt_allele.clone(),
             alt_allele: self.ref_allele.clone(),
+            disambig: self.disambig.clone(),
         }
+    }
+}
+
+fn split_disambig(vid: &str) -> (&str, Option<String>) {
+    match vid.rsplit_once('#') {
+        Some((head, tail)) if !tail.is_empty() => (head, Some(tail.to_owned())),
+        _ => (vid, None),
     }
 }
 
@@ -388,10 +421,6 @@ pub fn meta_analyze_gene_checked(
     };
 
     let cohort_ans = accumulate_cohort_sizes(summaries, &mut out);
-    if options.mode == MetaGeneMode::GeneBurden {
-        score_meta_gene_burden(summaries, &cohort_ans, options, &mut out)?;
-        return Ok(Some(out));
-    }
     let (track_union, track_scales) = build_track_union(summaries);
     let (kept, cohort_maps) =
         pool_and_validate_variants(summaries, &cohort_ans, &track_union, options.max_af)?;
@@ -401,6 +430,10 @@ pub fn meta_analyze_gene_checked(
             first.gene,
             kept.len()
         )));
+    }
+    if options.mode == MetaGeneMode::GeneBurden {
+        score_meta_gene_burden(summaries, &kept, &cohort_maps, &mut out)?;
+        return Ok(Some(out));
     }
     out.alleles = u64::try_from(kept.len()).unwrap_or(u64::MAX);
     if kept.is_empty() {

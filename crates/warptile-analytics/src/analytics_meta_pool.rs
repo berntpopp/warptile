@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use warptile_core::CoreError;
 
 use super::{
-    CohortVariantMap, GeneSummary, MetaGeneResult, MetaVariant, VariantKey, VariantSummary,
+    CohortVariantMap, GeneSummary, MetaGeneResult, MetaVariant, SvSpanKey, VariantKey,
+    VariantSummary,
 };
 use crate::analytics::u64_to_f64;
 use crate::analytics_staar::AnnotationScale;
@@ -92,6 +93,52 @@ pub(super) fn pool_and_validate_variants(
     let mut pooled: BTreeMap<VariantKey, MetaVariant> = BTreeMap::new();
     let mut cohort_maps: Vec<CohortVariantMap> = Vec::with_capacity(n_cohorts);
 
+    // Collect observed non-empty SV spans per `(plain_chrom, pos, ref, alt)` across all cohorts
+    // so legacy v0.6.1 (`SvSpanKey::None`) summaries match a unique v0.6.2 span cleanly and fail
+    // with a clear error when ambiguous (`#86` M4).
+    let mut known_spans: BTreeMap<(String, u32, String, String), BTreeSet<SvSpanKey>> =
+        BTreeMap::new();
+    for summary in summaries {
+        for v in &summary.variants {
+            let key = VariantKey::from_summary(v);
+            if key.span != SvSpanKey::None {
+                let (chrom, pos, ref_a, alt_a) = key.base_key();
+                known_spans
+                    .entry((chrom.to_owned(), pos, ref_a.to_owned(), alt_a.to_owned()))
+                    .or_default()
+                    .insert(key.span);
+            }
+        }
+    }
+    let resolve_legacy_span =
+        |mut key: VariantKey, vid: &str, gene: &str| -> Result<VariantKey, CoreError> {
+            if key.span != SvSpanKey::None {
+                return Ok(key);
+            }
+            let base = (
+                key.chrom.clone(),
+                key.pos_1based,
+                key.ref_allele.clone(),
+                key.alt_allele.clone(),
+            );
+            if let Some(spans) = known_spans.get(&base) {
+                if spans.len() == 1
+                    && let Some(&only_span) = spans.iter().next()
+                {
+                    key.span = only_span;
+                } else if spans.len() > 1 {
+                    return Err(CoreError::Codec(format!(
+                        "legacy variant_id {vid} in gene {gene} is ambiguous across {} distinct \
+                         SV spans at {}:{}; re-export with v0.6.2+ or use --mode gene-burden",
+                        spans.len(),
+                        key.chrom,
+                        key.pos_1based
+                    )));
+                }
+            }
+            Ok(key)
+        };
+
     for (c_idx, summary) in summaries.iter().enumerate() {
         let mut seen_in_cohort: BTreeSet<VariantKey> = BTreeSet::new();
         let mut vmap: CohortVariantMap = BTreeMap::new();
@@ -107,7 +154,8 @@ pub(super) fn pool_and_validate_variants(
                     v.variant_id, c_idx, v.ac, v.an, v.variance
                 )));
             }
-            let raw_key = VariantKey::from_summary(v);
+            let raw_key =
+                resolve_legacy_span(VariantKey::from_summary(v), &v.variant_id, &summary.gene)?;
             let (canon_key, sign) = raw_key.canonicalize();
             if !seen_in_cohort.insert(canon_key.clone()) {
                 return Err(CoreError::Codec(format!(
@@ -179,7 +227,11 @@ pub(super) fn pool_and_validate_variants(
         .map(|s| {
             s.qc_dropped_variants
                 .iter()
-                .filter_map(|vid| Some(VariantKey::parse_variant_id(vid)?.canonicalize().0))
+                .filter_map(|vid| {
+                    let parsed = VariantKey::parse_variant_id(vid)?;
+                    let resolved = resolve_legacy_span(parsed, vid, &s.gene).ok()?;
+                    Some(resolved.canonicalize().0)
+                })
                 .collect()
         })
         .collect();
