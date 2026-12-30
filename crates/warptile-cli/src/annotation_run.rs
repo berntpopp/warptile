@@ -286,6 +286,7 @@ pub(crate) fn write_sites_streaming(
         }
     }
     let header = "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the allele\">\n\
+         ##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length of the allele\">\n\
          ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of the allele\">\n\
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
     out.write_all(header.as_bytes()).map_err(io_err)?;
@@ -331,7 +332,7 @@ pub(crate) fn write_sites_streaming(
                     let kind = alt.trim_matches(['<', '>']);
                     let kind = kind.split(':').next().unwrap_or(kind);
                     let end = u64::from(site.pos_0based).saturating_add(span.into());
-                    match site.svlen.filter(|&len| len != 0) {
+                    match site.svlen.filter(|&len| span <= 1 && len != 0) {
                         Some(len) => format!("SVTYPE={kind};END={end};SVLEN={len}"),
                         None => format!("SVTYPE={kind};END={end}"),
                     }
