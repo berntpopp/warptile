@@ -186,9 +186,6 @@ pub(crate) fn run_single_pass_qc(
                     {
                         return Ok(());
                     }
-                    if options.skip_zero_carrier_sites && site.carriers.is_empty() {
-                        return Ok(());
-                    }
                     if let Some(prev) = pos_group.first()
                         && prev.pos != site.pos
                     {

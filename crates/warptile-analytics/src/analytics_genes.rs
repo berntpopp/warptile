@@ -35,32 +35,20 @@ mod staar;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent gene-test feature toggles"
+    reason = "independent gene-test toggles"
 )]
 pub struct GeneTestOptions {
-    /// Alleles with at most this many copies are collapsed into one marker for SKAT and ACAT-V.
     pub collapse_copies: u64,
-    /// Markers are weighted by the Beta density with these parameters at their frequency. The
-    /// default gives rarer alleles more weight; `[1, 1]` weights all alike.
     pub weights: [f64; 2],
-    /// Smallest part of the subjects, for case-control traits of each group, with a genotype.
     pub min_call_rate: f64,
-    /// Largest difference of that part between cases and controls.
     pub max_call_rate_difference: f64,
-    /// Corrects for the distribution of traits that are far from normal, such as those with few
-    /// cases.
     pub calibrate: bool,
-    /// Whether to calculate SKAT-O.
     pub skat_o: bool,
-    /// Whether to test the burdens of all sets of a gene together, for quantitative traits.
     pub sbat: bool,
-    /// Use fast logistic CGF Saddlepoint Approximation (`SPA`) for binary marker calibration.
     #[serde(default)]
     pub spa: bool,
-    /// Recessive / compound-het biallelic burden collapse (`hom | hemi | >=2 alleles`).
     #[serde(default)]
     pub recessive_compound_het: bool,
-    /// Compute multi-annotation `STAAR-O` omnibus test.
     #[serde(default)]
     pub staar_o: bool,
 }
@@ -250,9 +238,9 @@ pub(crate) fn gene_alleles(
     let ctx = engine.query_context();
     let phased_hets = engine.leaving_tile_cache(window, || {
         for_each_site(ctx, &plan.index, window, &request, |site| {
-            let copies = |subject: u32| {
-                let id = plan.index.subjects.get(usize::try_from(subject).ok()?)?;
-                Some((subject, expected_copies(ctx, window, site.pos, *id)))
+            let copies = |s: u32| {
+                let id = plan.index.subjects.get(usize::try_from(s).ok()?)?;
+                Some((s, expected_copies(ctx, window, site.pos, *id)))
             };
             out.extend(GeneAllele::new(site, copies));
             Ok(())
@@ -282,15 +270,28 @@ impl GeneAllele {
     /// Frequency among the tested subjects of the plan with a genotype (`#82.1`).
     #[must_use]
     pub fn frequency(&self, plan: &GenePlan) -> f64 {
+        let tested_n: usize = match plan.traits.as_slice() {
+            [] => plan.index.subjects.len(),
+            [only] => {
+                usize::try_from(only.cases.saturating_add(only.controls)).unwrap_or(usize::MAX)
+            }
+            [first, rest @ ..] => (0..first.everyone.len())
+                .map(|w| {
+                    let bits = rest
+                        .iter()
+                        .fold(first.everyone.get(w).copied().unwrap_or(0), |acc, t| {
+                            acc | t.everyone.get(w).copied().unwrap_or(0)
+                        });
+                    usize::try_from(bits.count_ones()).unwrap_or(0)
+                })
+                .sum(),
+        };
         let ok = |s: u32| plan.traits.is_empty() || plan.traits.iter().any(|t| t.y(s).is_some());
-        let n = (0..plan.index.subjects.len())
-            .filter(|&i| u32::try_from(i).is_ok_and(ok))
-            .count();
         let miss = self.missing.iter().filter(|m| ok(m.0)).count();
         let abs = self.absent.iter().filter(|&&s| ok(s)).count();
         let hap = self.haploid.iter().filter(|&&s| ok(s)).count();
-        let num = n
-            .saturating_sub(miss + abs)
+        let num = tested_n
+            .saturating_sub(miss.saturating_add(abs))
             .saturating_mul(2)
             .saturating_sub(hap);
         let ac: u64 = self

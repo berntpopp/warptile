@@ -38,6 +38,7 @@ pub fn query_mode(args: &QueryArgs) -> Result<QueryModeArg, CoreError> {
     for (option, given) in [
         ("--annotation", args.annotation.is_some()),
         ("--where", has_filter),
+        ("--min-depth", args.min_depth.is_some()),
     ] {
         if given && mode != QueryModeArg::Summary {
             return Err(CoreError::Codec(format!("{option} needs --mode summary")));
@@ -494,6 +495,7 @@ fn run_region_summary(
                 Some(list) => list.clone(),
                 None => engine.live_subjects(None)?,
             };
+            let _ = crate::cmd_coverage::depth_filter(meta, d, everyone.iter().copied())?;
             Some(Tested {
                 everyone,
                 by_status: None,

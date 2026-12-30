@@ -135,6 +135,7 @@ impl QcScanState<'_> {
                         .collect();
                     let mut max_diff: Option<f64> = None;
                     let mut min_p: Option<f64> = None;
+                    let mut n_pairs = 0_u64;
                     for i in 0..n_groups {
                         let ci = g_called.get(i).copied().unwrap_or(0);
                         let mi = g_miss.get(i).copied().unwrap_or(0);
@@ -148,6 +149,7 @@ impl QcScanState<'_> {
                             if cj.saturating_add(mj) == 0 {
                                 continue;
                             }
+                            n_pairs = n_pairs.saturating_add(1);
                             let rj = rates.get(j).copied().unwrap_or(f64::NAN);
                             let diff = (ri - rj).abs();
                             max_diff = Some(max_diff.map_or(diff, |prev| prev.max(diff)));
@@ -155,7 +157,14 @@ impl QcScanState<'_> {
                             min_p = Some(min_p.map_or(p, |prev| prev.min(p)));
                         }
                     }
-                    (rates, max_diff, min_p)
+                    let corr_p = min_p.map(|p| {
+                        if n_pairs > 1 {
+                            (p * f64_u64(n_pairs)).min(1.0)
+                        } else {
+                            p
+                        }
+                    });
+                    (rates, max_diff, corr_p)
                 } else {
                     (Vec::new(), None, None)
                 };

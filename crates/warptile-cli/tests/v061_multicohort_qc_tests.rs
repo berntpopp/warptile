@@ -39,14 +39,19 @@ fn run_store_json(store: &str, cmd: &str, extra: &[&str]) -> Value {
     serde_json::from_str(&run_store(store, cmd, extra)).expect("valid JSON output")
 }
 
-fn init_and_ingest(store: &Path, vcf: &Path, samples_tsv: Option<&Path>) {
+fn init_and_ingest(store: &Path, vcf: &Path, samples_tsv: &Path) {
     let s = store.to_str().unwrap();
     run_store(s, "init", &["--coord-system", "GRCh38"]);
-    let mut args = vec!["--input", vcf.to_str().unwrap()];
-    if let Some(sp) = samples_tsv {
-        args.extend(["--samples", sp.to_str().unwrap()]);
-    }
-    run_store(s, "ingest", &args);
+    run_store(
+        s,
+        "ingest",
+        &[
+            "--input",
+            vcf.to_str().unwrap(),
+            "--samples",
+            samples_tsv.to_str().unwrap(),
+        ],
+    );
 }
 
 /// `#82.1`: In a 2-cohort store (200 total samples: 180 `big` + 20 `small`), a variant with
@@ -93,7 +98,6 @@ fn gene_test_max_af_uses_tested_subset_not_whole_store() {
         let _ = write!(vcf, "\t{name}");
     }
     vcf.push('\n');
-    // Variant 1: 3 hets in `small` (subset AF = 0.075; store AF = 0.0075).
     vcf.push_str("chr1\t10000\t.\tA\tG\t50\tPASS\t.\tGT:GQ");
     for i in 0..total {
         let gt = if (n_big..n_big + 3).contains(&i) {
@@ -104,7 +108,6 @@ fn gene_test_max_af_uses_tested_subset_not_whole_store() {
         let _ = write!(vcf, "\t{gt}");
     }
     vcf.push('\n');
-    // Variant 2: 1 het in `small` (subset AF = 0.025; store AF = 0.0025).
     vcf.push_str("chr1\t10100\t.\tC\tT\t50\tPASS\t.\tGT:GQ");
     for i in 0..total {
         let gt = if i == n_big + 5 { "0/1:40" } else { "0/0:40" };
@@ -113,7 +116,7 @@ fn gene_test_max_af_uses_tested_subset_not_whole_store() {
     vcf.push('\n');
     fs::write(&vcf_path, &vcf).unwrap();
 
-    init_and_ingest(&store, &vcf_path, Some(&samples_path));
+    init_and_ingest(&store, &vcf_path, &samples_path);
     let s = store.to_str().unwrap();
     let big_list = (0..n_big)
         .map(|i| format!("BIG_{i:03}"))
@@ -143,62 +146,38 @@ fn gene_test_max_af_uses_tested_subset_not_whole_store() {
     run_store(s, "annotate", &["--input", ann_path.to_str().unwrap()]);
 
     let ph = pheno_path.to_str().unwrap();
-    run_store(
-        s,
-        "gene-test",
-        &[
-            "--phenotypes",
-            ph,
-            "--samples",
-            "cohort == small",
-            "--max-af",
-            "0.05",
-            "--mask",
-            "lof=HIGH",
-            "--out",
-            out_005.to_str().unwrap(),
-        ],
-    );
-    let tsv_005 = fs::read_to_string(&out_005).unwrap();
-    let header: Vec<&str> = tsv_005.lines().next().unwrap().split('\t').collect();
-    let alleles_col = header.iter().position(|&c| c == "ALLELES").unwrap();
-    let lof_005 = tsv_005
-        .lines()
-        .find(|l| l.contains("GENEA") && l.contains("\tlof\t"))
-        .expect("GENEA lof row at max-af 0.05");
-    assert_eq!(
-        lof_005.split('\t').nth(alleles_col).unwrap(),
-        "1",
-        "variant with subset AF 0.075 leaked under --max-af 0.05: {tsv_005}"
-    );
-
-    run_store(
-        s,
-        "gene-test",
-        &[
-            "--phenotypes",
-            ph,
-            "--samples",
-            "cohort == small",
-            "--max-af",
-            "0.10",
-            "--mask",
-            "lof=HIGH",
-            "--out",
-            out_010.to_str().unwrap(),
-        ],
-    );
-    let tsv_010 = fs::read_to_string(&out_010).unwrap();
-    let lof_010 = tsv_010
-        .lines()
-        .find(|l| l.contains("GENEA") && l.contains("\tlof\t"))
-        .expect("GENEA lof row at max-af 0.10");
-    assert_eq!(lof_010.split('\t').nth(alleles_col).unwrap(), "2");
+    for (max_af, out, expected) in [
+        ("0.05", out_005.to_str().unwrap(), "1"),
+        ("0.10", out_010.to_str().unwrap(), "2"),
+    ] {
+        run_store(
+            s,
+            "gene-test",
+            &[
+                "--phenotypes",
+                ph,
+                "--samples",
+                "cohort == small",
+                "--max-af",
+                max_af,
+                "--mask",
+                "lof=HIGH",
+                "--out",
+                out,
+            ],
+        );
+        let tsv = fs::read_to_string(out).unwrap();
+        let header: Vec<&str> = tsv.lines().next().unwrap().split('\t').collect();
+        let alleles_col = header.iter().position(|&c| c == "ALLELES").unwrap();
+        let row = tsv
+            .lines()
+            .find(|l| l.contains("GENEA") && l.contains("\tlof\t"))
+            .unwrap();
+        assert_eq!(row.split('\t').nth(alleles_col).unwrap(), expected);
+    }
 }
 
-/// `#82.2`, `#82.3`, `#82.4`: Multi-cohort `--min-depth` propagation, operand-vs-operand &
-/// `abs(...)` `--where` expressions, `gwas` call-rate flags, `qc --group-by` Fisher differential
-/// missingness, and CLI/perf parity across `qc`/`stats`/`pca`/`ld`/`relatedness`/`query`/`export`.
+/// `#82.2`, `#82.3`, `#82.4` regressions.
 #[test]
 fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     let dir = tempfile::tempdir().unwrap();
@@ -271,7 +250,6 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
         let _ = write!(vcf, "\t{gt}");
     }
     vcf.push('\n');
-    // Extra common polymorphic sites at 400_000..440_000 (20x in both) for relatedness/PCA/LD.
     for k in 0..15_u32 {
         let pos = 400_000 + k * 2_000;
         let _ = write!(vcf, "chr1\t{pos}\t.\tA\tC\t50\tPASS\t.\tGT:GQ");
@@ -287,28 +265,12 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     }
     fs::write(&vcf_path, &vcf).unwrap();
 
-    init_and_ingest(&store, &vcf_path, Some(&samples_path));
+    init_and_ingest(&store, &vcf_path, &samples_path);
     let s = store.to_str().unwrap();
-    run_store(
-        s,
-        "samples",
-        &[
-            "--samples",
-            "G0,G1,G2,G3,G4,G5,G6,G7,G8,G9",
-            "--set",
-            "cohort=cohort_a",
-        ],
-    );
-    run_store(
-        s,
-        "samples",
-        &[
-            "--samples",
-            "S0,S1,S2,S3,S4,S5,S6,S7,S8,S9",
-            "--set",
-            "cohort=cohort_b",
-        ],
-    );
+    let g_all = "G0,G1,G2,G3,G4,G5,G6,G7,G8,G9";
+    let s_all = "S0,S1,S2,S3,S4,S5,S6,S7,S8,S9";
+    run_store(s, "samples", &["--samples", g_all, "--set", "cohort=cohort_a"]);
+    run_store(s, "samples", &["--samples", s_all, "--set", "cohort=cohort_b"]);
 
     fs::write(
         &cov_cohort_a_path,
@@ -323,18 +285,13 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
             "--input",
             cov_cohort_a_path.to_str().unwrap(),
             "--sample",
-            "G0,G1,G2,G3,G4,G5,G6,G7,G8,G9",
+            g_all,
         ],
     );
     run_store(
         s,
         "coverage",
-        &[
-            "--input",
-            cov_b_path.to_str().unwrap(),
-            "--sample",
-            "S0,S1,S2,S3,S4,S5,S6,S7,S8,S9",
-        ],
+        &["--input", cov_b_path.to_str().unwrap(), "--sample", s_all],
     );
 
     fs::write(&target_bed, "chr1\t90000\t450000\n").unwrap();
@@ -346,91 +303,54 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     );
     let excl = excl_bed.to_str().unwrap();
 
+    let q_summary = |start: &str, end: &str, extra: &[&str]| {
+        let mut a = vec![
+            "--mode",
+            "summary",
+            "--contig",
+            "chr1",
+            "--start",
+            start,
+            "--end",
+            end,
+            "--group",
+            "cohort_a=cohort == cohort_a",
+            "--group",
+            "cohort_b=cohort == cohort_b",
+        ];
+        a.extend_from_slice(extra);
+        run_store_json(s, "query", &a)["site_count"]
+            .as_u64()
+            .unwrap()
+    };
+
     // #82.2: `--min-depth 10` propagates to named cohort tag `callrate(cohort_a)` in `--where`.
-    let q_no_depth = run_store_json(
-        s,
-        "query",
-        &[
-            "--mode",
-            "summary",
-            "--contig",
-            "chr1",
-            "--start",
-            "299000",
-            "--end",
-            "301000",
-            "--group",
-            "cohort_a=cohort == cohort_a",
-            "--where",
-            "callrate(cohort_a) >= 0.9",
-        ],
+    assert_eq!(
+        q_summary("299000", "301000", &["--where", "callrate(cohort_a) >= 0.9"]),
+        1
     );
-    assert_eq!(q_no_depth["site_count"], 1);
-    let q_with_depth = run_store_json(
-        s,
-        "query",
-        &[
-            "--mode",
-            "summary",
-            "--contig",
-            "chr1",
-            "--start",
+    assert_eq!(
+        q_summary(
             "299000",
-            "--end",
             "301000",
-            "--group",
-            "cohort_a=cohort == cohort_a",
-            "--min-depth",
-            "10",
-            "--where",
-            "callrate(cohort_a) >= 0.9",
-        ],
+            &["--min-depth", "10", "--where", "callrate(cohort_a) >= 0.9"]
+        ),
+        0
     );
-    assert_eq!(q_with_depth["site_count"], 0);
 
     // #82.3a: operand-vs-operand `af(cohort_a) > af(cohort_b)` & `abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05`.
-    let q_af_cmp = run_store_json(
-        s,
-        "query",
-        &[
-            "--mode",
-            "summary",
-            "--contig",
-            "chr1",
-            "--start",
-            "90000",
-            "--end",
-            "310000",
-            "--group",
-            "cohort_a=cohort == cohort_a",
-            "--group",
-            "cohort_b=cohort == cohort_b",
-            "--where",
-            "af(cohort_a) > af(cohort_b)",
-        ],
+    assert_eq!(
+        q_summary("90000", "310000", &["--where", "af(cohort_a) > af(cohort_b)"]),
+        2
     );
-    assert_eq!(q_af_cmp["site_count"], 2);
-    let q_abs_diff = run_store_json(
-        s,
-        "query",
-        &[
-            "--mode",
-            "summary",
-            "--contig",
-            "chr1",
-            "--start",
+    assert_eq!(
+        q_summary(
             "90000",
-            "--end",
             "250000",
-            "--group",
-            "cohort_a=cohort == cohort_a",
-            "--group",
-            "cohort_b=cohort == cohort_b",
-            "--where",
-            "abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05",
-        ],
+            &["--where", "abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05"]
+        ),
+        1
     );
-    assert_eq!(q_abs_diff["site_count"], 1);
 
     // #82.3b: `gwas --min-call-rate` and `--max-call-rate-difference`.
     let gwas_out = dir.path().join("gwas_cc.tsv");
@@ -457,7 +377,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     );
     let gwas_tsv = fs::read_to_string(&gwas_out).unwrap();
     let gwas_rows: Vec<&str> = gwas_tsv.lines().skip(1).collect();
-    assert_eq!(gwas_rows.len(), 1, "gwas should exclude site 2: {gwas_tsv}");
+    assert_eq!(gwas_rows.len(), 1);
     assert!(gwas_rows[0].contains("\t100000\t"));
 
     // #82.3c: `qc --group-by cohort` Fisher differential missingness.
@@ -486,10 +406,10 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     assert!(site2["max_call_rate_diff"].as_f64().unwrap() > 0.7);
     assert!(site2["diff_miss_p"].as_f64().unwrap() < 0.005);
     let site_hdr = fs::read_to_string(&qc_sites).unwrap();
-    assert!(site_hdr.lines().next().unwrap().contains("CR_cohort_a"));
-    assert!(site_hdr.lines().next().unwrap().contains("DIFF_MISS_P"));
+    let hdr = site_hdr.lines().next().unwrap();
+    assert!(hdr.contains("CR_cohort_a") && hdr.contains("DIFF_MISS_P"));
 
-    // #82.4: CLI parity & subset perf.
+    // #82.4 + Audit #1: `qc --exclude-bed` excludes site 2; `qc --samples cohort_b` keeps zero-carrier site 3.
     let qc_excl = run_store_json(
         s,
         "qc",
@@ -515,8 +435,62 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
             "json",
         ],
     );
-    assert_eq!(qc_sub["summary"]["total_sites"], 0);
+    assert_eq!(qc_sub["summary"]["total_sites"], 1);
+    assert!((qc_sub["sites"][0]["call_rate"].as_f64().unwrap() - 1.0).abs() < 1e-9);
 
+    // Audit #2: reject `--min-depth` outside `--mode summary` in `warptile query`.
+    let bad_q = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args([
+            "query",
+            "--store",
+            s,
+            "--plaintext",
+            "--mode",
+            "carriers",
+            "--contig",
+            "chr1",
+            "--pos",
+            "100000",
+            "--min-depth",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_q.status.success());
+    assert!(String::from_utf8_lossy(&bad_q.stderr).contains("--min-depth needs --mode summary"));
+
+    // Audit #3: Bonferroni-corrected Fisher `DIFF_MISS_P` for K = 3 groups (`n_pairs = 3`).
+    run_store(s, "samples", &["--samples", g_all, "--set", "c3=g1"]);
+    run_store(
+        s,
+        "samples",
+        &["--samples", "S0,S1,S2,S3,S4", "--set", "c3=g2"],
+    );
+    run_store(
+        s,
+        "samples",
+        &["--samples", "S5,S6,S7,S8,S9", "--set", "c3=g3"],
+    );
+    let qc_k3 = run_store_json(
+        s,
+        "qc",
+        &[
+            "--group-by",
+            "c3",
+            "--regions",
+            "chr1:195000-205000",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(qc_k3["groups"].as_array().unwrap().len(), 3);
+    let p_k3 = qc_k3["sites"][0]["diff_miss_p"].as_f64().unwrap();
+    assert!(
+        (p_k3 - (3.0 / 3003.0)).abs() < 1e-6,
+        "expected Bonferroni 3/3003, got {p_k3}"
+    );
+
+    // #82.4: `stats`, `relatedness`, `pca`, `ld`, `export` parity.
     let stats_where = run_store_json(
         s,
         "stats",

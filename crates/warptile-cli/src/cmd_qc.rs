@@ -49,7 +49,6 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
 
     let modality = args.modality.map(ModalitySlot::from);
     let live = engine.live_subjects(modality)?;
-    let live_count = live.len();
     let chosen = chosen_samples(&args.samples, &args.filter.group, &engine, &mut meta)?;
     let subjects = match chosen {
         Some(mut list) => {
@@ -61,7 +60,6 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
     if subjects.is_empty() {
         return Err(CoreError::Codec("no live samples found for qc".to_owned()));
     }
-    let is_subset = subjects.len() < live_count;
 
     let region_filter = RegionFilter::parse_with_exclude(
         &args.regions,
@@ -154,7 +152,6 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         depth_filter: depth,
         subject_groups,
         group_names: group_names.clone(),
-        skip_zero_carrier_sites: is_subset,
     };
 
     // Stream REF/ALT bases per window on demand (never materializing the whole site index in RAM).

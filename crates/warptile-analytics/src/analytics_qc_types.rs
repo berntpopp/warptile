@@ -74,8 +74,6 @@ pub struct QcOptions {
     pub subject_groups: Option<Vec<Option<u32>>>,
     /// Ordered group names corresponding to `subject_groups`.
     pub group_names: Vec<String>,
-    /// Skip sites with zero carriers in the active subset (`--samples <subset>` fast path, `#82.4`).
-    pub skip_zero_carrier_sites: bool,
 }
 
 /// Per-sample QC metrics computed in one streaming scan.
