@@ -34,7 +34,7 @@ const RECORD_FILE: &str = ".shared.json";
 /// Files without any name of a person. Everything that is not listed here never leaves the machine
 /// unasked.
 const SHARED_FILES: [&str; 3] = [CONTIGS_FILE, ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE];
-const SHARED_DIRS: [&str; 9] = [
+const SHARED_DIRS: [&str; 8] = [
     PARTS_DIR,
     ANNOTATIONS_DIR,
     COVERAGE_DIR,
@@ -43,7 +43,6 @@ const SHARED_DIRS: [&str; 9] = [
     SITE_LISTS_DIR,
     SITE_NAMES_DIR,
     crate::cmd_tr::TR_DIR,
-    crate::cmd_meth::METH_DIR,
 ];
 /// Files that can hold the name of a person.
 const NAME_FILES: [&str; 6] = [

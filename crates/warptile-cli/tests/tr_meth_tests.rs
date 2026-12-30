@@ -371,14 +371,23 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
             .collect();
         assert!(!files.is_empty(), "expected shards in {}", dir.display());
         if sub == "meth" {
+            let v2_files: Vec<_> = files
+                .iter()
+                .filter(|f| f.file_name().unwrap().to_str().unwrap() != "c0.wmeth")
+                .collect();
             assert!(
-                files
+                !v2_files.is_empty(),
+                "expected s<sid>.wmeth files: {files:?}"
+            );
+            assert!(
+                v2_files
                     .iter()
-                    .all(|f| f.file_name().unwrap().to_str().unwrap().contains("_s")),
-                "meth shards must be per-(contig, subject): {files:?}"
+                    .all(|f| f.file_name().unwrap().to_str().unwrap().starts_with('s')),
+                "meth shards must be per-person s<sid>.wmeth: {files:?}"
             );
         }
         for f in files {
+            let name = f.file_name().unwrap().to_str().unwrap();
             let bytes = fs::read(&f).unwrap();
             if sub == "tr" {
                 assert!(
@@ -387,6 +396,21 @@ chrX\t147912010\t147912011\tm\t20\t+\t147912010\t147912011\t255,0,0\t20\t85.00\t
                     "TR shard {} must be WTRG v2 per-chunk AEAD encrypted",
                     f.display()
                 );
+            } else if sub == "meth" {
+                assert!(
+                    bytes.starts_with(b"WMTH\x02\x00\x00\x00"),
+                    "meth file {} must be WMTHv2 (or v2 sentinel)",
+                    f.display()
+                );
+                if name != "c0.wmeth" {
+                    let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    assert_ne!(
+                        flags & 1,
+                        0,
+                        "WMTHv2 file {} must be encrypted",
+                        f.display()
+                    );
+                }
             } else {
                 assert!(
                     bytes.starts_with(b"WTCE\x01\x00\x00\x00"),

@@ -2,7 +2,7 @@
 //! `pb-CpG-tools`) parser for [`MethCatalog`].
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Cursor, Read as _};
+use std::io::Read as _;
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, GlobalSubjectId};
@@ -245,194 +245,6 @@ fn decompress_bounded(compressed: &[u8], label: &str) -> Result<Vec<u8>, CoreErr
     Ok(raw)
 }
 
-/// Parses a `modkit` (11-18 col, tab or whitespace, including `m,CG,0`) or `pb-CpG-tools` (9-col)
-/// `bedMethyl` string into [`MethSampleTrack`]s.
-///
-/// # Errors
-/// Returns [`CoreError::Codec`] on malformed lines or if zero rows match.
-pub fn parse_bedmethyl(
-    text: &str,
-    sample_name: &str,
-    subject_id: GlobalSubjectId,
-    haplotype: HaplotypeTrack,
-    only_mod: Option<MethModKind>,
-    min_cov: u16,
-) -> Result<Vec<MethSampleTrack>, CoreError> {
-    parse_bedmethyl_reader(
-        Cursor::new(text.as_bytes()),
-        sample_name,
-        subject_id,
-        haplotype,
-        only_mod,
-        min_cov,
-        &|_| Ok(()),
-    )
-}
-
-/// Streams a `modkit` or `pb-CpG-tools` `bedMethyl` file line by line without loading the whole
-/// file into memory. Validates contigs via `validate_contig` and fails if 0 rows match.
-///
-/// # Errors
-/// Returns I/O, [`CoreError::Codec`], or contig validation errors.
-pub fn parse_bedmethyl_reader<R: BufRead>(
-    mut reader: R,
-    sample_name: &str,
-    subject_id: GlobalSubjectId,
-    haplotype: HaplotypeTrack,
-    only_mod: Option<MethModKind>,
-    min_cov: u16,
-    validate_contig: &dyn Fn(&str) -> Result<(), CoreError>,
-) -> Result<Vec<MethSampleTrack>, CoreError> {
-    let mut by_kind: BTreeMap<MethModKind, BTreeMap<String, Vec<MethSite>>> = BTreeMap::new();
-    let mut buf = String::new();
-    let mut line_no = 0_usize;
-    let mut matched_rows = 0_usize;
-
-    loop {
-        buf.clear();
-        let n = reader
-            .read_line(&mut buf)
-            .map_err(|e| CoreError::Storage(format!("read bedMethyl: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        line_no = line_no.saturating_add(1);
-        let trimmed = buf.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track ") {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        let (chrom, pos_0based, mod_kind, valid_cov, mod_bps) =
-            if let Some(parsed) = parse_pbcpg_9col(&cols, line_no)? {
-                parsed
-            } else if cols.len() >= 11 {
-                let chrom = cols.first().copied().unwrap_or_default();
-                let pos_0based =
-                    cols.get(1)
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .ok_or_else(|| {
-                            CoreError::Codec(format!("bedMethyl line {line_no}: invalid start"))
-                        })?;
-                let code = cols.get(3).copied().unwrap_or_default();
-                let Some(mod_kind) = MethModKind::from_bedmethyl_code(code) else {
-                    continue;
-                };
-                let cov_u32 = cols
-                    .get(9)
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .or_else(|| cols.get(4).and_then(|s| s.parse::<u32>().ok()))
-                    .ok_or_else(|| {
-                        CoreError::Codec(format!("bedMethyl line {line_no}: invalid Nvalid_cov"))
-                    })?;
-                let valid_cov = u16::try_from(cov_u32).unwrap_or(u16::MAX);
-                let pct = cols
-                    .get(10)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| {
-                        CoreError::Codec(format!(
-                            "bedMethyl line {line_no}: invalid fraction_modified"
-                        ))
-                    })?;
-                (chrom, pos_0based, mod_kind, valid_cov, pct_to_bps(pct))
-            } else {
-                return Err(CoreError::Codec(format!(
-                    "bedMethyl line {line_no}: expected 9-col pb-CpG-tools or >=11-col modkit \
-                     bedMethyl, got {} columns",
-                    cols.len()
-                )));
-            };
-
-        if only_mod.is_some_and(|wanted| wanted != mod_kind) {
-            continue;
-        }
-        validate_contig(chrom)?;
-        if valid_cov < min_cov {
-            continue;
-        }
-        matched_rows = matched_rows.saturating_add(1);
-        by_kind
-            .entry(mod_kind)
-            .or_default()
-            .entry(chrom.to_owned())
-            .or_default()
-            .push(MethSite {
-                pos_0based,
-                valid_cov,
-                mod_bps,
-            });
-    }
-
-    if matched_rows == 0 {
-        return Err(CoreError::Codec(
-            "bedMethyl input contained 0 matching CpG rows after filtering".to_owned(),
-        ));
-    }
-
-    let mut tracks = Vec::with_capacity(by_kind.len());
-    for (mod_kind, mut contigs) in by_kind {
-        for sites in contigs.values_mut() {
-            sites.sort_unstable_by_key(|s| s.pos_0based);
-            sites.dedup_by_key(|s| s.pos_0based);
-        }
-        tracks.push(MethSampleTrack {
-            subject_id,
-            sample_name: sample_name.to_owned(),
-            mod_kind,
-            haplotype,
-            contigs,
-        });
-    }
-    Ok(tracks)
-}
-
-type ParsedBedRow<'a> = (&'a str, u32, MethModKind, u16, u16);
-
-/// Parses 9-column `pb-CpG-tools` format:
-/// `chrom start end mod_score haplotype cov mod_count unmod_count ...` (`5mC`).
-fn parse_pbcpg_9col<'a>(
-    cols: &[&'a str],
-    line_no: usize,
-) -> Result<Option<ParsedBedRow<'a>>, CoreError> {
-    if cols.len() != 9 {
-        return Ok(None);
-    }
-    let Some(pct) = cols
-        .get(3)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-    else {
-        return Ok(None);
-    };
-    let Some(cov_u32) = cols.get(5).and_then(|s| s.parse::<u32>().ok()) else {
-        return Ok(None);
-    };
-    let chrom = cols.first().copied().unwrap_or_default();
-    let pos_0based = cols
-        .get(1)
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| CoreError::Codec(format!("pb-CpG-tools line {line_no}: invalid start")))?;
-    let valid_cov = u16::try_from(cov_u32).unwrap_or(u16::MAX);
-    Ok(Some((
-        chrom,
-        pos_0based,
-        MethModKind::M5mC,
-        valid_cov,
-        pct_to_bps(pct),
-    )))
-}
-
-fn pct_to_bps(pct: f64) -> u16 {
-    let bps_f = (pct.clamp(0.0, 100.0) * 100.0).round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped and rounded within 0..=10000"
-    )]
-    let out = (bps_f as u16).min(MAX_MOD_BPS);
-    out
-}
-
 fn len_u32(len: usize, context: &'static str) -> Result<u32, CoreError> {
     u32::try_from(len).map_err(|_| CoreError::IntegerOverflow { context })
 }
@@ -440,6 +252,7 @@ fn len_u32(len: usize, context: &'static str) -> Result<u32, CoreError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 mod tests {
+    use super::super::parse_bedmethyl;
     use super::*;
     use crate::analytics_meth::{MethQueryOptions, MethRegion};
 

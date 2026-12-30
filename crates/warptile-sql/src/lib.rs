@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod provider_genotypes;
+pub mod provider_meth;
 mod provider_repeats;
 mod provider_tables;
 mod provider_variants;
@@ -32,6 +33,10 @@ use datafusion::prelude::{SQLOptions, SessionContext};
 use warptile_core::CoreError;
 
 pub use provider_genotypes::GenotypesTableProvider;
+pub use provider_meth::{
+    MethylationSitesTableProvider, MethylationTableProvider, methylation_schema,
+    methylation_sites_schema, register_meth_tables,
+};
 pub use provider_repeats::RepeatsTableProvider;
 pub use provider_tables::{AnnotationsTableProvider, SubjectsTableProvider};
 pub use provider_variants::VariantsTableProvider;
@@ -118,6 +123,12 @@ impl WarptileSqlSession {
         register(
             "repeats",
             Arc::new(RepeatsTableProvider::new(Arc::clone(&store))),
+        )?;
+        register_meth_tables(
+            &ctx,
+            Arc::clone(&store),
+            store.meta_dir().map(std::path::Path::to_path_buf),
+            store.keyring().cloned(),
         )?;
         Ok(Self { ctx, store })
     }

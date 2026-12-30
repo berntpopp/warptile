@@ -143,9 +143,12 @@ pub use analytics_meta::{
     meta_analyze_gene, meta_analyze_gene_checked,
 };
 pub use analytics_meth::{
-    HaplotypeTrack, MAGIC_METH_V1, MethCatalog, MethModKind, MethQueryOptions, MethRegion,
-    MethRegionSummary, MethSampleTrack, MethSite, MethTrackKey, TrackRegionStats, parse_bedmethyl,
-    parse_bedmethyl_reader,
+    BedMethylParseOptions, HaplotypeTrack, MAGIC_METH_V1, MethAssocOptions, MethAssocReport,
+    MethAssocRow, MethAssocScale, MethCatalog, MethModKind, MethQueryOptions, MethRegion,
+    MethRegionSummary, MethSampleTrack, MethSite, MethSubjectCounts, MethTrackKey, ParsedMethSite,
+    ParsedMethTrack, TrackRegionStats, compute_lambda_gc, fwl_ols_hc3, parse_bedmethyl,
+    parse_bedmethyl_exact_reader, parse_bedmethyl_reader, parse_bedmethyl_reader_with_options,
+    parse_bedmethyl_with_options, run_meth_assoc,
 };
 pub use analytics_model::GeneticModel;
 pub use analytics_pca::{Pca, PcaLoadings, PcaOptions};

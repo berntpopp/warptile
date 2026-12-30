@@ -273,6 +273,7 @@ async fn async_main() -> ExitCode {
         },
         Command::Meth(args) => match &args.command {
             cmd_meth::MethCommand::Query(q) => output::is_stdout(&q.out),
+            cmd_meth::MethCommand::Assoc(a) => output::is_stdout(&a.out),
             cmd_meth::MethCommand::Ingest(_) => false,
         },
         Command::Samples(args) => args.out.as_deref().is_some_and(output::is_stdout),

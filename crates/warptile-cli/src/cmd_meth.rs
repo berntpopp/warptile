@@ -1,46 +1,56 @@
-//! `warptile meth`: haplotype-resolved `bedMethyl` `5mC` / `5hmC` ingestion & region queries.
+//! `warptile meth`: haplotype-resolved `bedMethyl` `5mC` / `5hmC` ingestion (`WMTH\x02` 1 file
+//! per person), `O(1)` region queries + 11-column `bedMethyl` export, and `meth assoc`.
 //!
-//! Sharded per `(contig, subject)` under `warptile_meta/meth/c<cid>_s<sid>.wmeth` for `O(1)`
-//! per-sample ingest and targeted contig/subject queries, written under the store write lock with
-//! `0600` permissions, zero persisted patient names, store-keyring AEAD encryption when enabled,
-//! and full GDPR subject erasure support (retaining set-aside callsets).
+//! Writes `warptile_meta/meth/s<sid>.wmeth` (`WMTH\x02`) + a `c0.wmeth` fail-closed v0.5 GDPR
+//! guard sentinel under the store write lock with `0600` permissions, zero persisted patient names,
+//! per-block subject-key AEAD encryption when enabled, and full legacy `WMTH\x01` read compat.
+
+#[path = "cmd_meth_assoc.rs"]
+mod assoc;
+#[path = "cmd_meth_query.rs"]
+mod query;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Args, Subcommand, ValueEnum};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use warptile_analytics::{
-    HaplotypeTrack, MethCatalog, MethModKind, MethQueryOptions, MethRegion, MethSampleTrack,
-    parse_bedmethyl_reader,
+    BedMethylParseOptions, HaplotypeTrack, MethCatalog, MethModKind, ParsedMethTrack,
+    parse_bedmethyl_exact_reader,
 };
 use warptile_capsule::FileEnvelopeKeyring;
-use warptile_core::{ContigId, CoreError, GlobalSubjectId, SexKaryotype};
+use warptile_core::{CoreError, EnvelopeCryptor, GlobalSubjectId};
+use warptile_io::meth_v2::{
+    METH_V2_SENTINEL_NAME, MethFileKind, MethV2Haplotype, MethV2Metadata, MethV2ModKind,
+    MethV2Reader, MethV2Site, MethV2SubjectData, list_meth_files, v2_sentinel_bytes,
+};
 
 use crate::args::StoreAccessArgs;
 use crate::cmd_analytics::finish;
-use crate::cmd_relatedness::{name_of, write_file};
 use crate::cmd_tr::{
-    atomic_write_private_bytes, meta_root, open_buf_reader, open_sidecar, parse_region_1based,
-    seal_sidecar,
+    atomic_write_private_bytes, meta_root, open_buf_reader, open_sidecar, seal_sidecar,
 };
 use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_lock::sync_dir;
 use crate::store_meta::StoreMeta;
-use crate::store_open::{open_store_for_read, open_store_for_write};
+use crate::store_open::open_store_for_write;
 
-/// Subdirectory under `warptile_meta/` holding per-contig `.wmeth` shards.
+pub use assoc::MethAssocArgs;
+pub(crate) use query::{load_region_v2_and_legacy, parse_bed_regions};
+
+/// Subdirectory under `warptile_meta/` holding `.wmeth` files.
 pub(crate) const METH_DIR: &str = "meth";
 
-/// Arguments for `warptile meth` (haplotype-resolved `5mC`/`5hmC` `bedMethyl` tracks).
+/// Arguments for `warptile meth`.
 #[derive(Debug, Args)]
 pub struct MethArgs {
-    /// Subcommand for methylation track ingestion and region queries.
+    /// Subcommand for methylation track ingestion, queries, and association.
     #[command(subcommand)]
     pub command: MethCommand,
 }
@@ -48,29 +58,35 @@ pub struct MethArgs {
 /// Subcommands of `warptile meth`.
 #[derive(Debug, Subcommand)]
 pub enum MethCommand {
-    /// Ingest a `modkit` / `pb-CpG-tools` `bedMethyl` track (plain or `.gz`) for a sample.
+    /// Ingest `modkit` / `pb-CpG-tools` `bedMethyl` track(s) into `WMTH\x02` (`s<sid>.wmeth`).
     Ingest(MethIngestArgs),
-    /// Query `5mC`/`5hmC` levels, shared-CpG Fisher ASM, and cohort epi-outliers.
+    /// Query `5mC`/`5hmC` levels, shared-CpG Fisher ASM, epi-outliers, or 11-col `bedMethyl`.
     Query(MethQueryArgs),
+    /// Run methylation-as-outcome FWL OLS + HC3 association (`beta` / `M-value ~ trait + covars`).
+    Assoc(MethAssocArgs),
 }
 
 /// CLI haplotype selector for `warptile meth ingest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HaplotypeArg {
-    /// Combined / unphased reads.
-    Unphased,
+    /// Combined all-reads track (alias: `unphased`).
+    #[value(alias = "unphased")]
+    Combined,
     /// Haplotype 1 (`HP1`).
     Hap1,
     /// Haplotype 2 (`HP2`).
     Hap2,
+    /// Reads lacking an `HP` tag (`modkit --partition-tag HP` ungrouped; disjoint from `HP1`/`HP2`).
+    Unassigned,
 }
 
 impl From<HaplotypeArg> for HaplotypeTrack {
     fn from(v: HaplotypeArg) -> Self {
         match v {
-            HaplotypeArg::Unphased => Self::Unphased,
+            HaplotypeArg::Combined => Self::Unphased,
             HaplotypeArg::Hap1 => Self::Hap1,
             HaplotypeArg::Hap2 => Self::Hap2,
+            HaplotypeArg::Unassigned => Self::Unassigned,
         }
     }
 }
@@ -93,6 +109,16 @@ impl From<ModKindArg> for MethModKind {
     }
 }
 
+/// Output format for `warptile meth query`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum MethFormatArg {
+    /// Region summary TSV (default).
+    #[default]
+    Tsv,
+    /// 11-column ENCODE/`modkit` `bedMethyl` site export.
+    Bedmethyl,
+}
+
 /// Arguments for `warptile meth ingest`.
 #[derive(Debug, Args)]
 pub struct MethIngestArgs {
@@ -100,13 +126,21 @@ pub struct MethIngestArgs {
     #[command(flatten)]
     pub access: StoreAccessArgs,
     /// Input `bedMethyl` file (plain text or `.gz`).
-    #[arg(long, value_name = "BEDMETHYL")]
-    pub input: PathBuf,
-    /// Sample name associated with this track (must be registered in the store).
-    #[arg(long)]
-    pub sample: String,
-    /// Haplotype partition (`unphased`, `hap1`, or `hap2`).
-    #[arg(long, value_enum, default_value_t = HaplotypeArg::Unphased)]
+    #[arg(
+        long,
+        value_name = "BEDMETHYL",
+        conflicts_with = "input_list",
+        required_unless_present = "input_list"
+    )]
+    pub input: Option<PathBuf>,
+    /// Batch TSV (`sample\thaplotype\tpath`) for parallel per-sample single-write ingest.
+    #[arg(long, value_name = "TSV", conflicts_with = "input")]
+    pub input_list: Option<PathBuf>,
+    /// Sample name associated with `--input` (must be registered in the store).
+    #[arg(long, required_unless_present = "input_list")]
+    pub sample: Option<String>,
+    /// Haplotype partition (`combined`/`unphased`, `hap1`, `hap2`, or `unassigned`).
+    #[arg(long, value_enum, default_value_t = HaplotypeArg::Combined)]
     pub haplotype: HaplotypeArg,
     /// Optional filter to ingest only `5mC` or `5hmC` rows (default: ingest both).
     #[arg(long, value_enum)]
@@ -114,6 +148,18 @@ pub struct MethIngestArgs {
     /// Minimum valid `CpG` coverage (`Nvalid_cov`) to retain on ingest.
     #[arg(long, default_value_t = 1)]
     pub min_cov: u16,
+    /// Collapse `-`-strand `CpG` rows onto canonical `+`-strand coordinate (`pos - 1`, default `true`).
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+    pub combine_strands: bool,
+    /// Optional caller provenance string stored in `WMTH\x02` header (inferred if omitted).
+    #[arg(long, default_value = "")]
+    pub caller: String,
+    /// Optional basecaller/methylation model string stored in `WMTH\x02` header.
+    #[arg(long, default_value = "")]
+    pub model: String,
+    /// Optional sequencing chemistry string stored in `WMTH\x02` header.
+    #[arg(long, default_value = "")]
+    pub chemistry: String,
 }
 
 /// Arguments for `warptile meth query`.
@@ -146,7 +192,10 @@ pub struct MethQueryArgs {
     /// Comma-separated sample names to report (cohort Z-scores still use all live samples).
     #[arg(long, value_delimiter = ',')]
     pub samples: Vec<String>,
-    /// TSV output file path (or `-` for stdout).
+    /// Output format (`tsv` region summary or 11-column `bedmethyl` site export).
+    #[arg(long, value_enum, default_value_t = MethFormatArg::Tsv)]
+    pub format: MethFormatArg,
+    /// Output file path (or `-` for stdout).
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,
 }
@@ -154,108 +203,54 @@ pub struct MethQueryArgs {
 /// Executes `warptile meth`.
 ///
 /// # Errors
-/// Returns [`CoreError`] on malformed `bedMethyl`/BED inputs or I/O errors.
+/// Returns [`CoreError`] on malformed inputs or I/O errors.
 pub async fn run_meth(args: &MethArgs) -> Result<Value, CoreError> {
     match &args.command {
         MethCommand::Ingest(a) => Box::pin(run_ingest(a)).await,
-        MethCommand::Query(a) => run_query(a).await,
+        MethCommand::Query(a) => query::run_query(a).await,
+        MethCommand::Assoc(a) => Box::pin(assoc::run_assoc(a)).await,
     }
 }
 
-fn meth_dir(meta: &StoreMeta) -> PathBuf {
+pub(crate) fn meth_dir(meta: &StoreMeta) -> PathBuf {
     meta_root(meta).join(METH_DIR)
 }
 
-fn meth_shard_path(meta: &StoreMeta, contig_id: ContigId, subject_id: GlobalSubjectId) -> PathBuf {
-    meth_dir(meta).join(format!("c{}_s{}.wmeth", contig_id.0, subject_id.0))
+pub(crate) fn meth_v2_path(meta: &StoreMeta, subject_id: GlobalSubjectId) -> PathBuf {
+    meth_dir(meta).join(format!("s{}.wmeth", subject_id.0))
 }
 
-fn parse_meth_shard_name(name: &str) -> Option<(ContigId, Option<GlobalSubjectId>)> {
-    let stem = name.strip_suffix(".wmeth")?.strip_prefix('c')?;
-    if let Some((cid_s, sid_s)) = stem.split_once("_s") {
-        let cid = cid_s.parse::<u16>().ok()?;
-        let sid = sid_s.parse::<u64>().ok()?;
-        Some((ContigId(cid), Some(GlobalSubjectId(sid))))
-    } else {
-        let cid = stem.parse::<u16>().ok()?;
-        Some((ContigId(cid), None))
+pub(crate) fn to_v2_mod(k: MethModKind) -> MethV2ModKind {
+    match k {
+        MethModKind::M5mC => MethV2ModKind::M5mC,
+        MethModKind::M5hmC => MethV2ModKind::M5hmC,
     }
 }
 
-fn load_contig_meth_shards(
-    meta: &StoreMeta,
-    cid: ContigId,
-    live: &BTreeSet<GlobalSubjectId>,
-    keyring: Option<&FileEnvelopeKeyring>,
-) -> Result<MethCatalog, CoreError> {
-    let dir = meth_dir(meta);
-    let mut combined = MethCatalog::new();
-    if !dir.exists() {
-        return Ok(combined);
+pub(crate) fn to_v2_hap(h: HaplotypeTrack) -> MethV2Haplotype {
+    match h {
+        HaplotypeTrack::Unphased => MethV2Haplotype::Combined,
+        HaplotypeTrack::Hap1 => MethV2Haplotype::Hap1,
+        HaplotypeTrack::Hap2 => MethV2Haplotype::Hap2,
+        HaplotypeTrack::Unassigned => MethV2Haplotype::Unassigned,
     }
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(&dir)
-        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
-    {
-        let path = entry
-            .map_err(|e| CoreError::Storage(format!("meth dir entry: {e}")))?
-            .path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some((file_cid, file_sid)) = parse_meth_shard_name(name)
-            && file_cid == cid
-            && file_sid.is_none_or(|sid| live.contains(&sid))
-        {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    for path in paths {
-        combined.merge(load_meth_shard(&path, keyring)?);
-    }
-    Ok(combined)
 }
 
-fn shard_aad(file_name: &str) -> Vec<u8> {
+pub(crate) fn from_v2_hap(h: MethV2Haplotype) -> HaplotypeTrack {
+    match h {
+        MethV2Haplotype::Combined => HaplotypeTrack::Unphased,
+        MethV2Haplotype::Hap1 => HaplotypeTrack::Hap1,
+        MethV2Haplotype::Hap2 => HaplotypeTrack::Hap2,
+        MethV2Haplotype::Unassigned => HaplotypeTrack::Unassigned,
+    }
+}
+
+pub(crate) fn shard_aad(file_name: &str) -> Vec<u8> {
     format!("{METH_DIR}/{file_name}").into_bytes()
 }
 
-fn load_meth_shard(
-    path: &Path,
-    keyring: Option<&FileEnvelopeKeyring>,
-) -> Result<MethCatalog, CoreError> {
-    if !path.exists() {
-        return Ok(MethCatalog::new());
-    }
-    let stored =
-        fs::read(path).map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let plain = open_sidecar(&stored, &shard_aad(name), keyring)?;
-    MethCatalog::decode(&plain)
-}
-
-fn save_meth_shard(
-    path: &Path,
-    catalog: &MethCatalog,
-    keyring: Option<&FileEnvelopeKeyring>,
-) -> Result<(), CoreError> {
-    let mut stripped = catalog.clone();
-    stripped.strip_sample_names();
-    let plain = stripped.encode()?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let sealed = seal_sidecar(&plain, &shard_aad(name), keyring)?;
-    atomic_write_private_bytes(path, &sealed)
-}
-
-/// Removes erased subjects (`!keep(subject_id)`) from every `.wmeth` shard while retaining
-/// set-aside subjects (GDPR erasure hook).
+/// Removes erased subjects (`!keep(subject_id)`) from every `.wmeth` file (`WMTH\x02` `s<sid>.wmeth`
+/// and legacy `WMTH\x01` shards) while retaining set-aside subjects (GDPR erasure hook).
 ///
 /// # Errors
 /// Returns storage, decryption, or codec errors.
@@ -269,36 +264,64 @@ pub(crate) fn erase_subjects(
         return Ok(());
     }
     let mut removed_any = false;
-    for entry in fs::read_dir(&dir)
-        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
+    let mut remaining_v2 = 0_usize;
+    let mut sentinel_path: Option<PathBuf> = None;
+
+    for (path, kind) in list_meth_files(&dir)? {
+        match kind {
+            MethFileKind::V2Subject(sid) => {
+                if keep(sid) {
+                    remaining_v2 = remaining_v2.saturating_add(1);
+                } else {
+                    fs::remove_file(&path).map_err(|e| {
+                        CoreError::Storage(format!("remove {}: {e}", path.display()))
+                    })?;
+                    removed_any = true;
+                }
+            }
+            MethFileKind::LegacyContigSubject(_, sid) => {
+                if !keep(sid) {
+                    fs::remove_file(&path).map_err(|e| {
+                        CoreError::Storage(format!("remove {}: {e}", path.display()))
+                    })?;
+                    removed_any = true;
+                }
+            }
+            MethFileKind::LegacyContigOrSentinel(_) => {
+                let stored = fs::read(&path)
+                    .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+                if stored == v2_sentinel_bytes() {
+                    sentinel_path = Some(path);
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let plain = open_sidecar(&stored, &shard_aad(name), keyring)?;
+                let mut shard = MethCatalog::decode(&plain)?;
+                if shard.retain_subjects_where(keep) {
+                    if shard.is_empty() {
+                        fs::remove_file(&path).map_err(|e| {
+                            CoreError::Storage(format!("remove {}: {e}", path.display()))
+                        })?;
+                        removed_any = true;
+                    } else {
+                        shard.strip_sample_names();
+                        let encoded = shard.encode()?;
+                        let sealed = seal_sidecar(&encoded, &shard_aad(name), keyring)?;
+                        atomic_write_private_bytes(&path, &sealed)?;
+                    }
+                }
+            }
+        }
+    }
+    if remaining_v2 == 0
+        && let Some(sp) = sentinel_path
     {
-        let path = entry
-            .map_err(|e| CoreError::Storage(format!("meth dir entry: {e}")))?
-            .path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some((_, file_sid)) = parse_meth_shard_name(name) else {
-            continue;
-        };
-        if let Some(sid) = file_sid {
-            if !keep(sid) {
-                fs::remove_file(&path)
-                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
-                removed_any = true;
-            }
-            continue;
-        }
-        let mut shard = load_meth_shard(&path, keyring)?;
-        if shard.retain_subjects_where(keep) {
-            if shard.is_empty() {
-                fs::remove_file(&path)
-                    .map_err(|e| CoreError::Storage(format!("remove {}: {e}", path.display())))?;
-                removed_any = true;
-            } else {
-                save_meth_shard(&path, &shard, keyring)?;
-            }
-        }
+        fs::remove_file(&sp)
+            .map_err(|e| CoreError::Storage(format!("remove {}: {e}", sp.display())))?;
+        removed_any = true;
     }
     if removed_any {
         sync_dir(&dir)?;
@@ -306,6 +329,96 @@ pub(crate) fn erase_subjects(
     Ok(())
 }
 
+struct IngestItem {
+    sample: String,
+    subject_id: GlobalSubjectId,
+    haplotype: HaplotypeTrack,
+    path: PathBuf,
+}
+
+fn parse_haplotype_str(raw: &str) -> Result<HaplotypeTrack, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "combined" | "unphased" => Ok(HaplotypeTrack::Unphased),
+        "hap1" | "hp1" => Ok(HaplotypeTrack::Hap1),
+        "hap2" | "hp2" => Ok(HaplotypeTrack::Hap2),
+        "unassigned" | "ungrouped" => Ok(HaplotypeTrack::Unassigned),
+        other => Err(CoreError::Codec(format!(
+            "unknown haplotype {other:?} (expected combined, unphased, hap1, hap2, or unassigned)"
+        ))),
+    }
+}
+
+fn parse_input_list(
+    list_path: &Path,
+    lookup: &SampleLookup<'_>,
+) -> Result<Vec<IngestItem>, CoreError> {
+    let mut reader = open_buf_reader(list_path)?;
+    let mut buf = String::new();
+    let mut line_no = 0_usize;
+    let mut seen: BTreeSet<(GlobalSubjectId, HaplotypeTrack)> = BTreeSet::new();
+    let mut items = Vec::new();
+    loop {
+        buf.clear();
+        if reader
+            .read_line(&mut buf)
+            .map_err(|e| CoreError::Storage(format!("read {}: {e}", list_path.display())))?
+            == 0
+        {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        let trimmed = buf.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 3 {
+            return Err(CoreError::Codec(format!(
+                "--input-list line {line_no}: expected 3 tab-separated columns (sample, haplotype, path)"
+            )));
+        }
+        let sample = cols.first().copied().unwrap_or_default().trim();
+        let hap_s = cols.get(1).copied().unwrap_or_default().trim();
+        let path_s = cols.get(2).copied().unwrap_or_default().trim();
+        if line_no == 1
+            && sample.eq_ignore_ascii_case("sample")
+            && hap_s.eq_ignore_ascii_case("haplotype")
+        {
+            continue;
+        }
+        let subject_id = lookup
+            .resolve(sample)
+            .map_err(CoreError::Codec)?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "--input-list line {line_no}: sample {sample:?} is not registered in the store"
+                ))
+            })?;
+        let haplotype = parse_haplotype_str(hap_s)?;
+        if !seen.insert((subject_id, haplotype)) {
+            return Err(CoreError::Codec(format!(
+                "--input-list line {line_no}: duplicate (sample={sample:?}, haplotype={hap_s:?})"
+            )));
+        }
+        items.push(IngestItem {
+            sample: sample.to_owned(),
+            subject_id,
+            haplotype,
+            path: PathBuf::from(path_s),
+        });
+    }
+    if items.is_empty() {
+        return Err(CoreError::Codec(
+            "--input-list contained 0 entries".to_owned(),
+        ));
+    }
+    Ok(items)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-file and parallel --input-list WMTHv2 ingest"
+)]
 async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
     Box::pin(changing(&args.access, async {
         let started = Instant::now();
@@ -313,258 +426,157 @@ async fn run_ingest(args: &MethIngestArgs) -> Result<Value, CoreError> {
         meta.ensure_samples_loaded()?;
         let live = engine.live_subjects(None)?;
         let lookup = SampleLookup::new(&meta, &live);
-        let subject_id = lookup
-            .resolve(&args.sample)
-            .map_err(CoreError::Codec)?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!(
-                    "methylation sample {:?} is not registered in the store",
-                    args.sample
-                ))
+
+        let items = if let Some(list_path) = &args.input_list {
+            parse_input_list(list_path, &lookup)?
+        } else {
+            let sample = args
+                .sample
+                .as_deref()
+                .ok_or_else(|| CoreError::Codec("--sample is required with --input".to_owned()))?;
+            let input = args.input.as_ref().ok_or_else(|| {
+                CoreError::Codec("--input or --input-list is required".to_owned())
             })?;
-
-        let reader = open_buf_reader(&args.input)?;
-        let tracks = parse_bedmethyl_reader(
-            reader,
-            &args.sample,
-            subject_id,
-            args.haplotype.into(),
-            args.mod_kind.map(Into::into),
-            args.min_cov,
-            &|chrom| {
-                meta.contigs.id_of(chrom).map(|_| ()).ok_or_else(|| {
-                    CoreError::NotFound(format!("methylation contig {chrom:?} is not in the store"))
-                })
-            },
-        )?;
-
-        let ingested_tracks = tracks.len();
-        let ingested_sites: usize = tracks
-            .iter()
-            .flat_map(|t| t.contigs.values())
-            .map(Vec::len)
-            .sum();
-
-        let mut by_contig: BTreeMap<ContigId, Vec<MethSampleTrack>> = BTreeMap::new();
-        for track in tracks {
-            for (contig, sites) in track.contigs {
-                let cid = meta.contigs.id_of(&contig).ok_or_else(|| {
+            let subject_id = lookup
+                .resolve(sample)
+                .map_err(CoreError::Codec)?
+                .ok_or_else(|| {
                     CoreError::NotFound(format!(
-                        "methylation contig {contig:?} is not in the store"
+                        "methylation sample {sample:?} is not registered in the store"
                     ))
                 })?;
-                let canon = meta.contigs.name_of(cid).unwrap_or(&contig).to_owned();
-                let mut single = BTreeMap::new();
-                single.insert(canon, sites);
-                by_contig.entry(cid).or_default().push(MethSampleTrack {
-                    subject_id: track.subject_id,
-                    sample_name: String::new(),
-                    mod_kind: track.mod_kind,
-                    haplotype: track.haplotype,
-                    contigs: single,
-                });
-            }
+            vec![IngestItem {
+                sample: sample.to_owned(),
+                subject_id,
+                haplotype: args.haplotype.into(),
+                path: input.clone(),
+            }]
+        };
+
+        let mut by_subject: BTreeMap<GlobalSubjectId, Vec<IngestItem>> = BTreeMap::new();
+        for item in items {
+            by_subject.entry(item.subject_id).or_default().push(item);
+        }
+        if let Some(ref kr) = keyring {
+            let sids: Vec<GlobalSubjectId> = by_subject.keys().copied().collect();
+            kr.provision_subjects_batch(&sids)?;
         }
 
-        for (cid, part_tracks) in by_contig {
-            let path = meth_shard_path(&meta, cid, subject_id);
-            let mut shard = load_meth_shard(&path, keyring.as_deref())?;
-            for t in part_tracks {
-                shard.upsert_track(t);
-            }
-            save_meth_shard(&path, &shard, keyring.as_deref())?;
-        }
+        let dir = meth_dir(&meta);
+        fs::create_dir_all(&dir)
+            .map_err(|e| CoreError::Storage(format!("mkdir {}: {e}", dir.display())))?;
+        let parse_opts = BedMethylParseOptions {
+            combine_strands: args.combine_strands,
+        };
+        let only_mod = args.mod_kind.map(Into::into);
+        let cryptor: Option<&dyn EnvelopeCryptor> =
+            keyring.as_deref().map(|k| k as &dyn EnvelopeCryptor);
+        let work: Vec<(GlobalSubjectId, Vec<IngestItem>)> = by_subject.into_iter().collect();
+
+        let results: Result<Vec<(usize, usize)>, CoreError> = work
+            .par_iter()
+            .map(|(sid, sub_items)| {
+                let mut parsed_tracks: Vec<ParsedMethTrack> = Vec::new();
+                for item in sub_items {
+                    let reader = open_buf_reader(&item.path)?;
+                    let tracks = parse_bedmethyl_exact_reader(
+                        reader,
+                        &item.sample,
+                        *sid,
+                        item.haplotype,
+                        only_mod,
+                        args.min_cov,
+                        parse_opts,
+                        &|chrom| {
+                            meta.contigs.id_of(chrom).map(|_| ()).ok_or_else(|| {
+                                CoreError::NotFound(format!(
+                                    "methylation contig {chrom:?} is not in the store"
+                                ))
+                            })
+                        },
+                    )?;
+                    parsed_tracks.extend(tracks);
+                }
+
+                let target_path = meth_v2_path(&meta, *sid);
+                let mut data = if target_path.exists() {
+                    let mut existing = MethV2Reader::open(&target_path)?;
+                    existing.read_all(cryptor)?
+                } else {
+                    MethV2SubjectData::new(*sid, MethV2Metadata::default())
+                };
+                let inferred = parsed_tracks
+                    .first()
+                    .map(|t| t.inferred_caller.clone())
+                    .unwrap_or_default();
+                data.metadata.caller = if args.caller.is_empty() {
+                    if data.metadata.caller.is_empty() {
+                        inferred
+                    } else {
+                        data.metadata.caller
+                    }
+                } else {
+                    args.caller.clone()
+                };
+                if !args.model.is_empty() {
+                    data.metadata.model.clone_from(&args.model);
+                }
+                if !args.chemistry.is_empty() {
+                    data.metadata.chemistry.clone_from(&args.chemistry);
+                }
+                data.metadata.strand_normalized = args.combine_strands;
+
+                let mut n_tracks = 0_usize;
+                let mut n_sites = 0_usize;
+                for track in parsed_tracks {
+                    n_tracks = n_tracks.saturating_add(1);
+                    let mk = to_v2_mod(track.mod_kind);
+                    let hp = to_v2_hap(track.haplotype);
+                    for (contig, sites) in track.contigs {
+                        let cid = meta.contigs.id_of(&contig).ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "methylation contig {contig:?} is not in the store"
+                            ))
+                        })?;
+                        let canon = meta.contigs.name_of(cid).unwrap_or(&contig).to_owned();
+                        n_sites = n_sites.saturating_add(sites.len());
+                        let v2_sites: Vec<MethV2Site> = sites
+                            .into_iter()
+                            .map(|s| MethV2Site {
+                                pos_0based: s.pos_0based,
+                                valid_cov: s.valid_cov,
+                                mod_count: s.mod_count,
+                            })
+                            .collect();
+                        data.tracks.insert((canon, mk, hp), v2_sites);
+                    }
+                }
+                let encoded = data.encode(cryptor)?;
+                atomic_write_private_bytes(&target_path, &encoded)?;
+                Ok((n_tracks, n_sites))
+            })
+            .collect();
+        let counts = results?;
+        let ingested_tracks: usize = counts.iter().map(|c| c.0).sum();
+        let ingested_sites: usize = counts.iter().map(|c| c.1).sum();
+
+        // Write `c0.wmeth` sentinel so v0.5 binaries fail closed on GDPR erasure instead of
+        // silently skipping `s<sid>.wmeth`.
+        let sentinel = dir.join(METH_V2_SENTINEL_NAME);
+        atomic_write_private_bytes(&sentinel, &v2_sentinel_bytes())?;
 
         Ok(finish(
             json!({
-                "sample": args.sample,
-                "haplotype": HaplotypeTrack::from(args.haplotype).as_str(),
+                "format": "WMTHv2",
+                "samples": work.len(),
                 "ingested_tracks": ingested_tracks,
                 "ingested_sites": ingested_sites,
+                "combine_strands": args.combine_strands,
                 "encrypted": keyring.is_some(),
-                "input": args.input.display().to_string(),
             }),
             started,
             engine.range_fetch_stats(),
         ))
     }))
     .await
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "BED parsing + per-contig shard query + TSV formatting"
-)]
-async fn run_query(args: &MethQueryArgs) -> Result<Value, CoreError> {
-    let started = Instant::now();
-    let (engine, mut meta, keyring) = open_store_for_read(&args.access).await?;
-    meta.ensure_samples_loaded()?;
-    let live_vec = engine.live_subjects(None)?;
-    let lookup = SampleLookup::new(&meta, &live_vec);
-    let live: BTreeSet<GlobalSubjectId> = live_vec.iter().copied().collect();
-    let samples = if args.samples.is_empty() {
-        None
-    } else {
-        let mut set = BTreeSet::new();
-        for name in &args.samples {
-            let sid = lookup
-                .resolve(name)
-                .map_err(CoreError::Codec)?
-                .filter(|s| live.contains(s))
-                .ok_or_else(|| {
-                    CoreError::NotFound(format!("--samples: sample {name:?} is not in the store"))
-                })?;
-            set.insert(name_of(&meta, sid));
-        }
-        Some(set)
-    };
-    let mut regions: Vec<(ContigId, MethRegion)> = Vec::new();
-    if let Some(spec) = &args.region {
-        let (cid, contig, start_0based, end_0based_excl) =
-            parse_region_1based(spec, &meta.contigs)?;
-        if end_0based_excl == u32::MAX {
-            return Err(CoreError::Codec(format!(
-                "meth query --region requires CHROM:START-END, got '{spec}'"
-            )));
-        }
-        regions.push((
-            cid,
-            MethRegion {
-                name: spec.clone(),
-                contig,
-                start_0based,
-                end_0based_excl,
-            },
-        ));
-    }
-    if let Some(bed_path) = &args.bed {
-        let mut reader = open_buf_reader(bed_path)?;
-        let mut buf = String::new();
-        let mut line_no = 0_usize;
-        loop {
-            buf.clear();
-            if reader
-                .read_line(&mut buf)
-                .map_err(|e| CoreError::Storage(format!("read {}: {e}", bed_path.display())))?
-                == 0
-            {
-                break;
-            }
-            line_no = line_no.saturating_add(1);
-            let trimmed = buf.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track ") {
-                continue;
-            }
-            let cols: Vec<&str> = trimmed.split('\t').collect();
-            let contig = cols
-                .first()
-                .copied()
-                .ok_or_else(|| CoreError::Codec(format!("BED line {line_no}: missing chrom")))?;
-            let cid = meta.contigs.id_of(contig).ok_or_else(|| {
-                CoreError::NotFound(format!("BED line {line_no}: unknown contig {contig:?}"))
-            })?;
-            let start_0based = cols
-                .get(1)
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| CoreError::Codec(format!("BED line {line_no}: invalid start")))?;
-            let end_0based_excl = cols
-                .get(2)
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| CoreError::Codec(format!("BED line {line_no}: invalid end")))?;
-            let canon = meta.contigs.name_of(cid).unwrap_or(contig).to_owned();
-            let name = cols.get(3).copied().filter(|s| !s.is_empty()).map_or_else(
-                || format!("{canon}:{start_0based}-{end_0based_excl}"),
-                ToOwned::to_owned,
-            );
-            regions.push((
-                cid,
-                MethRegion {
-                    name,
-                    contig: canon,
-                    start_0based,
-                    end_0based_excl,
-                },
-            ));
-        }
-    }
-
-    let mut sex_bucket = BTreeMap::new();
-    for &sid in &live {
-        let bucket = match engine.subject_karyotype(sid).ok() {
-            Some(SexKaryotype::XY | SexKaryotype::XYY | SexKaryotype::XO) => 1_u8,
-            Some(SexKaryotype::XX | SexKaryotype::XXY) => 2_u8,
-            _ => 0_u8,
-        };
-        sex_bucket.insert(sid, bucket);
-    }
-
-    let opts = MethQueryOptions {
-        mod_kind: args.mod_kind.into(),
-        min_cov: args.min_cov,
-        asm_threshold: args.asm_threshold,
-        min_asm_cpg: args.min_asm_cpg,
-        asm_max_p: args.asm_max_p,
-        samples,
-        live_subjects: Some(live.clone()),
-        subject_sex_bucket: Some(sex_bucket),
-        ..MethQueryOptions::default()
-    };
-
-    let mut shard_cache: BTreeMap<ContigId, MethCatalog> = BTreeMap::new();
-    let mut rows = Vec::new();
-    for (cid, region) in &regions {
-        if !shard_cache.contains_key(cid) {
-            let mut shard = load_contig_meth_shards(&meta, *cid, &live, keyring.as_deref())?;
-            shard.hydrate_sample_names(|sid| Some(name_of(&meta, sid)));
-            shard_cache.insert(*cid, shard);
-        }
-        if let Some(shard) = shard_cache.get(cid) {
-            rows.extend(shard.query_region(region, &opts));
-        }
-    }
-
-    let mut tsv = String::from(
-        "REGION\tCHROM\tSTART\tEND\tMOD\tSAMPLE\tN_CPG\tMEAN_COV\tMOD_FRAC\tHAP1_FRAC\t\
-         HAP2_FRAC\tHAP_DELTA\tASM_SHARED_CPG\tASM_P\tASM\tCOHORT_Z\n",
-    );
-    for r in &rows {
-        let fmt_opt = |v: Option<f64>| v.map_or_else(|| ".".to_owned(), |x| format!("{x:.4}"));
-        let asm_p = r
-            .asm_p_value
-            .map_or_else(|| ".".to_owned(), |p| format!("{p:.3e}"));
-        let z = r
-            .cohort_z_score
-            .map_or_else(|| ".".to_owned(), |v| format!("{v:.2}"));
-        let _ = writeln!(
-            tsv,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.4}\t{}\t{}\t{}\t{}\t{asm_p}\t{}\t{z}",
-            r.region_name,
-            r.contig,
-            r.start_0based,
-            r.end_0based_excl,
-            r.mod_kind.as_str(),
-            r.sample_name,
-            r.n_cpg,
-            r.mean_cov,
-            r.mod_frac,
-            fmt_opt(r.hap1_frac),
-            fmt_opt(r.hap2_frac),
-            fmt_opt(r.hap_delta),
-            r.asm_shared_cpg,
-            if r.asm_flag { "yes" } else { "no" },
-        );
-    }
-    write_file(&args.out, &tsv)?;
-    let asm_hits = rows.iter().filter(|r| r.asm_flag).count();
-    Ok(finish(
-        json!({
-            "regions": regions.len(),
-            "rows": rows.len(),
-            "asm_hits": asm_hits,
-            "mod_kind": MethModKind::from(args.mod_kind).as_str(),
-            "out": args.out.display().to_string(),
-        }),
-        started,
-        engine.range_fetch_stats(),
-    ))
 }

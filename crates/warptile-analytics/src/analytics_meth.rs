@@ -1,6 +1,10 @@
 //! Haplotype-resolved `bedMethyl` (`5mC` / `5hmC`) region tracks (`FieldId::M5MC` / `FieldId::M5HMC`)
 //! with shared-CpG Fisher exact ASM tests and sex-stratified cohort epi-outlier queries.
 
+#[path = "analytics_meth_assoc.rs"]
+mod assoc;
+#[path = "analytics_meth_bed.rs"]
+mod bed;
 #[path = "analytics_meth_io.rs"]
 mod io;
 #[path = "analytics_meth_stats.rs"]
@@ -11,7 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use warptile_core::{CoreError, FieldId, GlobalSubjectId};
 
-pub use io::{parse_bedmethyl, parse_bedmethyl_reader};
+pub use assoc::{
+    MethAssocOptions, MethAssocReport, MethAssocRow, MethAssocScale, MethSubjectCounts,
+    compute_lambda_gc, fwl_ols_hc3, run_meth_assoc,
+};
+pub use bed::{
+    BedMethylParseOptions, ParsedMethSite, ParsedMethTrack, parse_bedmethyl,
+    parse_bedmethyl_exact_reader, parse_bedmethyl_reader, parse_bedmethyl_reader_with_options,
+    parse_bedmethyl_with_options,
+};
 use stats::{cohort_median_scale, is_chrx_contig, shared_cpg_asm, u64_to_f64};
 
 /// Magic header for multi-chunk binary `.wmeth` haplotype-resolved methylation catalogs.
@@ -39,9 +51,21 @@ impl MethModKind {
     }
 
     /// Parses a `bedMethyl` modified-base code (`m`, `m,CG,0`, `5mC`, `h`, `h,CG,0`, `5hmC`).
+    ///
+    /// Rejects non-CpG sequence contexts (`CHH`, `CHG`, `C`, etc.) when a context field is present.
     #[must_use]
     pub fn from_bedmethyl_code(code: &str) -> Option<Self> {
-        let head = code.trim().split(',').next().unwrap_or_default();
+        let mut parts = code.trim().split(',');
+        let head = parts.next().unwrap_or_default();
+        if let Some(ctx) = parts.next() {
+            let ctx_clean = ctx.trim();
+            if !ctx_clean.is_empty()
+                && !ctx_clean.eq_ignore_ascii_case("CG")
+                && !ctx_clean.eq_ignore_ascii_case("CpG")
+            {
+                return None;
+            }
+        }
         let base = head.trim().trim_end_matches(['+', '-']);
         match base {
             "m" | "5mC" | "5mc" | "m5mc" | "M" => Some(Self::M5mC),
@@ -72,12 +96,14 @@ impl MethModKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum HaplotypeTrack {
-    /// Combined / unphased reads.
+    /// Combined all-reads track (legacy wire tag `0` / `unphased`).
     Unphased = 0,
     /// Paternal/haplotype 1 (`HP1`).
     Hap1 = 1,
     /// Maternal/haplotype 2 (`HP2`).
     Hap2 = 2,
+    /// Reads lacking an `HP` tag (`modkit --partition-tag HP` ungrouped; disjoint from `HP1`/`HP2`).
+    Unassigned = 3,
 }
 
 impl HaplotypeTrack {
@@ -85,9 +111,10 @@ impl HaplotypeTrack {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Unphased => "unphased",
+            Self::Unphased => "combined",
             Self::Hap1 => "hap1",
             Self::Hap2 => "hap2",
+            Self::Unassigned => "unassigned",
         }
     }
 
@@ -96,6 +123,7 @@ impl HaplotypeTrack {
             0 => Ok(Self::Unphased),
             1 => Ok(Self::Hap1),
             2 => Ok(Self::Hap2),
+            3 => Ok(Self::Unassigned),
             _ => Err(CoreError::Codec(format!("unknown HaplotypeTrack tag {v}"))),
         }
     }
@@ -433,7 +461,7 @@ impl MethCatalog {
     }
 
     fn collect_region_rows(&self, region: &MethRegion, opts: &MethQueryOptions) -> Vec<RawMethRow> {
-        let mut by_sub: BTreeMap<GlobalSubjectId, [Option<&MethSampleTrack>; 3]> = BTreeMap::new();
+        let mut by_sub: BTreeMap<GlobalSubjectId, [Option<&MethSampleTrack>; 4]> = BTreeMap::new();
         for track in self.tracks.values() {
             if track.mod_kind != opts.mod_kind
                 || opts
@@ -443,55 +471,65 @@ impl MethCatalog {
             {
                 continue;
             }
-            let entry = by_sub.entry(track.subject_id).or_insert([None; 3]);
+            let entry = by_sub.entry(track.subject_id).or_insert([None; 4]);
             let slot = usize::from(track.haplotype as u8);
             if let Some(dst) = entry.get_mut(slot) {
                 *dst = Some(track);
             }
         }
         let mut rows = Vec::with_capacity(by_sub.len());
-        for (subject_id, [t_unphased, t_hap1, t_hap2]) in by_sub {
-            let sample_name = t_unphased
+        for (subject_id, [t_combined, t_hap1, t_hap2, t_unassigned]) in by_sub {
+            let sample_name = t_combined
                 .or(t_hap1)
                 .or(t_hap2)
+                .or(t_unassigned)
                 .map(|t| t.sample_name.clone())
                 .unwrap_or_default();
-            let u_stats = t_unphased.and_then(|t| {
-                t.region_stats(
-                    &region.contig,
-                    region.start_0based,
-                    region.end_0based_excl,
-                    opts.min_cov,
-                )
-            });
-            let h1_stats = t_hap1.and_then(|t| {
-                t.region_stats(
-                    &region.contig,
-                    region.start_0based,
-                    region.end_0based_excl,
-                    opts.min_cov,
-                )
-            });
-            let h2_stats = t_hap2.and_then(|t| {
-                t.region_stats(
-                    &region.contig,
-                    region.start_0based,
-                    region.end_0based_excl,
-                    opts.min_cov,
-                )
-            });
-            let (n_cpg, mean_cov, mod_frac) = if let Some(u) = u_stats {
-                (u.n_sites, u.mean_cov, u.weighted_frac)
-            } else if let (Some(h1), Some(h2)) = (h1_stats, h2_stats) {
-                (
-                    h1.n_sites.max(h2.n_sites),
-                    h1.mean_cov + h2.mean_cov,
-                    f64::midpoint(h1.weighted_frac, h2.weighted_frac),
-                )
-            } else if let Some(h) = h1_stats.or(h2_stats) {
-                (h.n_sites, h.mean_cov, h.weighted_frac)
+            let stats_of = |t: Option<&MethSampleTrack>| {
+                t.and_then(|tr| {
+                    tr.region_stats(
+                        &region.contig,
+                        region.start_0based,
+                        region.end_0based_excl,
+                        opts.min_cov,
+                    )
+                })
+            };
+            let c_stats = stats_of(t_combined);
+            let h1_stats = stats_of(t_hap1);
+            let h2_stats = stats_of(t_hap2);
+            let ua_stats = stats_of(t_unassigned);
+            let (n_cpg, mean_cov, mod_frac) = if let Some(c) = c_stats {
+                (c.n_sites, c.mean_cov, c.weighted_frac)
             } else {
-                continue;
+                // Pool coverage-weighted across disjoint partitions (`hap1`, `hap2`, `unassigned`).
+                let parts: Vec<TrackRegionStats> = [h1_stats, h2_stats, ua_stats]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if parts.is_empty() {
+                    continue;
+                }
+                let max_sites = parts.iter().map(|p| p.n_sites).max().unwrap_or(0);
+                let total_cov: f64 = parts
+                    .iter()
+                    .map(|p| p.mean_cov * f64::from(p.n_sites))
+                    .sum();
+                let weighted_mod: f64 = parts
+                    .iter()
+                    .map(|p| p.weighted_frac * p.mean_cov * f64::from(p.n_sites))
+                    .sum();
+                let mean_c = if max_sites > 0 {
+                    total_cov / f64::from(max_sites)
+                } else {
+                    0.0
+                };
+                let frac = if total_cov > 0.0 {
+                    weighted_mod / total_cov
+                } else {
+                    0.0
+                };
+                (max_sites, mean_c, frac)
             };
             // A-H11: compute ASM strictly on shared CpGs covered on both HP1 and HP2.
             let asm = match (t_hap1, t_hap2) {

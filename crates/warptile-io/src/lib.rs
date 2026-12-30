@@ -33,6 +33,7 @@ pub mod contig;
 pub mod gbz;
 pub mod gbz_vg;
 mod gbz_vg_sds;
+pub mod meth_v2;
 pub mod paf_assembly;
 pub mod pgen;
 pub mod rgfa;
