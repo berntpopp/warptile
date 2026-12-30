@@ -2,17 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_analytics::DepthFilter;
 use warptile_catalog::WarptileEngine;
+use warptile_core::wire::WireCursor;
 use warptile_core::{CoreError, GlobalSubjectId};
 
 use crate::args_analytics::CoverageArgs;
+use crate::bigwig::{BigWig, is_bigwig};
 use crate::chromosome_depth::Chromosomes;
 use crate::cmd_annotate::sha256_of;
 use crate::coverage_input::{read_depth, read_targets};
@@ -144,9 +147,11 @@ fn add(
         );
         let track = track?;
         if track.windows.is_empty() {
+            let sample_label = format_sample_label(meta, &subjects);
+            let bw_summary = bigwig_summary_note(&path);
             return Err(CoreError::Codec(format!(
-                "{}: no base reaches a depth of {}; {} intervals are on contigs that the store \
-                 does not know",
+                "{} ({sample_label}): no base reaches a depth of {}; {} intervals are on contigs \
+                 that the store does not know{bw_summary}",
                 path.display(),
                 levels.first().unwrap_or(&0),
                 track.unknown_contig
@@ -250,4 +255,91 @@ pub fn depth_filter(
     }
     drop(known);
     coverage.filter(min_depth)
+}
+
+fn format_sample_label(meta: &StoreMeta, subjects: &BTreeSet<u64>) -> String {
+    let names: Vec<String> = subjects
+        .iter()
+        .take(LISTED)
+        .map(|&id| {
+            meta.samples
+                .get(id)
+                .map_or_else(|| format!("id:{id}"), |e| e.name().to_owned())
+        })
+        .collect();
+    let more = if subjects.len() > LISTED { ", ..." } else { "" };
+    if names.len() == 1 {
+        format!(
+            "sample {:?}{more}",
+            names.first().map_or("", String::as_str)
+        )
+    } else {
+        format!("samples {}{more}", names.join(", "))
+    }
+}
+
+fn bigwig_summary_note(path: &Path) -> String {
+    if !is_bigwig(path).unwrap_or(false) {
+        return String::new();
+    }
+    match read_bigwig_summary(path) {
+        Some((min, max, mean)) => {
+            format!(" (bigWig summary: min={min:.4}, max={max:.4}, mean={mean:.4})")
+        }
+        None => String::new(),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn read_bigwig_summary(path: &Path) -> Option<(f64, f64, f64)> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0_u8; 64];
+    file.read_exact(&mut header).ok()?;
+    let mut cur = WireCursor::new(&header);
+    // Skip magic+version+zoom(8), chromTree(8), fullData(8), fullIndex(8), fieldCounts(4), autoSql(8).
+    let _ = cur.read_slice(44).ok()?;
+    let total_summary_offset = cur.read_u64().ok()?;
+    if total_summary_offset != 0 && file.seek(SeekFrom::Start(total_summary_offset)).is_ok() {
+        let mut buf = [0_u8; 40];
+        if file.read_exact(&mut buf).is_ok() {
+            let mut scur = WireCursor::new(&buf);
+            let bases = scur.read_u64().ok()?;
+            let min_val = f64::from_bits(scur.read_u64().ok()?);
+            let max_val = f64::from_bits(scur.read_u64().ok()?);
+            let sum_data = f64::from_bits(scur.read_u64().ok()?);
+            let mean = if bases > 0 {
+                sum_data / (bases as f64)
+            } else {
+                0.0
+            };
+            return Some((min_val, max_val, mean));
+        }
+    }
+    // Fallback when totalSummaryOffset is 0: scan blocks via BigWig.
+    let mut bw = BigWig::open(path).ok()?;
+    let contigs = bw.contigs().ok()?;
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    let mut sum = 0.0_f64;
+    let mut total_bases = 0_u64;
+    for (_, blocks) in contigs {
+        for block in blocks {
+            for ((start, end), val) in bw.read(&block).ok()? {
+                let len = u64::from(end.saturating_sub(start));
+                if len == 0 {
+                    continue;
+                }
+                let v = f64::from(val);
+                min_val = min_val.min(v);
+                max_val = max_val.max(v);
+                sum += v * (len as f64);
+                total_bases = total_bases.saturating_add(len);
+            }
+        }
+    }
+    if total_bases == 0 {
+        Some((0.0, 0.0, 0.0))
+    } else {
+        Some((min_val, max_val, sum / (total_bases as f64)))
+    }
 }

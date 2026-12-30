@@ -101,9 +101,8 @@ fn program_command(dir: &Path, name: &str, header: &LayerHeader) -> Option<Strin
     let arguments: Option<Vec<String>> =
         arguments.map(|all| all.iter().filter_map(Value::as_str).map(quoted).collect());
     let has_merged = header.origin.get("merged").is_some();
-    let full = if has_merged { " --full-refresh" } else { "" };
     Some(format!(
-        "warptile annotate {} --name {}{} --vep {}{full} -- {}",
+        "warptile annotate {} --name {}{} --vep {} -- {}",
         store_options(dir),
         quoted(name),
         field_options(header, has_merged),
@@ -293,7 +292,7 @@ pub fn plan_refresh(
 
 /// Collects numeric and text field names newly introduced by `annotate --merge` (preserving
 /// pre-existing base fields that a merge only partially patched).
-fn merged_field_sets(header: &LayerHeader) -> (BTreeSet<&str>, BTreeSet<&str>) {
+pub(crate) fn merged_field_sets(header: &LayerHeader) -> (BTreeSet<&str>, BTreeSet<&str>) {
     let mut nums = BTreeSet::new();
     let mut txts = BTreeSet::new();
     if let Some(entries) = header.origin.get("merged").and_then(Value::as_array) {

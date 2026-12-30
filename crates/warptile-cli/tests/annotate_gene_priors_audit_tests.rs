@@ -602,10 +602,11 @@ EOF\n",
             .unwrap();
         let cmd = vep_entry["refresh_with"].as_str().unwrap();
         assert!(
-            cmd.contains("--full-refresh") && !cmd.contains("G_ONLY"),
+            cmd.contains("--vep") && !cmd.contains("G_ONLY"),
             "unexpected vep refresh_with: {cmd}"
         );
-        let err = store.fail(
+        // #83.3c: Incremental `--vep` succeeds cleanly on a merged layer and preserves `G_ONLY`.
+        let inc = store.run(
             "annotate",
             &[
                 "--name",
@@ -618,8 +619,16 @@ EOF\n",
                 "--cache",
             ],
         );
-        assert!(err.contains("--full-refresh"), "{err}");
-        // Explicit `--full-refresh` succeeds cleanly.
+        assert_eq!(inc["vep_alleles_sent"], 0);
+        assert!(
+            inc["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "G_ONLY"),
+            "merged field G_ONLY must be preserved across incremental --vep: {inc}"
+        );
+        // Explicit `--full-refresh` (alias for `--force-full-refresh`) rebuilds cleanly.
         store.run(
             "annotate",
             &[

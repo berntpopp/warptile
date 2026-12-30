@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use aws_lc_rs::digest::{Context, SHA256};
+#[cfg(test)]
 use serde_json::Value;
 use tracing::warn;
 use warptile_core::wire::{WireCursor, WireWriter, verify_crc32};
@@ -79,6 +80,7 @@ pub(crate) fn clear_pending_vep_seen(dir: &Path, name: &str) {
 }
 
 /// Stages `candidates` for `(dir, name)` to be committed once `write_layer` succeeds.
+#[cfg(test)]
 pub(crate) fn stage_pending_vep_seen(
     dir: &Path,
     name: &str,
@@ -156,6 +158,21 @@ pub(crate) fn commit_pending_vep_seen(
     }
 }
 
+/// Writes the exact empty-row seen-allele set after a streamed `<name>.wann` commit without
+/// materializing all sent alleles in RAM.
+pub(crate) fn commit_vep_seen_uids(
+    dir: &Path,
+    name: &str,
+    vep: &VepCommand,
+    empty_seen: BTreeSet<AlleleUid>,
+) {
+    let pending = PendingSeen {
+        fp_sha256: vep_fingerprint_sha256(vep),
+        candidates: empty_seen,
+    };
+    commit_pending_vep_seen(dir, name, pending, &[]);
+}
+
 /// Strips verified execution-only flags (such as `--fork`, `--buffer_size`, `--threads`) from a
 /// VEP argument list so changing runtime parallelism or buffering does not invalidate cached
 /// incremental annotations.
@@ -188,6 +205,7 @@ pub(crate) fn fingerprint_vep_args(args: &[String]) -> Vec<&str> {
 /// Returns `true` if `existing_origin["vep"]` refers to the same VEP program, semantically
 /// equivalent arguments (ignoring verified execution-only flags), and a compatible
 /// `parser_version >= VEP_PARSER_VERSION`.
+#[cfg(test)]
 pub(crate) fn vep_matches(existing_origin: &Value, vep: &VepCommand) -> bool {
     let Some(existing_vep) = existing_origin.get("vep") else {
         return false;

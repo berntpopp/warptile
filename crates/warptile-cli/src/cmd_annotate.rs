@@ -1,41 +1,34 @@
 //! `warptile annotate`: annotation of all alleles from files, or of single alleles by hand.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[path = "annotation_stream.rs"]
+mod annotation_stream;
+
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
-use rayon::prelude::*;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{info, warn};
 use warptile_catalog::{allele_graph_snarl_node, allele_linear_locus, graph_snarl_window_pos};
 use warptile_core::{AlleleUid, ConsequenceClass, ConsequenceSet, CoreError, WindowId};
 use warptile_io::{decode_uid_hex, encode_uid_hex};
 
-use crate::annotation_input::{AnnotatedAllele, AnnotationInput, InputOptions, Interner};
-use crate::annotation_layer::{
-    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, share_texts,
-    write_layer,
-};
-use crate::annotation_numbers::NumberDraft;
+use self::annotation_stream::{JoinTotals, StreamJoin};
+use crate::annotation_input::{AnnotationInput, InputOptions};
+use crate::annotation_layer::{AnnotationLayer, LayerHeader, layer_path};
 use crate::annotation_parquet::{open_annotations, parts_of};
 use crate::annotation_read::{NamedText, read_annotations};
 use crate::annotation_rules::NumberRule;
 use crate::annotation_run::{VepCommand, start_incremental_vep};
 use crate::annotation_source::{ImportPlan, file_entry, plan_refresh};
-use crate::annotation_text::{TextDraft, WindowText};
 use crate::args_annotate::AnnotateArgs;
 use crate::cleanup::after_change;
 use crate::cmd_analytics::set as set_value;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write, require_store};
-use crate::store_sites::{RegionSites, SiteBatch, SiteBlock};
-
-/// Windows whose sites are read together.
-const WINDOWS_PER_BATCH: usize = 64;
 
 /// Executes `warptile annotate`: imports files as an annotation layer, or attaches
 /// [`ConsequenceClass`] values to single alleles in both the catalog manifest `.wtl.ann` partition and sidecar [`warptile_stripe::AlleleAnnotationTable`]s.
@@ -103,20 +96,6 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
     let had_merged_columns = existing_layer
         .as_ref()
         .is_some_and(|l| l.header.origin.get("merged").is_some());
-    if args.vep.is_some() && !args.full_refresh && had_merged_columns {
-        return Err(CoreError::Codec(format!(
-            "annotation {:?} contains variant columns attached via `annotate --merge`; pass \
-             `--full-refresh` to rebuild it from VEP and then re-apply `annotate --merge`",
-            args.name
-        )));
-    }
-    if had_merged_columns && !args.refresh {
-        warn!(
-            "annotation {:?} previously had variant columns attached via `annotate --merge`; \
-             re-apply `warptile annotate --name {} --merge ...` after this import to restore them",
-            args.name, args.name
-        );
-    }
     let preserved_gene_fields = existing_layer
         .filter(|l| !l.header.gene_fields.is_empty())
         .map(|l| {
@@ -140,8 +119,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         arguments: args.vep_arguments.clone(),
     });
     let mut input = AnnotationInput::default();
-    let mut already_annotated: BTreeSet<AlleleUid> = BTreeSet::new();
-    let (running, vep_alleles_sent) = start_incremental_vep(
+    let mut vep_start = start_incremental_vep(
         vep.as_ref(),
         &dir,
         &args.name,
@@ -149,22 +127,59 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         &mut meta,
         &contigs,
         &mut input,
-        &mut already_annotated,
         args.full_refresh,
     )?;
-    let mut join = Join::new(
-        meta.region_sites()?,
-        plan.rules.clone(),
-        plan.text_fields.len(),
-    );
-    if !input.windows.is_empty() {
-        join.add(&mut input)?;
+    if !vep_start.preserved_merged.is_empty() {
+        let mut cols: Vec<&str> = vep_start
+            .preserved_merged
+            .fields
+            .iter()
+            .map(String::as_str)
+            .collect();
+        cols.extend(
+            vep_start
+                .preserved_merged
+                .text_fields
+                .iter()
+                .map(String::as_str),
+        );
+        info!(
+            "annotation {:?}: preserving merged variant column(s) [{}] for previously annotated \
+             alleles; newly annotated alleles stay missing in those columns until `warptile \
+             annotate --name {} --merge ...` is re-run",
+            args.name,
+            cols.join(", "),
+            args.name
+        );
+    } else if had_merged_columns && !args.refresh {
+        warn!(
+            "annotation {:?} previously had variant columns attached via `annotate --merge`; \
+             re-apply `warptile annotate --name {} --merge ...` after this import to restore them",
+            args.name, args.name
+        );
     }
+
+    let mut effective_fields = plan.fields.clone();
+    effective_fields.extend(vep_start.preserved_merged.fields.iter().cloned());
+    let mut effective_rules = plan.rules.clone();
+    effective_rules.extend(vep_start.preserved_merged.rules.iter().copied());
+    let mut effective_text_fields = plan.text_fields.clone();
+    effective_text_fields.extend(vep_start.preserved_merged.text_fields.iter().cloned());
+
+    let mut join = StreamJoin::new(
+        meta.region_sites()?,
+        dir.clone(),
+        effective_fields.clone(),
+        effective_rules.clone(),
+        &effective_text_fields,
+        vep_start.existing.take(),
+        vep.is_some(),
+    )?;
     let mut read = |file: NamedText<'_>| {
         let take = |input: &mut AnnotationInput| join.add(input);
         read_annotations(file, &contigs, options, &mut input, take)
     };
-    if let Some(mut running) = running {
+    if let Some(mut running) = vep_start.running.take() {
         let output = running.output();
         match read((running.name(), output)) {
             Ok(_) => running.finish()?,
@@ -172,39 +187,28 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         }
     }
     let files = read_files(&plan, options, read)?;
-    let (mut windows, totals) = join.finish()?;
-    if totals.annotated == 0 {
-        return Err(CoreError::NotFound(format!(
-            "none of the {} annotated alleles is in the store; does the file use another genome \
-             build?",
-            input.alleles
-        )));
-    }
-    if totals.annotated < totals.sites {
-        warn!(
-            "{} of {} alleles of the store are not in the input and stay without annotation",
-            totals.sites.saturating_sub(totals.annotated),
-            totals.sites
-        );
-    }
     input.versions.dedup();
+
     let mut origin = json!({
         "warptile": env!("CARGO_PKG_VERSION"),
         "files": files,
         "annotator": input.versions,
         "transcripts_with": plan.transcripts_with,
-        "alleles_in_store": totals.sites,
+        "alleles_in_store": join.total_sites(),
     });
     if let Some(vep) = &vep {
         set_value(&mut origin, "vep", vep.describe());
     }
+    if let Some(merged_origin) = vep_start.preserved_merged.origin.take() {
+        set_value(&mut origin, "merged", merged_origin);
+    }
     let mut header = LayerHeader {
         origin: origin.clone(),
         genes: input.genes.values,
-        effects: input.effects.values,
-        fields: plan.fields,
-        text_fields: share_texts(&plan.text_fields, &mut windows),
-        rules: plan.rules,
+        effects: input.effects.values.clone(),
+        fields: effective_fields,
+        text_fields: Vec::new(),
+        rules: effective_rules,
         has_united_numbers: false,
         ignores_rules: false,
         ..LayerHeader::default()
@@ -214,7 +218,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
             .fields
             .iter()
             .map(String::as_str)
-            .chain(header.text_fields.iter().map(|t| t.name.as_str()))
+            .chain(effective_text_fields.iter().map(String::as_str))
             .collect();
         let (remapped, unmapped_new_genes) =
             old_gf.remap_genes(&old_genes, &header.genes, &reserved);
@@ -234,17 +238,62 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
             }
         }
     }
-    let bytes = write_layer(&dir, &args.name, &header, &windows)?;
+
+    let target_path = layer_path(&dir, &args.name)?;
+    let finished = join.finish_and_write(&target_path, &mut header, &mut input.effects)?;
+    if finished.totals.annotated == 0 {
+        return Err(CoreError::NotFound(format!(
+            "none of the {} annotated alleles is in the store; does the file use another genome \
+             build?",
+            input.alleles
+        )));
+    }
+    if finished.totals.annotated < finished.totals.sites {
+        warn!(
+            "{} of {} alleles of the store are not in the input and stay without annotation",
+            finished
+                .totals
+                .sites
+                .saturating_sub(finished.totals.annotated),
+            finished.totals.sites
+        );
+    }
+    if let Some(vep_cmd) = &vep {
+        let mut empty_seen = vep_start.prev_empty_seen;
+        let unannotated_sent: Vec<WindowId> = vep_start
+            .sent_windows
+            .difference(&finished.written_windows)
+            .copied()
+            .collect();
+        if !unannotated_sent.is_empty() {
+            let mut sites = meta.region_sites()?;
+            for win_id in unannotated_sent {
+                let block = sites.read(win_id, win_id)?.window(win_id)?;
+                let alleles = block.alleles()?;
+                for (idx, site) in block.labels()?.into_iter().enumerate() {
+                    if site.alt_bases != b"*"
+                        && let Some(&uid) = alleles.get(idx)
+                    {
+                        empty_seen.insert(uid);
+                    }
+                }
+            }
+        }
+        crate::annotation_run::cache::commit_vep_seen_uids(&dir, &args.name, vep_cmd, empty_seen);
+    } else {
+        crate::annotation_run::cache::remove_vep_seen(&dir, &args.name);
+    }
+
     Ok(build_import_report(
         &args.name,
         &origin,
         (input.alleles, input.unknown_contig, input.symbolic),
-        &totals,
+        &finished.totals,
         &header,
-        &plan.text_fields,
-        bytes,
-        vep_alleles_sent,
-        already_annotated.len(),
+        &effective_text_fields,
+        finished.bytes,
+        vep_start.alleles_sent,
+        finished.retained,
     ))
 }
 
@@ -364,184 +413,10 @@ pub fn sha256_of(path: &Path) -> Result<String, CoreError> {
         }))
 }
 
-struct JoinTotals {
-    sites: usize,
-    annotated: usize,
-}
-
-/// Matches input alleles with the sites of the store.
-struct Join<'a> {
-    sites: RegionSites<'a>,
-    /// Windows with sites, ascending.
-    known: Vec<WindowId>,
-    total_sites: usize,
-    /// Per numeric field, which number counts.
-    rules: Vec<NumberRule>,
-    /// Number of text fields.
-    n_texts: usize,
-    /// Windows with annotated sites.
-    windows: BTreeMap<WindowId, (LayerWindow, Drafts)>,
-}
-
-/// Fields of a window, which are separate until all genes of its sites are known.
-struct Drafts {
-    numbers: Vec<NumberDraft>,
-    texts: Vec<TextDraft>,
-}
-
-impl<'a> Join<'a> {
-    fn new(sites: RegionSites<'a>, rules: Vec<NumberRule>, n_texts: usize) -> Self {
-        Self {
-            known: sites.all_windows(),
-            total_sites: sites.count(),
-            sites,
-            rules,
-            n_texts,
-            windows: BTreeMap::new(),
-        }
-    }
-
-    /// Takes the alleles out of `input`. What it says about an allele is united with what earlier
-    /// calls found, so the order of the input does not matter.
-    fn add(&mut self, input: &mut AnnotationInput) -> Result<(), CoreError> {
-        let taken = std::mem::take(&mut input.windows).into_par_iter();
-        let taken = taken.filter(|(id, _)| self.known.binary_search(id).is_ok());
-        let work: Vec<(WindowId, Vec<AnnotatedAllele>)> = taken.collect();
-        for work in work.chunks(WINDOWS_PER_BATCH) {
-            let ids = || work.iter().map(|(id, _)| *id);
-            let (Some(first), Some(last)) = (ids().next(), ids().next_back()) else {
-                continue;
-            };
-            let batch = self.sites.read(first, last)?;
-            let matched: Vec<(SiteBlock, Vec<(usize, &AnnotatedAllele)>)> = work
-                .par_iter()
-                .map(|(id, alleles)| {
-                    let mut block = batch.window(*id)?;
-                    if matches!(batch, SiteBatch::Loaded(_)) {
-                        block = SiteBlock::for_storage(&block.sites()?)?;
-                    }
-                    let labels = block.labels()?;
-                    let found = alleles
-                        .iter()
-                        .filter_map(|a| {
-                            let (reference, alt) = (&a.ref_bases, &a.alt_bases);
-                            let key = (a.pos_0based, &reference[..], &alt[..], a.span);
-                            Some((find_site(&labels, key)?, a))
-                        })
-                        .collect();
-                    drop(labels);
-                    Ok((block, found))
-                })
-                .collect::<Result<_, CoreError>>()?;
-            for (id, (sites, found)) in ids().zip(matched) {
-                if found.is_empty() {
-                    continue;
-                }
-                let count = sites.count();
-                let (window, drafts) = self.windows.entry(id).or_insert_with(|| {
-                    let window = LayerWindow {
-                        sites,
-                        rows: vec![None; count],
-                        numbers: Vec::new(),
-                        text: WindowText::default(),
-                    };
-                    let texts = std::iter::repeat_with(TextDraft::default);
-                    let drafts = Drafts {
-                        numbers: self.rules.iter().map(|r| NumberDraft::new(*r)).collect(),
-                        texts: texts.take(self.n_texts).collect(),
-                    };
-                    (window, drafts)
-                });
-                for (site, allele) in found {
-                    add_numbers(&mut drafts.numbers, window, site, allele);
-                    set(window, site, allele, &mut input.effects)?;
-                    for text in &allele.texts {
-                        if let Some(draft) = drafts.texts.get_mut(text.field) {
-                            draft.add(site, text.gene, Arc::clone(&text.value))?;
-                        }
-                    }
-                }
-            }
-        }
-        work.into_par_iter().for_each(drop);
-        Ok(())
-    }
-
-    fn finish(self) -> Result<(Vec<(WindowId, LayerWindow)>, JoinTotals), CoreError> {
-        let rows = self.windows.values().flat_map(|(w, _)| &w.rows);
-        let totals = JoinTotals {
-            sites: self.total_sites,
-            annotated: rows.flatten().count(),
-        };
-        let windows = self.windows.into_iter().map(|(id, (mut window, drafts))| {
-            let numbers = drafts.numbers.into_iter();
-            window.numbers = numbers.map(|n| n.build(&window.rows)).collect();
-            window.text = WindowText::build(&window.rows, drafts.texts)?;
-            Ok((id, window))
-        });
-        Ok((windows.collect::<Result<_, CoreError>>()?, totals))
-    }
-}
-
-/// Adds the numbers of `allele` to `site` of `window`, whose row does not have its genes yet.
-fn add_numbers(
-    drafts: &mut [NumberDraft],
-    window: &LayerWindow,
-    site: usize,
-    allele: &AnnotatedAllele,
-) {
-    let n_fields = drafts.len();
-    let known = window.rows.get(site).and_then(Option::as_deref);
-    for (field, draft) in drafts.iter_mut().enumerate() {
-        let mut numbers = allele.numbers.iter().skip(field).step_by(n_fields).copied();
-        let of_allele = numbers.next().unwrap_or(f32::NAN);
-        let genes = allele.effects.iter().map(|e| e.gene);
-        let of_genes: Vec<(u32, f32)> = genes.zip(numbers).collect();
-        let sites = [site, window.rows.len()];
-        draft.add(sites, of_allele, &of_genes, known.unwrap_or_default());
-    }
-}
-
-/// Adds the effects of `allele` to `site` of `window`.
-fn set(
-    window: &mut LayerWindow,
-    site: usize,
-    allele: &AnnotatedAllele,
-    effects: &mut Interner<Effect>,
-) -> Result<(), CoreError> {
-    let Some(row) = window.rows.get_mut(site) else {
-        return Ok(());
-    };
-    *row = Some(match row.take() {
-        None => allele.effects.clone(),
-        Some(known) => unite(&known, &allele.effects, effects)?,
-    });
-    Ok(())
-}
-
-/// Unites the effects per gene.
-fn unite(
-    known: &[GeneEffect],
-    new: &[GeneEffect],
-    effects: &mut Interner<Effect>,
-) -> Result<Vec<GeneEffect>, CoreError> {
-    let mut genes: BTreeMap<u32, Effect> = BTreeMap::new();
-    for entry in known.iter().chain(new) {
-        if let Some(effect) = effects.get(entry.effect) {
-            genes.entry(entry.gene).or_default().unite(effect);
-        }
-    }
-    let entries = genes.into_iter().map(|(gene, effect)| {
-        let effect = effects.index_of(effect)?;
-        Ok(GeneEffect { gene, effect })
-    });
-    entries.collect()
-}
-
 fn resolve_annotation_targets(
     args: &AnnotateArgs,
     meta: &mut StoreMeta,
-) -> Result<Vec<(warptile_core::AlleleUid, WindowId)>, CoreError> {
+) -> Result<Vec<(AlleleUid, WindowId)>, CoreError> {
     if let Some(hex) = &args.allele {
         let uid = decode_uid_hex(hex)?;
         let window = if let Some((contig, pos, _)) = allele_linear_locus(&uid) {

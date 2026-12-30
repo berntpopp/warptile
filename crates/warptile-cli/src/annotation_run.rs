@@ -1,33 +1,44 @@
 //! Runs VEP or vep-rs on the alleles of a store and reads what it writes, see `annotate --vep`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
-use warptile_catalog::allele_linear_locus;
 use warptile_core::{AlleleUid, CoreError, WindowId};
 use warptile_io::ContigRegistry;
 
-use crate::annotation_input::{AlleleText, AnnotatedAllele, AnnotationInput};
-use crate::annotation_layer::{AnnotationLayer, GeneEffect, LayerHeader, LayerWindow};
+use crate::annotation_input::AnnotationInput;
+use crate::annotation_layer::AnnotationLayer;
 use crate::annotation_source::ImportPlan;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
 
 #[path = "annotation_vep_cache.rs"]
 pub(crate) mod cache;
+#[path = "annotation_vep_preflight.rs"]
+pub(crate) mod preflight;
 
 /// Bytes of output that are read at a time.
 const BUFFER_BYTES: usize = 1 << 18;
 
-/// Maximum number of windows decoded at once while streaming an existing VEP layer into memory.
-const RETAIN_WINDOW_BATCH: usize = 64;
+/// Maximum number of existing `.wann` windows loaded per batch when filtering sites for VEP.
+const SKIP_WINDOW_BATCH: usize = 64;
+
+/// State returned by [`start_incremental_vep`] for streaming join and `.vep_seen` commit.
+#[derive(Default)]
+pub struct IncrementalVepStart {
+    pub running: Option<RunningVep>,
+    pub alleles_sent: Option<usize>,
+    pub existing: Option<AnnotationLayer>,
+    pub preserved_merged: preflight::PreservedMerged,
+    pub prev_empty_seen: BTreeSet<AlleleUid>,
+    pub sent_windows: BTreeSet<WindowId>,
+}
 
 /// A program with the options that say what it annotates and with which data. Those for input and
 /// output are added.
@@ -51,31 +62,29 @@ impl VepCommand {
         CoreError::Storage(format!("{} {message}", self.program.display()))
     }
 
-    /// Starts the program on only the alleles NOT present in `already_seen` (#42 incremental
-    /// annotation), recording newly written allele UIDs into `newly_sent` and returning
-    /// `(Option<RunningVep>, written_allele_count)`.
+    /// Starts the program on only the alleles absent from `existing` and `extra_skip`, recording
+    /// every window that had at least one allele written into `sent_windows`.
     ///
-    /// When `written_allele_count == 0`, skips spawning the external VEP process entirely and
+    /// When 0 alleles remain to annotate, skips spawning the external VEP process entirely and
     /// returns `(None, 0)`.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Storage`] if the sites cannot be written or the program not be started.
-    fn start_skipping(
+    fn start_skipping_layer(
         &self,
         sites: &mut RegionSites<'_>,
         contigs: &ContigRegistry,
-        already_seen: &BTreeSet<AlleleUid>,
-        newly_sent: &mut BTreeSet<AlleleUid>,
+        existing: Option<&mut AnnotationLayer>,
+        extra_skip: &BTreeSet<AlleleUid>,
+        sent_windows: &mut BTreeSet<WindowId>,
     ) -> Result<(Option<RunningVep>, usize), CoreError> {
         let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
         let input = tempfile::Builder::new().suffix(".vcf").tempfile();
         let input = input.map_err(io_err)?;
-        let written = write_sites_filtered(
+        let written = write_sites_streaming(
             sites,
             contigs,
             input.as_file(),
-            already_seen,
-            Some(newly_sent),
+            existing,
+            extra_skip,
+            sent_windows,
         )?;
         if written == 0 {
             return Ok((None, 0));
@@ -100,18 +109,18 @@ impl VepCommand {
                 command: self.clone(),
                 child,
                 _input: input,
-                seen_stage: None,
             }),
             written,
         ))
     }
 }
 
-/// Starts an incremental VEP run when a compatible layer already exists, replaying retained rows
-/// into `input` and invoking VEP only on unannotated alleles (skipping VEP spawn if 0 remain).
+/// Validates VEP configuration and pre-flight inputs (<10ms before spooling), refuses silent
+/// full-refresh when an existing VEP layer's config changed without `--force-full-refresh`, and
+/// spawns VEP only on unannotated alleles while streaming existing windows in bounded RAM.
 ///
 /// # Errors
-/// Returns storage or decoding errors when reading existing layers or starting VEP.
+/// Returns configuration, pre-flight, storage, or decoding errors.
 #[allow(clippy::too_many_arguments)]
 pub fn start_incremental_vep(
     vep: Option<&VepCommand>,
@@ -121,81 +130,55 @@ pub fn start_incremental_vep(
     meta: &mut StoreMeta,
     contigs: &ContigRegistry,
     input: &mut AnnotationInput,
-    already_annotated: &mut BTreeSet<AlleleUid>,
     full_refresh: bool,
-) -> Result<(Option<RunningVep>, Option<usize>), CoreError> {
+) -> Result<IncrementalVepStart, CoreError> {
     cache::clear_pending_vep_seen(dir, name);
     let Some(vep_cmd) = vep else {
-        return Ok((None, None));
+        return Ok(IncrementalVepStart::default());
     };
-    let mut skip_set = BTreeSet::new();
+    let mut existing_layer = None;
+    let mut preserved_merged = preflight::PreservedMerged::default();
     let mut prev_empty_seen = BTreeSet::new();
     if !full_refresh
-        && let Some(mut existing) = AnnotationLayer::open(dir, name)?
-        && is_incremental_vep_compatible(&existing.header, plan, vep_cmd)
+        && let Some(existing) = AnnotationLayer::open(dir, name)?
+        && existing.header.origin.get("vep").is_some()
     {
-        retain_existing_vep_layer(&mut existing, input, already_annotated, &mut skip_set)?;
+        if let Some(reason) = preflight::vep_incompatibility_reason(&existing.header, plan, vep_cmd)
+        {
+            return Err(CoreError::Codec(format!(
+                "refusing silent full-refresh of annotation {name:?}: {reason}. \
+                 Re-run with `--force-full-refresh` to rebuild all alleles from scratch."
+            )));
+        }
+        preserved_merged = preflight::extract_preserved_merged(&existing.header, plan);
+        seed_input_from_existing(&existing, input)?;
         prev_empty_seen = cache::load_vep_seen(dir, name, vep_cmd);
-        skip_set.extend(prev_empty_seen.iter().copied());
-        skip_set.extend(already_annotated.iter().copied());
+        existing_layer = Some(existing);
     }
-    let mut newly_sent = BTreeSet::new();
-    let (mut child, sent) = vep_cmd.start_skipping(
+    preflight::preflight_validate_vep(vep_cmd)?;
+    let mut sent_windows = BTreeSet::new();
+    let (child, sent) = vep_cmd.start_skipping_layer(
         &mut meta.region_sites()?,
         contigs,
-        &skip_set,
-        &mut newly_sent,
+        existing_layer.as_mut(),
+        &prev_empty_seen,
+        &mut sent_windows,
     )?;
-    if let Some(running) = &mut child {
-        prev_empty_seen.extend(newly_sent);
-        running.seen_stage = Some((dir.to_path_buf(), name.to_owned(), prev_empty_seen));
-    }
-    Ok((child, Some(sent)))
+    Ok(IncrementalVepStart {
+        running: child,
+        alleles_sent: Some(sent),
+        existing: existing_layer,
+        preserved_merged,
+        prev_empty_seen,
+        sent_windows,
+    })
 }
 
-fn is_incremental_vep_compatible(
-    existing: &LayerHeader,
-    plan: &ImportPlan,
-    vep: &VepCommand,
-) -> bool {
-    if existing.has_united_numbers
-        || existing.ignores_rules
-        || existing.origin.get("merged").is_some()
-    {
-        return false;
-    }
-    let var_fields = existing.variant_fields();
-    let existing_text_names: Vec<&str> = existing
-        .variant_text_fields()
-        .iter()
-        .map(|f| f.name.as_str())
-        .collect();
-    let plan_text_names: Vec<&str> = plan.text_fields.iter().map(String::as_str).collect();
-    let existing_rules: Vec<_> = (0..var_fields.len()).map(|i| existing.rule(i)).collect();
-    if var_fields != plan.fields
-        || existing_rules != plan.rules
-        || existing_text_names != plan_text_names
-    {
-        return false;
-    }
-    let existing_tx = existing
-        .origin
-        .get("transcripts_with")
-        .and_then(Value::as_str);
-    if existing_tx != plan.transcripts_with.as_deref() {
-        return false;
-    }
-    cache::vep_matches(&existing.origin, vep)
-}
-
-/// Streams an existing compatible VEP layer in bounded [`RETAIN_WINDOW_BATCH`]-window chunks so
-/// at most 64 compressed/decoded [`LayerWindow`] blocks (and their `SiteBlock`s and `WindowText`
-/// dictionaries) reside in RAM simultaneously while replaying retained alleles into `input`.
-fn retain_existing_vep_layer(
-    existing: &mut AnnotationLayer,
+/// Pre-seeds `input.genes`, `input.effects`, and `input.versions` from `existing` so existing
+/// `GeneEffect` indices stay valid without remapping while streaming windows.
+fn seed_input_from_existing(
+    existing: &AnnotationLayer,
     input: &mut AnnotationInput,
-    already_annotated: &mut BTreeSet<AlleleUid>,
-    skip_set: &mut BTreeSet<AlleleUid>,
 ) -> Result<(), CoreError> {
     if let Some(arr) = existing
         .header
@@ -209,109 +192,13 @@ fn retain_existing_vep_layer(
             }
         }
     }
-    let window_ids: Vec<WindowId> = existing.windows().map(|(w, _)| w).collect();
-    for batch in window_ids.chunks(RETAIN_WINDOW_BATCH) {
-        let (Some(&first), Some(&last)) = (batch.first(), batch.last()) else {
-            continue;
-        };
-        let windows = existing.load(first, last)?;
-        let hdr = &existing.header;
-        for (win_id, lw) in windows {
-            let sites = lw.sites.sites()?;
-            for (site_idx, (site, row_opt)) in sites.iter().zip(&lw.rows).enumerate() {
-                if site.alt_bases != b"*" {
-                    skip_set.insert(site.allele_uid);
-                }
-                let Some(row) = row_opt else {
-                    continue;
-                };
-                already_annotated.insert(site.allele_uid);
-                let allele = replay_retained_site(hdr, &lw, site, site_idx, row, input)?;
-                input.windows.entry(win_id).or_default().push(allele);
-                input.alleles = input.alleles.saturating_add(1);
-            }
-        }
+    for gene in &existing.header.genes {
+        let _ = input.genes.index_of(gene.clone())?;
+    }
+    for effect in &existing.header.effects {
+        let _ = input.effects.index_of(effect.clone())?;
     }
     Ok(())
-}
-
-fn replay_retained_site(
-    hdr: &LayerHeader,
-    lw: &LayerWindow,
-    site: &warptile_io::CohortVariantSite,
-    site_idx: usize,
-    row: &[GeneEffect],
-    input: &mut AnnotationInput,
-) -> Result<AnnotatedAllele, CoreError> {
-    let n_fields = hdr.variant_field_count();
-    let var_texts = hdr.variant_text_fields();
-    let n_texts = var_texts.len();
-    let var_nums = lw.numbers.get(..n_fields).unwrap_or(&lw.numbers);
-    let mut effects = Vec::with_capacity(row.len());
-    for ge in row {
-        let g_idx = usize::try_from(ge.gene).unwrap_or(usize::MAX);
-        let e_idx = usize::try_from(ge.effect).unwrap_or(usize::MAX);
-        let (Some(gene), Some(effect)) = (hdr.genes.get(g_idx), hdr.effects.get(e_idx)) else {
-            continue;
-        };
-        effects.push(GeneEffect {
-            gene: input.genes.index_of(gene.clone())?,
-            effect: input.effects.index_of(effect.clone())?,
-        });
-    }
-    let mut numbers = Vec::with_capacity(n_fields.saturating_mul(effects.len() + 1));
-    if effects.is_empty() {
-        for col in var_nums {
-            numbers.push(col.get(site_idx, None));
-        }
-    } else {
-        // When gene rows exist, leave allele-level numbers as NaN so `NumberDraft::add`
-        // preserves each gene's distinct score instead of overwriting all genes with max.
-        numbers.extend(std::iter::repeat_n(f32::NAN, n_fields));
-        for gene_pos in 0..effects.len() {
-            for col in var_nums {
-                numbers.push(col.get(site_idx, Some(gene_pos)));
-            }
-        }
-    }
-    let mut texts = Vec::new();
-    for field_idx in 0..n_texts {
-        let dict = lw.text.dictionary(var_texts, field_idx);
-        for idx in lw.text.indices(field_idx, site_idx, None) {
-            if let Some(val) = usize::try_from(idx).ok().and_then(|i| dict.get(i)) {
-                texts.push(AlleleText {
-                    field: field_idx,
-                    gene: None,
-                    value: Arc::clone(val),
-                });
-            }
-        }
-        for (gene_pos, ge) in effects.iter().enumerate() {
-            for idx in lw.text.indices(field_idx, site_idx, Some(gene_pos)) {
-                if let Some(val) = usize::try_from(idx).ok().and_then(|i| dict.get(i)) {
-                    texts.push(AlleleText {
-                        field: field_idx,
-                        gene: Some(ge.gene),
-                        value: Arc::clone(val),
-                    });
-                }
-            }
-        }
-    }
-    let span = site
-        .alt_bases
-        .starts_with(b"<")
-        .then(|| allele_linear_locus(&site.allele_uid).map(|(_, _, span)| span))
-        .flatten();
-    Ok(AnnotatedAllele {
-        pos_0based: site.pos_0based,
-        ref_bases: site.ref_bases.clone(),
-        alt_bases: site.alt_bases.clone(),
-        span,
-        effects,
-        numbers,
-        texts,
-    })
 }
 
 /// A program that runs. It is stopped if nobody waits for its end.
@@ -319,9 +206,6 @@ pub struct RunningVep {
     command: VepCommand,
     child: Child,
     _input: NamedTempFile,
-    /// `(annotations_dir, layer_name, candidate_empty_seen_uids)` staged on clean VEP exit and
-    /// committed only after [`crate::annotation_layer::write_layer`] writes `<name>.wann`.
-    seen_stage: Option<(PathBuf, String, BTreeSet<AlleleUid>)>,
 }
 
 impl RunningVep {
@@ -361,9 +245,6 @@ impl RunningVep {
         let status = self.child.wait();
         let status = status.map_err(|e| self.command.error(&format!("was lost: {e}")))?;
         if status.success() {
-            if let Some((dir, name, seen)) = self.seen_stage.take() {
-                cache::stage_pending_vep_seen(&dir, &name, &self.command, seen);
-            }
             Ok(())
         } else {
             Err(self.command.error(&format!("failed ({status})")))
@@ -379,14 +260,16 @@ impl Drop for RunningVep {
     }
 }
 
-/// Writes a `VCF` with `##contig` headers and one line per unannotated allele, skipping alleles in
-/// `already_seen` and optionally recording every written allele UID into `newly_sent`.
-pub(crate) fn write_sites_filtered(
+/// Writes a `VCF` with `##contig` headers and one line per unannotated allele, streaming
+/// `existing` in bounded [`SKIP_WINDOW_BATCH`]-window chunks so no whole-store `BTreeSet` of
+/// already-annotated or sent UIDs is ever materialized in RAM.
+pub(crate) fn write_sites_streaming(
     sites: &mut RegionSites<'_>,
     contigs: &ContigRegistry,
     file: &File,
-    already_seen: &BTreeSet<AlleleUid>,
-    mut newly_sent: Option<&mut BTreeSet<AlleleUid>>,
+    mut existing: Option<&mut AnnotationLayer>,
+    extra_skip: &BTreeSet<AlleleUid>,
+    sent_windows: &mut BTreeSet<WindowId>,
 ) -> Result<usize, CoreError> {
     let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
     let mut out = BufWriter::new(file);
@@ -404,43 +287,60 @@ pub(crate) fn write_sites_filtered(
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
     out.write_all(header.as_bytes()).map_err(io_err)?;
     let mut written = 0_usize;
-    let need_alleles = !already_seen.is_empty() || newly_sent.is_some();
-    for window in windows {
-        let contig = contigs.name_or_fallback(window.contig);
-        let block = sites.read(window, window)?.window(window)?;
-        let alleles = if need_alleles {
-            block.alleles()?
-        } else {
-            Vec::new()
-        };
-        for (idx, site) in block.labels()?.into_iter().enumerate() {
-            // A deletion that began before has no effect of its own here.
-            if site.alt_bases == b"*" {
-                continue;
+    let has_existing = existing.is_some();
+    for chunk in windows.chunks(SKIP_WINDOW_BATCH) {
+        let mut existing_uids: BTreeMap<WindowId, BTreeSet<AlleleUid>> = BTreeMap::new();
+        if let Some(layer) = existing.as_deref_mut()
+            && let (Some(&first), Some(&last)) = (chunk.first(), chunk.last())
+        {
+            for (win_id, lw) in layer.load(first, last)? {
+                let uids: BTreeSet<AlleleUid> = lw.sites.alleles()?.into_iter().collect();
+                existing_uids.insert(win_id, uids);
             }
-            let uid = alleles.get(idx).copied();
-            if !already_seen.is_empty() && uid.is_some_and(|u| already_seen.contains(&u)) {
-                continue;
-            }
-            if let (Some(sent), Some(u)) = (newly_sent.as_deref_mut(), uid) {
-                sent.insert(u);
-            }
-            let pos = u64::from(site.pos_0based).saturating_add(1);
-            let bases = [site.ref_bases, site.alt_bases].map(String::from_utf8_lossy);
-            let [reference, alt] = bases;
-            write!(out, "{contig}\t{pos}\t.\t{reference}\t{alt}\t.\t.\t").map_err(io_err)?;
-            let info = if let Some(span) = site.symbolic_span() {
-                let kind = alt.trim_matches(['<', '>']);
-                let kind = kind.split(':').next().unwrap_or(kind);
-                let end = u64::from(site.pos_0based).saturating_add(span.into());
-                format!("SVTYPE={kind};END={end}")
-            } else if alt.contains(['[', ']']) {
-                "SVTYPE=BND".to_owned()
+        }
+        for &window in chunk {
+            let contig = contigs.name_or_fallback(window.contig);
+            let block = sites.read(window, window)?.window(window)?;
+            let win_skip = existing_uids.get(&window);
+            let need_alleles = has_existing || !extra_skip.is_empty();
+            let alleles = if need_alleles {
+                block.alleles()?
             } else {
-                ".".to_owned()
+                Vec::new()
             };
-            writeln!(out, "{info}").map_err(io_err)?;
-            written = written.saturating_add(1);
+            let mut wrote_in_window = false;
+            for (idx, site) in block.labels()?.into_iter().enumerate() {
+                // A deletion that began before has no effect of its own here.
+                if site.alt_bases == b"*" {
+                    continue;
+                }
+                if need_alleles
+                    && let Some(&uid) = alleles.get(idx)
+                    && (win_skip.is_some_and(|s| s.contains(&uid)) || extra_skip.contains(&uid))
+                {
+                    continue;
+                }
+                let pos = u64::from(site.pos_0based).saturating_add(1);
+                let bases = [site.ref_bases, site.alt_bases].map(String::from_utf8_lossy);
+                let [reference, alt] = bases;
+                write!(out, "{contig}\t{pos}\t.\t{reference}\t{alt}\t.\t.\t").map_err(io_err)?;
+                let info = if let Some(span) = site.symbolic_span() {
+                    let kind = alt.trim_matches(['<', '>']);
+                    let kind = kind.split(':').next().unwrap_or(kind);
+                    let end = u64::from(site.pos_0based).saturating_add(span.into());
+                    format!("SVTYPE={kind};END={end}")
+                } else if alt.contains(['[', ']']) {
+                    "SVTYPE=BND".to_owned()
+                } else {
+                    ".".to_owned()
+                };
+                writeln!(out, "{info}").map_err(io_err)?;
+                written = written.saturating_add(1);
+                wrote_in_window = true;
+            }
+            if wrote_in_window {
+                sent_windows.insert(window);
+            }
         }
     }
     out.flush().map_err(io_err)?;
@@ -490,17 +390,18 @@ mod tests {
 
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let mut region_sites = RegionSites::Loaded(&all);
-        let mut sent = BTreeSet::new();
-        let written = write_sites_filtered(
+        let mut sent_windows = BTreeSet::new();
+        let written = write_sites_streaming(
             &mut region_sites,
             &contigs,
             tmp.as_file(),
+            None,
             &already,
-            Some(&mut sent),
+            &mut sent_windows,
         )
         .unwrap();
         assert_eq!(written, 1);
-        assert_eq!(sent, [s2.allele_uid].into_iter().collect());
+        assert_eq!(sent_windows.len(), 1);
         let text = std::fs::read_to_string(tmp.path()).unwrap();
         assert!(text.contains("##contig=<ID=chr1>\n"), "{text}");
         assert!(

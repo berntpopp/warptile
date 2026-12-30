@@ -33,20 +33,20 @@ pub(super) type NumUpdates = BTreeMap<usize, (f32, Vec<(u32, f32)>)>;
 pub(super) type TextUpdates = BTreeMap<(usize, Option<u32>), Vec<Arc<str>>>;
 
 /// Bounded tracker for shared text dictionary eligibility (`<= 4096` values, `<= 256 KiB`).
-pub(super) struct SharedDictTracker {
+pub(crate) struct SharedDictTracker {
     values: Option<BTreeSet<Arc<str>>>,
     bytes: usize,
 }
 
 impl SharedDictTracker {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             values: Some(BTreeSet::new()),
             bytes: 0,
         }
     }
 
-    pub(super) fn observe(&mut self, dict: &[Arc<str>]) {
+    pub(crate) fn observe(&mut self, dict: &[Arc<str>]) {
         let Some(set) = &mut self.values else {
             return;
         };
@@ -67,7 +67,7 @@ impl SharedDictTracker {
 }
 
 /// Constructs a [`TextField`] descriptor with either a shared dictionary (`Some`) or per-window (`None`).
-pub(super) fn make_text_field(
+pub(crate) fn make_text_field(
     name: &str,
     shared: Option<&[Arc<str>]>,
 ) -> Result<TextField, CoreError> {
@@ -157,7 +157,7 @@ pub(super) fn rebuild_merged_window_text(
 
 /// Remaps a `WindowText` decoded against `source_var_texts` (or `&[]` when built with per-window
 /// dicts) onto `target_var_texts`.
-pub(super) fn remap_window_text(
+pub(crate) fn remap_window_text(
     built: &WindowText,
     rows: &[Option<Vec<GeneEffect>>],
     source_var_texts: &[TextField],
@@ -264,7 +264,7 @@ fn write_slots(slot_values: &[Vec<u32>], w: &mut WireWriter) {
 
 /// Promotes eligible per-window variant text columns (`<= 4096` distinct values, `<= 256 KiB`)
 /// onto shared dictionaries on `header`. Returns `true` if any column was promoted.
-pub(super) fn promote_shared_dicts(
+pub(crate) fn promote_shared_dicts(
     header: &mut LayerHeader,
     trackers: Vec<SharedDictTracker>,
     old_merged_var_texts: &[TextField],
@@ -291,7 +291,7 @@ pub(super) fn promote_shared_dicts(
 
 /// Streams windows from a staged `.wann` inside `stage_dir` (`stage.wann`), remaps text columns
 /// to `final_header`'s shared dictionaries, and atomically writes `target_path`.
-pub(super) fn rewrite_with_shared_dicts(
+pub(crate) fn rewrite_with_shared_dicts(
     stage_dir: &Path,
     target_path: &Path,
     final_header: &LayerHeader,
@@ -339,7 +339,7 @@ pub(super) fn rewrite_with_shared_dicts(
     )
 }
 
-pub(super) fn push_dir_entry(
+pub(crate) fn push_dir_entry(
     directory: &mut WireWriter,
     win_id: WindowId,
     count: usize,
@@ -359,7 +359,7 @@ pub(super) fn push_dir_entry(
 
 /// Atomically writes a `.wann` layer by streaming compressed blocks from `blocks_file`, preserving
 /// existing target file permissions (or `0o644` on Unix when creating).
-pub(super) fn write_streamed_layer(
+pub(crate) fn write_streamed_layer(
     target_path: &Path,
     magic: Magic,
     header: &[u8],

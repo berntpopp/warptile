@@ -434,8 +434,43 @@ fn incremental_vep_fingerprint_contigs_and_empty_rows() {
     assert_eq!(r3["vep_retained_alleles"], 3);
     assert_eq!(r3["alleles_annotated"], 4);
 
-    // Run 4: changing `-t` (`--terms` SO -> NCBI) invalidates cache (must NOT be treated as threads).
-    let r4 = run_vep(&["-t", "NCBI"]);
+    // Run 4: changing `-t` (`--terms` SO -> NCBI) refuses silent full-refresh (#83.3a) and
+    // rebuilds all alleles when `--force-full-refresh` is explicitly passed.
+    let err4 = store.fail(
+        "annotate",
+        &[
+            "--fields",
+            "REVEL",
+            "--vep",
+            &vep,
+            "--",
+            "--cache",
+            "--dir",
+            "/fake/cache",
+            "-t",
+            "NCBI",
+        ],
+    );
+    assert!(
+        err4.contains("--force-full-refresh") && err4.contains("-t NCBI"),
+        "expected silent full-refresh refusal for `-t NCBI`, got: {err4}"
+    );
+    let r4 = store.run(
+        "annotate",
+        &[
+            "--fields",
+            "REVEL",
+            "--vep",
+            &vep,
+            "--force-full-refresh",
+            "--",
+            "--cache",
+            "--dir",
+            "/fake/cache",
+            "-t",
+            "NCBI",
+        ],
+    );
     assert_eq!(r4["vep_alleles_sent"], 6);
     assert_eq!(r4["vep_retained_alleles"], 0);
 

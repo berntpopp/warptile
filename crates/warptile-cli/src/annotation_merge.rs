@@ -7,7 +7,7 @@
 #[path = "annotation_merge_spool.rs"]
 mod spool;
 #[path = "annotation_merge_write.rs"]
-mod write;
+pub(crate) mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
