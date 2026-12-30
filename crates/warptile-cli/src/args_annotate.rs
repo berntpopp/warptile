@@ -8,6 +8,7 @@ use crate::args::{ConsequenceArg, StoreAccessArgs};
 
 /// Arguments for `warptile annotate`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(group(ArgGroup::new("import").args(["input", "refresh", "vep", "gene_table"]).multiple(true)))]
 #[command(group(ArgGroup::new("annotator").args(["input", "vep", "gene_table"])))]
 pub struct AnnotateArgs {
@@ -33,6 +34,10 @@ pub struct AnnotateArgs {
     /// (use after upgrading VEP, its cache, plugins, or changing `--custom` / field options).
     #[arg(long = "force-full-refresh", alias = "full-refresh", requires = "vep")]
     pub full_refresh: bool,
+    /// Skip pre-flight executable/`--custom`/`--plugin` path checks before launching `--vep`
+    /// (use when VEP runs inside a container whose mount paths are not visible on the host).
+    #[arg(long, requires = "vep")]
+    pub skip_preflight: bool,
     /// Import the annotation `--name` again, with the options of the last import and from the same
     /// files. Do so after alleles were added to the store, and if a command says that an older version
     /// wrote the annotation. `--input` names the files if they are not where they were.

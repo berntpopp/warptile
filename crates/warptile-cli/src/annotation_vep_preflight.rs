@@ -144,7 +144,7 @@ fn validate_custom_spec(spec: &str) -> Result<(), CoreError> {
     if format_str.is_none() && !tokens.iter().any(|t| t.contains('=')) {
         format_str = tokens.get(2).copied();
     }
-    if is_remote_url(file_str) {
+    if is_remote_url(file_str) || file_str.contains("###CHR###") {
         return Ok(());
     }
     let path = Path::new(file_str);
@@ -221,12 +221,31 @@ fn validate_plugin_dir(dir: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn strip_plugin_arg_key(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    if is_remote_url(trimmed) {
+        return trimmed;
+    }
+    if let Some((_, v)) = trimmed.split_once('=') {
+        return v.trim();
+    }
+    if let Some((k, v)) = trimmed.split_once(':')
+        && k.len() > 1
+        && !k.contains('/')
+        && !k.contains(std::path::MAIN_SEPARATOR)
+        && !v.starts_with("//")
+    {
+        return v.trim();
+    }
+    trimmed
+}
+
 fn validate_plugin_spec(spec: &str) -> Result<(), CoreError> {
     let mut parts = spec.split(',');
     let plugin_name = parts.next().unwrap_or("");
     for tok in parts {
-        let val = tok.split_once('=').map_or(tok, |(_, v)| v).trim();
-        if val.is_empty() || is_remote_url(val) {
+        let val = strip_plugin_arg_key(tok);
+        if val.is_empty() || is_remote_url(val) || val.contains("###CHR###") {
             continue;
         }
         if !val.contains('/') && !val.contains(std::path::MAIN_SEPARATOR) {

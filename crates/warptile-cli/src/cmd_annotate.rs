@@ -128,6 +128,7 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         &contigs,
         &mut input,
         args.full_refresh,
+        args.skip_preflight,
     )?;
     if !vep_start.preserved_merged.is_empty() {
         let mut cols: Vec<&str> = vep_start

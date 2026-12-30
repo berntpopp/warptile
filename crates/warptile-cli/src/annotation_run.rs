@@ -131,6 +131,7 @@ pub fn start_incremental_vep(
     contigs: &ContigRegistry,
     input: &mut AnnotationInput,
     full_refresh: bool,
+    skip_preflight: bool,
 ) -> Result<IncrementalVepStart, CoreError> {
     cache::clear_pending_vep_seen(dir, name);
     let Some(vep_cmd) = vep else {
@@ -155,7 +156,9 @@ pub fn start_incremental_vep(
         prev_empty_seen = cache::load_vep_seen(dir, name, vep_cmd);
         existing_layer = Some(existing);
     }
-    preflight::preflight_validate_vep(vep_cmd)?;
+    if !skip_preflight {
+        preflight::preflight_validate_vep(vep_cmd)?;
+    }
     let mut sent_windows = BTreeSet::new();
     let (child, sent) = vep_cmd.start_skipping_layer(
         &mut meta.region_sites()?,

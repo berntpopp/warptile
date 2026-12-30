@@ -220,6 +220,83 @@ fn vep_preflight_fails_before_spooling_on_missing_custom_index_or_plugin() {
 
 #[cfg(unix)]
 #[test]
+fn vep_preflight_handles_loftee_colon_chr_template_and_skip_preflight() {
+    let store = Store::init(&["--plaintext"]);
+    let vcf1 = store.write("c1.vcf", cohort1_vcf());
+    store.run("ingest", &["--input", &vcf1, "--subject-id", "1"]);
+
+    let sentinel = store.path("vep_loftee_started.flag");
+    let vep = store.write(
+        "sentinel_loftee.sh",
+        &format!("#!/bin/sh\ntouch {sentinel}\n"),
+    );
+    make_executable(&vep);
+
+    // 1. LOFTEE colon syntax (`loftee_path:/missing/dir`) must extract the path and fail.
+    let missing_loftee = store.path("missing_loftee_dir");
+    let loftee_bad = format!("LoF,loftee_path:{missing_loftee},human_ancestor_fa:false");
+    let err = store.fail("annotate", &["--vep", &vep, "--", "--plugin", &loftee_bad]);
+    assert!(
+        err.contains("--plugin LoF") && err.contains("missing_loftee_dir"),
+        "expected LOFTEE colon-path error, got: {err}"
+    );
+    assert!(!PathBuf::from(&sentinel).exists());
+
+    // 2. Valid LOFTEE colon path + `###CHR###` template custom path pass pre-flight cleanly.
+    let loftee_dir = PathBuf::from(store.path("loftee_ok"));
+    fs::create_dir_all(&loftee_dir).unwrap();
+    let loftee_good = format!(
+        "LoF,loftee_path:{},human_ancestor_fa:false",
+        loftee_dir.display()
+    );
+    let chr_template = "/nonexistent/gnomad.chr###CHR###.vcf.gz,gnomAD,vcf,exact,0,AF";
+    let log_file = store.path("preflight_ok.log");
+    let ok_vep = mock_vep_script(&store, "ok_vep.sh", &log_file);
+    let r_ok = store.run(
+        "annotate",
+        &[
+            "--name",
+            "preflight_ok",
+            "--vep",
+            &ok_vep,
+            "--fields",
+            "SCORE",
+            "--text-fields",
+            "NOTE",
+            "--",
+            "--plugin",
+            &loftee_good,
+            "--custom",
+            chr_template,
+        ],
+    );
+    assert_eq!(r_ok["vep_alleles_sent"], 1);
+
+    // 3. `--skip-preflight` bypasses container-only paths not visible on the host.
+    let r_skip = store.run(
+        "annotate",
+        &[
+            "--name",
+            "container_skip",
+            "--vep",
+            &ok_vep,
+            "--skip-preflight",
+            "--fields",
+            "SCORE",
+            "--text-fields",
+            "NOTE",
+            "--",
+            "--custom",
+            "/container_only/data.vcf.gz,Cont,vcf,exact,0,AF",
+            "--plugin",
+            "LoF,loftee_path:/container_only/loftee",
+        ],
+    );
+    assert_eq!(r_skip["vep_alleles_sent"], 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn incremental_vep_works_after_annotate_merge_preserving_merged_columns() {
     let store = Store::init(&["--plaintext"]);
     let vcf1 = store.write("c1.vcf", cohort1_vcf());
