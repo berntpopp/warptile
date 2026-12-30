@@ -5,6 +5,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- Native `tralala` tandem-repeat ingest and `WTRG\x02` binary format (`docs/spec/wtr-v2.md`) with
+  typed `REPCN`, `REPCI`, `AP`, `METH`/`AM`, `GQ`, call flags, `<VNTRMUT>` attachment via
+  `VMUT_TRID`, per-chunk AEAD encryption, `O(1)` locus directory lookup, `WTRG\x01` read
+  compatibility, batched `tr ingest --input-list`, and CI-aware `warptile tr trios`.
+- Indexed per-person methylation format `WMTH\x02` (`docs/spec/wmeth-v2.md`) with `64 kb` block
+  index, exact `(n, k)` SoA encoding (`<= 1.5 B/site`), per-block subject-key AEAD encryption,
+  `WMTH\x01` read fallback, batched `meth ingest --input-list`, 11-column `bedMethyl` export
+  (`meth query --format bedmethyl`), and `warptile meth assoc` (FWL OLS with HC3 robust SEs,
+  `lambda_gc`, and `.wtl` CpG-SNP masking).
+- Read-only `warptile sql` tables `repeats`, `methylation`, and `methylation_sites` with keyring
+  wiring for encrypted stores, bounded predicate enforcement, and GDPR live-subject filtering.
+- Multi-omic `warptile diagnose` unscored `findings` section: proband non-benign `.wtr` calls with
+  cis `AM`/`METH`, GRCh38 germline ICR methylation checks (catching unphaseable isodisomy),
+  cross-modality `second_hit` flagging, and full UPD segment coordinates in JSON.
+- GA4GH `seqcol` RFC-8785 Level-1 reference metadata persisted on `--reference` ingest, surfaced in
+  `warptile inspect` (alias `info`), and verified on `warptile serve --reference` with NCBI `chrY`
+  PAR-masking warnings.
+- GA4GH VRS 2.0 SV export: `--precise-symbolic` (`<DEL>` -> `ga4gh:VA.*`) and `--format vrs-jsonl`
+  paired breakend `Adjacency` (`ga4gh:AJ.*`) with canonical inversion endpoint ordering.
+- Tier 0 golden micro-fixtures (`< 4 KB`) and checksummed real-data Tier 1 streaming script
+  (`scripts/gcp/run_tiers_a_to_d.sh`).
+
+### Changed
+
+- `warptile ingest` now rejects multi-sample `.gbz` graphs explicitly rather than collapsing all
+  walks into a single subject with `AN = 0`.
+- `warptile meth` removes `meth/` from eager `gs://` `SHARED_DIRS` syncing while accepting and
+  skipping legacy v0.5.1 `HEAD` entries on read.
+
+### Fixed
+
+- `SV × SNV` compound-het and gene-test rules: `1/*` calls under spanning deletions are preserved
+  as biallelic, `1/1` under het `<DEL>` reports cleanly as trans, `0/1` inside het `<DEL>` flags a
+  contradiction, duplicate same-type SVs (`>= 80%` reciprocal overlap) deduplicate without merging
+  trans pairs, `in_bed` uses `symbolic_span()`, `transcript_amplification` is classified as
+  `Structural` rather than LoF, and `Change::of` handles symbolic alleles.
+- `diagnose` evaluates structural variants under `VariantClass::StructuralVariant` precedence and
+  reads both plaintext and encrypted `WTRG\x02` / `WMTH\x02` sidecars.
+- `.wmeth` ingest rejects non-CpG contexts (`CHH`/`CHG`), collapses `-`-strand CpGs onto canonical
+  `+` coordinates, separates `combined` from `unassigned` tracks, and writes a fail-closed
+  `c0.wmeth` v2 sentinel before ingest so legacy binaries cannot silently skip GDPR erasure.
+- Beacon v2 returns HTTP `400` for symbolic and structural `variantType` queries instead of false
+  negative `exists: false`, while preserving linear `variantType=SNP` queries.
+- `Makefile` passes `--no-tests=pass` to `cargo nextest run` and includes `tr_tralala_tests` and
+  `meth_v2_tests` in `test-sql`.
+
 ## [0.5.1] - 2026-12-29
 
 ### Changed
@@ -157,7 +207,8 @@ These fixes address #20, #53, #54, #55, and #58.
   `*` and `Beta(<1)` `NaN` handling, and SBAT collinear exclusion.
 - Cgroup page-cache accounting and all-`./.` `CombineGVCFs` guard with `--allow-empty-genotypes`.
 
-[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/berntpopp/warptile/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/berntpopp/warptile/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/berntpopp/warptile/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/berntpopp/warptile/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/berntpopp/warptile/compare/v0.3.0...v0.4.0

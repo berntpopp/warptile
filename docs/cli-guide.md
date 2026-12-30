@@ -253,6 +253,22 @@ warptile gwas --store "$STORE" --phenotypes pheno.tsv --where 'type == symbolic'
 Multi-sample `.gbz` graphs are rejected on `warptile ingest` (use `warptile gbz inspect` or
 `warptile gbz svqtl`, or export per-sample VCFs for store ingestion).
 
+## Tandem repeats, methylation, and multi-omic SQL
+
+- `warptile tr ingest --store "$STORE" --input-list tr_files.txt` batches `tralala`/TRGT repeat
+  VCFs into per-chunk AEAD `WTRG\x02` shards (`docs/spec/wtr-v2.md`).
+- `warptile tr trios --store "$STORE" --pedigree trio.ped --out tr_trios.tsv` identifies CI-separated
+  repeat expansions (`child.ci_lo >= parent_max_ci_hi + min_jump`) across autosomes and sex
+  chromosomes.
+- `warptile meth ingest --store "$STORE" --input-list meth_files.tsv` writes indexed per-person
+  `WMTH\x02` files (`docs/spec/wmeth-v2.md`); `warptile meth query --format bedmethyl` exports
+  11-column ENCODE/`modkit` `bedMethyl`.
+- `warptile meth assoc --store "$STORE" --phenotypes pheno.tsv --regions icrs.bed --out ewas.tsv`
+  runs FWL OLS with HC3 robust SEs, genomic inflation `lambda_gc`, and `.wtl` CpG-SNP masking.
+- `warptile sql` exposes read-only `repeats`, `methylation`, and `methylation_sites` tables
+  (bounded predicates enforced, GDPR live-subject filtered, encrypted sidecars decrypted via store
+  keyring).
+
 ## GDPR erasure, compaction, cleanup, and Beacon v2
 
 ### Subject erasure (`warptile delete --shred-subject ID`)
