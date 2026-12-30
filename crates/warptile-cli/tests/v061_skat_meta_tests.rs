@@ -404,3 +404,93 @@ fn issue84_4_upfront_separation_names_trait_and_covariate_and_skips_failed_trait
     assert!(rows.iter().any(|r| r["TRAIT"] == "other_valid"));
     assert!(rows.iter().all(|r| r["TRAIT"] != "trait_separated"));
 }
+
+/// Audit regression tests (#116):
+/// 1. Ensembl version suffixes (`ENSG...14` vs `ENSG...15`) and legacy `.` `GENE_ID` pool cleanly
+///    without splitting or over-padding `#COHORT_TRAIT` N/AN.
+/// 2. Legacy 4-field `#QC_DROPPED` lines match real `ENSG` blocks so dropped variants are NOT
+///    counted as monomorphic in pooled meta-AF.
+#[test]
+fn audit_gene_id_normalization_no_overpadding_and_legacy_qc_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let header = "GENE\tGENE_ID\tMASK\tTRAIT\tTRAIT_TYPE\tCOHORT_N\tCOHORT_AN\tCHROM\tPOS\tREF\tALT\tVARIANT_ID\tN\tN_CASES\tN_CONTROLS\tAC\tAN\tAF\tSCORE\tVAR\tEXCESS_4\tSE\tP\tDISPERSION\n";
+    let cov_hdr = "GENE\tGENE_ID\tMASK\tTRAIT\tVAR1\tVAR2\tCOV\n";
+
+    // Cohort 1: versioned ENSG00000000002.14 on G1, multi-ENSG M_SYM (ENSG_A), and G3 chr1:300:T:G (AC=60/1000).
+    let c1_sum = format!(
+        "{header}\
+         #COHORT_TRAIT\tT1\tquantitative\t500\t500\t0\t1000\tchr1\n\
+         G1\tENSG00000000002.14\tM1\tT1\tquantitative\t500\t1000\tchr1\t100\tA\tG\tchr1:100:A:G\t500\t500\t0\t4\t1000\t0.004\t3.0\t4.0\t0.0\t0.5\t0.13\t1.0\n\
+         M_SYM\tENSG00000000001.1\tM1\tT1\tquantitative\t500\t1000\tchr1\t200\tC\tT\tchr1:200:C:T\t500\t500\t0\t4\t1000\t0.004\t2.0\t3.0\t0.0\t0.58\t0.25\t1.0\n\
+         G3\tENSG00000000003\tM1\tT1\tquantitative\t500\t1000\tchr1\t300\tT\tG\tchr1:300:T:G\t500\t500\t0\t60\t1000\t0.06\t4.0\t5.0\t0.0\t0.45\t0.07\t1.0\n"
+    );
+    // Cohort 2: versioned ENSG00000000002.15 on G1, legacy `.` on G2, and M_SYM (ENSG_B).
+    // Also legacy 4-field #QC_DROPPED on G3 (which has real ENSG in Cohort 2 via another variant).
+    let c2_sum = format!(
+        "{header}\
+         #COHORT_TRAIT\tT1\tquantitative\t400\t400\t0\t800\tchr1\n\
+         G1\tENSG00000000002.15\tM1\tT1\tquantitative\t400\t800\tchr1\t100\tA\tG\tchr1:100:A:G\t400\t400\t0\t3\t800\t0.00375\t2.5\t3.0\t0.0\t0.58\t0.15\t1.0\n\
+         M_SYM\tENSG00000000002.1\tM1\tT1\tquantitative\t400\t800\tchr1\t250\tG\tA\tchr1:250:G:A\t400\t400\t0\t2\t800\t0.0025\t1.5\t2.0\t0.0\t0.71\t0.29\t1.0\n\
+         G3\tENSG00000000003\tM1\tT1\tquantitative\t400\t800\tchr1\t310\tA\tC\tchr1:310:A:C\t400\t400\t0\t2\t800\t0.0025\t1.0\t2.0\t0.0\t0.71\t0.48\t1.0\n\
+         #QC_DROPPED\tG3\tM1\tT1\tchr1:300:T:G\n"
+    );
+    // Cohort 3: legacy `.` GENE_ID on G1, and G3 variant chr1:300:T:G with AC=8/AN=100 (AF=0.08 > max_af 0.05;
+    // if Cohort 2's legacy #QC_DROPPED failed to match ENSG00000000003, Cohort 2's AN=800 would dilute AF to 8/900=0.0089 <= 0.05!).
+    let c3_sum = format!(
+        "{header}\
+         #COHORT_TRAIT\tT1\tquantitative\t50\t50\t0\t100\tchr1\n\
+         G1\t.\tM1\tT1\tquantitative\t50\t100\tchr1\t100\tA\tG\tchr1:100:A:G\t50\t50\t0\t1\t100\t0.01\t0.5\t1.0\t0.0\t1.0\t0.62\t1.0\n\
+         G3\tENSG00000000003\tM1\tT1\tquantitative\t50\t100\tchr1\t300\tT\tG\tchr1:300:T:G\t50\t50\t0\t8\t100\t0.08\t4.0\t5.0\t0.0\t0.45\t0.07\t1.0\n"
+    );
+    for (name, body) in [("c1", c1_sum), ("c2", c2_sum), ("c3", c3_sum)] {
+        fs::write(dir.path().join(format!("{name}.sumstats.tsv")), body).unwrap();
+        fs::write(dir.path().join(format!("{name}.cov.tsv")), cov_hdr).unwrap();
+    }
+
+    let out_path = dir.path().join("meta_audit.tsv");
+    run_meta_gene(&[
+        "--input",
+        dir.path().join("c1").to_str().unwrap(),
+        "--input",
+        dir.path().join("c2").to_str().unwrap(),
+        "--input",
+        dir.path().join("c3").to_str().unwrap(),
+        "--max-af",
+        "0.05",
+        "--out",
+        out_path.to_str().unwrap(),
+    ]);
+
+    let rows = read_tsv(out_path.to_str().unwrap());
+    // 1. G1: all 3 cohorts (versioned .14, .15, and legacy `.`) pooled into ONE row with N=950, COHORTS=3.
+    let g1_rows: Vec<&Row> = rows.iter().filter(|r| r["GENE"] == "G1").collect();
+    assert_eq!(
+        g1_rows.len(),
+        1,
+        "G1 split across versions/legacy: {g1_rows:?}"
+    );
+    assert_eq!(g1_rows[0]["GENE_ID"], "ENSG00000000002");
+    assert_eq!(g1_rows[0]["COHORTS"], "3");
+    assert_eq!(g1_rows[0]["N"], "950");
+
+    // 2. M_SYM: Cohort 1 (ENSG_1) MUST NOT be padded into ENSG_2 (and vice versa).
+    let m1 = rows
+        .iter()
+        .find(|r| r["GENE"] == "M_SYM" && r["GENE_ID"] == "ENSG00000000001")
+        .unwrap();
+    let m2 = rows
+        .iter()
+        .find(|r| r["GENE"] == "M_SYM" && r["GENE_ID"] == "ENSG00000000002")
+        .unwrap();
+    // Cohort 3 had no M_SYM block so only Cohort 3 (N=50) may be padded as monomorphic -> 500+50=550 and 400+50=450.
+    assert_eq!(m1["N"], "550", "Cohort 2 over-padded into ENSG_1: {m1:?}");
+    assert_eq!(m2["N"], "450", "Cohort 1 over-padded into ENSG_2: {m2:?}");
+
+    // 3. G3: legacy 4-field #QC_DROPPED in Cohort 2 prevented diluting chr1:300:T:G AF below 0.05,
+    // so only chr1:310:A:C (ALLELES == 1) remains!
+    let g3 = rows.iter().find(|r| r["GENE"] == "G3").unwrap();
+    assert_eq!(
+        g3["ALLELES"], "1",
+        "legacy #QC_DROPPED failed to match ENSG block: {g3:?}"
+    );
+}

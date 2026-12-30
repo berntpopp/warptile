@@ -69,6 +69,17 @@ impl Mixture {
     }
 
     fn of(eigenvalues: Vec<f64>, excess: f64) -> Self {
+        let single_marker = eigenvalues.len() <= 1;
+        Self::build(eigenvalues, excess, !single_marker)
+    }
+
+    /// Builds a conditional remainder mixture for SKAT-O (`M >= 2`), retaining Lee et al. (2012)
+    /// variance-matched kurtosis scaling even when the remainder is rank-1 (e.g. `M == 2`).
+    fn of_remainder(eigenvalues: Vec<f64>, excess: f64) -> Self {
+        Self::build(eigenvalues, excess, true)
+    }
+
+    fn build(eigenvalues: Vec<f64>, excess: f64, apply_kurtosis: bool) -> Self {
         let largest = eigenvalues.iter().copied().fold(0.0_f64, f64::max);
         let active: Vec<f64> = if largest.is_finite() && largest > 0.0 {
             eigenvalues
@@ -79,9 +90,10 @@ impl Mixture {
             Vec::new()
         };
         let mean: f64 = active.iter().sum();
-        // Exact M = 1 (or rank-1) invariant (`#85`): Q_SKAT = w^2 * S^2 = Q_BURDEN, so kurtosis
-        // never collapses df < 1 or perturbs a single-variant score/SPA chi2_1 test.
-        let scale = if active.len() > 1 && excess.is_finite() && excess > 0.0 {
+        // Exact M = 1 invariant (`#85`): Q_SKAT = w^2 * S^2 = Q_BURDEN, so kurtosis never
+        // perturbs a true single-variant test; for M >= 2 (including SKAT-O's rank-1 remainder),
+        // keep freedom == 1.0 and apply Lee et al. upper-tail scaling.
+        let scale = if apply_kurtosis && !active.is_empty() && excess.is_finite() && excess > 0.0 {
             let var0 = 2.0 * dot(&active, &active);
             if var0 > 0.0 {
                 let ratio = 1.0 + excess / var0;
@@ -118,13 +130,13 @@ impl Mixture {
         if !q.is_finite() {
             return None;
         }
+        let q_eff = self.adjust_q(q, self.mean);
         if let &[v] = self.eigenvalues.as_slice() {
             if !v.is_finite() || v <= 0.0 {
                 return None;
             }
-            return Some(chi_square_1_tail((q / v).max(0.0)));
+            return Some(chi_square_1_tail((q_eff / v).max(0.0)));
         }
-        let q_eff = self.adjust_q(q, self.mean);
         mixture_tail(&self.eigenvalues, 1.0, q_eff)
     }
 }
@@ -316,7 +328,7 @@ impl Rest {
         let shifts = shifts.collect();
         Some(Self {
             shifts,
-            mixture: Mixture::of(values, excess),
+            mixture: Mixture::of_remainder(values, excess),
         })
     }
 
@@ -511,6 +523,32 @@ mod skato_dedup_tests {
         assert!(
             p_skato > 0.3,
             "null multi-variant SKAT-O collapsed: {p_skato}"
+        );
+    }
+
+    #[test]
+    fn issue85_m2_skato_remainder_applies_kurtosis_conservatism() {
+        // M = 2 strong signal in upper tail: positive excess kurtosis must make SKAT-O strictly
+        // more conservative (not skipped on rank-1 conditional remainder) while keeping df == 1.
+        let base = Kernel {
+            scores: vec![3.5, -2.5],
+            covariance: vec![vec![1.0], vec![0.1, 1.0]],
+            excess: Excess::default(),
+        };
+        let with_excess = Kernel {
+            scores: vec![3.5, -2.5],
+            covariance: vec![vec![1.0], vec![0.1, 1.0]],
+            excess: Excess {
+                aa: 8.0,
+                ab: 4.0,
+                bb: 2.0,
+            },
+        };
+        let p_base = base.skat_o().unwrap();
+        let p_adj = with_excess.skat_o().unwrap();
+        assert!(
+            p_adj > p_base,
+            "M=2 SKAT-O with excess kurtosis ({p_adj:e}) must be more conservative than unadjusted ({p_base:e})"
         );
     }
 }

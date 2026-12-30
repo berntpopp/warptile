@@ -152,10 +152,58 @@ pub(crate) fn run_meta_gene_with_threshold(
 }
 
 fn score_group_batch(
-    by_group: BTreeMap<GroupKey, Vec<(usize, GeneSummary)>>,
+    mut by_group: BTreeMap<GroupKey, Vec<(usize, GeneSummary)>>,
     cohort_traits: &[CohortTraitMap],
     opts: &MetaGeneOptions,
 ) -> Result<Vec<MetaGeneResult>, CoreError> {
+    // Merge legacy missing-GENE_ID (`.`) cohorts into a unique real GENE_ID for the same
+    // `(gene, mask, trait)` when unambiguous, preventing cohort splitting and N/AN inflation.
+    let mut real_ids: BTreeMap<(String, String, String), std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    for (gene, gene_id, mask, trait_name) in by_group.keys() {
+        if gene_id != "." {
+            real_ids
+                .entry((gene.clone(), mask.clone(), trait_name.clone()))
+                .or_default()
+                .insert(gene_id.clone());
+        }
+    }
+    let merge_targets: Vec<(GroupKey, GroupKey)> = real_ids
+        .into_iter()
+        .filter_map(|((g, m, t), ids)| {
+            if ids.len() == 1
+                && let Some(only_id) = ids.into_iter().next()
+            {
+                let src = (g.clone(), ".".to_owned(), m.clone(), t.clone());
+                if by_group.contains_key(&src) {
+                    return Some((src, (g, only_id, m, t)));
+                }
+            }
+            None
+        })
+        .collect();
+    for (src, dst) in merge_targets {
+        if let Some(mut legacy_entries) = by_group.remove(&src) {
+            for (_, s) in &mut legacy_entries {
+                s.gene_id.clone_from(&dst.1);
+            }
+            by_group.entry(dst).or_default().extend(legacy_entries);
+        }
+    }
+
+    // Track every cohort already present for `(gene, mask, trait)` under ANY `gene_id` so we never
+    // pad a cohort as monomorphic into a sibling `gene_id` block (which would inflate N/AN).
+    let mut seen_by_gmt: BTreeMap<(String, String, String), std::collections::BTreeSet<usize>> =
+        BTreeMap::new();
+    for ((gene, _, mask, trait_name), cohort_entries) in &by_group {
+        let set = seen_by_gmt
+            .entry((gene.clone(), mask.clone(), trait_name.clone()))
+            .or_default();
+        for &(idx, _) in cohort_entries {
+            set.insert(idx);
+        }
+    }
+
     let entries: Vec<(GroupKey, Vec<(usize, GeneSummary)>)> = by_group.into_iter().collect();
     let results = entries
         .into_par_iter()
@@ -168,13 +216,16 @@ fn score_group_batch(
                 is_control |= s.is_control;
                 all_blocks.push(s);
             }
+            let any_gid_present =
+                seen_by_gmt.get(&(gene.clone(), mask.clone(), trait_name.clone()));
             let gene_chrom: Option<String> = all_blocks
                 .iter()
                 .find_map(|s| s.variants.first().map(|v| v.chrom.clone()));
             // Include 0-variant cohorts ONLY when their `#COHORT_TRAIT` contig scope covers this
-            // gene's chromosome (preventing N/AN inflation across per-chromosome inputs, `#65 H5`).
+            // gene's chromosome AND that cohort is not already present under another `GENE_ID`.
             for (c_idx, tmap) in cohort_traits.iter().enumerate() {
                 if !present.contains(&c_idx)
+                    && !any_gid_present.is_some_and(|s| s.contains(&c_idx))
                     && let Some(metas) = tmap.get(&trait_name)
                     && let Some(meta) = select_trait_meta(metas, gene_chrom.as_deref())
                 {

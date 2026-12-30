@@ -10,6 +10,24 @@ use warptile_core::CoreError;
 
 use super::GroupKey;
 
+/// Normalizes `GENE_ID` for cross-cohort grouping: trims whitespace, maps empty/`.` to `.`, and
+/// strips numeric Ensembl version suffixes (e.g. `ENSG00000000002.14` -> `ENSG00000000002`).
+pub(super) fn normalize_gene_id(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s == "." {
+        return ".".to_owned();
+    }
+    if s.starts_with("ENS")
+        && let Some((base, ver)) = s.rsplit_once('.')
+        && !base.is_empty()
+        && !ver.is_empty()
+        && ver.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base.to_owned();
+    }
+    s.to_owned()
+}
+
 /// Parses one non-empty, non-comment `.cov.tsv` line into `(GroupKey, CovEntry)`.
 ///
 /// # Errors
@@ -34,7 +52,7 @@ pub(super) fn parse_cov_line(
     })?;
     let key = (
         (*gene).to_owned(),
-        (*gid).to_owned(),
+        normalize_gene_id(gid),
         (*mask).to_owned(),
         (*trait_name).to_owned(),
     );

@@ -30,16 +30,11 @@ const TARGET_BUCKET_BYTES: u64 = 32 << 20;
 /// Maximum open bucket spool files (keeps FD count and write-buffer RAM tiny).
 const MAX_STREAM_BUCKETS: usize = 64;
 
-/// Deterministic 64-bit FNV-1a bucket assignment for `(gene, gene_id, trait_name)`.
-fn bucket_of(gene: &str, gene_id: &str, trait_name: &str, buckets: usize) -> usize {
+/// Deterministic 64-bit FNV-1a bucket assignment for `(gene, trait_name)` so all `GENE_ID`
+/// variants (including legacy `.` and versioned Ensembl IDs) land in the same bucket.
+fn bucket_of(gene: &str, trait_name: &str, buckets: usize) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [
-        gene.as_bytes(),
-        b"\0",
-        gene_id.as_bytes(),
-        b"\0",
-        trait_name.as_bytes(),
-    ] {
+    for part in [gene.as_bytes(), b"\0", trait_name.as_bytes()] {
         for &b in part {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -122,7 +117,7 @@ pub(super) fn run_streaming_buckets(
             }
             if let Some(rest) = trimmed.strip_prefix("#QC_DROPPED\t") {
                 if let Some((key, _)) = parse_qc_dropped_line(rest) {
-                    let b = bucket_of(&key.0, &key.1, &key.3, n_buckets);
+                    let b = bucket_of(&key.0, &key.3, n_buckets);
                     if let Some(w) = writers.get_mut(b) {
                         writeln!(w, "{c_idx}\tQ\t{line_no}\t{rest}")
                             .map_err(|e| CoreError::Storage(format!("write spool: {e}")))?;
@@ -137,15 +132,11 @@ pub(super) fn run_streaming_buckets(
             let gene = cells.get(cols.gene).copied().ok_or_else(|| {
                 CoreError::Codec(format!("{}:{line_no}: too few columns", sum_path.display()))
             })?;
-            let gid = cols
-                .gene_id
-                .and_then(|i| cells.get(i).copied())
-                .unwrap_or(".");
             let tname = cols
                 .trait_name
                 .and_then(|i| cells.get(i).copied())
                 .unwrap_or("trait");
-            let b = bucket_of(gene, gid, tname, n_buckets);
+            let b = bucket_of(gene, tname, n_buckets);
             if let Some(w) = writers.get_mut(b) {
                 writeln!(w, "{c_idx}\tS\t{line_no}\t{trimmed}")
                     .map_err(|e| CoreError::Storage(format!("write spool: {e}")))?;
@@ -178,7 +169,7 @@ pub(super) fn run_streaming_buckets(
                         continue;
                     }
                     let cells: Vec<&str> = trimmed.split('\t').collect();
-                    let (Some(&gene), Some(&gid), Some(&tname)) =
+                    let (Some(&gene), Some(_), Some(&tname)) =
                         (cells.first(), cells.get(1), cells.get(3))
                     else {
                         return Err(CoreError::Codec(format!(
@@ -186,7 +177,7 @@ pub(super) fn run_streaming_buckets(
                             cp.display()
                         )));
                     };
-                    let b = bucket_of(gene, gid, tname, n_buckets);
+                    let b = bucket_of(gene, tname, n_buckets);
                     if let Some(w) = writers.get_mut(b) {
                         writeln!(w, "{c_idx}\tC\t{cov_line_no}\t{trimmed}")
                             .map_err(|e| CoreError::Storage(format!("write spool: {e}")))?;

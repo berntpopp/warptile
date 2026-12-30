@@ -11,7 +11,7 @@ use warptile_analytics::{AnnotationScale, GeneSummary, TraitKind, VariantSummary
 use warptile_core::CoreError;
 
 use super::GroupKey;
-use super::cov::read_covariance_file;
+use super::cov::{normalize_gene_id, read_covariance_file};
 use crate::filter::plain_chrom;
 
 /// Cohort-level trait sample/allele count parsed from `#COHORT_TRAIT` comment headers (`#51 B-H3 & #65 H5`).
@@ -281,7 +281,7 @@ pub(super) fn parse_qc_dropped_line(rest: &str) -> Option<(GroupKey, String)> {
         [g, gid, m, t, vid] => Some((
             (
                 (*g).to_owned(),
-                (*gid).to_owned(),
+                normalize_gene_id(gid),
                 (*m).to_owned(),
                 (*t).to_owned(),
             ),
@@ -300,7 +300,8 @@ pub(super) fn parse_qc_dropped_line(rest: &str) -> Option<(GroupKey, String)> {
     }
 }
 
-/// Attaches `#QC_DROPPED` entries to existing or newly synthesized `GeneSummary` blocks.
+/// Attaches `#QC_DROPPED` entries to existing or newly synthesized `GeneSummary` blocks, falling
+/// back to `(gene, mask, trait)` matching when a legacy 4-field line has `gene_id == "."`.
 pub(super) fn attach_qc_dropped(
     qc_dropped: BTreeMap<GroupKey, Vec<String>>,
     trait_meta: &CohortTraitMap,
@@ -309,7 +310,21 @@ pub(super) fn attach_qc_dropped(
     for (key, vids) in qc_dropped {
         if let Some(summary) = groups.get_mut(&key) {
             summary.qc_dropped_variants.extend(vids);
-        } else if let Some(metas) = trait_meta.get(&key.3)
+            continue;
+        }
+        if key.1 == "." {
+            let mut matched = false;
+            for (k, summary) in groups.iter_mut() {
+                if k.0 == key.0 && k.2 == key.2 && k.3 == key.3 {
+                    summary.qc_dropped_variants.extend(vids.iter().cloned());
+                    matched = true;
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        if let Some(metas) = trait_meta.get(&key.3)
             && let Some(meta) =
                 select_trait_meta(metas, vids.first().and_then(|vid| vid.split(':').next()))
         {
@@ -481,11 +496,7 @@ pub(super) fn parse_sumstats_row(
         })
     };
     let gene = cell(c.gene)?.to_owned();
-    let gene_id = c
-        .gene_id
-        .and_then(|i| cells.get(i).copied())
-        .unwrap_or(".")
-        .to_owned();
+    let gene_id = normalize_gene_id(c.gene_id.and_then(|i| cells.get(i).copied()).unwrap_or("."));
     let mask = c
         .mask
         .and_then(|i| cells.get(i).copied())
