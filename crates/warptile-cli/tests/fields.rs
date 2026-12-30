@@ -100,7 +100,17 @@ fn full_store() -> Store {
         &["--input", &vcf, "--modality", "srs-wgs", "--bulk-load"],
     );
     let exome = store.write("exome.vcf", &one_site_vcf("P1", 100));
-    store.run("ingest", &["--input", &exome, "--modality", "srs-wes"]);
+    store.run(
+        "ingest",
+        &[
+            "--input",
+            &exome,
+            "--modality",
+            "srs-wes",
+            "--subject-id",
+            "1",
+        ],
+    );
     let table = store.write("a.tsv", ANNOTATION);
     let args = [
         "--input",

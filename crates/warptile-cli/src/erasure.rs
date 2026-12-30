@@ -252,7 +252,13 @@ impl PendingErasure {
         if let Some(new) = self.replacement.as_ref() {
             if engine.callset(new.callset).is_some() {
                 let karyotype = engine.subject_karyotype(new.subject)?;
-                meta.register_sample(new.subject.0, &new.sample_name, karyotype)?;
+                let fallback = format!("S{}", new.subject.0);
+                let name = if new.sample_name.is_empty() {
+                    fallback.as_str()
+                } else {
+                    new.sample_name.as_str()
+                };
+                meta.samples.set_replacing(new.subject.0, name, karyotype)?;
             } else {
                 self.alleles.extend(new.added.iter().copied());
             }

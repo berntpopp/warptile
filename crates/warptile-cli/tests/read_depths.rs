@@ -256,7 +256,11 @@ fn reads_come_from_the_technology_and_version_of_the_genotype() {
         genome,
         &["--modality", "srs-wgs", "--label", "one"],
     );
-    ingest("exome.vcf", exome, &["--modality", "srs-wes"]);
+    ingest(
+        "exome.vcf",
+        exome,
+        &["--modality", "srs-wes", "--subject-id", "1"],
+    );
     let keep = ["--modality", "srs-wgs", "--keep-current", "--label", "two"];
     ingest("again.vcf", again, &keep);
     let count = |text: &str| query(&store, text).len();

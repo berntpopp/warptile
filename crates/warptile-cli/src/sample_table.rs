@@ -301,6 +301,21 @@ impl SampleTable {
         self.shard_mut(shard).set(local, name, karyotype)
     }
 
+    /// Adds a subject or explicitly renames an existing one while preserving its attributes.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if the names of a file get too long.
+    pub fn set_replacing(
+        &mut self,
+        id: u64,
+        name: &str,
+        karyotype: SexKaryotype,
+    ) -> Result<(), CoreError> {
+        self.removed.remove(&id);
+        let (shard, local) = place_of(id);
+        self.shard_mut(shard).set_replacing(local, name, karyotype)
+    }
+
     /// Sets or removes an attribute of a subject, if it has an entry.
     ///
     /// # Errors

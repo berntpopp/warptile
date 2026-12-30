@@ -310,6 +310,13 @@ async fn ingest_vcf_by_callset(
     }
     let is_known = has_callset_of(engine, planned.iter().map(|p| p.subject));
     let touched = stripes_of(planned.iter().map(|p| p.subject));
+    check_new_callsets(
+        engine,
+        sample_map,
+        &planned,
+        params.modality,
+        params.partition,
+    )?;
     check_duplicate_active_sample_names(
         engine,
         meta,

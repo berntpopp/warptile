@@ -200,6 +200,39 @@ impl SampleColumns {
         Ok(())
     }
 
+    /// Adds a sample or explicitly renames an existing subject while preserving its attributes
+    /// (used by `replace --allow-sample-rename` and interrupted-replace recovery).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::IntegerOverflow`] if the names get too long.
+    pub fn set_replacing(
+        &mut self,
+        local: u16,
+        name: &str,
+        karyotype: SexKaryotype,
+    ) -> Result<(), CoreError> {
+        let span = self.names.store(name)?;
+        match self.locals.binary_search(&local) {
+            Ok(row) => {
+                if let Some(slot) = self.names.rows.get_mut(row) {
+                    *slot = span;
+                }
+                if let Some(slot) = self.karyotypes.get_mut(row) {
+                    *slot = karyotype;
+                }
+            }
+            Err(row) => {
+                self.locals.insert(row, local);
+                self.names.rows.insert(row, span);
+                self.karyotypes.insert(row, karyotype);
+                for column in self.attributes.values_mut() {
+                    column.rows.insert(row, Span::MISSING);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sets or removes an attribute of a sample, if there is the sample.
     ///
     /// # Errors

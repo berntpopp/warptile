@@ -46,7 +46,14 @@ fn exported_samples(store: &Store) -> u64 {
 fn queries_and_exports_agree_after_an_interrupted_ingest() {
     let empty = Store::init(&["--plaintext"]);
     let vcf = empty.write("in.vcf", &cohort(5));
-    let args = ["--input", vcf.as_str(), "--callset-id", "1"];
+    let args = [
+        "--input",
+        vcf.as_str(),
+        "--callset-id",
+        "1",
+        "--subject-id",
+        "1",
+    ];
     let mut partly_stored = 0;
     for point in 1.. {
         let store = empty.duplicate();
