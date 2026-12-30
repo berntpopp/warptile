@@ -11,7 +11,6 @@ use warptile_core::{AlleleUid, CallsetId, GlobalSubjectId};
 use crate::annotation_layer::Gene;
 use crate::compound_pairs::{
     Counts, Evidence, Het, InParent, Origin, Pairs, Relation, is_spanned_by_del,
-    sv_reciprocal_overlap_80,
 };
 use crate::compound_phase::PhaseSource;
 
@@ -160,32 +159,11 @@ impl GeneCarriers {
             }
         }
         for person in persons.values_mut() {
-            // 1. Deduplicate same-type symbolic SVs with >= 80% reciprocal overlap so they count
-            //    as 1 hit rather than a false compound-het double hit.
-            let mut deduped_hets: Vec<(usize, AlleleCarrier)> =
-                Vec::with_capacity(person.hets.len());
-            for &(nth, carrier) in &person.hets {
-                let Some(site) = sites.get(nth) else {
-                    continue;
-                };
-                let cur = (site.pos, site.alt_bases.as_slice(), site.span());
-                let dup = deduped_hets.iter().any(|&(prev_nth, _)| {
-                    sites.get(prev_nth).is_some_and(|prev| {
-                        sv_reciprocal_overlap_80(
-                            (prev.pos, prev.alt_bases.as_slice(), prev.span()),
-                            cur,
-                        )
-                    })
-                });
-                if !dup {
-                    deduped_hets.push((nth, carrier));
-                }
-            }
-            person.hets = deduped_hets;
-
-            // 2. A `1/1` SNV/indel under a heterozygous symbolic `<DEL>` is hemizygous in trans
-            //    with the deletion; promote it into `hets` (`other_deleted = true`) so it reports
-            //    a clean `trans` (`genotype`) SNV+DEL pair instead of hiding as `hom`.
+            // A `1/1` SNV/indel under a heterozygous symbolic `<DEL>` is hemizygous in trans
+            // with the deletion; promote it into `hets` (`other_deleted = true`) so it reports
+            // a clean `trans` (`genotype`) SNV+DEL pair instead of hiding as `hom`.
+            // (Overlapping same-type SV deduplication runs in `Pairs::new` after phase and
+            // parental origins are resolved so true biallelic `trans` SVs are never collapsed.)
             if let Some(subject) = person.subject
                 && !person.hom.is_empty()
                 && !person.hets.is_empty()
@@ -336,6 +314,9 @@ impl GeneCarriers {
                 continue;
             };
             let pairs = self.pairs(person, phase, cohort);
+            if person.hom.is_empty() && person.hemi.is_empty() && pairs.hets.len() < 2 {
+                continue;
+            }
             let counts = pairs.counts();
             out.contradictions = out.contradictions.saturating_add(counts.contradictions);
             let class = if !person.hom.is_empty() {
@@ -378,8 +359,14 @@ impl GeneCarriers {
     ) {
         let homs = person.hom.iter().map(|nth| (*nth, "hom"));
         let hemis = person.hemi.iter().map(|nth| (*nth, "hemi"));
-        let hets = person.hets.iter().map(|(nth, _)| *nth);
-        let hets = hets.zip(pairs.hets.iter().map(|het| het.origin.name()));
+        let hets = pairs
+            .kept
+            .iter()
+            .zip(&pairs.hets)
+            .filter_map(|(&idx, het)| {
+                let &(nth, _) = person.hets.get(idx)?;
+                Some((nth, het.origin.name()))
+            });
         let mut alleles: Vec<(usize, &str)> = homs.chain(hemis).chain(hets).collect();
         alleles.sort_unstable();
         let pos = |entry: Option<&(usize, &str)>| {
@@ -400,7 +387,7 @@ impl GeneCarriers {
             },
             person.hom.len(),
             person.hemi.len(),
-            person.hets.len(),
+            pairs.hets.len(),
             counts.of(Relation::Trans),
             counts.of(Relation::Possible),
             counts.of(Relation::Cis),

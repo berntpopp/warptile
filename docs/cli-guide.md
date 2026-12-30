@@ -220,9 +220,9 @@ warptile export --store "$STORE" --format vrs-jsonl --precise-symbolic --referen
 Supported formats are `vcf`, `bcf`, `pgen` (`.pgen`/`.pvar`/`.psam`), `vcz` (VCF Zarr v2),
 `parquet`, `arrow-ipc`, `arrow-json` (supports `--consequence` and `--fields` projection), `vrs`
 (GA4GH VRS 2.0 TSV), and `vrs-jsonl` (GA4GH VRS 2.0 JSON Lines emitting `Allele` objects and
-deduplicated paired `BND` `Adjacency` objects via a streaming `SQ.*` pre-pass). Passing
-`--precise-symbolic` resolves precise symbolic `<DEL>` alleles to `ga4gh:VA.*` identifiers using
-the loaded FASTA and stored symbolic span. Passing `--output -` streams `vcf`, `bcf`, `arrow-json`,
+deduplicated paired `BND` `Adjacency` objects via a streaming `SQ.*` pre-pass). Passing `--precise-symbolic` resolves precise symbolic `<DEL>` alleles to `ga4gh:VA.*` identifiers
+using the loaded FASTA and stored symbolic span (assumes exact breakpoints; filter VCF
+`INFO/IMPRECISE`/`CIPOS` calls before ingest or with `--where`). Passing `--output -` streams `vcf`, `bcf`, `arrow-json`,
 `parquet`, `arrow-ipc`, `vrs`, or `vrs-jsonl` to stdout while JSON status goes to stderr.
 
 `.vcf.gz` automatically writes `.tbi` (`.csi` beyond `512 Mb`) and `.bcf` writes `.csi`; control

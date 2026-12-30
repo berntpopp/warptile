@@ -439,6 +439,8 @@ fn exclude_each_other(a: &Het<'_>, b: &Het<'_>) -> bool {
 /// The alleles that a person has on one of two copies of a gene.
 pub struct Pairs<'a> {
     pub hets: Vec<Het<'a>>,
+    /// Original indices of `hets` retained after deduplicating overlapping same-type SVs.
+    pub kept: Vec<usize>,
     keys: Vec<Key>,
     /// Pairs, smaller index first, that the genotype shows to be on different copies.
     apart: BTreeSet<(usize, usize)>,
@@ -450,24 +452,29 @@ pub struct Pairs<'a> {
 
 impl<'a> Pairs<'a> {
     /// `hets` ascend by position. Duplicate same-type symbolic SVs with `>= 80%` reciprocal
-    /// overlap are collapsed to a single hit.
+    /// overlap are collapsed to a single hit UNLESS parents or phase prove them in `trans`.
     pub fn new(hets: Vec<Het<'a>>) -> Self {
+        let raw_keys = keys(&hets);
         let mut deduped: Vec<Het<'a>> = Vec::with_capacity(hets.len());
-        for het in hets {
-            let duplicate = deduped.iter().any(|prev| {
+        let mut kept: Vec<usize> = Vec::with_capacity(hets.len());
+        let mut kept_keys: Vec<Key> = Vec::with_capacity(hets.len());
+        for (idx, (het, key)) in hets.into_iter().zip(raw_keys).enumerate() {
+            let duplicate = deduped.iter().zip(&kept_keys).any(|(prev, prev_key)| {
                 sv_reciprocal_overlap_80(
                     (prev.pos, prev.alt_bases, prev.span),
                     (het.pos, het.alt_bases, het.span),
-                )
+                ) && relation(prev_key, &key).0 != Relation::Trans
             });
             if !duplicate {
                 deduped.push(het);
+                kept.push(idx);
+                kept_keys.push(key);
             }
         }
-        let keys = keys(&deduped);
         let mut out = Self {
             hets: deduped,
-            keys,
+            kept,
+            keys: kept_keys,
             apart: BTreeSet::new(),
             sv_contradictions: 0,
             asks_for_lines: false,

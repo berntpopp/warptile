@@ -98,11 +98,41 @@ fn sv_snv_rules_del_trans_contradiction_and_dedup() {
 
     // 3. Duplicate same-type <DEL> with >= 80% reciprocal overlap deduplicated to 1 hit.
     let del_dup = sv_het(120, "<DEL>", 1950);
-    let pairs = Pairs::new(vec![del.clone(), del_dup]);
+    let pairs = Pairs::new(vec![del.clone(), del_dup.clone()]);
     assert_eq!(pairs.hets.len(), 1);
     assert_eq!(pairs.counts().of(Relation::Possible), 0);
 
-    // 4. Different-type SVs or <80% reciprocal overlap stay distinct.
+    // 4. True biallelic trans overlapping <DEL>s (by phase or parents) MUST NOT be collapsed.
+    let del_p1 = Het {
+        phase: Some((set(1), true)),
+        ..del.clone()
+    };
+    let del_p2 = Het {
+        phase: Some((set(1), false)),
+        ..del_dup.clone()
+    };
+    let trans_phase = Pairs::new(vec![del_p1, del_p2]);
+    assert_eq!(trans_phase.hets.len(), 2);
+    assert_eq!(
+        trans_phase.relation(0, 1),
+        (Relation::Trans, Evidence::Phase)
+    );
+    let del_dad = Het {
+        origin: Origin::Father,
+        ..del.clone()
+    };
+    let del_mom = Het {
+        origin: Origin::Mother,
+        ..del_dup
+    };
+    let trans_parents = Pairs::new(vec![del_dad, del_mom]);
+    assert_eq!(trans_parents.hets.len(), 2);
+    assert_eq!(
+        trans_parents.relation(0, 1),
+        (Relation::Trans, Evidence::Parents)
+    );
+
+    // 5. Different-type SVs or <80% reciprocal overlap stay distinct.
     let dup = sv_het(100, "<DUP>", 2000);
     assert_eq!(Pairs::new(vec![del.clone(), dup]).hets.len(), 2);
     let small_del = sv_het(100, "<DEL>", 500);

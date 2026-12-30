@@ -25,13 +25,15 @@ const HEADER: &str = "CHROM\tPOS\tREF\tALT\tALLELE_UID\tVRS_ALLELE_ID\tREFGET_AC
 /// Alleles formatted together.
 const SITES_PER_CHUNK: usize = 4096;
 
-/// Counts of alleles without an identifier, plus emitted `Adjacency` count.
+/// Counts of alleles without an identifier, plus emitted `Adjacency` and precise `<DEL>` counts.
 #[derive(Default)]
 struct Tally {
     /// The reference has other bases at the position.
     mismatched: usize,
     /// Symbolic or BND alleles not resolved to a VRS `Allele` or `Adjacency`.
     symbolic: usize,
+    /// Symbolic `<DEL>` alleles resolved via `--precise-symbolic`.
+    precise_symbolic_del: usize,
     /// Paired `BND` `Adjacency` objects emitted (JSONL only).
     adjacencies: usize,
 }
@@ -109,6 +111,9 @@ pub fn export_vrs(
                 file.write_all(text.as_bytes()).map_err(failed)?;
                 tally.mismatched = tally.mismatched.saturating_add(part.mismatched);
                 tally.symbolic = tally.symbolic.saturating_add(part.symbolic);
+                tally.precise_symbolic_del = tally
+                    .precise_symbolic_del
+                    .saturating_add(part.precise_symbolic_del);
             }
         }
         written = written.saturating_add(here.len());
@@ -127,13 +132,39 @@ pub fn export_vrs(
             sites.len()
         )));
     }
+    file.commit()?;
+    Ok(build_export_status(
+        args,
+        jsonl,
+        written,
+        identified,
+        sites.len(),
+        &tally,
+    ))
+}
+
+fn build_export_status(
+    args: &ExportArgs,
+    jsonl: bool,
+    written: usize,
+    identified: usize,
+    total_sites: usize,
+    tally: &Tally,
+) -> serde_json::Value {
     if tally.mismatched > 0 {
         warn!(
             "REF of {} alleles differs from the reference; they have no identifier",
             tally.mismatched
         );
     }
-    file.commit()?;
+    if tally.precise_symbolic_del > 0 {
+        warn!(
+            "--precise-symbolic emitted {} VRS 2.0 Allele IDs for symbolic <DEL> sites; \
+             cohort site metadata does not store VCF INFO/IMPRECISE or CIPOS/CIEND, so ensure \
+             imprecise calls are filtered before ingest or with --where",
+            tally.precise_symbolic_del
+        );
+    }
     let mut status = json!({
         "status": "exported",
         "format": if jsonl { "vrs-jsonl" } else { "vrs" },
@@ -142,13 +173,21 @@ pub fn export_vrs(
         "identified": identified,
         "ref_differs": tally.mismatched,
         "symbolic": tally.symbolic,
-        "on_contigs_without_sequence": sites.len().saturating_sub(written),
+        "on_contigs_without_sequence": total_sites.saturating_sub(written),
         "output": args.output.display().to_string(),
     });
-    if jsonl && let Some(obj) = status.as_object_mut() {
-        obj.insert("adjacencies".to_owned(), json!(tally.adjacencies));
+    if let Some(obj) = status.as_object_mut() {
+        if args.precise_symbolic {
+            obj.insert(
+                "precise_symbolic_del".to_owned(),
+                json!(tally.precise_symbolic_del),
+            );
+        }
+        if jsonl {
+            obj.insert("adjacencies".to_owned(), json!(tally.adjacencies));
+        }
     }
-    Ok(status)
+    status
 }
 
 /// Streaming `SQ.*` pre-pass for `--format vrs-jsonl` so cross-contig `BND` mates resolve their
@@ -187,9 +226,11 @@ fn resolve_site_allele(
         && span_usize > reference.len()
     {
         let allele = VrsAllele::from_precise_deletion(sequence, start, reference, span_usize);
-        tally.mismatched = tally
-            .mismatched
-            .saturating_add(usize::from(allele.is_none()));
+        if allele.is_some() {
+            tally.precise_symbolic_del = tally.precise_symbolic_del.saturating_add(1);
+        } else {
+            tally.mismatched = tally.mismatched.saturating_add(1);
+        }
         return allele;
     }
     tally.symbolic = tally.symbolic.saturating_add(1);

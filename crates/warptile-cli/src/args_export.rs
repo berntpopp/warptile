@@ -66,7 +66,8 @@ pub struct ExportArgs {
     #[arg(long, value_name = "FASTA")]
     pub reference: Option<PathBuf>,
     /// Emit VRS 2.0 `ga4gh:VA.*` alleles for precise symbolic `<DEL>` variants using the loaded
-    /// reference FASTA and stored symbolic span (`--format vrs` / `vrs-jsonl`).
+    /// reference FASTA and stored symbolic span (`--format vrs` / `vrs-jsonl`). Assumes exact
+    /// breakpoints (filter VCF `IMPRECISE`/`CIPOS` calls before ingest or with `--where`).
     #[arg(long, default_value_t = false)]
     pub precise_symbolic: bool,
     /// Optional IEEE-754 mantissa `BitRound` kept bits (`1..=23`) for `call_DS` in `--format vcz`.

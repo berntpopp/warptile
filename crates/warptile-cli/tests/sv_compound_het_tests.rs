@@ -46,12 +46,13 @@ fn sv_snv_compound_het_five_rules_and_in_bed_symbolic_span() {
     init_store(&store);
     let store_s = store.to_str().unwrap();
 
-    // 5 samples testing all SV x SNV cases in gene G1 (chr1:1000-5000):
+    // 6 samples testing all SV x SNV cases in gene G1 (chr1:1000-5000):
     // - S_STAR:  het <DEL> 1000-5000 + 1/* SNV at 2000 -> trans (genotype), 0 contradictions
     // - S_HOM:   het <DEL> 1000-5000 + 1/1 SNV at 2000 -> trans (genotype), SNV+DEL pair cleanly
     // - S_CONTR: het <DEL> 1000-5000 + 0/1 SNV at 2000 -> contradiction flagged (not trans)
-    // - S_DUP:   two overlapping het <DEL>s (>=80% reciprocal overlap) -> deduplicated to 1 hit
+    // - S_DUP:   two unphased overlapping het <DEL>s (>=80% reciprocal overlap) -> deduplicated to 1 hit
     // - S_DIFF:  het <DEL> 1000-5000 + het <DUP> 1000-5000 (different types) -> NOT deduplicated
+    // - S_TRANS: two overlapping het <DEL>s proven in trans by phase (1|0 + 0|1) -> NOT deduplicated!
     let vcf = "\
 ##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=100000>
@@ -61,11 +62,11 @@ fn sv_snv_compound_het_five_rules_and_in_bed_symbolic_span() {
 ##INFO=<ID=CSQ,Number=.,Type=String,Description=\"Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_STAR\tS_HOM\tS_CONTR\tS_DUP\tS_DIFF
-chr1\t1000\t.\tA\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=5000;SVLEN=-4000;CSQ=deletion|transcript_ablation|HIGH|G1|ENSG1\tGT:GQ\t0/1:90\t0/1:90\t0/1:90\t0/1:90\t0/1:90
-chr1\t1000\t.\tA\t<DUP>\t99\tPASS\tSVTYPE=DUP;END=5000;SVLEN=4000;CSQ=duplication|transcript_amplification|HIGH|G1|ENSG1\tGT:GQ\t0/0:90\t0/0:90\t0/0:90\t0/0:90\t0/1:90
-chr1\t1050\t.\tC\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=4950;SVLEN=-3900;CSQ=deletion|transcript_ablation|HIGH|G1|ENSG1\tGT:GQ\t0/0:90\t0/0:90\t0/0:90\t0/1:90\t0/0:90
-chr1\t2000\t.\tG\tT,*\t99\tPASS\tCSQ=T|stop_gained|HIGH|G1|ENSG1\tGT:GQ\t1/2:90\t1/1:90\t0/1:90\t0/0:90\t0/0:90
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS_STAR\tS_HOM\tS_CONTR\tS_DUP\tS_DIFF\tS_TRANS
+chr1\t1000\t.\tA\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=5000;SVLEN=-4000;CSQ=deletion|transcript_ablation|HIGH|G1|ENSG1\tGT:GQ\t0/1:90\t0/1:90\t0/1:90\t0/1:90\t0/1:90\t1|0:90
+chr1\t1000\t.\tA\t<DUP>\t99\tPASS\tSVTYPE=DUP;END=5000;SVLEN=4000;CSQ=duplication|transcript_amplification|HIGH|G1|ENSG1\tGT:GQ\t0/0:90\t0/0:90\t0/0:90\t0/0:90\t0/1:90\t0/0:90
+chr1\t1050\t.\tC\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=4950;SVLEN=-3900;CSQ=deletion|transcript_ablation|HIGH|G1|ENSG1\tGT:GQ\t0/0:90\t0/0:90\t0/0:90\t0/1:90\t0/0:90\t0|1:90
+chr1\t2000\t.\tG\tT,*\t99\tPASS\tCSQ=T|stop_gained|HIGH|G1|ENSG1\tGT:GQ\t1/2:90\t1/1:90\t0/1:90\t0/0:90\t0/0:90\t0/0:90
 ";
     let vcf_path = dir.path().join("sv_snv.vcf");
     fs::write(&vcf_path, vcf).unwrap();
@@ -129,6 +130,9 @@ chr1\t2000\t.\tG\tT,*\t99\tPASS\tCSQ=T|stop_gained|HIGH|G1|ENSG1\tGT:GQ\t1/2:90\
     );
     // S_DIFF: <DEL> + <DUP> (different SV types) -> NOT deduplicated.
     assert_eq!(by_sample["S_DIFF"][6], "possible");
+    // S_TRANS: two overlapping <DEL>s proven in trans by phase (1|0 + 0|1) -> NOT deduplicated!
+    assert_eq!(by_sample["S_TRANS"][6], "trans");
+    assert_eq!(by_sample["S_TRANS"][7], "phase");
 
     let pairs_text = fs::read_to_string(&pairs_tsv).unwrap();
     assert!(
@@ -298,6 +302,8 @@ fn vrs2_export_precise_symbolic_del_and_bnd_adjacency_jsonl() {
 chr1\t2\t.\tG\tA\t99\tPASS\t.\tGT\t0/1
 chr1\t3\t.\tA\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=7;SVLEN=-4\tGT\t0/1
 chr1\t10\t.\tT\tT[chr2:15[\t99\tPASS\tSVTYPE=BND\tGT\t0/1
+chr1\t12\t.\tA\tAACT]chr1:20]\t99\tPASS\tSVTYPE=BND\tGT\t0/1
+chr1\t20\t.\tA\tAAGT]chr1:12]\t99\tPASS\tSVTYPE=BND\tGT\t0/1
 chr2\t15\t.\tG\t]chr1:10]G\t99\tPASS\tSVTYPE=BND\tGT\t0/1
 ";
     let vcf_path = dir.path().join("vrs_sv.vcf");
@@ -379,7 +385,8 @@ chr2\t15\t.\tG\t]chr1:10]G\t99\tPASS\tSVTYPE=BND\tGT\t0/1
         "--plaintext",
     ]);
     assert_eq!(jsonl_status["format"], "vrs-jsonl");
-    assert_eq!(jsonl_status["adjacencies"], 1);
+    assert_eq!(jsonl_status["adjacencies"], 2);
+    assert_eq!(jsonl_status["precise_symbolic_del"], 1);
 
     let objs: Vec<Value> = fs::read_to_string(&jsonl_path)
         .unwrap()
@@ -388,22 +395,25 @@ chr2\t15\t.\tG\t]chr1:10]G\t99\tPASS\tSVTYPE=BND\tGT\t0/1
         .collect();
     assert_eq!(
         objs.len(),
-        3,
-        "expected SNV + <DEL> + 1 BND Adjacency: {objs:?}"
+        4,
+        "expected SNV + <DEL> + 1 translocation BND + 1 deduplicated inversion BND: {objs:?}"
     );
     assert!(
         objs.iter()
             .any(|v| v["type"] == "Allele" && v["id"] == expected_del_id)
     );
     let adjacencies: Vec<&Value> = objs.iter().filter(|v| v["type"] == "Adjacency").collect();
-    assert_eq!(adjacencies.len(), 1);
-    assert_eq!(adjacencies[0]["id"], expected_aj_id);
+    assert_eq!(adjacencies.len(), 2);
+    let trans_adj = adjacencies
+        .iter()
+        .find(|a| a["id"] == expected_aj_id)
+        .unwrap();
     assert_eq!(
-        adjacencies[0]["adjoinedSequences"][0]["sequenceReference"]["refgetAccession"],
+        trans_adj["adjoinedSequences"][0]["sequenceReference"]["refgetAccession"],
         acc1
     );
     assert_eq!(
-        adjacencies[0]["adjoinedSequences"][1]["sequenceReference"]["refgetAccession"],
+        trans_adj["adjoinedSequences"][1]["sequenceReference"]["refgetAccession"],
         acc2
     );
     // Explicitly verify NO CopyNumberCount is ever emitted.
