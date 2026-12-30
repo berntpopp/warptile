@@ -12,12 +12,12 @@ use rayon::prelude::*;
 use serde_json::json;
 use tracing::warn;
 use warptile_analytics::{
-    GeneSummary, MetaGeneOptions, MetaGeneResult, TraitKind, cauchy_combination,
+    GeneSummary, MetaGeneMode, MetaGeneOptions, MetaGeneResult, TraitKind, cauchy_combination,
     meta_analyze_gene_checked,
 };
 use warptile_core::CoreError;
 
-use crate::args_analytics::MetaGeneArgs;
+use crate::args_analytics::{MetaGeneArgs, MetaGeneModeArg};
 use crate::cmd_analytics::finish;
 use crate::output::OutputFile;
 
@@ -393,12 +393,17 @@ fn parse_meta_options(args: &MetaGeneArgs) -> Result<MetaGeneOptions, CoreError>
             "--max-af must be above 0 and at most 0.5".to_owned(),
         ));
     }
+    let mode = match args.mode {
+        MetaGeneModeArg::Variant => MetaGeneMode::Variant,
+        MetaGeneModeArg::GeneBurden => MetaGeneMode::GeneBurden,
+    };
     Ok(MetaGeneOptions {
         collapse_copies: args.collapse_copies,
         max_af: args.max_af,
         weights: [a, b],
         skat_o: true,
         staar_o: args.staar_o,
+        mode,
     })
 }
 
@@ -499,6 +504,7 @@ mod streaming_parity_tests {
             weights: vec![1.0, 25.0],
             collapse_copies: 1,
             staar_o: false,
+            mode: MetaGeneModeArg::Variant,
         };
         run_meta_gene_with_threshold(&mk_args(out_mem.clone()), u64::MAX).unwrap();
         run_meta_gene_with_threshold(&mk_args(out_stream.clone()), 1).unwrap();

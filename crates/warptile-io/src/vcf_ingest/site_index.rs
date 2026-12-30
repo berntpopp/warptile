@@ -129,6 +129,13 @@ fn cohort_site(site: &SiteContext, alt: &PrecomputedAlt) -> Option<CohortVariant
         AllelePayload::RepeatDiplotype { .. } => (symbolic(), VariantClass::TandemRepeatVntr),
         AllelePayload::GraphWalk { .. } => return None,
     };
+    let svlen = match &alt.payload {
+        AllelePayload::StructuralClaim { length_bp, .. } if *length_bp != 0 => Some(*length_bp),
+        AllelePayload::NovelAssemblySeq { length_bp, .. } if *length_bp > 0 => {
+            i32::try_from(*length_bp).ok()
+        }
+        _ => None,
+    };
     Some(CohortVariantSite {
         contig: site.contig,
         pos_0based: alt.pos_0based,
@@ -137,5 +144,6 @@ fn cohort_site(site: &SiteContext, alt: &PrecomputedAlt) -> Option<CohortVariant
         allele_uid: alt.allele_uid,
         variant_class,
         record_id: site.record_id.clone(),
+        svlen,
     })
 }

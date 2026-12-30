@@ -176,6 +176,7 @@ fn catalog_record_to_site(rec: CatalogAlleleRecord) -> CohortVariantSite {
         allele_uid: rec.allele_uid,
         variant_class: rec.variant_class,
         record_id: rec.record_id,
+        svlen: None,
     }
 }
 
@@ -217,6 +218,7 @@ mod tests {
             allele_uid: uid,
             variant_class: VariantClass::Snv,
             record_id: None,
+            svlen: None,
         }]);
         meta.register_sample(1, "S1", SexKaryotype::XX).unwrap();
         meta.save().unwrap();

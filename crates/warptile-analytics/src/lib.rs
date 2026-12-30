@@ -124,7 +124,8 @@ pub use analytics_diagnose_hpo::{
 };
 pub use analytics_dosages::{DosageSource, DosageSummary, DosageWindow};
 pub use analytics_genes::{
-    GeneAllele, GeneGroup, GenePlan, GeneTest, GeneTestOptions, cauchy_combination,
+    GeneAllele, GeneExportCache, GeneGroup, GenePlan, GeneTest, GeneTestOptions, VariantLabel,
+    cauchy_combination, format_export_variant_id,
 };
 pub use analytics_group_members::AlleleTally;
 pub use analytics_group_reads::{KnownReads, KnownReadsByAllele, OpenSubjects};
@@ -139,8 +140,8 @@ pub use analytics_ld_matrix::{
 pub use analytics_loco::{LocoOptions, LocoPrediction};
 pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
 pub use analytics_meta::{
-    CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneOptions, MetaGeneResult, VariantSummary,
-    meta_analyze_gene, meta_analyze_gene_checked,
+    CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneMode, MetaGeneOptions, MetaGeneResult,
+    VariantSummary, meta_analyze_gene, meta_analyze_gene_checked,
 };
 pub use analytics_meth::{
     BedMethylParseOptions, HaplotypeTrack, MAGIC_METH_V1, MethAssocOptions, MethAssocReport,

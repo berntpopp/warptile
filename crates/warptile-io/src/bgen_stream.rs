@@ -179,6 +179,7 @@ pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>
                 alt_bases: norm_alt,
                 allele_uid: allele.uid,
                 variant_class: VariantClass::Snv,
+                svlen: None,
             };
             let coalesce_ploidy_gaps =
                 matches!(contig_kind, ContigPloidyKind::ChrX | ContigPloidyKind::ChrY);

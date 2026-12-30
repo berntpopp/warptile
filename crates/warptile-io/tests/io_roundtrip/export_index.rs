@@ -32,6 +32,7 @@ fn site(contig: u16, pos_0based: u32, ref_len: u32) -> CohortVariantSite {
         allele_uid: AlleleUid::compute(coordinates, &anchor, &payload),
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     }
 }
 

@@ -463,6 +463,7 @@ mod tests {
             allele_uid: uid,
             variant_class: VariantClass::Snv,
             record_id: None,
+            svlen: None,
         };
         let mut legacy = BTreeMap::new();
         legacy.insert("site_0".to_owned(), site);

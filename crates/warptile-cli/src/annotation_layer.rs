@@ -212,11 +212,14 @@ impl LayerWindow {
         if wanted.digest() == self.sites.digest() {
             return Ok((0..self.rows.len()).map(Some).collect());
         }
-        let known = self.sites.labels()?;
-        let wanted = wanted.labels()?;
-        let wanted = wanted.iter();
-        let wanted = wanted.map(|w| (w.pos_0based, w.ref_bases, w.alt_bases, w.symbolic_span()));
-        Ok(wanted.map(|w| find_site(&known, w)).collect())
+        let (known, wanted) = (self.sites.labels()?, wanted.labels()?);
+        Ok(wanted
+            .iter()
+            .map(|w| {
+                let key = (w.pos_0based, w.ref_bases, w.alt_bases, w.symbolic_span());
+                find_site_with_svlen(&known, key, w.svlen)
+            })
+            .collect())
     }
 }
 
@@ -333,17 +336,18 @@ impl LayerHeader {
 /// Position, `REF` and `ALT` of an allele, and the reference bases that it spans if it is symbolic.
 pub type SiteKey<'a> = (u32, &'a [u8], &'a [u8], Option<u32>);
 
-/// Index of an allele in `sites`, which ascend by position.
+/// Index of an allele in `sites` (ascending by position).
 pub fn find_site(sites: &[PendingSite<'_>], allele: SiteKey<'_>) -> Option<usize> {
-    let (pos, ref_bases, alt_bases, span) = allele;
-    let first = sites.partition_point(|s| s.pos_0based < pos);
-    let here = sites.get(first..)?.iter();
-    let here = here.take_while(|s| s.pos_0based == pos);
-    here.enumerate()
-        .find(|(_, s)| {
-            s.ref_bases == ref_bases && s.alt_bases == alt_bases && s.symbolic_span() == span
-        })
-        .map(|(i, _)| first.saturating_add(i))
+    crate::store_meta_v2::find_pending_site(sites, allele, None)
+}
+
+/// Like [`find_site`], also disambiguating symbolic alleles by signed `SVLEN` (`#86.3`).
+pub fn find_site_with_svlen(
+    sites: &[PendingSite<'_>],
+    allele: SiteKey<'_>,
+    svlen: Option<i32>,
+) -> Option<usize> {
+    crate::store_meta_v2::find_pending_site(sites, allele, svlen)
 }
 
 /// An open layer.

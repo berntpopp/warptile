@@ -331,7 +331,10 @@ pub(crate) fn write_sites_streaming(
                     let kind = alt.trim_matches(['<', '>']);
                     let kind = kind.split(':').next().unwrap_or(kind);
                     let end = u64::from(site.pos_0based).saturating_add(span.into());
-                    format!("SVTYPE={kind};END={end}")
+                    match site.svlen.filter(|&len| len != 0) {
+                        Some(len) => format!("SVTYPE={kind};END={end};SVLEN={len}"),
+                        None => format!("SVTYPE={kind};END={end}"),
+                    }
                 } else if alt.contains(['[', ']']) {
                     "SVTYPE=BND".to_owned()
                 } else {
@@ -382,6 +385,7 @@ mod tests {
                 allele_uid: uid,
                 variant_class: VariantClass::Snv,
                 record_id: None,
+                svlen: None,
             }
         };
         let s1 = make_site(100);

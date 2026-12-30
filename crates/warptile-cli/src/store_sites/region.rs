@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use warptile_catalog::allele_linear_locus;
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
@@ -56,7 +57,10 @@ impl<'a> RegionSites<'a> {
             Self::Loaded(sites) => {
                 let mut out: Vec<(WindowId, u64)> = Vec::new();
                 for site in *sites {
-                    let (window, bases) = (window_of(site), length(site.ref_bases.len()));
+                    let span = allele_linear_locus(&site.allele_uid)
+                        .map_or(0_u64, |(_, _, len)| u64::from(len));
+                    let bases = length(site.ref_bases.len()).max(span);
+                    let window = window_of(site);
                     match out.last_mut() {
                         Some((last, longest)) if *last == window => *longest = bases.max(*longest),
                         _ => out.push((window, bases)),

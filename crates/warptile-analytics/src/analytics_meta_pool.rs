@@ -107,7 +107,7 @@ pub(super) fn pool_and_validate_variants(
                     v.variant_id, c_idx, v.ac, v.an, v.variance
                 )));
             }
-            let raw_key = VariantKey::new(&v.chrom, v.pos_1based, &v.ref_allele, &v.alt_allele);
+            let raw_key = VariantKey::from_summary(v);
             let (canon_key, sign) = raw_key.canonicalize();
             if !seen_in_cohort.insert(canon_key.clone()) {
                 return Err(CoreError::Codec(format!(
@@ -179,13 +179,7 @@ pub(super) fn pool_and_validate_variants(
         .map(|s| {
             s.qc_dropped_variants
                 .iter()
-                .filter_map(|vid| {
-                    let mut parts = vid.split(':');
-                    let (ch, pos_s, r, a) =
-                        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-                    let pos: u32 = pos_s.parse().ok()?;
-                    Some(VariantKey::new(ch, pos, r, a).canonicalize().0)
-                })
+                .filter_map(|vid| Some(VariantKey::parse_variant_id(vid)?.canonicalize().0))
                 .collect()
         })
         .collect();

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use warptile_analytics::AnalyticsEngine;
 
 use warptile_analytics::{
-    AnnotationScale, GeneAllele, GenePlan, GeneTestOptions, GwasRegion, infer_annotation_scale,
+    AnnotationScale, GeneAllele, GeneExportCache, GenePlan, GeneTestOptions, GwasRegion,
+    infer_annotation_scale,
 };
 use warptile_catalog::{WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, ContigId, CoreError, WINDOW_SIZE_BP, WindowId};
@@ -139,20 +140,14 @@ impl BedMaskSpec {
         })
     }
 
-    /// Returns whether `window` can overlap any BED interval in this mask (`#35 Part B M12`).
+    /// Returns whether `window` can hold an allele (including multi-window symbolic SVs)
+    /// overlapping any BED interval in this mask (`#35 Part B M12`, `#86.3`).
     fn touches_window(&self, window: WindowId) -> bool {
         let Some(list) = self.intervals.get(&window.contig) else {
             return false;
         };
         let win_start = window.window_idx.saturating_mul(WINDOW_SIZE_BP);
-        let win_end = win_start.saturating_add(WINDOW_SIZE_BP);
-        let end_idx = list.partition_point(|(s, _, _, _)| *s < win_end);
-        list.get(..end_idx)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .take_while(|(s, _, _, _)| s.saturating_add(self.longest) > win_start)
-            .any(|(_, end, _, _)| *end > win_start)
+        list.iter().any(|(_, end, _, _)| *end > win_start)
     }
 
     fn overlapping(
@@ -262,9 +257,7 @@ pub fn attach_bed_masks(
             let Some((contig, pos, raw_bases)) = allele_linear_locus(&uid) else {
                 continue;
             };
-            // Match `gene_sets.rs` `is_symbolic` rule (`#35 Part B M4`).
-            let is_symbolic = uid.anchor_sort_key.first() == Some(&3);
-            let bases = if is_symbolic { 1 } else { raw_bases.max(1) };
+            let bases = raw_bases.max(1);
             for (spec_idx, spec) in specs.iter().enumerate() {
                 let bit_shift = u32::try_from(base_bit.saturating_add(spec_idx)).unwrap_or(63);
                 let bit = 1_u64 << bit_shift;
@@ -477,6 +470,7 @@ pub struct SummaryExporter {
     track_scales: Vec<AnnotationScale>,
     export_min_mac: u64,
     wrote_trait_meta: bool,
+    cache: GeneExportCache,
     pub blocks_written: usize,
 }
 
@@ -521,6 +515,7 @@ impl SummaryExporter {
             track_scales: anno_scales.to_vec(),
             export_min_mac,
             wrote_trait_meta: false,
+            cache: GeneExportCache::new(),
             blocks_written: 0,
         })
     }
@@ -589,22 +584,25 @@ impl SummaryExporter {
         alleles: &[&GeneAllele],
         set: &[usize],
         labels: &[(&str, &str, &str)],
+        svlens: &[Option<i32>],
         gene_info: (&str, &str, &str, &str),
         is_control: bool,
         tracks: &[Vec<Option<f64>>],
         options: &GeneTestOptions,
     ) -> Result<(), CoreError> {
-        let Some(mut summary) = plan.export_set_summary(
+        let Some(mut summary) = plan.export_set_summary_cached(
             trait_idx,
             alleles,
             set,
             labels,
+            svlens,
             gene_info,
             tracks,
             &self.track_names,
             &self.track_scales,
             self.export_min_mac,
             options,
+            &mut self.cache,
         ) else {
             return Ok(());
         };

@@ -5,6 +5,7 @@
 //! adjustment; all work scales with carriers.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use warptile_core::{
@@ -26,6 +27,7 @@ const CONTIG_PHASE_SET_SENTINEL: u64 = u64::MAX;
 
 #[path = "analytics_genes_export.rs"]
 mod export;
+pub use self::export::{GeneExportCache, VariantLabel, format_export_variant_id};
 #[path = "analytics_genes_kernel.rs"]
 mod kernel;
 #[path = "analytics_genes_staar.rs"]
@@ -238,6 +240,7 @@ pub(crate) fn gene_alleles(
     let ctx = engine.query_context();
     let phased_hets = engine.leaving_tile_cache(window, || {
         for_each_site(ctx, &plan.index, window, &request, |site| {
+            export::clear_sv_stars(site);
             let copies = |s: u32| {
                 let id = plan.index.subjects.get(usize::try_from(s).ok()?)?;
                 Some((s, expected_copies(ctx, window, site.pos, *id)))
@@ -307,7 +310,7 @@ impl GeneAllele {
 /// Null models of one trait, kept between the sets of a gene.
 struct Fitted<'a> {
     of: &'a Trait,
-    refitted: Option<Null>,
+    refitted: Option<Arc<Null>>,
     excluded: Vec<u32>,
     groups: [u64; 2],
     /// Residual variance, 1 for case-control traits.
@@ -355,7 +358,7 @@ impl<'a> Fitted<'a> {
         let refitted = if excluded.is_empty() {
             None
         } else {
-            Some(of.null_without(&excluded)?)
+            Some(Arc::new(of.null_without(&excluded)?))
         };
         let mut out = Self {
             of,
@@ -413,7 +416,7 @@ impl<'a> Fitted<'a> {
     }
 
     fn null(&self) -> &Null {
-        self.refitted.as_ref().unwrap_or(&self.of.null)
+        self.refitted.as_deref().unwrap_or(&self.of.null)
     }
 
     /// Residual degrees of freedom with `more` predictors than the covariates.

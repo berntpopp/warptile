@@ -279,6 +279,7 @@ async fn collect_overlapping_walp_sites(
                     alt_bases: rec.alt_bases,
                     allele_uid: rec.allele_uid,
                     variant_class: rec.variant_class,
+                    svlen: None,
                 });
             }
         }

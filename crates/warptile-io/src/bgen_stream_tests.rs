@@ -535,6 +535,7 @@ fn m1_dual_axis_frequent_spills_join_cleanly_in_plaintext_and_encrypted() {
                 alt_bases: b"G".to_vec(),
                 allele_uid: uid,
                 variant_class: VariantClass::Snv,
+                svlen: None,
             };
             let calls = vec![
                 ResolvedSampleCall {

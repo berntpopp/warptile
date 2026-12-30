@@ -63,7 +63,7 @@ pub fn run_table_excluding_masks(
     let highest = config.max_af.iter().copied().fold(0.0, f64::max);
     let export_all_af = exporter.is_some();
     let mut unfinished: BTreeMap<u32, GatheredAlleles> = BTreeMap::new();
-    let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String)> = BTreeMap::new();
+    let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String, Option<i32>)> = BTreeMap::new();
     for chunk in picks.chunks(batch_size()) {
         let read = chunk
             .par_iter()
@@ -86,6 +86,7 @@ pub fn run_table_excluding_masks(
                         (
                             String::from_utf8_lossy(&site.ref_bases).into_owned(),
                             String::from_utf8_lossy(&site.alt_bases).into_owned(),
+                            site.svlen,
                         )
                     });
                 }
@@ -174,7 +175,7 @@ fn export_gene_sets(
     chrom: &str,
     gene: u32,
     gathered: &GatheredAlleles,
-    ref_alt: &BTreeMap<AlleleUid, (String, String)>,
+    ref_alt: &BTreeMap<AlleleUid, (String, String, Option<i32>)>,
     exporter: &mut SummaryExporter,
 ) -> Result<(), CoreError> {
     let mut alleles: Vec<&(Arc<GeneAllele>, u64)> = gathered.alleles.iter().collect();
@@ -188,9 +189,13 @@ fn export_gene_sets(
         .map(|a| {
             let (r, alt) = ref_alt
                 .get(&a.allele_uid)
-                .map_or((".", "."), |(r, alt)| (r.as_str(), alt.as_str()));
+                .map_or((".", "."), |(r, alt, _)| (r.as_str(), alt.as_str()));
             (chrom, r, alt)
         })
+        .collect();
+    let svlens: Vec<Option<i32>> = genotypes
+        .iter()
+        .map(|a| ref_alt.get(&a.allele_uid).and_then(|(_, _, len)| *len))
         .collect();
     let tracks = tracks_for(config.extra, gene, &genotypes);
     for (bit, &mask) in (0_u32..64).zip(config.masks) {
@@ -214,6 +219,7 @@ fn export_gene_sets(
                 &genotypes,
                 &members,
                 &labels,
+                &svlens,
                 (name, id, mask, trait_name),
                 is_control,
                 &tracks,

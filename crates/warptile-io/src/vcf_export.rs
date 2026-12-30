@@ -75,6 +75,10 @@ pub struct CohortVariantSite {
     pub variant_class: VariantClass,
     /// Optional site `ID` label (e.g., `rs123`).
     pub record_id: Option<String>,
+    /// Optional signed structural-variant length (`INFO/SVLEN`), preserved for symbolic alleles
+    /// such as `<INS>` whose reference span is 1 bp (`#86.3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svlen: Option<i32>,
 }
 
 /// Source and layout of a single-callset export.

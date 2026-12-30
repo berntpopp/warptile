@@ -33,6 +33,8 @@ pub struct NamedRegions {
     pub names: Vec<String>,
     /// Start, end and index of the name, by start. 0-based and half-open.
     intervals: BTreeMap<ContigId, Vec<(u32, u32, u32)>>,
+    /// Largest exclusive end coordinate per contig (for cross-window symbolic SV overlap).
+    max_end: BTreeMap<ContigId, u32>,
     /// Bases of the longest interval.
     longest: u32,
 }
@@ -97,6 +99,7 @@ impl NamedRegions {
         let mut out = Self {
             names: Vec::new(),
             intervals: BTreeMap::new(),
+            max_end: BTreeMap::new(),
             longest: 0,
         };
         let mut indices: BTreeMap<String, u32> = BTreeMap::new();
@@ -129,6 +132,8 @@ impl NamedRegions {
                 set
             };
             out.longest = out.longest.max(end - start);
+            let max_end = out.max_end.entry(*contig).or_insert(0);
+            *max_end = (*max_end).max(end);
             let intervals = out.intervals.entry(*contig).or_default();
             intervals.push((start, end, set));
         }
@@ -141,15 +146,14 @@ impl NamedRegions {
         Ok(out)
     }
 
-    /// Whether alleles that overlap a region can be in a window, if their `REF` has up to
-    /// `longest_ref` bases.
-    pub fn touches(&self, window: WindowId, longest_ref: u64) -> bool {
+    /// Whether alleles anchored in `window` can overlap any region (including multi-window
+    /// symbolic SVs whose start precedes a target interval on the same contig, `#86.3`).
+    pub fn touches(&self, window: WindowId, _longest_ref: u64) -> bool {
+        let Some(&contig_end) = self.max_end.get(&window.contig) else {
+            return false;
+        };
         let start = window.window_idx.saturating_mul(WINDOW_SIZE_BP);
-        let longest_ref = u32::try_from(longest_ref).unwrap_or(u32::MAX);
-        let bases = WINDOW_SIZE_BP.saturating_add(longest_ref);
-        self.overlapping(window.contig, start, bases)
-            .next()
-            .is_some()
+        start < contig_end
     }
 
     /// Intervals with one of the `bases` from `start` on.
@@ -182,10 +186,10 @@ impl NamedRegions {
                 let Some((contig, pos, bases)) = allele_linear_locus(&uid) else {
                     continue;
                 };
-                // As for `in_bed`, a symbolic allele is where its `REF` is.
-                let is_symbolic = uid.anchor_sort_key.first() == Some(&3);
-                let bases = if is_symbolic { 1 } else { bases.max(1) };
-                let sets: BTreeSet<u32> = self.overlapping(contig, pos, bases).collect();
+                // Check `[pos, pos + span)` interval overlap using `allele_linear_locus` so
+                // symbolic SVs (`<DEL>`, `<DUP>`, `<INV>`, `<CNV>`) match target BED intervals
+                // they span, matching `in_bed` (`#86.3`).
+                let sets: BTreeSet<u32> = self.overlapping(contig, pos, bases.max(1)).collect();
                 picks.extend(sets.into_iter().map(|set| Pick { set, uid, masks }));
             }
             (window, picks)

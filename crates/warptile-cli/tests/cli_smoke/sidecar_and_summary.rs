@@ -265,6 +265,7 @@ chr1\t500\trs_legacy\tG\tA\t95\tPASS\t.\tGT:GQ:DP\t0/1:80:35\t0/0:75:35
         allele_uid: uid,
         variant_class: VariantClass::Snv,
         record_id: Some("rs_legacy".to_owned()),
+        svlen: None,
     };
     let mut legacy_map = BTreeMap::new();
     legacy_map.insert(encode_uid_hex(&uid), site);

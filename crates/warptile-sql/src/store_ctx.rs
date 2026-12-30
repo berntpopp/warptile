@@ -297,6 +297,7 @@ impl SqlStoreContext {
                         alt_bases: rec.alt_bases,
                         allele_uid: rec.allele_uid,
                         variant_class: rec.variant_class,
+                        svlen: None,
                     },
                 );
             }
@@ -396,6 +397,7 @@ pub const fn fallback_site(contig: ContigId, pos_0based: u32, uid: AlleleUid) ->
         alt_bases: Vec::new(),
         allele_uid: uid,
         variant_class: VariantClass::Snv,
+        svlen: None,
     }
 }
 

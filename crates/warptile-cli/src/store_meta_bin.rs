@@ -257,6 +257,7 @@ fn decode_alleles_payload(
             allele_uid,
             variant_class,
             record_id,
+            svlen: None,
         });
         prev_contig = contig_raw;
         prev_pos = pos_0based;
@@ -413,6 +414,14 @@ pub fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSi
         AllelePayload::GraphWalk { .. } => return None,
     };
 
+    let svlen = match &rec.payload {
+        AllelePayload::StructuralClaim { length_bp, .. } if *length_bp != 0 => Some(*length_bp),
+        AllelePayload::NovelAssemblySeq { length_bp, .. } if *length_bp > 0 => {
+            i32::try_from(*length_bp).ok()
+        }
+        _ => None,
+    };
+
     Some(CohortVariantSite {
         contig,
         pos_0based,
@@ -421,6 +430,7 @@ pub fn extract_cohort_site(rec: &CapsuleVariantRecord) -> Option<CohortVariantSi
         allele_uid: rec.allele_uid,
         variant_class: default_class,
         record_id: rec.record_id.clone(),
+        svlen,
     })
 }
 
@@ -457,6 +467,7 @@ mod tests {
             allele_uid: AlleleUid::compute(coord, &anchor, &payload),
             variant_class,
             record_id: record_id.map(ToOwned::to_owned),
+            svlen: None,
         }
     }
 
@@ -563,6 +574,7 @@ mod tests {
                 allele_uid: AlleleUid::compute(coord, &anchor, &payload),
                 variant_class: VariantClass::Snv,
                 record_id: Some(format!("rs{}", 10_000_000_u32.saturating_add(idx))),
+                svlen: None,
             });
         }
         sort_and_dedup_sites(&mut sites);

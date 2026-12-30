@@ -16,7 +16,8 @@ use warptile_core::{CoreError, WindowId};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput, Interner};
 use crate::annotation_layer::{
-    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, magic_for_version,
+    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, find_site_with_svlen,
+    magic_for_version,
 };
 use crate::annotation_merge::write::{
     SharedDictTracker, make_text_field, promote_shared_dicts, push_dir_entry, remap_window_text,
@@ -444,7 +445,7 @@ fn merge_old_window_into_new(
             old_site.alt_bases,
             old_site.symbolic_span(),
         );
-        let Some(new_idx) = find_site(&new_labels, key) else {
+        let Some(new_idx) = find_site_with_svlen(&new_labels, key, old_site.svlen) else {
             continue;
         };
         let known = lw.rows.get(new_idx).and_then(Option::as_deref);

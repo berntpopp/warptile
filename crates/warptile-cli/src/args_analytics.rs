@@ -446,6 +446,16 @@ pub struct GeneTestArgs {
     pub priors: GenePriorsArgs,
 }
 
+/// Pooling mode for `warptile meta-gene` (`#86.1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum MetaGeneModeArg {
+    /// Exact variant-level score & LD covariance pooling (Burden, SKAT, SKAT-O, ACAT-V, STAAR-O).
+    #[default]
+    Variant,
+    /// Cross-kit gene-level IVW burden meta-analysis (no cross-cohort breakpoint matching needed).
+    GeneBurden,
+}
+
 /// Arguments for `warptile meta-gene` (federated rare-variant meta-analysis).
 #[derive(Debug, Args)]
 pub struct MetaGeneArgs {
@@ -479,6 +489,10 @@ pub struct MetaGeneArgs {
     /// Compute multi-annotation `STAAR-O` when `ANNO_*` columns are present in summary inputs.
     #[arg(long)]
     pub staar_o: bool,
+    /// Meta-analysis pooling mode: `variant` (default exact-variant score/LD pooling) or
+    /// `gene-burden` (cross-kit gene-level IVW burden pooling without breakpoint matching).
+    #[arg(long, value_enum, default_value_t = MetaGeneModeArg::Variant)]
+    pub mode: MetaGeneModeArg,
     /// Output TSV path (`CHROM START END GENE GENE_ID MASK TRAIT COHORTS N ... P_SKATO P`).
     #[arg(long, visible_alias = "output")]
     pub out: PathBuf,

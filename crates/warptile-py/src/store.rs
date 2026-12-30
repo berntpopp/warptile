@@ -589,6 +589,7 @@ const fn fallback_site(contig: ContigId, pos_0based: u32, uid: AlleleUid) -> Coh
         alt_bases: Vec::new(),
         allele_uid: uid,
         variant_class: VariantClass::Snv,
+        svlen: None,
     }
 }
 

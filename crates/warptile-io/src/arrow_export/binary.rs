@@ -254,6 +254,7 @@ mod tests {
                 alt_bases: b"G".to_vec(),
                 allele_uid: uid,
                 variant_class: VariantClass::Snv,
+                svlen: None,
             };
             let ac = u64::try_from(i + 1).unwrap();
             let res = LocusQueryResult {

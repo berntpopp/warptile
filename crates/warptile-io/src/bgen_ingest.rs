@@ -382,6 +382,7 @@ fn ingest_bgen_variant(
             alt_bases: norm_alt,
             allele_uid: uid,
             variant_class: VariantClass::Snv,
+            svlen: None,
         },
         AlleleDosages {
             window,

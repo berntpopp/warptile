@@ -78,7 +78,7 @@ impl Table<'_> {
         let highest = self.max_af.iter().copied().fold(0.0, f64::max);
         let export_all_af = exporter.is_some();
         let mut unfinished: BTreeMap<_, Gathered> = BTreeMap::new();
-        let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String)> = BTreeMap::new();
+        let mut ref_alt_cache: BTreeMap<AlleleUid, (String, String, Option<i32>)> = BTreeMap::new();
         for picks in picks.chunks(batch_size()) {
             let read = picks
                 .par_iter()
@@ -100,6 +100,7 @@ impl Table<'_> {
                             (
                                 String::from_utf8_lossy(&site.ref_bases).into_owned(),
                                 String::from_utf8_lossy(&site.alt_bases).into_owned(),
+                                site.svlen,
                             )
                         });
                     }
@@ -190,7 +191,7 @@ impl Table<'_> {
         contig: &str,
         gene: u32,
         gathered: &Gathered,
-        ref_alt: &BTreeMap<AlleleUid, (String, String)>,
+        ref_alt: &BTreeMap<AlleleUid, (String, String, Option<i32>)>,
         exporter: &mut SummaryExporter,
     ) -> Result<(), CoreError> {
         let mut alleles = gathered.alleles.iter().collect::<Vec<_>>();
@@ -204,9 +205,13 @@ impl Table<'_> {
             .map(|a| {
                 let (r, alt) = ref_alt
                     .get(&a.allele_uid)
-                    .map_or((".", "."), |(r, alt)| (r.as_str(), alt.as_str()));
+                    .map_or((".", "."), |(r, alt, _)| (r.as_str(), alt.as_str()));
                 (contig, r, alt)
             })
+            .collect();
+        let svlens: Vec<Option<i32>> = genotypes
+            .iter()
+            .map(|a| ref_alt.get(&a.allele_uid).and_then(|(_, _, len)| *len))
             .collect();
         let tracks = self.tracks_for(gene, &genotypes);
         // Do NOT filter exported summary variants by small-cohort `--max-af` (`#35 Part B M10`):
@@ -228,6 +233,7 @@ impl Table<'_> {
                     &genotypes,
                     &members,
                     &labels,
+                    &svlens,
                     (name, id, mask, trait_name),
                     false,
                     &tracks,

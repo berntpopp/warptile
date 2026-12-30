@@ -298,6 +298,7 @@ fn decode_v2_payload(
             alt_bases,
             allele_uid,
             variant_class,
+            svlen: None,
         });
     }
     Ok(out)

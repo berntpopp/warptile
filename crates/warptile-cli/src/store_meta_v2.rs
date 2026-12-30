@@ -41,7 +41,8 @@ pub const MAGIC_ALLELES_WMETA_V2: [u8; 8] =
 
 const FLAG_COMPUTED_UID: u8 = 0x01;
 const FLAG_HAS_RECORD_ID: u8 = 0x02;
-const RESERVED_FLAGS_MASK: u8 = 0x0c;
+const FLAG_HAS_SVLEN: u8 = 0x04;
+const RESERVED_FLAGS_MASK: u8 = 0x08;
 const VARIANT_CLASS_SHIFT: u8 = 4;
 const PARALLEL_UID_THRESHOLD: usize = 1024;
 
@@ -59,6 +60,7 @@ pub(crate) struct PendingSite<'a> {
     uid: PendingUid,
     variant_class: VariantClass,
     record_id: Option<&'a str>,
+    pub(crate) svlen: Option<i32>,
 }
 
 impl PendingSite<'_> {
@@ -75,6 +77,35 @@ impl PendingSite<'_> {
     pub(crate) const fn is_computed(&self) -> bool {
         matches!(self.uid, PendingUid::Computed(_))
     }
+
+    /// Returns whether this site matches `(ref_bases, alt_bases, symbolic_span, svlen)` (`#86.3`).
+    pub(crate) fn matches_key(
+        &self,
+        ref_bases: &[u8],
+        alt_bases: &[u8],
+        span: Option<u32>,
+        svlen: Option<i32>,
+    ) -> bool {
+        self.ref_bases == ref_bases
+            && self.alt_bases == alt_bases
+            && self.symbolic_span() == span
+            && (svlen.is_none() || self.svlen.is_none() || self.svlen == svlen)
+    }
+}
+
+/// Finds an allele in `sites` (ascending by position), disambiguating symbolic alleles by `svlen`.
+pub(crate) fn find_pending_site(
+    sites: &[PendingSite<'_>],
+    (pos, ref_bases, alt_bases, span): (u32, &[u8], &[u8], Option<u32>),
+    svlen: Option<i32>,
+) -> Option<usize> {
+    let first = sites.partition_point(|s| s.pos_0based < pos);
+    sites
+        .get(first..)?
+        .iter()
+        .take_while(|s| s.pos_0based == pos)
+        .position(|s| s.matches_key(ref_bases, alt_bases, span, svlen))
+        .map(|i| first.saturating_add(i))
 }
 
 /// Encodes `sorted_sites` (sorted by `(contig, pos_0based, allele_uid)`) into a compact v2
@@ -182,6 +213,10 @@ pub(crate) fn encode_v2_payload(
         if site.record_id.is_some() {
             flags |= FLAG_HAS_RECORD_ID;
         }
+        let svlen = site.svlen.filter(|&len| len != 0);
+        if svlen.is_some() {
+            flags |= FLAG_HAS_SVLEN;
+        }
         plain.write_u8(flags);
 
         if let Some(coord_idx) = coord_idx_opt {
@@ -194,6 +229,9 @@ pub(crate) fn encode_v2_payload(
         write_varint_bytes(&mut plain, &site.alt_bases)?;
         if let Some(ref record_id) = site.record_id {
             write_varint_bytes(&mut plain, record_id.as_bytes())?;
+        }
+        if let Some(len) = svlen {
+            plain.write_i32(len);
         }
 
         prev_contig = site.contig.0;
@@ -309,6 +347,7 @@ fn decode_v2_pending_site<'a>(
     let variant_class = variant_class_from_u8(flags >> VARIANT_CLASS_SHIFT)?;
     let is_computed = (flags & FLAG_COMPUTED_UID) != 0;
     let has_record_id = (flags & FLAG_HAS_RECORD_ID) != 0;
+    let has_svlen = (flags & FLAG_HAS_SVLEN) != 0;
 
     let uid = if is_computed {
         let coord_idx = usize::try_from(payload.read_varint_u64()?).map_err(|_| {
@@ -340,6 +379,12 @@ fn decode_v2_pending_site<'a>(
         None
     };
 
+    let svlen = if has_svlen {
+        Some(i32::from_le_bytes(payload.read_array::<4>()?))
+    } else {
+        None
+    };
+
     *prev_contig = contig_raw;
     *prev_pos = pos_0based;
     Ok(PendingSite {
@@ -350,6 +395,7 @@ fn decode_v2_pending_site<'a>(
         uid,
         variant_class,
         record_id,
+        svlen,
     })
 }
 
@@ -382,11 +428,15 @@ pub(crate) fn materialize_site(entry: &PendingSite<'_>) -> Result<CohortVariantS
         allele_uid,
         variant_class: entry.variant_class,
         record_id: entry.record_id.map(str::to_owned),
+        svlen: entry.svlen,
     })
 }
 
 /// Whether the identifier of `site` can be recomputed from its position and alleles.
 pub(crate) fn is_canonical_linear_uid(site: &CohortVariantSite) -> bool {
+    if site.svlen.is_some_and(|len| len != 0) {
+        return false;
+    }
     let Ok(ref_len) = u32::try_from(site.ref_bases.len()) else {
         return false;
     };
@@ -455,6 +505,7 @@ mod tests {
             allele_uid: AlleleUid::compute(coord, &anchor, &payload),
             variant_class,
             record_id: record_id.map(ToOwned::to_owned),
+            svlen: None,
         }
     }
 
@@ -479,6 +530,7 @@ mod tests {
             allele_uid: AlleleUid::compute(coord, &sv_anchor, &sv_payload),
             variant_class: VariantClass::StructuralVariant,
             record_id: Some("sv_del_1".to_owned()),
+            svlen: Some(-1000),
         };
 
         let custom_uid = AlleleUid {
@@ -494,6 +546,7 @@ mod tests {
             allele_uid: custom_uid,
             variant_class: VariantClass::TandemRepeatVntr,
             record_id: None,
+            svlen: None,
         };
 
         let mut sites = vec![
@@ -519,7 +572,15 @@ mod tests {
         let decoded_v2 = decode_alleles_wmeta(&v2).unwrap();
         let decoded_v1 = decode_alleles_wmeta(&v1).unwrap();
         assert_eq!(decoded_v2, sites);
-        assert_eq!(decoded_v1, sites);
+        let legacy_expected: Vec<CohortVariantSite> = sites
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.svlen = None;
+                s
+            })
+            .collect();
+        assert_eq!(decoded_v1, legacy_expected);
     }
 
     #[test]
@@ -555,6 +616,7 @@ mod tests {
                 allele_uid: AlleleUid::compute(coord, &anchor, &payload),
                 variant_class: VariantClass::Snv,
                 record_id: Some(format!("rs{}", 10_000_000_u32.saturating_add(idx))),
+                svlen: None,
             });
         }
         sort_and_dedup_sites(&mut sites);

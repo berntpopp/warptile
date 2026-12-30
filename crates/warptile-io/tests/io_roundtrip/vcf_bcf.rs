@@ -508,6 +508,7 @@ chr1\t102\tsnv_down\tT\tG\t95\tPASS\t.\tGT:GQ:DP\t1/1:85:40
         allele_uid: snv_rec.allele_uid,
         variant_class: VariantClass::Snv,
         record_id: Some("snv_down".to_owned()),
+        svlen: None,
     };
 
     let cohort_vcf_out =

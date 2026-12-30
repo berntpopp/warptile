@@ -34,6 +34,7 @@ fn site(contig: ContigId, pos_0based: u32, reference: &[u8], alt: &[u8]) -> Coho
         ),
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     }
 }
 

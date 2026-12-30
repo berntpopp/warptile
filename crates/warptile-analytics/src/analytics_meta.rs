@@ -17,10 +17,13 @@ use warptile_core::CoreError;
 use crate::analytics_case_control::TraitKind;
 use crate::analytics_staar::{AnnotationScale, StaarResult};
 
+#[path = "analytics_meta_burden.rs"]
+mod burden;
 #[path = "analytics_meta_pool.rs"]
 mod pool;
 #[path = "analytics_meta_score.rs"]
 mod score;
+use self::burden::score_meta_gene_burden;
 use self::pool::{
     accumulate_cohort_sizes, assemble_meta_covariance, build_track_union,
     pool_and_validate_variants,
@@ -30,17 +33,36 @@ use self::score::score_meta_gene;
 /// Maximum variants allowed in one `(gene, mask, trait)` meta-analysis block (`#35 Part B M8`).
 pub const MAX_META_VARIANTS: usize = 5_000;
 
-/// Canonical normalized variant key `(plain_chrom, pos_1based, ref_upper, alt_upper)`.
+/// Optional symbolic SV span discriminator extracted from `VARIANT_ID` (`pos-end` or `pos+svlen`)
+/// so co-located nested SVs at the same `POS` remain distinct (`#86.1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SvSpanKey {
+    #[default]
+    None,
+    /// 1-based inclusive end coordinate (`chrom:pos-end:ref:alt`).
+    End(u32),
+    /// Positive insertion length (`chrom:pos+svlen:ref:<INS>`).
+    InsLen(u32),
+}
+
+/// Canonical normalized variant key `(plain_chrom, pos_1based, span, ref_upper, alt_upper)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VariantKey {
     chrom: String,
     pos_1based: u32,
+    span: SvSpanKey,
     ref_allele: String,
     alt_allele: String,
 }
 
 impl VariantKey {
-    pub(crate) fn new(chrom: &str, pos_1based: u32, ref_a: &str, alt_a: &str) -> Self {
+    pub(crate) fn with_span(
+        chrom: &str,
+        pos_1based: u32,
+        span: SvSpanKey,
+        ref_a: &str,
+        alt_a: &str,
+    ) -> Self {
         let plain = chrom
             .strip_prefix("chr")
             .or_else(|| chrom.strip_prefix("CHR"))
@@ -48,21 +70,41 @@ impl VariantKey {
         Self {
             chrom: plain.to_owned(),
             pos_1based,
+            span,
             ref_allele: ref_a.to_ascii_uppercase(),
             alt_allele: alt_a.to_ascii_uppercase(),
         }
     }
 
+    /// Builds a [`VariantKey`] from a [`VariantSummary`], extracting any `pos-end` or `pos+svlen`
+    /// span discriminator embedded in `variant_id` while staying compatible with legacy
+    /// `chrom:pos:ref:alt` files (`#86.1`).
+    pub(crate) fn from_summary(v: &VariantSummary) -> Self {
+        let span = parse_pos_token_span(v.variant_id.split(':').nth(1).unwrap_or(""));
+        Self::with_span(&v.chrom, v.pos_1based, span, &v.ref_allele, &v.alt_allele)
+    }
+
+    /// Parses a `VARIANT_ID` (`chrom:pos[:ref:alt]`, `chrom:pos-end:ref:alt`, or
+    /// `chrom:pos+svlen:ref:<INS>`) into a [`VariantKey`], supporting colons inside symbolic ALTs
+    /// such as `<DUP:TANDEM>`.
+    pub(crate) fn parse_variant_id(vid: &str) -> Option<Self> {
+        let mut parts = vid.splitn(4, ':');
+        let (ch, pos_s, r, a) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let (pos, span) = parse_pos_and_span(pos_s)?;
+        Some(Self::with_span(ch, pos, span, r, a))
+    }
+
     fn is_snv(&self) -> bool {
-        self.ref_allele.len() == 1
+        self.span == SvSpanKey::None
+            && self.ref_allele.len() == 1
             && self.alt_allele.len() == 1
             && self.ref_allele != self.alt_allele
     }
 
     /// Returns `(canonical_key, sign)` where SNVs (`len == 1`) are canonicalized
-    /// order-independently to lexicographic `ref <= alt` (`#51 B-B1 & B-H2`), while indels and
-    /// collapsed super-markers are never swapped (preventing `A:AT` vs `AT:A` collisions).
-    fn canonicalize(self) -> (Self, f64) {
+    /// order-independently to lexicographic `ref <= alt` (`#51 B-B1 & B-H2`), while indels,
+    /// symbolic SVs, and collapsed super-markers are never swapped.
+    pub(super) fn canonicalize(self) -> (Self, f64) {
         if self.is_snv() && self.ref_allele > self.alt_allele {
             (self.swapped(), -1.0_f64)
         } else {
@@ -74,10 +116,35 @@ impl VariantKey {
         Self {
             chrom: self.chrom.clone(),
             pos_1based: self.pos_1based,
+            span: self.span,
             ref_allele: self.alt_allele.clone(),
             alt_allele: self.ref_allele.clone(),
         }
     }
+}
+
+fn parse_pos_token_span(pos_token: &str) -> SvSpanKey {
+    if let Some((_, end_s)) = pos_token.split_once('-')
+        && let Ok(end) = end_s.parse::<u32>()
+    {
+        return SvSpanKey::End(end);
+    }
+    if let Some((_, len_s)) = pos_token.split_once('+')
+        && let Ok(len) = len_s.parse::<u32>()
+    {
+        return SvSpanKey::InsLen(len);
+    }
+    SvSpanKey::None
+}
+
+fn parse_pos_and_span(pos_token: &str) -> Option<(u32, SvSpanKey)> {
+    if let Some((pos_s, end_s)) = pos_token.split_once('-') {
+        return Some((pos_s.parse().ok()?, SvSpanKey::End(end_s.parse().ok()?)));
+    }
+    if let Some((pos_s, len_s)) = pos_token.split_once('+') {
+        return Some((pos_s.parse().ok()?, SvSpanKey::InsLen(len_s.parse().ok()?)));
+    }
+    Some((pos_token.parse().ok()?, SvSpanKey::None))
 }
 
 /// Per-variant summary statistics exported by one cohort for one `(gene, mask, trait)`.
@@ -177,6 +244,16 @@ const fn default_trait_kind() -> TraitKind {
     TraitKind::Quantitative
 }
 
+/// Pooling mode for `warptile meta-gene` (`#86.1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetaGeneMode {
+    /// Exact variant-level score & LD covariance pooling (Burden, SKAT, SKAT-O, ACAT-V, STAAR-O).
+    #[default]
+    Variant,
+    /// Cross-kit gene-level IVW burden meta-analysis (no cross-cohort breakpoint matching needed).
+    GeneBurden,
+}
+
 /// Options controlling `warptile meta-gene`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetaGeneOptions {
@@ -191,6 +268,9 @@ pub struct MetaGeneOptions {
     pub skat_o: bool,
     /// Whether to compute multi-annotation `STAAR-O` when annotation tracks are present.
     pub staar_o: bool,
+    /// Pooling mode (`Variant` default vs cross-kit `GeneBurden`).
+    #[serde(default)]
+    pub mode: MetaGeneMode,
 }
 
 impl Default for MetaGeneOptions {
@@ -201,6 +281,7 @@ impl Default for MetaGeneOptions {
             weights: [1.0, 25.0],
             skat_o: true,
             staar_o: false,
+            mode: MetaGeneMode::Variant,
         }
     }
 }
@@ -307,6 +388,10 @@ pub fn meta_analyze_gene_checked(
     };
 
     let cohort_ans = accumulate_cohort_sizes(summaries, &mut out);
+    if options.mode == MetaGeneMode::GeneBurden {
+        score_meta_gene_burden(summaries, &cohort_ans, options, &mut out)?;
+        return Ok(Some(out));
+    }
     let (track_union, track_scales) = build_track_union(summaries);
     let (kept, cohort_maps) =
         pool_and_validate_variants(summaries, &cohort_ans, &track_union, options.max_af)?;

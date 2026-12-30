@@ -391,6 +391,7 @@ async fn arrow_streaming_8192_batches_and_haploid_star_gt_formatting() {
         allele_uid: uid0,
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     };
     let q_res = engine
         .query_locus_an(&LocusQuery::at(x_contig, p0, VariantClass::Snv).with_allele(uid0))

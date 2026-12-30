@@ -1,14 +1,24 @@
 //! Federated rare-variant summary export (`GenePlan::export_set_summary`) and ultra-rare
 //! pre-collapsing (`--export-min-mac`) for `warptile gene-test`.
 
-use warptile_core::{ContigId, ContigPloidyKind, CoreError, SexKaryotype, expected_ploidy};
+use std::sync::Arc;
 
-use super::{Fitted, GeneAllele, GenePlan, GeneTestOptions, Marker};
+use warptile_core::{
+    AlleleUid, ContigId, ContigPloidyKind, CoreError, SexKaryotype, expected_ploidy,
+};
+
+use super::{GeneAllele, GenePlan, GeneTestOptions, Marker};
 use crate::analytics::u64_to_f64;
 use crate::analytics_case_control::TraitKind;
 use crate::analytics_meta::{CovEntry, GeneSummary, VariantSummary};
 use crate::analytics_staar::AnnotationScale;
 use warptile_catalog::engine::WarptileEngine;
+
+#[path = "analytics_genes_export_cache.rs"]
+mod cache;
+use self::cache::CachedExportAllele;
+pub(super) use self::cache::clear_sv_stars;
+pub use self::cache::{GeneExportCache, format_export_variant_id};
 
 /// Variant metadata `(chrom, ref_allele, alt_allele)` used when exporting federated summaries.
 pub type VariantLabel<'a> = (&'a str, &'a str, &'a str);
@@ -73,7 +83,7 @@ impl GenePlan {
     ///
     /// Compatible with [`crate::meta_analyze_gene`], `MetaSTAARlite`, and `BRaVa`.
     #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn export_set_summary(
         &self,
         of: usize,
@@ -87,79 +97,106 @@ impl GenePlan {
         export_min_mac: u64,
         options: &GeneTestOptions,
     ) -> Option<GeneSummary> {
-        let fitted = self.traits.get(of).and_then(|t| Fitted::new(t, alleles))?;
-        let use_spa = fitted.uses_spa(options);
+        let mut cache = GeneExportCache::new();
+        self.export_set_summary_cached(
+            of,
+            alleles,
+            set,
+            labels,
+            &[],
+            gene_info,
+            tracks,
+            track_names,
+            track_scales,
+            export_min_mac,
+            options,
+            &mut cache,
+        )
+    }
+
+    /// Like [`Self::export_set_summary`], accepting optional per-allele `svlens` (for `<INS>`
+    /// `VARIANT_ID` disambiguation) and a reusable [`GeneExportCache`] across genes/masks (`#86.2`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn export_set_summary_cached(
+        &self,
+        of: usize,
+        alleles: &[&GeneAllele],
+        set: &[usize],
+        labels: &[VariantLabel<'_>],
+        svlens: &[Option<i32>],
+        gene_info: (&str, &str, &str, &str),
+        tracks: &[Vec<Option<f64>>],
+        track_names: &[String],
+        track_scales: &[AnnotationScale],
+        export_min_mac: u64,
+        options: &GeneTestOptions,
+        cache: &mut GeneExportCache,
+    ) -> Option<GeneSummary> {
+        let trait_ref = self.traits.get(of)?;
+        let (fitted_id, fitted) = cache.get_or_fit(of, trait_ref, alleles)?;
         let [cases, controls] = fitted.groups;
         let cohort_n = cases.saturating_add(controls);
-        let inv_disp = fitted.dispersion.recip();
 
-        let mut markers: Vec<Marker> = Vec::new();
+        let mut markers: Vec<Arc<Marker>> = Vec::new();
+        let mut uids: Vec<AlleleUid> = Vec::new();
         let mut variants: Vec<VariantSummary> = Vec::new();
         let mut qc_dropped_variants: Vec<String> = Vec::new();
         let mut max_haploid = 0_u64;
         for &idx in set {
             let allele = *alleles.get(idx)?;
             let &(chrom, ref_a, alt_a) = labels.get(idx)?;
+            let svlen = svlens.get(idx).copied().flatten();
             let pos_1based = allele.pos_0based.saturating_add(1);
-            let variant_id = format!("{chrom}:{pos_1based}:{ref_a}:{alt_a}");
-            let u = match fitted.usable(allele, options) {
-                Ok(u) => u,
-                Err(true) => {
+            let variant_id = format_export_variant_id(
+                chrom,
+                allele.pos_0based,
+                ref_a,
+                alt_a,
+                &allele.allele_uid,
+                svlen,
+            );
+            let entry = cache.get_or_compute_allele(fitted_id, &fitted, allele, options);
+            let CachedExportAllele::Ready {
+                marker,
+                called,
+                haploid,
+                ac,
+                an,
+                score,
+                variance,
+                excess_4,
+            } = entry
+            else {
+                if matches!(entry, CachedExportAllele::Dropped(true)) && export_min_mac == 0 {
                     // Never leak individual QC-dropped variant IDs when `--export-min-mac > 0` (`#65 H4`).
-                    if export_min_mac == 0 {
-                        qc_dropped_variants.push(variant_id);
-                    }
-                    continue;
+                    qc_dropped_variants.push(variant_id);
                 }
-                Err(false) => continue,
-            };
-            let Some(m) = fitted.marker(
-                super::kernel::combine(&fitted, &[&u]),
-                u.frequency,
-                options.calibrate,
-                use_spa,
-            ) else {
                 continue;
             };
-            let missing_in = allele
-                .missing
-                .iter()
-                .filter(|x| fitted.group(x.0).is_some())
-                .count();
-            let called = cohort_n.saturating_sub(u64::try_from(missing_in).unwrap_or(0));
-            let haploid = u64::try_from(
-                allele
-                    .haploid
-                    .iter()
-                    .filter(|s| fitted.group(**s).is_some())
-                    .count(),
-            )
-            .unwrap_or(0);
-            max_haploid = max_haploid.max(haploid);
-            let an = called.saturating_mul(2).saturating_sub(haploid);
+            max_haploid = max_haploid.max(*haploid);
             let annotations: Vec<Option<f64>> = tracks
                 .iter()
                 .map(|track| track.get(idx).copied().flatten())
                 .collect();
-            let excess_4 = fitted.marker_excess_4(&m);
-            let adj_var = m.variance * m.correction * inv_disp;
             variants.push(VariantSummary {
                 variant_id,
                 chrom: chrom.to_owned(),
                 pos_1based,
                 ref_allele: ref_a.to_owned(),
                 alt_allele: alt_a.to_owned(),
-                n: called,
+                n: *called,
                 n_cases: cases,
                 n_controls: controls,
-                ac: u.copies,
-                an,
-                score: m.score * inv_disp,
-                variance: adj_var,
-                excess_4,
+                ac: *ac,
+                an: *an,
+                score: *score,
+                variance: *variance,
+                excess_4: *excess_4,
                 annotations,
             });
-            markers.push(m);
+            uids.push(allele.allele_uid);
+            markers.push(Arc::clone(marker));
         }
         let total_an = cohort_n.saturating_mul(2).saturating_sub(max_haploid);
         if variants.is_empty() && qc_dropped_variants.is_empty() {
@@ -167,14 +204,7 @@ impl GenePlan {
         }
         let mut covariance = Vec::new();
         if !variants.is_empty() {
-            let refs: Vec<&Marker> = markers.iter().collect();
-            let ones = vec![1.0_f64; refs.len()];
-            let kernel = fitted.kernel(&refs, &ones, false)?;
-            let mut cov_mat: Vec<Vec<f64>> = kernel
-                .covariance
-                .into_iter()
-                .map(|row| row.into_iter().map(|v| v * inv_disp).collect())
-                .collect();
+            let mut cov_mat = cache.covariance_matrix(fitted_id, &fitted, &uids, &markers)?;
             if export_min_mac > 0 {
                 collapse_exported_rare(&mut variants, &mut cov_mat, export_min_mac);
             }

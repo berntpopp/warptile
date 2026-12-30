@@ -31,6 +31,7 @@ fn site(contig: u16, pos_0based: u32, alt: &str, id: Option<&str>) -> CohortVari
         ),
         variant_class: VariantClass::Snv,
         record_id: id.map(str::to_owned),
+        svlen: None,
     }
 }
 

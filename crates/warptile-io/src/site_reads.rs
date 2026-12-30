@@ -248,5 +248,6 @@ fn linear_site(
             VariantClass::SmallIndel
         },
         record_id: site.record_id.clone(),
+        svlen: None,
     })
 }

@@ -539,6 +539,7 @@ mod tests {
             allele_uid: AlleleUid::compute(digest, &anchor, &payload),
             variant_class: VariantClass::Snv,
             record_id: None,
+            svlen: None,
         }]);
         let uri = dir.path().join("store").display().to_string();
         let mut engine = WarptileEngine::open_uri(&uri, EngineConfig::default()).await?;
@@ -597,6 +598,7 @@ mod tests {
             allele_uid: uid,
             variant_class: VariantClass::Snv,
             record_id: None,
+            svlen: None,
         };
         meta.index_sites(vec![site.clone()]);
         meta.stage_pending_sites(&engine.current_snapshot())

@@ -227,6 +227,7 @@ async fn arrow_record_batch_projection_and_consequence_pushdown() {
         allele_uid: r_missense.allele_uid,
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     };
     let site_s = CohortVariantSite {
         contig: chr1,
@@ -236,6 +237,7 @@ async fn arrow_record_batch_projection_and_consequence_pushdown() {
         allele_uid: r_syn.allele_uid,
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     };
     let q_m = engine
         .query_locus_an(
@@ -487,6 +489,7 @@ async fn arrow_carriers_projection_and_and_consequence_pushdown() {
         allele_uid: uid,
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     };
     let carriers = vec![CarrierCall {
         subject: GlobalSubjectId(9),

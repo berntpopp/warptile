@@ -477,6 +477,7 @@ pub(crate) fn build_pgen_site(
         alt_bases: norm_alt,
         allele_uid: uid,
         variant_class: VariantClass::Snv,
+        svlen: None,
     };
     Ok((site, allele, contig_kind))
 }

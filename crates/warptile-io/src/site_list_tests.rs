@@ -91,6 +91,7 @@ fn erased_alleles_leave_no_trace() {
         ),
         variant_class: VariantClass::Snv,
         record_id: None,
+        svlen: None,
     };
     let bytes = encode(&[
         Some(site(100, "A", &["G"])),
