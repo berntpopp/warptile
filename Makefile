@@ -1,4 +1,4 @@
-.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-sql test-cli-1 test-cli-2 test-cli-versions test-release parity gcs-check bench
+.PHONY: dev check-fast check-features quality test-fast ci-check docs test-base test-catalog test-analytics test-catalog-analytics test-sql test-cli-1 test-cli-2 test-cli-versions test-release ci-sim-release parity gcs-check bench
 
 # Auto-detect cargo-nextest (set USE_NEXTEST=0 to force plain `cargo test`).
 USE_NEXTEST ?= $(if $(shell cargo nextest --version >/dev/null 2>&1 && echo 1),1,0)
@@ -44,6 +44,7 @@ quality:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	./scripts/check_file_size.sh
+	./scripts/check_ci_local.sh
 
 test-fast:
 	$(call run-tests,--workspace --lib --bins,)
@@ -74,6 +75,11 @@ test-catalog:
 test-analytics:
 	$(call run-tests,-p warptile-analytics,doc)
 
+# Run catalog and analytics in a single Cargo invocation in CI so their shared dependency graph
+# (warptile-core/codec/capsule/stripe/io/arrow/parquet/object_store/noodles) compiles once.
+test-catalog-analytics:
+	$(call run-tests,-p warptile-catalog -p warptile-analytics,doc)
+
 # Unify feature resolution across warptile-sql and warptile-cli in a single Cargo invocation so
 # DataFusion/Arrow/regex-automata are compiled once instead of twice with different feature hashes.
 test-sql:
@@ -88,12 +94,30 @@ test-cli-2:
 test-cli-versions:
 	$(call run-tests,-p warptile-cli $(CLI_LEAN_FLAGS) $(addprefix --test ,$(CLI_VERSION_TESTS)),)
 
-# Release-build verification (#42): builds optimized binary + runs release-mode unit & integration smoke tests.
-# Keep warptile-cli in the same test invocation as the library crates so Cargo unifies features once.
+# Release-build verification (#42): builds the full-feature (`mimalloc` + `sql`) optimized binary
+# and runs release-mode unit & integration smoke tests in ONE unified Cargo invocation so dev-dep
+# feature unification never recompiles DataFusion/Arrow/Parquet/warptile-* a second time.
+# Cargo materializes `target/release/warptile` automatically for the CLI integration tests.
 test-release:
-	cargo build --locked --release -p warptile-cli
 	$(call run-tests,--release -p warptile-core -p warptile-codec -p warptile-capsule -p warptile-stripe -p warptile-io -p warptile-cli --lib --bins --test million_scale_catalog_tests --test v9_catalog_hardening_tests --test tabix_csi_tests --test tabix_remote_tests --test cluster_lock_stress_tests,)
 	./scripts/cluster/stress_cluster_locks.sh "$${CARGO_TARGET_DIR:-target}/release/warptile" "" 4 2
+
+# Cold 4-vCPU CI simulator for `release-check` (ubuntu-latest parity). Uses an isolated temp
+# CARGO_TARGET_DIR and deletes it automatically on exit.
+ci-sim-release:
+	@set -euo pipefail; \
+	SIM_TARGET="$$(mktemp -d "$${TMPDIR:-/tmp}/warptile-ci-sim-release.XXXXXX")"; \
+	trap 'rm -rf "$$SIM_TARGET"' EXIT; \
+	echo "[ci-sim-release] Simulating 4-vCPU cold CI runner in $$SIM_TARGET"; \
+	START=$$(date +%s); \
+	CARGO_TARGET_DIR="$$SIM_TARGET" \
+	CARGO_BUILD_JOBS=4 \
+	CARGO_INCREMENTAL=0 \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+	NEXTEST_PROFILE=ci \
+	$(MAKE) test-release; \
+	END=$$(date +%s); \
+	echo "[ci-sim-release] PASS in $$((END - START))s (cold 4-vCPU release-check)"
 
 # Needs bcftools with the fill-tags plugin.
 parity:
