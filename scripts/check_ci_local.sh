@@ -216,7 +216,8 @@ full_tree = subprocess.run(
 if full_tree.returncode != 0 or "datafusion" not in full_tree.stdout:
     err("[5] default warptile-cli must depend on datafusion so `test-release` verifies full SQL build")
 
-# 6. Release CI parallelism guard: release-check and parity must override codegen-units >= 8.
+# 6. Release CI parallelism guard: release-check and parity must override codegen-units >= 8
+#    and disable cross-crate LTO (avoiding 30m+ multi-binary ThinLTO link storms on 4-core runners).
 for job in ("release-check", "parity"):
     jm = re.search(rf"^  {job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", ci_yml, re.MULTILINE | re.DOTALL)
     if not jm:
@@ -225,6 +226,8 @@ for job in ("release-check", "parity"):
     cg = re.search(r'CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*"?(\d+)"?', jm.group(1))
     if not cg or int(cg.group(1)) < 8:
         err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS >= 8 to avoid 4-core LTO timeouts")
+    if not re.search(r'CARGO_PROFILE_RELEASE_LTO:\s*"?off"?', jm.group(1)):
+        err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_LTO: \"off\" to avoid multi-binary ThinLTO storms")
 
 if errors:
     print("CI pre-flight guard FAILED:", file=sys.stderr)

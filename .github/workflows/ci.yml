@@ -115,9 +115,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Keep `[profile.release] codegen-units = 1` in Cargo.toml for shipping builds, but parallelize
-      # LLVM codegen across all 4 CI vCPUs while still exercising ThinLTO.
+      # Keep `[profile.release] lto = "thin", codegen-units = 1` in Cargo.toml for shipping builds,
+      # but parallelize LLVM codegen and disable cross-crate ThinLTO on 4-vCPU/16 GiB CI runners.
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -125,7 +126,7 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: v4-release-lean-1.100.1
+          shared-key: v5-release-lean-1.100.1
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install bcftools
@@ -157,8 +158,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # Parallelize LLVM codegen across all 4 CI vCPUs (DataFusion + warptile-cli ThinLTO).
+      # Parallelize LLVM codegen and disable cross-crate ThinLTO across 12 test+bin link targets on
+      # 4-vCPU/16 GiB CI runners (keeps opt-level=3 + overflow-checks=true; Cargo.toml keeps ThinLTO).
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -169,7 +172,7 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: v4-release-1.100.1
+          shared-key: v5-release-1.100.1
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install tabix for HTSlib index parity
