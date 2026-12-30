@@ -388,10 +388,15 @@ pub async fn run_inspect(args: &InspectArgs) -> Result<serde_json::Value, CoreEr
             "alleles": layer.windows().map(|(_, sites)| sites).sum::<usize>(),
         }));
     }
-    let seqcol = engine
-        .catalog_contigs_opt()
-        .await?
-        .and_then(|reg| reg.seqcol);
+    let stored_seqcol =
+        crate::cmd_ingest::load_stored_seqcol(&args.access.local_state_root()?)?.map(|s| s.level1);
+    let seqcol = match stored_seqcol {
+        Some(s) => Some(s),
+        None => engine
+            .catalog_contigs_opt()
+            .await?
+            .and_then(|reg| reg.seqcol),
+    };
     Ok(json!({
         "committed_seq": summary.committed_seq.map(|s| s.0),
         "epoch": snap.epoch.0,

@@ -400,6 +400,136 @@ async fn beacon_http_returns_400_on_symbolic_sv_and_variant_type() {
         "POST variantType=DEL must return 400: {r2}"
     );
 
+    // 3. M9: GET with linear variantType=SNP -> HTTP 200 (not falsely rejected as SV)
+    let mut s3 = TcpStream::connect(&bind).await.unwrap();
+    s3.write_all(
+        b"GET /api/g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G&variantType=SNP HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r3 = String::new();
+    s3.read_to_string(&mut r3).await.unwrap();
+    assert!(
+        r3.starts_with("HTTP/1.1 200"),
+        "GET variantType=SNP must return 200: {r3}"
+    );
+
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn encrypted_multiomic_diagnose_reads_wtr_v2_and_wmeth_v2_and_seqcol_persists_on_reference() {
+    let dir = fixtures_dir();
+    // Encrypted store (no --plaintext): tests B1 (WMTH\x02 + c0.wmeth sentinel) & B2 (encrypted WTRG\x02).
+    let store = Store::init(&[]);
+    let store_path = store.path("store");
+    let sex_file = store.write("samples.tsv", &sexes("FATHER:M MOTHER:F PROBAND:F"));
+    store.run(
+        "ingest",
+        &[
+            "--input",
+            dir.join("trio_multiomic.vcf").to_str().unwrap(),
+            "--samples",
+            &sex_file,
+            "--modality",
+            "hifi-wgs",
+        ],
+    );
+    for args in [
+        vec![
+            "tr",
+            "ingest",
+            "--store",
+            &store_path,
+            "--input",
+            dir.join("tr_tralala_golden.vcf").to_str().unwrap(),
+        ],
+        vec![
+            "meth",
+            "ingest",
+            "--store",
+            &store_path,
+            "--input",
+            dir.join("icr_isodisomy.bedmethyl").to_str().unwrap(),
+            "--sample",
+            "PROBAND",
+        ],
+    ] {
+        let st = Command::new(warptile_bin()).args(&args).status().unwrap();
+        assert!(st.success(), "encrypted sidecar ingest failed: {args:?}");
+    }
+    let out_tsv = store.write("enc_multiomic.tsv", "");
+    let res = store.run(
+        "diagnose",
+        &[
+            "--proband",
+            "PROBAND",
+            "--father",
+            "FATHER",
+            "--mother",
+            "MOTHER",
+            "--scores-tsv",
+            dir.join("vep_scores_golden.tsv").to_str().unwrap(),
+            "--no-roh",
+            "--no-upd",
+            "--out",
+            &out_tsv,
+        ],
+    );
+    assert_eq!(
+        res["findings"]["repeat_expansions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(res["findings"]["second_hits"].as_array().unwrap().len(), 1);
+    assert!(
+        res["findings"]["icr_imprinting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["icr"] == "SNURF/SNRPN-IC" && i["isodisomy_meth_flag"] == true),
+        "encrypted WMTHv2 ICR isodisomy must be detected: {res}"
+    );
+
+    // H4: --reference on ingest persists seqcol.json, surfaced by `info`, and rejects mismatch on serve.
+    let ref_store = Store::init(&["--plaintext"]);
+    let ref_fa = ref_store.write("ref.fa", ">chr1\nACGTACGTACGTACGT\n");
+    let _ref_fai = ref_store.write("ref.fa.fai", "chr1\t16\t6\t16\t17\n");
+    let vcf = ref_store.write(
+        "one.vcf",
+        "##fileformat=VCFv4.3\n##contig=<ID=chr1,length=16>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\nchr1\t1\t.\tA\tG\t99\tPASS\t.\tGT\t0/1\n",
+    );
+    ref_store.run("ingest", &["--input", &vcf, "--reference", &ref_fa]);
+    let info = ref_store.run("info", &[]);
+    assert!(
+        info["seqcol"]["digest"]
+            .as_str()
+            .is_some_and(|d| d.len() == 32),
+        "info must report persisted seqcol digest: {info}"
+    );
+
+    let bad_fa = ref_store.write("bad.fa", ">chr1\nACGTACGT\n");
+    let bad_serve = Command::new(warptile_bin())
+        .args([
+            "serve",
+            "--beacon-v2",
+            "--store",
+            &ref_store.path("store"),
+            "--plaintext",
+            "--reference",
+            &bad_fa,
+            "--assembly",
+            "custom",
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_serve.status.success(),
+        "serve --reference with mismatched seqcol length must fail loudly"
+    );
 }

@@ -6,6 +6,7 @@
 //!   damaging SNV/SV in the same gene).
 
 use serde::{Deserialize, Serialize};
+use warptile_core::vrs::is_grch38_assembly;
 use warptile_core::{ConsequenceClass, ContigId, GlobalSubjectId, SexKaryotype};
 use warptile_stripe::annotation::ClinVarSignificance;
 
@@ -33,128 +34,146 @@ pub struct GermlineIcr {
     pub methylated_parent: &'static str,
 }
 
+const fn icr(
+    name: &'static str,
+    syndrome: &'static str,
+    contig: &'static str,
+    start_0based: u32,
+    end_0based_excl: u32,
+    methylated_parent: &'static str,
+) -> GermlineIcr {
+    GermlineIcr {
+        name,
+        syndrome,
+        contig,
+        start_0based,
+        end_0based_excl,
+        methylated_parent,
+    }
+}
+
 /// Curated set of 15 canonical clinical `GRCh38` germline Imprinting Control Regions.
 pub const CURATED_GERMLINE_ICRS: &[GermlineIcr] = &[
-    GermlineIcr {
-        name: "DIRAS3",
-        syndrome: "1p31_imprinting",
-        contig: "chr1",
-        start_0based: 68_049_000,
-        end_0based_excl: 68_052_000,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "PLAGL1",
-        syndrome: "TNDM1_upd6pat",
-        contig: "chr6",
-        start_0based: 144_007_549,
-        end_0based_excl: 144_009_098,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "GRB10",
-        syndrome: "SRS_upd7mat",
-        contig: "chr7",
-        start_0based: 50_782_238,
-        end_0based_excl: 50_784_139,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "MEST",
-        syndrome: "SRS_upd7mat",
-        contig: "chr7",
-        start_0based: 130_491_000,
-        end_0based_excl: 130_494_500,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "H19/IGF2-IC1",
-        syndrome: "BWS_SRS_11p15",
-        contig: "chr11",
-        start_0based: 1_997_800,
-        end_0based_excl: 2_003_500,
-        methylated_parent: "paternal",
-    },
-    GermlineIcr {
-        name: "KCNQ1OT1-IC2",
-        syndrome: "BWS_SRS_11p15",
-        contig: "chr11",
-        start_0based: 2_698_700,
-        end_0based_excl: 2_701_200,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "RB1",
-        syndrome: "13q14_imprinting",
-        contig: "chr13",
-        start_0based: 48_318_000,
-        end_0based_excl: 48_320_000,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "MEG3/DLK1-IG-DMR",
-        syndrome: "Temple_KagamiOgata_14q32",
-        contig: "chr14",
-        start_0based: 100_809_000,
-        end_0based_excl: 100_811_500,
-        methylated_parent: "paternal",
-    },
-    GermlineIcr {
-        name: "MEG3-TSS-DMR",
-        syndrome: "Temple_KagamiOgata_14q32",
-        contig: "chr14",
-        start_0based: 100_824_100,
-        end_0based_excl: 100_827_600,
-        methylated_parent: "paternal",
-    },
-    GermlineIcr {
-        name: "MAGEL2",
-        syndrome: "SchaafYang_PWS_15q11",
-        contig: "chr15",
-        start_0based: 23_645_000,
-        end_0based_excl: 23_648_000,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "SNURF/SNRPN-IC",
-        syndrome: "PWS_AS_15q11",
-        contig: "chr15",
-        start_0based: 24_954_800,
-        end_0based_excl: 24_957_000,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "PEG3",
-        syndrome: "19q13_imprinting",
-        contig: "chr19",
-        start_0based: 56_837_500,
-        end_0based_excl: 56_841_500,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "GNAS-NESP55",
-        syndrome: "PHP1B_upd20",
-        contig: "chr20",
-        start_0based: 58_839_000,
-        end_0based_excl: 58_843_000,
-        methylated_parent: "paternal",
-    },
-    GermlineIcr {
-        name: "GNAS-XL",
-        syndrome: "PHP1B_upd20",
-        contig: "chr20",
-        start_0based: 58_850_500,
-        end_0based_excl: 58_856_500,
-        methylated_parent: "maternal",
-    },
-    GermlineIcr {
-        name: "GNAS-A/B",
-        syndrome: "PHP1B_upd20",
-        contig: "chr20",
-        start_0based: 58_888_500,
-        end_0based_excl: 58_891_500,
-        methylated_parent: "maternal",
-    },
+    icr(
+        "DIRAS3",
+        "1p31_imprinting",
+        "chr1",
+        68_049_000,
+        68_052_000,
+        "maternal",
+    ),
+    icr(
+        "PLAGL1",
+        "TNDM1_upd6pat",
+        "chr6",
+        144_007_549,
+        144_009_098,
+        "maternal",
+    ),
+    icr(
+        "GRB10",
+        "SRS_upd7mat",
+        "chr7",
+        50_782_238,
+        50_784_139,
+        "maternal",
+    ),
+    icr(
+        "MEST",
+        "SRS_upd7mat",
+        "chr7",
+        130_491_000,
+        130_494_500,
+        "maternal",
+    ),
+    icr(
+        "H19/IGF2-IC1",
+        "BWS_SRS_11p15",
+        "chr11",
+        1_997_800,
+        2_003_500,
+        "paternal",
+    ),
+    icr(
+        "KCNQ1OT1-IC2",
+        "BWS_SRS_11p15",
+        "chr11",
+        2_698_700,
+        2_701_200,
+        "maternal",
+    ),
+    icr(
+        "RB1",
+        "13q14_imprinting",
+        "chr13",
+        48_318_000,
+        48_320_000,
+        "maternal",
+    ),
+    icr(
+        "MEG3/DLK1-IG-DMR",
+        "Temple_KagamiOgata_14q32",
+        "chr14",
+        100_809_000,
+        100_811_500,
+        "paternal",
+    ),
+    icr(
+        "MEG3-TSS-DMR",
+        "Temple_KagamiOgata_14q32",
+        "chr14",
+        100_824_100,
+        100_827_600,
+        "paternal",
+    ),
+    icr(
+        "MAGEL2",
+        "SchaafYang_PWS_15q11",
+        "chr15",
+        23_645_000,
+        23_648_000,
+        "maternal",
+    ),
+    icr(
+        "SNURF/SNRPN-IC",
+        "PWS_AS_15q11",
+        "chr15",
+        24_954_800,
+        24_957_000,
+        "maternal",
+    ),
+    icr(
+        "PEG3",
+        "19q13_imprinting",
+        "chr19",
+        56_837_500,
+        56_841_500,
+        "maternal",
+    ),
+    icr(
+        "GNAS-NESP55",
+        "PHP1B_upd20",
+        "chr20",
+        58_839_000,
+        58_843_000,
+        "paternal",
+    ),
+    icr(
+        "GNAS-XL",
+        "PHP1B_upd20",
+        "chr20",
+        58_850_500,
+        58_856_500,
+        "maternal",
+    ),
+    icr(
+        "GNAS-A/B",
+        "PHP1B_upd20",
+        "chr20",
+        58_888_500,
+        58_891_500,
+        "maternal",
+    ),
 ];
 
 /// Proband non-benign `.wtr` tandem-repeat finding (unscored).
@@ -214,18 +233,23 @@ pub struct DiagnoseFindings {
     pub repeat_expansions: Vec<TrFinding>,
     pub icr_imprinting: Vec<IcrFinding>,
     pub second_hits: Vec<SecondHitFinding>,
+    /// Populated when curated `GRCh38` germline ICR evaluation was skipped (e.g. non-`GRCh38` assembly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icr_skipped_reason: Option<String>,
 }
 
 /// Evaluates unscored multi-omic findings for `proband` from optional `.wtr`, `.wmeth`, UPD
 /// segments, and ranked SNV/SV candidates.
 #[must_use]
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "evaluates TR, cross-modality second-hit, and ICR findings in one pass"
 )]
 pub fn evaluate_diagnose_findings(
     proband: GlobalSubjectId,
     proband_karyo: SexKaryotype,
+    coord_system: Option<&str>,
     candidates: &[DiagnoseCandidate],
     upd_segments: &[UpdSegment],
     contig_name: &dyn Fn(ContigId) -> String,
@@ -296,6 +320,15 @@ pub fn evaluate_diagnose_findings(
                 second_hit: has_second_hit,
             });
         }
+    }
+
+    if let Some(cs) = coord_system
+        && !is_grch38_assembly(cs)
+    {
+        findings.icr_skipped_reason = Some(format!(
+            "curated GRCh38 germline ICR check skipped for non-GRCh38 coordinate system {cs:?}"
+        ));
+        return findings;
     }
 
     for icr in CURATED_GERMLINE_ICRS {
@@ -450,6 +483,13 @@ fn is_damaging_second_hit(cand: &DiagnoseCandidate) -> bool {
     if cand
         .scores
         .clinvar_clnsig
+        .is_some_and(ClinVarSignificance::is_benign_or_likely)
+    {
+        return false;
+    }
+    if cand
+        .scores
+        .clinvar_clnsig
         .is_some_and(ClinVarSignificance::is_pathogenic_or_likely)
     {
         return true;
@@ -466,7 +506,11 @@ fn is_damaging_second_hit(cand: &DiagnoseCandidate) -> bool {
     {
         return true;
     }
-    cand.consequences.contains(ConsequenceClass::Missense)
+    let unscored = cand.scores.clinvar_clnsig.is_none()
+        && cand.scores.alpha_missense.is_none()
+        && cand.scores.spliceai_ds_max.is_none()
+        && cand.scores.cadd_v17_phred.is_none();
+    unscored && cand.consequences.contains(ConsequenceClass::Missense)
 }
 
 fn human_contig_alias(name: &str) -> Option<u8> {
@@ -489,151 +533,5 @@ fn human_contig_alias(name: &str) -> Option<u8> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use warptile_core::{
-        AlleleUid, ConsequenceClass, ConsequenceSet, ContigId, GlobalSubjectId, SexKaryotype,
-    };
-    use warptile_stripe::annotation::ClinicalScores;
-
-    use super::super::{DiagnoseCandidate, InheritanceClass};
-    use super::{CURATED_GERMLINE_ICRS, evaluate_diagnose_findings};
-    use crate::analytics_meth::{
-        HaplotypeTrack, MethCatalog, MethModKind, MethSampleTrack, MethSite,
-    };
-    use crate::analytics_tr::{TrAlleleCall, TrCatalog, TrLocusRecord, TrSampleCall};
-    use crate::analytics_upd::{UpdCounts, UpdKind, UpdSegment};
-
-    #[test]
-    fn curated_icrs_contains_15_clinical_loci() {
-        assert_eq!(CURATED_GERMLINE_ICRS.len(), 15);
-    }
-
-    #[test]
-    fn detects_fxn_second_hit_and_unphaseable_icr_isodisomy() {
-        let proband = GlobalSubjectId(10);
-        let mut tr = TrCatalog::new();
-        let mk = |length_bp, units, span_reads, meth_bps| {
-            Some(TrAlleleCall {
-                length_bp,
-                motif_counts: vec![units],
-                span_reads: Some(span_reads),
-                meth_bps: Some(meth_bps),
-                repcn: None,
-                ci_lo: None,
-                ci_hi: None,
-                ap_bps: None,
-            })
-        };
-        let calls = vec![TrSampleCall {
-            subject_id: proband,
-            sample_name: "PROBAND".to_owned(),
-            alleles: vec![mk(27, 9, 20, 1200), mk(270, 90, 18, 8500)],
-            phased: true,
-            gq: None,
-            flags: crate::analytics_tr::TrCallFlags::PASS,
-            tralala_meta: String::new(),
-        }];
-        tr.loci.insert(
-            "FXN_GAA".to_owned(),
-            TrLocusRecord {
-                trid: "FXN_GAA".to_owned(),
-                contig: "chr9".to_owned(),
-                contig_id: ContigId(9),
-                start_0based: 69_037_286,
-                end_0based_excl: 69_037_304,
-                motifs: vec!["GAA".to_owned()],
-                pathogenic_units: Some(66),
-                calls,
-                vntr_muts: Vec::new(),
-            },
-        );
-
-        let mut meth = MethCatalog::new();
-        let mut contigs = BTreeMap::new();
-        contigs.insert(
-            "chr15".to_owned(),
-            vec![
-                MethSite {
-                    pos_0based: 24_955_000,
-                    valid_cov: 25,
-                    mod_bps: 9600,
-                },
-                MethSite {
-                    pos_0based: 24_955_100,
-                    valid_cov: 25,
-                    mod_bps: 9500,
-                },
-            ],
-        );
-        meth.upsert_track(MethSampleTrack {
-            subject_id: proband,
-            sample_name: "PROBAND".to_owned(),
-            mod_kind: MethModKind::M5mC,
-            haplotype: HaplotypeTrack::Unphased,
-            contigs,
-        });
-
-        let cons = ConsequenceSet::of(&[ConsequenceClass::LossOfFunction]);
-        let cand = DiagnoseCandidate {
-            rank: 1,
-            contig: ContigId(9),
-            pos_0based: 69_050_000,
-            allele_uid: AlleleUid::from_bytes([0_u8; 64]).unwrap(),
-            gene_symbol: "FXN".to_owned(),
-            inheritance: InheritanceClass::AutosomalDominant,
-            proband_copies: 1,
-            father_copies: Some(1),
-            mother_copies: Some(0),
-            internal_ac: 1,
-            internal_an: 100,
-            internal_af: 0.01,
-            internal_hom_count: 0,
-            scores: ClinicalScores::default(),
-            consequences: cons,
-            in_roh: false,
-            in_upd: None,
-            clinvar_rescued: false,
-            hpo_score: 0.0,
-            matched_hpo: Vec::new(),
-            partner_pos_0based: None,
-            diagnostic_score: 50.0,
-        };
-        let upd = vec![UpdSegment {
-            trio: 0,
-            contig: ContigId(15),
-            start_0based: 20_000_000,
-            end_0based_excl: 30_000_000,
-            is_paternal: false,
-            kind: UpdKind::Isodisomy,
-            counts: UpdCounts::default(),
-            phred_quality: 100.0,
-            part_of_contig: 0.5,
-        }];
-
-        let findings = evaluate_diagnose_findings(
-            proband,
-            SexKaryotype::XX,
-            &[cand],
-            &upd,
-            &|cid| format!("chr{}", cid.0),
-            Some(&tr),
-            Some(&meth),
-        );
-
-        assert_eq!(findings.repeat_expansions.len(), 1);
-        assert!(findings.repeat_expansions[0].second_hit);
-        assert_eq!(findings.repeat_expansions[0].hap2_meth_bps, Some(8500));
-        assert_eq!(findings.second_hits.len(), 1);
-        assert_eq!(findings.second_hits[0].gene, "FXN");
-
-        let snrpn = findings
-            .icr_imprinting
-            .iter()
-            .find(|i| i.icr == "SNURF/SNRPN-IC")
-            .unwrap();
-        assert_eq!(snrpn.upd_overlap.as_deref(), Some("maternal_isodisomy"));
-        assert!(snrpn.isodisomy_meth_flag);
-    }
-}
+#[path = "analytics_diagnose_findings_tests.rs"]
+mod tests;

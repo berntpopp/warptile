@@ -501,6 +501,7 @@ pub(crate) fn diagnose_proband(
     let findings = evaluate_diagnose_findings(
         request.proband,
         p_karyo,
+        engine.coord_system(),
         &candidates,
         &upd_segments,
         &contig_name,

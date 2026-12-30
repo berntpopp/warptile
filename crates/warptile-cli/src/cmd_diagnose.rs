@@ -6,7 +6,7 @@
 #[path = "cmd_diagnose_ann.rs"]
 mod ann;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -18,11 +18,13 @@ use serde_json::{Value, json};
 use tracing::warn;
 use warptile_analytics::{
     DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer, MethCatalog,
-    PhenopacketQuery, RohParams, RohPreset, TrCatalog, UpdKind, UpdParams,
+    MethModKind, MethSampleTrack, MethSite, PhenopacketQuery, RohParams, RohPreset, TrCatalog,
+    UpdKind, UpdParams,
 };
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_core::{
-    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, ContigId, CoreError, GlobalSubjectId,
+    AlleleUid, AlleleUidHashMap, AlleleUidHashSet, ContigId, CoreError, EnvelopeCryptor,
+    GlobalSubjectId,
 };
 use warptile_stripe::annotation::ClinVarSignificance;
 
@@ -41,6 +43,11 @@ use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write};
+use warptile_analytics::HaplotypeTrack;
+use warptile_io::meth_v2::{
+    MethFileKind, MethV2Haplotype, MethV2ModKind, MethV2Reader, decode_legacy_v1_payload,
+    list_meth_files,
+};
 
 use ann::{
     load_scores_tsv, load_wtl_annotations, merge_annotation_entry, merge_wann_annotations,
@@ -234,7 +241,8 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
         resolve_proband_phase_sets(&engine, &meta, proband, &active_windows, &annotations)?;
     let structural_alleles = collect_structural_alleles(&mut meta, &active_windows)?;
     let tr_catalog = load_optional_tr_catalog(&meta, keyring.as_deref())?;
-    let meth_catalog = load_optional_meth_catalog(&meta, keyring.as_deref())?;
+    let live_set: BTreeSet<GlobalSubjectId> = live.iter().copied().collect();
+    let meth_catalog = load_optional_icr_meth_catalog(&meta, &live_set, keyring.as_deref())?;
     let contig_names: BTreeMap<ContigId, String> = meta
         .contigs
         .iter()
@@ -290,6 +298,9 @@ async fn run_diagnose_query(args: &DiagnoseArgs) -> Result<Value, CoreError> {
     let diagnose_ms = diag_started.elapsed().as_secs_f64() * 1000.0;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
 
+    if let Some(reason) = report.findings.icr_skipped_reason.as_deref() {
+        warn!("warptile diagnose: {reason}");
+    }
     if report.pedigree_sanity.is_some_and(|s| s.doubtful_parents) {
         warn!(
             "warptile diagnose: high Mendelian error rate detected for proband {}; ignoring \
@@ -418,6 +429,7 @@ fn load_optional_tr_catalog(
         return Ok(None);
     }
     paths.sort();
+    let cryptor: Option<&dyn EnvelopeCryptor> = keyring.map(|k| k as &dyn EnvelopeCryptor);
     let mut combined = TrCatalog::new();
     for path in paths {
         let stored = fs::read(&path)
@@ -427,43 +439,123 @@ fn load_optional_tr_catalog(
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         let aad = format!("{TR_DIR}/{name}").into_bytes();
-        let plain = open_sidecar(&stored, &aad, keyring)?;
-        combined.merge(TrCatalog::decode(&plain)?);
+        combined.merge(TrCatalog::decode_with_cryptor(&stored, &aad, cryptor)?);
     }
     Ok(Some(combined))
 }
 
-fn load_optional_meth_catalog(
+/// Loads `5mC` methylation over the 15 curated `GRCh38` germline ICR intervals (`WMTH\x02` + v1).
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads v2 and legacy v1 ICR methylation"
+)]
+fn load_optional_icr_meth_catalog(
     meta: &StoreMeta,
+    live: &BTreeSet<GlobalSubjectId>,
     keyring: Option<&FileEnvelopeKeyring>,
 ) -> Result<Option<MethCatalog>, CoreError> {
+    #[rustfmt::skip]
+    const ICR_INTERVALS: &[(&str, u32, u32)] = &[
+        ("chr1", 68_049_000, 68_052_000), ("chr6", 144_007_549, 144_009_098), ("chr7", 50_782_238, 50_784_139),
+        ("chr7", 130_491_000, 130_494_500), ("chr11", 1_997_800, 2_003_500), ("chr11", 2_698_700, 2_701_200),
+        ("chr13", 48_318_000, 48_320_000), ("chr14", 100_809_000, 100_811_500), ("chr14", 100_824_100, 100_827_600),
+        ("chr15", 23_645_000, 23_648_000), ("chr15", 24_954_800, 24_957_000), ("chr19", 56_837_500, 56_841_500),
+        ("chr20", 58_839_000, 58_843_000), ("chr20", 58_850_500, 58_856_500), ("chr20", 58_888_500, 58_891_500),
+    ];
     let dir = meta_root(meta).join(METH_DIR);
     if !dir.exists() {
         return Ok(None);
     }
-    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
-        .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wmeth"))
-        .collect();
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    paths.sort();
+    let cryptor: Option<&dyn EnvelopeCryptor> = keyring.map(|k| k as &dyn EnvelopeCryptor);
     let mut combined = MethCatalog::new();
-    for path in paths {
-        let stored = fs::read(&path)
-            .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let aad = format!("{METH_DIR}/{name}").into_bytes();
-        let plain = open_sidecar(&stored, &aad, keyring)?;
-        combined.merge(MethCatalog::decode(&plain)?);
+    let push_sites = |combined: &mut MethCatalog,
+                      subject_id: GlobalSubjectId,
+                      hap: MethV2Haplotype,
+                      cname: String,
+                      v2_sites: Vec<warptile_io::meth_v2::MethV2Site>| {
+        let sites: Vec<MethSite> = v2_sites
+            .into_iter()
+            .filter(|s| s.valid_cov > 0)
+            .map(|s| {
+                let n = u64::from(s.valid_cov);
+                let bps = u64::from(s.mod_count)
+                    .saturating_mul(10_000)
+                    .saturating_add(n / 2)
+                    / n;
+                MethSite {
+                    pos_0based: s.pos_0based,
+                    valid_cov: s.valid_cov,
+                    mod_bps: u16::try_from(bps.min(10_000)).unwrap_or(10_000),
+                }
+            })
+            .collect();
+        if sites.is_empty() {
+            return;
+        }
+        let haplotype = match hap {
+            MethV2Haplotype::Combined => HaplotypeTrack::Unphased,
+            MethV2Haplotype::Hap1 => HaplotypeTrack::Hap1,
+            MethV2Haplotype::Hap2 => HaplotypeTrack::Hap2,
+            MethV2Haplotype::Unassigned => HaplotypeTrack::Unassigned,
+        };
+        combined.upsert_track(MethSampleTrack {
+            subject_id,
+            sample_name: String::new(),
+            mod_kind: MethModKind::M5mC,
+            haplotype,
+            contigs: BTreeMap::from([(cname, sites)]),
+        });
+    };
+
+    for (path, kind) in list_meth_files(&dir)? {
+        match kind {
+            MethFileKind::V2Subject(subject_id) if live.contains(&subject_id) => {
+                let mut reader = MethV2Reader::open(&path)?;
+                for &(contig, start, end) in ICR_INTERVALS {
+                    let cname = meta.contigs.id_of(contig).map_or_else(
+                        || contig.to_owned(),
+                        |cid| meta.contigs.name_or_fallback(cid),
+                    );
+                    let blocks = reader.read_region(
+                        &cname,
+                        start,
+                        end,
+                        Some(MethV2ModKind::M5mC),
+                        None,
+                        cryptor,
+                    )?;
+                    for ((_, hap), v2_sites) in blocks {
+                        push_sites(&mut combined, subject_id, hap, cname.clone(), v2_sites);
+                    }
+                }
+            }
+            MethFileKind::LegacyContigSubject(fcid, sid) if live.contains(&sid) => {
+                let stored = fs::read(&path)
+                    .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let plain =
+                    open_sidecar(&stored, format!("{METH_DIR}/{name}").as_bytes(), keyring)?;
+                for (subject_id, tracks) in decode_legacy_v1_payload(&plain)? {
+                    for ((cname, mod_k, hap), v2_sites) in tracks {
+                        if live.contains(&subject_id)
+                            && mod_k == MethV2ModKind::M5mC
+                            && ICR_INTERVALS.iter().any(|&(ic, _, _)| {
+                                meta.contigs.id_of(ic) == Some(fcid)
+                                    || ic.eq_ignore_ascii_case(&cname)
+                            })
+                        {
+                            push_sites(&mut combined, subject_id, hap, cname, v2_sites);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(Some(combined))
+    Ok((!combined.is_empty()).then_some(combined))
 }
 
 fn parse_gwas_region(spec: Option<&str>, meta: &StoreMeta) -> Result<GwasRegion, CoreError> {

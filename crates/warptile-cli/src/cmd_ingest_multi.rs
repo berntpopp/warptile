@@ -175,6 +175,9 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         .filter(|_| !storage_profile.is_locus_only());
     let values = ImportValues::read(&args.values, &mut meta)?;
     let genome = open_genome(args.reference.as_deref())?;
+    if let Some(ref_path) = args.reference.as_deref() {
+        crate::cmd_ingest::record_and_verify_seqcol(&meta, ref_path)?;
+    }
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let options = build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
 

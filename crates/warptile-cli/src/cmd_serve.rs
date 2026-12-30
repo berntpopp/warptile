@@ -82,7 +82,8 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     }
     if let Some(ref fasta_path) = args.reference {
         load_reference_fasta_into_config(fasta_path, &mut cfg)?;
-        verify_reference_seqcol_against_store(fasta_path, &engine).await?;
+        let state_root = args.access.local_state_root()?;
+        crate::cmd_ingest::verify_reference_seqcol_file(&state_root, fasta_path)?;
     }
     if let Some(ref duo_path) = args.duo_registry {
         let raw = fs::read(duo_path).map_err(|e| {
@@ -295,34 +296,19 @@ pub fn load_reference_fasta_into_config(
     Ok(())
 }
 
-/// Verifies `--reference` FASTA `seqcol` shared contigs against any stored catalog `SQ.*` digests,
-/// emitting `tracing::warn!` on NCBI `chrY` PAR-masking differences without mutating `AlleleUid`.
-async fn verify_reference_seqcol_against_store(
-    fasta_path: &Path,
-    engine: &WarptileEngine,
-) -> Result<(), CoreError> {
-    let Some(mut reg) = engine.catalog_contigs_opt().await? else {
-        return Ok(());
-    };
-    if reg.contig_digests.is_empty() {
-        return Ok(());
-    }
-    let file = File::open(fasta_path)
-        .map_err(|e| CoreError::Storage(format!("open FASTA {}: {e}", fasta_path.display())))?;
-    let incoming = warptile_core::seqcol::SeqColMetadata::from_fasta_reader(BufReader::new(file))?;
-    let cmp = reg.apply_seqcol(&incoming);
-    for w in &cmp.par_masking_warnings {
-        tracing::warn!("{w}");
-    }
-    if cmp.has_hard_mismatch() {
-        return Err(CoreError::Codec(format!(
-            "reference FASTA {} disagrees with store seqcol on {} length and {} sequence contigs",
-            fasta_path.display(),
-            cmp.length_mismatches.len(),
-            cmp.sequence_mismatches.len()
-        )));
-    }
-    Ok(())
+/// Returns `true` when `vt` names a structural-variant `variantType` (e.g. `DEL`, `DUP`, `INV`,
+/// `CNV`, `BND`, `INS`, `SV`), leaving linear types like `SNP`/`SNV` to normal lookup.
+fn is_structural_variant_type(vt: &str) -> bool {
+    let u = vt.trim().to_ascii_uppercase();
+    let u = u
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(&u);
+    matches!(u, "DEL" | "DUP" | "INV" | "CNV" | "BND" | "INS" | "SV")
+        || u.starts_with("CN")
+        || u.starts_with("DEL:")
+        || u.starts_with("DUP:")
+        || u.starts_with("INS:")
 }
 
 /// Runs the bounded HTTP accept loop over an already-bound [`TcpListener`].
@@ -589,7 +575,10 @@ async fn dispatch_http(
             service.handle_individuals_async(bearer, duo, gran).await
         }
         ("GET", "/api/g_variants") => {
-            if let Some(vt) = params.get("variantType").filter(|s| !s.trim().is_empty()) {
+            if let Some(vt) = params
+                .get("variantType")
+                .filter(|s| is_structural_variant_type(s))
+            {
                 return http_err(
                     service.beacon_id(),
                     400,
@@ -610,7 +599,7 @@ async fn dispatch_http(
                 if let Some(vt) = rp
                     .get("variantType")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| is_structural_variant_type(s))
                 {
                     return http_err(
                         service.beacon_id(),
