@@ -125,6 +125,22 @@ jobs:
         if: matrix.target == 'test-cli'
         run: make parity-debug
 
+  # The one check that `main` requires. The others are skipped for documentation, and GitHub waits
+  # forever for the names of a skipped matrix.
+  passed:
+    name: CI passed
+    needs: [hygiene, lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: No job failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ ! $RESULTS =~ failure|cancelled ]]
+
   release:
     name: Release build, gs:// & Python bindings
     needs: hygiene
