@@ -1,4 +1,4 @@
-//! Wave 3 (`v0.6.1`) regression tests for GitHub Issues #85 (SKAT/SKAT-O kurtosis df collapse)
+//! Regression tests (`v0.6.1`) for SKAT/SKAT-O kurtosis df collapse and meta-gene analysis
 //! and #84 (`meta-gene` multi-ENSG symbols, `--export-control-masks` / `IS_CONTROL=1`, bounded-RSS
 //! streaming, and upfront `gene-test` covariate separation validation with named trait/covariate +
 //! `--skip-failed-traits`).

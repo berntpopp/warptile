@@ -1,0 +1,32 @@
+{
+  "title": "Warptile",
+  "description": "Warptile is a pure-Rust cohort genomic variant store and analytics engine. It stores per-sample calls separately from a cohort-wide genotype index so samples can be added, replaced, or erased individually, with exact allele counts accounting for uncalled positions, ploidy, and spanning deletions. It supports VCF, gVCF, BCF, PGEN, BGEN, and pangenome formats, read-only SQL queries, GWAS, gene-based tests, polygenic scores, relatedness, ancestry, family analysis, and export to VCF, BCF, PGEN, VCF Zarr, Parquet, Arrow, and GA4GH VRS 2.0.",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Popp, Bernt",
+      "orcid": "0000-0002-3679-1081"
+    }
+  ],
+  "keywords": [
+    "genomics",
+    "bioinformatics",
+    "variant-storage",
+    "pangenome",
+    "gwas",
+    "statistical-genetics",
+    "clinical-genomics",
+    "rust",
+    "vcf",
+    "apache-arrow"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/berntpopp/warptile",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-//! End-to-end tests for Wave 2 (`v0.6.0`) Track 2:
+//! End-to-end tests for tandem repeat (`WTR` v2 / tralala) integration (`v0.6.0`):
 //! - Native `tralala` VCF ingest (all 6 bug fixes)
 //! - `WTRG\x02` binary format, `WTRG\x01` read compatibility, per-chunk AEAD, trailing directory
 //! - Batched `warptile tr ingest --input-list` + duplicate sample rejection

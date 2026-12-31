@@ -1,4 +1,4 @@
-//! Targeted verification tests (part 2) for `adversarial-verifier` Wave 1 audit round 2 (#69):
+//! Targeted verification tests (part 2) for ingest-diet edge cases and invariants:
 //! - M-2: `--assay-scope` BED validation fails fast before BGEN/PGEN streaming with zero store
 //!   mutation, and valid `--assay-scope` commits scope + callsets atomically in one commit.
 //! - M-4: `--min-witness-ad` honored across non-bulk `clinical-dual`, non-bulk `locus-bcf`, and

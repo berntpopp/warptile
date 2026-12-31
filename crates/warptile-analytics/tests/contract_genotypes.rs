@@ -1,4 +1,4 @@
-//! Hand-calculated genotype counts for `.planning/CORRECTNESS_CONTRACT.md`: explicit calls beat an
+//! Hand-calculated genotype counts verifying the correctness contract: explicit calls beat an
 //! inferred `*`, explicit `*` alleles are counted, the quality filter is opt-in, and every answer
 //! is the same before and after compaction.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]

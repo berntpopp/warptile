@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Wave 2 Track 4 (`v0.6.0`):
+//! End-to-end integration tests for multi-omic `diagnose` (`v0.6.0`):
 //! - Multi-omic `diagnose`: SV precedence (`VariantClass::StructuralVariant`), full UPD segment
 //!   coordinates in JSON, unscored `findings` (`.wtr` non-benign calls with cis `AM`/`METH`,
 //!   UPD × curated germline ICRs + unphaseable isodisomy via `|beta-0.5|>0.35 && |z|>=3.0`,

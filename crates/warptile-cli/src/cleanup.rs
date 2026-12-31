@@ -310,9 +310,9 @@ mod tests {
     fn mountinfo_detects_network_and_local_filesystems() {
         let sample = "\
 22 1 253:0 / / rw,relatime shared:1 - xfs /dev/root rw
-89 22 0:42 / /home rw,relatime shared:40 - nfs4 srv:/scratch/user rw
+89 22 0:42 / /home rw,relatime shared:40 - nfs4 nfs.example:/export/home rw
 90 22 0:43 / /home/local-nvme rw,relatime shared:41 - ext4 /dev/nvme0n1 rw
-91 22 0:44 / /mnt/cluster-fs rw,relatime shared:42 - ceph 192.0.2.10:/hpc rw
+91 22 0:44 / /mnt/cephfs-test rw,relatime shared:42 - ceph 192.0.2.10:/cluster rw
 92 22 0:45 / /mnt/beegfs\\040scratch rw,relatime shared:43 - beegfs beegfs_nodev rw
 ";
         assert_eq!(
@@ -320,7 +320,7 @@ mod tests {
             Some("xfs")
         );
         assert_eq!(
-            mountinfo_fs_type(sample, Path::new("/home/user/store")).as_deref(),
+            mountinfo_fs_type(sample, Path::new("/home/alice/store")).as_deref(),
             Some("nfs4")
         );
         assert_eq!(
@@ -328,7 +328,7 @@ mod tests {
             Some("ext4")
         );
         assert_eq!(
-            mountinfo_fs_type(sample, Path::new("/mnt/cluster-fs/scratch/wt")).as_deref(),
+            mountinfo_fs_type(sample, Path::new("/mnt/cephfs-test/scratch/wt")).as_deref(),
             Some("ceph")
         );
         assert_eq!(

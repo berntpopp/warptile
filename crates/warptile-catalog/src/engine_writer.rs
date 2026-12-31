@@ -11,7 +11,7 @@
 //!   that appear later were never acknowledged and are ignored forever.
 //!
 //! There is no expiry to tune: a crashed writer simply stops, and a live one that lost the store
-//! gets an error on its next write. See `.planning/ADR-0002-single-writer-fencing.md`.
+//! gets an error on its next write (see `docs/spec/shared-state-v1.md`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

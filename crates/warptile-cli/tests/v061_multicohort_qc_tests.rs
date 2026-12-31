@@ -1,4 +1,4 @@
-//! End-to-end regression tests for Wave 3 (`v0.6.1`) Issue #82.
+//! End-to-end regression tests for multi-cohort QC (`v0.6.1`).
 
 #![allow(
     clippy::unwrap_used,
@@ -177,7 +177,7 @@ fn gene_test_max_af_uses_tested_subset_not_whole_store() {
     }
 }
 
-/// `#82.2`, `#82.3`, `#82.4` regressions.
+/// Multi-cohort `--where`, `--min-depth`, differential missingness, and CLI parity regressions.
 #[test]
 fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     let dir = tempfile::tempdir().unwrap();
@@ -185,8 +185,8 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     let vcf_path = dir.path().join("mc.vcf");
     let samples_path = dir.path().join("samples.tsv");
     let pheno_path = dir.path().join("pheno.tsv");
-    let cov_cohort_a_path = dir.path().join("cohort_a_cov.bed");
-    let cov_b_path = dir.path().join("b_cov.bed");
+    let cov_a_path = dir.path().join("cohort_a_cov.bed");
+    let cov_b_path = dir.path().join("cohort_b_cov.bed");
     let target_bed = dir.path().join("targets.bed");
     let excl_bed = dir.path().join("exclude.bed");
 
@@ -194,13 +194,13 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     let mut samples_tsv = String::from("sample\tsubject_id\tsex\tcohort\n");
     let mut pheno_tsv = String::from("sample\tcase_ctrl\n");
     for i in 0..10_usize {
-        let name = format!("G{i}");
+        let name = format!("A{i}");
         let _ = writeln!(samples_tsv, "{name}\t{}\tF\tcohort_a", i + 1);
         let _ = writeln!(pheno_tsv, "{name}\t1");
         sample_names.push(name);
     }
     for i in 0..10_usize {
-        let name = format!("S{i}");
+        let name = format!("B{i}");
         let _ = writeln!(samples_tsv, "{name}\t{}\tF\tcohort_b", 10 + i + 1);
         let _ = writeln!(pheno_tsv, "{name}\t0");
         sample_names.push(name);
@@ -230,7 +230,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
         let _ = write!(vcf, "\t{gt}");
     }
     vcf.push('\n');
-    // Site 2 (200_000): differential missingness (Cohort A 10/10 called, cohort_b 2/10 called).
+    // Site 2 (200_000): differential missingness (cohort_a 10/10 called, cohort_b 2/10 called).
     vcf.push_str("chr1\t200000\t.\tC\tT\t50\tPASS\t.\tGT:GQ");
     for i in 0..20_usize {
         let gt = if i < 2 || (10..12).contains(&i) {
@@ -243,7 +243,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
         let _ = write!(vcf, "\t{gt}");
     }
     vcf.push('\n');
-    // Site 3 (300_000): Cohort A 5x depth, cohort_b 20x depth, Cohort A-private carriers (0 carriers in cohort_b).
+    // Site 3 (300_000): cohort_a 5x depth, cohort_b 20x depth, cohort_a-private carriers (0 carriers in cohort_b).
     vcf.push_str("chr1\t300000\t.\tG\tA\t50\tPASS\t.\tGT:GQ");
     for i in 0..20_usize {
         let gt = if i < 4 { "0/1:40" } else { "0/0:40" };
@@ -267,13 +267,21 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
 
     init_and_ingest(&store, &vcf_path, &samples_path);
     let s = store.to_str().unwrap();
-    let g_all = "G0,G1,G2,G3,G4,G5,G6,G7,G8,G9";
-    let s_all = "S0,S1,S2,S3,S4,S5,S6,S7,S8,S9";
-    run_store(s, "samples", &["--samples", g_all, "--set", "cohort=cohort_a"]);
-    run_store(s, "samples", &["--samples", s_all, "--set", "cohort=cohort_b"]);
+    let a_all = "A0,A1,A2,A3,A4,A5,A6,A7,A8,A9";
+    let b_all = "B0,B1,B2,B3,B4,B5,B6,B7,B8,B9";
+    run_store(
+        s,
+        "samples",
+        &["--samples", a_all, "--set", "cohort=cohort_a"],
+    );
+    run_store(
+        s,
+        "samples",
+        &["--samples", b_all, "--set", "cohort=cohort_b"],
+    );
 
     fs::write(
-        &cov_cohort_a_path,
+        &cov_a_path,
         "chr1\t90000\t250000\t20\nchr1\t250000\t350000\t5\nchr1\t390000\t450000\t20\n",
     )
     .unwrap();
@@ -281,17 +289,12 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     run_store(
         s,
         "coverage",
-        &[
-            "--input",
-            cov_cohort_a_path.to_str().unwrap(),
-            "--sample",
-            g_all,
-        ],
+        &["--input", cov_a_path.to_str().unwrap(), "--sample", a_all],
     );
     run_store(
         s,
         "coverage",
-        &["--input", cov_b_path.to_str().unwrap(), "--sample", s_all],
+        &["--input", cov_b_path.to_str().unwrap(), "--sample", b_all],
     );
 
     fs::write(&target_bed, "chr1\t90000\t450000\n").unwrap();
@@ -324,9 +327,13 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
             .unwrap()
     };
 
-    // #82.2: `--min-depth 10` propagates to named cohort tag `callrate(cohort_a)` in `--where`.
+    // `--min-depth 10` propagates to named cohort tag `callrate(cohort_a)` in `--where`.
     assert_eq!(
-        q_summary("299000", "301000", &["--where", "callrate(cohort_a) >= 0.9"]),
+        q_summary(
+            "299000",
+            "301000",
+            &["--where", "callrate(cohort_a) >= 0.9"]
+        ),
         1
     );
     assert_eq!(
@@ -338,16 +345,23 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
         0
     );
 
-    // #82.3a: operand-vs-operand `af(cohort_a) > af(cohort_b)` & `abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05`.
+    // Operand-vs-operand `af(cohort_a) > af(cohort_b)` & `abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05`.
     assert_eq!(
-        q_summary("90000", "310000", &["--where", "af(cohort_a) > af(cohort_b)"]),
+        q_summary(
+            "90000",
+            "310000",
+            &["--where", "af(cohort_a) > af(cohort_b)"]
+        ),
         2
     );
     assert_eq!(
         q_summary(
             "90000",
             "250000",
-            &["--where", "abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05"]
+            &[
+                "--where",
+                "abs(callrate(cohort_a) - callrate(cohort_b)) <= 0.05"
+            ]
         ),
         1
     );
@@ -409,7 +423,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     let hdr = site_hdr.lines().next().unwrap();
     assert!(hdr.contains("CR_cohort_a") && hdr.contains("DIFF_MISS_P"));
 
-    // #82.4 + Audit #1: `qc --exclude-bed` excludes site 2; `qc --samples cohort_b` keeps zero-carrier site 3.
+    // `qc --exclude-bed` excludes site 2; `qc --samples cohort_b` keeps zero-carrier site 3.
     let qc_excl = run_store_json(
         s,
         "qc",
@@ -438,7 +452,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     assert_eq!(qc_sub["summary"]["total_sites"], 1);
     assert!((qc_sub["sites"][0]["call_rate"].as_f64().unwrap() - 1.0).abs() < 1e-9);
 
-    // Audit #2: reject `--min-depth` outside `--mode summary` in `warptile query`.
+    // Reject `--min-depth` outside `--mode summary` in `warptile query`.
     let bad_q = Command::new(env!("CARGO_BIN_EXE_warptile"))
         .args([
             "query",
@@ -459,17 +473,17 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
     assert!(!bad_q.status.success());
     assert!(String::from_utf8_lossy(&bad_q.stderr).contains("--min-depth needs --mode summary"));
 
-    // Audit #3: Bonferroni-corrected Fisher `DIFF_MISS_P` for K = 3 groups (`n_pairs = 3`).
-    run_store(s, "samples", &["--samples", g_all, "--set", "c3=g1"]);
+    // Bonferroni-corrected Fisher `DIFF_MISS_P` for K = 3 groups (`n_pairs = 3`).
+    run_store(s, "samples", &["--samples", a_all, "--set", "c3=g1"]);
     run_store(
         s,
         "samples",
-        &["--samples", "S0,S1,S2,S3,S4", "--set", "c3=g2"],
+        &["--samples", "B0,B1,B2,B3,B4", "--set", "c3=g2"],
     );
     run_store(
         s,
         "samples",
-        &["--samples", "S5,S6,S7,S8,S9", "--set", "c3=g3"],
+        &["--samples", "B5,B6,B7,B8,B9", "--set", "c3=g3"],
     );
     let qc_k3 = run_store_json(
         s,
@@ -490,7 +504,7 @@ fn multicohort_where_depth_qc_groupby_gwas_and_cli_parity() {
         "expected Bonferroni 3/3003, got {p_k3}"
     );
 
-    // #82.4: `stats`, `relatedness`, `pca`, `ld`, `export` parity.
+    // `stats`, `relatedness`, `pca`, `ld`, `export` parity.
     let stats_where = run_store_json(
         s,
         "stats",

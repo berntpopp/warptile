@@ -1,4 +1,4 @@
-//! End-to-end Wave 5 CLI integration tests:
+//! End-to-end CLI integration tests for compact bitplanes, capsule v2, and streaming IO:
 //! - `--profile locus-bcf`: `init`, `ingest --bulk-load`, `inspect`, `an`, `query --mode summary`,
 //!   `prs`, `gwas`, `export --format vcz`, `export --callset-id` from tiles, and
 //!   `delete --shred-subject` (`gc_deleted_objects > 0`, 0 `.blob` files under `data/packs/`).

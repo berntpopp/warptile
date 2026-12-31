@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Wave 1 `ingest-diet`:
+//! End-to-end integration tests for `ingest-diet`:
 //! - Issue #23: inline short-allele `AlleleUid` + `GFLAG_INLINE_UIDS` `.warp` round-trip,
 //!   64x64 SWAR bit-matrix transpose in `locus-gt`, and parallel `IndexedBgzfBody` `--region`.
 //! - Issue #50: `clinical-dual` / `biobank-dual` default lossless capsule diet (`LFLAG_COLUMNAR_EXT_TAGS`

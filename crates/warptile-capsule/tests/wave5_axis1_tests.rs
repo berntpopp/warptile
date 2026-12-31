@@ -1,4 +1,4 @@
-//! Wave 5 Axis 1 integration tests, quantitative proofs, and property tests:
+//! Axis 1 capsule integration tests, quantitative proofs, and property tests:
 //!
 //! 1. `FileEnvelopeKeyring` / `ChaCha20EnvelopeCryptor` `RwLock` + `provision_subjects_batch`
 //!    single-fsync provisioning and parallel multi-threaded AEAD scaling.

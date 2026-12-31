@@ -447,7 +447,7 @@ async fn bulk_ingest_parity_incremental_over_compacted_and_wal_with_disk_reopen(
         .await
         .unwrap();
 
-    // Wave 1: 20 compacted callsets across stripes 0 and 1.
+    // Batch 1: 20 compacted callsets across stripes 0 and 1.
     let mut wave1 = Vec::new();
     let mut active_ids = Vec::new();
     for i in 0_u16..20 {
@@ -475,7 +475,7 @@ async fn bulk_ingest_parity_incremental_over_compacted_and_wal_with_disk_reopen(
     seq.delete_callset(CallsetId(1)).unwrap();
     active_ids.retain(|id| *id != CallsetId(1));
 
-    // Wave 2: 80 bulk callsets spanning stripes 0, 1, 2 plus SrsWes on existing wave-1 subjects.
+    // Batch 2: 80 bulk callsets spanning stripes 0, 1, 2 plus SrsWes on existing batch-1 subjects.
     let mut wave2 = Vec::with_capacity(80);
     let mut next_cid = 100_u64;
     for local in 2_u16..12 {

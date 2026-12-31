@@ -49,14 +49,4 @@ make bench      # Quick criterion benchmark smoke run
 - **Wire types**: Use explicit `u16`/`u32`/`u64` (`ByteOffset`, `ByteLen`,
   `CohortCount`, `LocalSubjectId`, `SubjectStripeId`) — never `usize` or `i32`
   for wire offsets or cohort counts.
-- **Zero lock-in**: Open binary specs live in `docs/spec/`. Put substantial
-  implementation plans and ADRs in `.planning/`.
-
-## Cloud Test Limits (Google Compute Engine)
-
-Current quotas; check the usage before every launch, since they cover all running VMs of the project:
-
-- `CPU_QUOTA` 512 in total; `GPU_QUOTA` 1 (queue GPU jobs one after another).
-- `cloud-region`: `SSD_TOTAL_GB` 2,000 (`pd-balanced` counts too), 200 N2, 100 C2D and 16 N2D CPUs, 16 addresses.
-- Use N2 or C2D for CPU jobs. Avoid C2 (limit 8) and C3 (limit 24) for large batches.
-- State the cost and get the user's OK before starting VMs. On a quota error, wait a few minutes and retry.
+- **Zero lock-in**: Open binary specs live in `docs/spec/`.

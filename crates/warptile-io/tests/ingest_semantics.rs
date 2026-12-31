@@ -1,4 +1,4 @@
-//! Ingest semantics of `.planning/CORRECTNESS_CONTRACT.md`, checked through queries.
+//! Ingest semantics of the correctness contract, checked through queries.
 //!
 //! Every case runs through default, collapsed, and streaming bulk ingest in every storage profile.
 //! Expected counts are worked out by hand from the genotypes.

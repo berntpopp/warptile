@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Apache DataFusion SQL TableProvider for Warptile with window/region and consequence-bitmap pushdown."
 
 [lints]

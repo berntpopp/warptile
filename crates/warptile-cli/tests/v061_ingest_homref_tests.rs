@@ -1,4 +1,4 @@
-//! Regression tests for GitHub Issue #83 (items 1, 2, 4, 5) in Wave 3 (`v0.6.1`):
+//! Regression tests for hom-ref callability and ingest rules (`v0.6.1`):
 //! - #83.1: `ingest` default `--subject-id` auto-increment & forbid silent `SampleTable` overwrite
 //! - #83.2: `--prune-superseded` immediate superseded-blob cleanup on cohort append
 //! - #83.4: Explicit `./.` on normal VCF variant lines stored as `Band0Uncallable` so

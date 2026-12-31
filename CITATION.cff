@@ -20,7 +20,9 @@ abstract: >-
 authors:
   - family-names: Popp
     given-names: Bernt
+    orcid: https://orcid.org/0000-0002-3679-1081
 license: MIT
+url: https://github.com/berntpopp/warptile
 repository-code: https://github.com/berntpopp/warptile
 version: "0.6.2"
 date-released: "2026-12-30"

@@ -12,4 +12,5 @@
 **/*.puffin
 .DS_Store
 __pycache__/
-dist/
+/dist
+/.claude/

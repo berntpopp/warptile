@@ -42,7 +42,7 @@ Every binary file format, filter grammar, and statistical method used by Warptil
 | [Kept Callsets v1](spec/callset-versions-v1.md) | Manifest, WAL, and pending records for multiple callset versions (`--keep-current`). |
 | [Cleanup of Outdated Files v1](spec/cleanup-v1.md) | Removal of unreferenced files and the 24-hour retention rule on `gs://`. |
 | [Shared State of a Bucket Store v1](spec/shared-state-v1.md) | Multi-machine coordination, writer leases, and `--share-names` on `gs://`. |
-| [Wave 2 Open Wire Formats](spec/wave2-wire-formats.md) | DUO consent registry, KMS-wrapped keyrings, cloud tile layout, pangenome graphs, and panels of normals. |
+| [Extension Open Wire Formats](spec/wave2-wire-formats.md) | DUO consent registry, KMS-wrapped keyrings, cloud tile layout, pangenome graphs, and panels of normals. |
 
 ### Sidecar layers and metadata
 

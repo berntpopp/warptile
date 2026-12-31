@@ -1,4 +1,4 @@
-//! Integration tests for Wave 4 streaming bulk ingest upgrades:
+//! Integration tests for streaming bulk ingest upgrades:
 //! - Zero-recompression multi-chunk sealing & stitching (`raw_sections_for_pack: true/false`)
 //! - Automatic `raw_sections = false` enforcement when `EnvelopeCryptor` is active
 //! - `LosslessClinical` and `QuantizedBiobank` capsule mode preservation

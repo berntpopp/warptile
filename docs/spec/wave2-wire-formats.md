@@ -1,6 +1,6 @@
-# Warptile Wave 2 Open Binary Wire Formats
+# Warptile Extension Open Binary Wire Formats
 
-This document specifies the five Wave 2 binary wire formats introduced across cloud storage,
+This document specifies five open binary wire formats used across cloud storage,
 encryption, DUO RBAC, pangenome archival, and somatic oncology. All multi-byte integers are
 **little-endian**, all counts/offsets are fixed-width (`u16`/`u32`/`u64`), and every format carries
 explicit magic bytes and integrity verification (`CRC32` or `AEAD` MAC).

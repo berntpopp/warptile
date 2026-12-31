@@ -1,4 +1,4 @@
-//! Wave 2 (`v0.6.0`) Track 3 integration tests:
+//! Integration tests for methylation (`WMETH` v2) tracks (`v0.6.0`):
 //! * All 4 live `.wmeth` bug fixes (CHH/CHG filter, `--combine-strands`, `combined` vs
 //!   `unassigned`, `c0.wmeth` v0.5 GDPR erasure sentinel + `meth/` excluded from `SHARED_DIRS`)
 //! * `WMTH\x02` per-person indexed codec (`<= 1.5 B/site`, `O(1)` seek, legacy `WMTH\x01` compat)

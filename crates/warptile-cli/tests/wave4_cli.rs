@@ -1,4 +1,4 @@
-//! End-to-end Wave 4 CLI integration tests:
+//! End-to-end CLI integration tests for GDPR scrub, range reads, and bulk ingest:
 //! - VCF Zarr v2 (`warptile export --format vcz`, with and without `--bitround`) + `read_vcz_store`
 //! - In-place `.wtl` GDPR shred (`warptile delete --shred-subject`) with direct orphan pruning
 //! - Range-fetch telemetry (`range_requests`, `range_bytes_fetched`) in `warptile an` & `query`

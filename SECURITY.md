@@ -2,19 +2,13 @@
 
 ## Supported versions
 
-Only the latest minor series receives security fixes.
-
-| Version | Supported |
-| --- | --- |
-| 0.5.x | Yes |
-| < 0.5 | No |
+Only the latest minor release receives security fixes. If you use an older release, upgrade.
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/berntpopp/warptile/security/advisories/new). If that
-page is unavailable, write to `maintainer@example.invalid`. Do not open a public issue, discussion, or
-pull request.
+[Report vulnerabilities privately on GitHub](https://github.com/berntpopp/warptile/security/advisories/new).
+Only the maintainers can read your report. Do **not** open a public issue, discussion, or pull
+request.
 
 **Never send patient data, even in a private report.** This includes real VCF, BCF, PGEN, or BGEN
 files, sample IDs, pedigrees, and clinical phenotypes. Reproduce the problem with small synthetic
@@ -49,3 +43,9 @@ Per-sample capsules (`.warp`) and repeat or methylation tracks are encrypted by 
 coverage, dosages, and `--share-names` metadata are encrypted when uploaded to `gs://`. Cohort
 genotype tiles (`.wtl`), the local sample table, and local coverage and dosage files are not
 encrypted; protect the store with filesystem permissions or disk encryption.
+
+## Intended use
+
+Warptile is research software. It is not a medical device and is not certified for clinical
+diagnostic use. Its outputs must not be used for patient care without independent validation in an
+accredited setting.

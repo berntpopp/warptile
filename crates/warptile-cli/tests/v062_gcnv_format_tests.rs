@@ -1,4 +1,4 @@
-//! End-to-end regression tests for Wave 4 (`v0.6.2`) Issue #87.3:
+//! End-to-end regression tests for gCNV FORMAT fields (`v0.6.2`):
 //! - GATK `PostprocessGermlineCNVCalls` single-digit autosomal `GT` (`0`, `1`, `2`) normalization
 //!   to diploid (no false `PloidyException::Haploid`), while preserving true non-PAR `chrX` haploid calls.
 //! - Missing `GT=./.` rescue from explicit non-missing `FORMAT/CN` (`<DUP>`/`<CNV>` `CN==3 -> 0/1`,

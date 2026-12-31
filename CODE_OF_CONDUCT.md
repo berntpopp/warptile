@@ -59,8 +59,9 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-maintainer@example.invalid. All complaints will be reviewed and investigated promptly
+reported to the project maintainer, who is responsible for enforcement. Use a
+private contact option on the [maintainer's GitHub profile](https://github.com/berntpopp),
+not a public issue. All complaints will be reviewed and investigated promptly
 and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

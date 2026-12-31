@@ -1,4 +1,4 @@
-//! Criterion benchmarks for Wave 4 `.wtl` Super-Tile kernels:
+//! Criterion benchmarks for `.wtl` Super-Tile kernels:
 //! - In-place GDPR subject scrubbing ([`SuperTile::scrub_subjects`])
 //! - Compressive linear algebra ([`score_batch_xw_wire`], [`gwas_xty_wire`]) vs dense `f64`
 //!   baseline (`K = 16` traits)
@@ -170,7 +170,7 @@ fn bench_wave4_scrub(c: &mut Criterion) {
         let report = copy.scrub_subjects(&batch_shred).unwrap();
         assert_eq!(report.scrubbed_subjects, batch_shred.cardinality());
         eprintln!(
-            "\n=== Wave 4 GDPR Scrub (4,096 subjects x 512 sites, .wtl = {} B) ===\n  \
+            "\n=== GDPR Scrub (4,096 subjects x 512 sites, .wtl = {} B) ===\n  \
              batch(64): scrubbed={}, pruned_alleles={}, remaining_alleles={}",
             fixture.wire.len(),
             report.scrubbed_subjects,
@@ -270,7 +270,7 @@ fn bench_wave4_matmul(c: &mut Criterion) {
 
     SUMMARY_ONCE.call_once(|| {
         eprintln!(
-            "=== Wave 4 Compressive Matmul Parity (4,096 subjects x 512 sites x K={TRAIT_COUNT}) ===\n  \
+            "=== Compressive Matmul Parity (4,096 subjects x 512 sites x K={TRAIT_COUNT}) ===\n  \
              max |XW_wire - XW_dense| = {max_xw_err:.2e}, max |X^TY_wire - X^TY_dense| = {max_xty_err:.2e}"
         );
     });
@@ -361,7 +361,7 @@ fn bench_wave4_range_read(c: &mut Criterion) {
         if label == "common" {
             SUMMARY_ONCE.call_once(|| {
                 eprintln!(
-                    "=== Wave 4 Range-Read Partial Single-Locus I/O (full .wtl = {} B, common fetched = {fetched_bytes} B) ===",
+                    "=== Range-Read Partial Single-Locus I/O (full .wtl = {} B, common fetched = {fetched_bytes} B) ===",
                     fixture.wire.len(),
                 );
             });

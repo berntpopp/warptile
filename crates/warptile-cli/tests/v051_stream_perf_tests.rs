@@ -1,4 +1,4 @@
-//! Regression tests for Wave 1 (`v0.5.1`) Track 2:
+//! Regression tests for streaming performance (`v0.5.1`):
 //! - Issue #80: already-decided (`is_final`) alleles in `selection/reads.rs` must not push to
 //!   `Work::alleles` or trip `WARPTILE_TEST_OPEN_CALLS_MAX_ROWS`, keeping cross-contig capsule
 //!   decrypts to a single flush with bit-identical TSV output.

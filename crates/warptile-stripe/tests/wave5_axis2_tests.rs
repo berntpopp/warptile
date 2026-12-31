@@ -1,4 +1,4 @@
-//! Wave 5 Axis 2 quantitative verification and full-stack parity test on a realistic
+//! Axis 2 quantitative verification and full-stack parity test on a realistic
 //! 4,096-subject × 1,024-site `.wtl` Super-Tile.
 #![allow(
     clippy::unwrap_used,
@@ -405,12 +405,12 @@ fn wave5_4096_subjects_1024_sites_compression_speed_and_full_parity() {
         + (raw_common_bytes - zstd_common_bytes)
         + (raw_rare_bytes - zstd_rare_bytes);
     eprintln!(
-        "\n=== Wave 5 Axis 2 Quantitative Results (4,096 subjects x 1,024 sites) ===\n\
+        "\n=== Axis 2 Quantitative Results (4,096 subjects x 1,024 sites) ===\n\
          WBS2 -> WBS3 (4.2M dense toggles) : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
          WBS2 -> WBS3 (sparse WGS dips)    : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
          WCMP raw -> Zstd-3 (128 sites)    : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
          WRAR raw -> Zstd-3 (896 sites)    : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
-         Total .wtl (legacy -> Wave 5)     : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
+         Total .wtl (legacy -> compact)    : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
          PBWT 32-site (65536 -> 4096)      : {:?} -> {:?} ({:.2}x faster)\n\
          WCMP 32-site (65536 -> 4096)      : {:>10} B -> {:>10} B ({:.2}x smaller)\n\
          =======================================================================",

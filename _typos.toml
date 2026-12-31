@@ -1,0 +1,61 @@
+[files]
+extend-exclude = [
+    "Cargo.lock",
+    "crates/*/tests/fixtures/**",
+    "crates/warptile-cli/src/filter/tests/errors.rs",
+]
+
+[default]
+extend-ignore-re = [
+    "\\b[ACGTUNRYMKSWHBVDacgtun]{6,}\\b",
+    "\\bWINDOWkb\\b",
+    "\\bMT-ND\\d+\\b",
+    "\\bFoR\\b",
+]
+
+[default.extend-words]
+als = "als"
+anc = "anc"
+anout = "anout"
+ba = "ba"
+cigar = "cigar"
+clen = "clen"
+cna = "cna"
+commun = "commun"
+doub = "doub"
+enew = "enew"
+fasta = "fasta"
+fastq = "fastq"
+fiw = "fiw"
+flate = "flate"
+fpr = "fpr"
+het = "het"
+hifi = "hifi"
+hom = "hom"
+indel = "indel"
+indels = "indels"
+inh = "inh"
+kmer = "kmer"
+kmers = "kmers"
+lits = "lits"
+mis = "mis"
+mor = "mor"
+muc = "muc"
+nd = "nd"
+ont = "ont"
+ot = "ot"
+pcr = "pcr"
+pn = "pn"
+premutation = "premutation"
+repid = "repid"
+slq = "slq"
+som = "som"
+strat = "strat"
+struc = "struc"
+thr = "thr"
+tpos = "tpos"
+tru = "tru"
+truncat = "truncat"
+unparseable = "unparseable"
+vntr = "vntr"
+vntrs = "vntrs"

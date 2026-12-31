@@ -1,4 +1,4 @@
-//! Targeted verification tests for `adversarial-verifier` Wave 1 audit findings (H1–H8, M1–M7):
+//! Targeted verification tests for ingest-diet edge cases and invariants:
 //! - H1: BGEN ploidy-1 call on autosome `chr1` + 16-bit BGEN probabilities exact `AN`/`AC`/dosage.
 //! - H2: `--partition somatic` rejected cleanly on `--format bgen` and `--format pgen`.
 //! - H3: `locus-bcf --bulk-load` with local-allele fields (`LAA`/`LAD`) matches `clinical-dual`.

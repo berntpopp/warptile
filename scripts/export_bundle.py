@@ -8,8 +8,7 @@ Usage:
         --report-csv path/to/plink_parity.csv \
         --out dist/warptile-0.4.0-bench1.tar.gz
 
-Zero non-stdlib dependencies when only staging; invokes `bundle-tool bundle pack` if on PATH
-(or falls back to pure-stdlib sealing so it also runs on GCP Spot VMs and HPC).
+Zero non-stdlib dependencies; seals the staged directory into a tar.gz results bundle.
 """
 
 from __future__ import annotations
@@ -247,36 +246,11 @@ def main() -> int:
     (stage / "manuscript_results.yml").write_text(_dump_yaml(metrics), encoding="utf-8")
 
     out_archive = (repo_root / args.out).resolve() if args.out else None
-    bundle-tool_exe = shutil.which("bundle-tool")
-    if bundle-tool_exe:
-        cmd = [
-            bundle-tool_exe,
-            "bundle",
-            "pack",
-            str(stage),
-            "--id",
-            "warptile",
-            "--version",
-            args.version,
-            "--namespace",
-            "warptile",
-            "--archetype",
-            "software-benchmark",
-            "--producer-repo",
-            "https://github.com/berntpopp/warptile",
-            "--ro-crate",
-        ]
-        if out_archive:
-            cmd.extend(["--out", str(out_archive)])
-        if args.strict:
-            cmd.append("--strict")
-        return subprocess.run(cmd, check=False).returncode
-
     if args.strict and dirty:
         print("ERROR: git tree is dirty (--strict)", file=sys.stderr)
         return 1
     _seal_stdlib(stage, version=args.version, commit=commit, dirty=dirty, out_archive=out_archive)
-    print(f"Packed results-bundle/v1 (stdlib) -> {out_archive or stage}")
+    print(f"Packed results-bundle/v1 -> {out_archive or stage}")
     return 0
 
 

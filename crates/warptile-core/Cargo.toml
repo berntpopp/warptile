@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core domain types, AlleleUid/VRS digests, VCFv4.5 local-allele algebra, wire framing, and trait boundaries for Warptile."
 
 [lints]

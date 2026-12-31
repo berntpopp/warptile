@@ -5,7 +5,7 @@
 //! fills one [`ModEvidence`] per modality and evaluates it here, so compacted and uncompacted data
 //! cannot disagree.
 //!
-//! Rules (`.planning/CORRECTNESS_CONTRACT.md`, sections 1, 3 and 5):
+//! Callability and genotype precedence rules:
 //! * an explicit genotype (reference band, carrier or explicit `*`) always beats a `*` inferred
 //!   from an upstream deletion, in every modality;
 //! * an inferred `*` applies only where the subject has no usable explicit call, and never where

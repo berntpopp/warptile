@@ -1,4 +1,4 @@
-//! Regression tests for Wave 2 Track 1 (`v0.6.0`):
+//! Regression tests for structural-variant compound-het analysis (`v0.6.0`):
 //! - All 5 `SV × SNV` `compound-het` / `in_bed` / `transcript_amplification` fixes
 //! - Multi-sample `.gbz` fail-loud on `warptile ingest`
 //! - VRS 2.0 SV export (`--precise-symbolic` `<DEL>` and `--format vrs-jsonl` paired `BND` `Adjacency`)

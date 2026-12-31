@@ -1,4 +1,4 @@
-//! Wave 5 integration tests for `warptile-catalog`:
+//! Integration tests for `warptile-catalog` analytics helpers:
 //! - `StorageProfile::LocusBcf` & `StorageProfile::LocusGt` streaming bulk ingest (`finish_locus_only`),
 //!   manifest reopen, `query_locus_an`, `query_region_summary`, `score_prs_batch`, `gwas_xty`,
 //!   bounded 2-tile streaming GDPR `shred_and_scrub_subject_detailed` (`gc_deleted_objects`),

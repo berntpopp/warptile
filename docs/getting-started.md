@@ -196,7 +196,7 @@ warptile delete --store "$STORE" --callset-id 1                 # permanently er
   file, or `--plaintext` to disable encryption (erasure then cannot rely on key destruction).
 - **Crypt4GH and cloud KMS (library API)**: Crypt4GH envelope handling and cloud KMS-wrapped
   per-stripe keyrings are available through the `warptile-capsule` Rust library rather than as CLI
-  flags; see [Wave 2 Open Wire Formats](spec/wave2-wire-formats.md).
+  flags; see [Extension Open Wire Formats](spec/wave2-wire-formats.md).
 - **Multi-machine `gs://` stores**: Only one machine can write at a time; other writers wait up to
   `--wait-for-writer SECONDS`. Writing an encrypted `gs://` store requires `--keyring` or
   `--local-state-dir` so keys are not lost when `$TMPDIR` is cleared. Uploaded copies of

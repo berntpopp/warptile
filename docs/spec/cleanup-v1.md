@@ -46,7 +46,7 @@ same page again therefore writes it under another key, `{sha256}-{uid}.kvp`.
 ## 3. Manifest snapshots
 
 The existence of snapshot `N + 1` fences off the writer of snapshot `N`
-(`.planning/ADR-0002-single-writer-fencing.md`), so the object of a snapshot is never deleted. The
+(see `docs/spec/shared-state-v1.md`), so the object of a snapshot is never deleted. The
 value of an outdated one is overwritten in place, by one atomic write, with
 
 `WMNR\x01\x00\x00\x00 | seq: u64 LE`

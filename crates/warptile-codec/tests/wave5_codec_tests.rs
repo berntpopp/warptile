@@ -1,4 +1,4 @@
-//! Wave 5 codec tests: `WBS3` compact + per-sub-block Zstd callability, `decode_subblock_at`,
+//! Codec tests: `WBS3` compact + per-sub-block Zstd callability, `decode_subblock_at`,
 //! `decode_subblock_body`, legacy `WBSI`/`WBS2` backward compatibility, `CommonSiteRef`
 //! zero-clone encoding, `GQ_BIN_FLOORS`, and bounded `WZB` decompression safety.
 #![allow(

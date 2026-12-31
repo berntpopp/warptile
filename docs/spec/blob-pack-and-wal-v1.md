@@ -90,4 +90,4 @@ query policy.
 On startup, live unreferenced segments are listed and replayed in LSN order, so
 mutations acknowledged with `durable_wal = true` survive crashes before
 `flush()`. The writer epochs that make this safe with two processes are described
-in `.planning/ADR-0002-single-writer-fencing.md`.
+in `docs/spec/shared-state-v1.md`.

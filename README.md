@@ -84,6 +84,12 @@ Older stores remain readable, but some homozygous-reference calls without `GQ` o
 uncalled. Re-import the source files into a new store if you need exact `AN`, `prs`, or `gwas`
 results; see [Stores of older releases](docs/getting-started.md#stores-of-older-releases).
 
+## Disclaimer
+
+Warptile is research software. It is not a medical device and is not certified for clinical
+diagnostic use. Its outputs must not be used for patient care without independent validation in an
+accredited setting.
+
 ## Community, citation, and license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), the

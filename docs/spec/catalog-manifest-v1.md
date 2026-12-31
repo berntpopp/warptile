@@ -21,7 +21,7 @@ Implemented in `crates/warptile-catalog/src/{kv,kv_object_store,frame,manifest,m
    `assay_scopes`, `qc_states`, `[u8; 32]`-keyed `header_templates`, `par`,
    `contig_kinds`, `wal_segments`, LSN watermarks, `QueryPolicy`, and the
    writer fence `writer_epoch`, `writer_id`, `wal_open`, `wal_floor_epoch`
-   (`.planning/ADR-0002-single-writer-fencing.md`). `WMNF\x01` manifests have the
+   (single-writer fencing; see `docs/spec/shared-state-v1.md`). `WMNF\x01` manifests have the
    same layout without the fence and are read as `wal_open = true`, epochs `0`. `WMNF\x03`: see [kept callsets](callset-versions-v1.md). `WMNF\x04`: [compact pages](catalog-pages-v2.md) for `cs/`, `subj/`, `pack/`. `WMNF\x05`: with an index of the subjects (same page). `WMNF\x06`: [tiles in parts](tile-parts-v1.md). `WMNF\x07`: [packed objects](packed-objects-v1.md) and pages of many windows. `WMNF\x08`: [vectors of 256 stripes in a page](catalog-pages-v2.md#vectors-of-subject-stripes-kind-7).
 4. **Six Content-Addressed CoW KV Partitions (`WKVP\x01\x00\x00\x00`)**: Each
    partition record is framed as

@@ -1,4 +1,4 @@
-//! End-to-end regression tests for Wave 4 (`v0.6.2`) Track 2:
+//! End-to-end regression tests for SV modality clustering (`v0.6.2`):
 //! - `#87.1`: Non-masking `sv-rd` / `sv-sr` SV modalities coexisting with `srs-wes` SNVs in ONE
 //!   store for native SNV+CNV `compound-het`, `diagnose`, and `gene-test`.
 //! - `#87.2`: Deterministic ingest-time reciprocal-overlap cohort SV clustering (`--sv-cluster-ro`).

@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Locus-major .wtl Super-Tiles, coitrees surrogates, detached FieldId columns, AlleleAnnotationTable, and L1 ANDNOT cascade."
 
 [lints]

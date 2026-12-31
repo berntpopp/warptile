@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Zero-copy PyO3 Arrow C Stream (__arrow_c_stream__) bindings for Polars, DuckDB, and PyArrow."
 
 [lib]

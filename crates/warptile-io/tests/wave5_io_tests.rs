@@ -1,4 +1,4 @@
-//! Integration tests for Wave 5 streaming bulk IO upgrades:
+//! Integration tests for streaming bulk IO upgrades:
 //! - Default `chunk_windows = 1` and `StorageProfile` (`LocusBcf` / `LocusGt`) support
 //! - Zero `.blob` packs for locus-only modes and zero `.wtl.col` sidecars for `LocusGt`
 //! - Exact `AN`/`AC`/`carriers` parity between `ClinicalDual`, `LocusBcf`, and `LocusGt`
