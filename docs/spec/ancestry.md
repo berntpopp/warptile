@@ -143,6 +143,15 @@ any choice), none of them a reference person. It took 7.1 s of CPU time and 360 
 The script reads public files only. The reference holds names, labels and places of 1000 Genomes people and is
 therefore not part of this repository.
 
+A file that the script built on 28 December 2026 (2,311 unrelated people, 24 populations, 61,783 alleles, 20
+components) is an asset of the release `ancestry-reference-grch38-v1`:
+
+```bash
+URL=https://github.com/berntpopp/warptile/releases/download/ancestry-reference-grch38-v1
+curl -fLO "$URL/ancestry-reference-grch38.tsv.gz" -O "$URL/SHA256SUMS"
+sha256sum -c SHA256SUMS && gunzip ancestry-reference-grch38.tsv.gz
+```
+
 | File | Terms |
 |---|---|
 | 1000 Genomes, 30x, phased panel of 2022, and populations | Available without embargo (IGSR). Cite Byrska-Bishop et al. 2022 and, for the cell lines, the text in `20200526_1000G_2504plus698_high_cov_data_reuse_README.txt` next to the data |
