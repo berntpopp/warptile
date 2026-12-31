@@ -50,3 +50,29 @@ make bench      # Quick criterion benchmark smoke run
   `CohortCount`, `LocalSubjectId`, `SubjectStripeId`) — never `usize` or `i32`
   for wire offsets or cohort counts.
 - **Zero lock-in**: Open binary specs live in `docs/spec/`.
+
+## Privacy, Security & Public-Hygiene Rules
+
+This is a public repository. Every commit, PR, issue, comment, and release note
+MUST obey these non-negotiable rules:
+
+- **Zero credentials or secrets**: Never commit API keys, tokens, passwords,
+  private keys (`BEGIN ... PRIVATE KEY`), `.env` files, service-account JSONs,
+  or personal email addresses (`@gmail.com`, etc.). Direct security reports to
+  GitHub Private Security Advisories only.
+- **Zero patient, clinical, or private-cohort data**: Never commit PHI, real
+  sample/patient IDs, private study/cohort names, or unpublished cohort metrics
+  in code, tests, fixtures, docs, commit messages, issues, or releases. Use
+  only synthetic identifiers (`S1`, `PROBAND`, `cohort_a`) or explicitly public
+  reference datasets (e.g., 1000 Genomes, GIAB, Coriell, HPRC).
+- **Zero local, HPC, or private infrastructure paths**: Never commit personal
+  workstation paths (`/home/<user>`, `/Users/<user>`), HPC login/compute
+  hostnames, institutional cluster/NFS/CephFS/Lustre/GPFS paths, private
+  RFC-1918 IP addresses (`10.x`, `172.16–31.x`, `192.168.x`), private cloud
+  project IDs, billing quotas, or private `gs://`/`s3://` bucket names. Use
+  RFC-5737 test IPs (`192.0.2.0/24`), RFC-2606 domains (`*.example`), and
+  generic paths (`/mnt/...`, `/tmp/...`) in tests and docs.
+- **Zero internal scratch or agent artifacts**: Never commit `.planning/`,
+  `.claude/`, `dist/`, internal review logs, or AI/agent/model/wave branding.
+- **Automated enforcement**: `./scripts/check_privacy.sh` runs in `make quality`
+  and CI; do not bypass or weaken it.

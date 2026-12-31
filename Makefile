@@ -44,6 +44,7 @@ quality:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	./scripts/check_file_size.sh
+	./scripts/check_privacy.sh
 	./scripts/check_ci_local.sh
 
 test-fast:
