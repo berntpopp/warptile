@@ -39,10 +39,6 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
-[workspace.metadata.cargo-shear]
-# Other crates include these with `#[path]`.
-ignored-paths = ["crates/warptile-core/tests/support/*.rs"]
-
 [workspace.dependencies]
 warptile-core = { path = "crates/warptile-core", version = "0.6.2" }
 warptile-codec = { path = "crates/warptile-codec", version = "0.6.2" }
