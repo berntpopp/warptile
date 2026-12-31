@@ -45,6 +45,24 @@ warptile sql --store "$STORE" \
   "SELECT contig, pos_1based, ref, alt, ac, an_non_star, af FROM variants WHERE contig = 'chr1' LIMIT 20"
 ```
 
+## Benchmarks
+
+Measured on the public 1000 Genomes 30× GRCh38 `chr22` phased panel (`N = 3,202` samples,
+`1,066,557` records, `425.1 MiB` `.vcf.gz`) using **Warptile v0.6.2**, `bcftools 1.21`, and
+`PLINK v2.0.0-a.7.13` with 16 threads on an x86-64 Linux compute node (Intel Xeon E5-2667 v4).
+Full tables, dataset SHA-256, and runnable commands are in the
+[benchmark report](docs/benchmarks/current-release.md).
+
+| Task | **Warptile** (`locus-bcf`) | Comparator | Notes |
+| --- | ---: | ---: | --- |
+| **Disk footprint** | **137.4 MiB** | 330.7 MiB (`.bcf`) · 205.6 MiB (`pgen vzs`) | **3.1× smaller** than `.vcf.gz` (425.1 MiB); `biobank-dual` with encrypted per-sample capsules is 1.12 GiB |
+| **Cohort import** | **17.2 s** (1.23 GiB) | 68.2 s (`bcftools`) · **13.3 s** (`plink2 vzs`) | **3.9× faster** than `bcftools view -Ob` + `index`; `biobank-dual` takes 2m34s |
+| **Variant / allele stats** | **0.54 s** (193 MiB) | 2.24 s (`bcftools` `.bcf`) · 0.79 s (`plink2 --freq`) | **4.1× faster** than `bcftools` on `.bcf` (**11.8×** vs `.vcf.gz`) |
+| **PCA (10 PCs, MAF >= 0.01)** | **6.30 s** (**213 MiB**) | 53.52 s (1.71 GiB, `plink2 --pca approx`) | **8.5× faster**, **8.2× less RAM**; PC1/PC2 `\|r\|` = 0.996 / 0.992 |
+| **1-Mb region query / export** | **0.02 s** summary · **1.70 s** VCF | 3.58 s (`bcftools` `.vcf.gz`) · **1.45 s** (`.bcf`) | `chr22:20000000-21000000` (29,874 variants, 3,202 samples) |
+| **GWAS (MAF >= 0.01)** | 2.85 s (202 MiB) | **0.86 s** (164 MiB, `plink2 --glm`) | 241,935/241,935 alleles matched; `BETA` & `-log10(P)` `r = 1.000000` |
+| **Sample QC** | 36.8 s (`--kinship false`) | **0.97 s** (`plink2 --missing --het`) | `warptile qc` also computes Ti/Tv, Het/Hom, sex check, and `F_ROH` |
+
 ## What it does
 
 | Task | Commands |
@@ -75,7 +93,7 @@ encrypted, so restrict access to the whole store. See
 - [Analytics guide](docs/analytics-guide.md): association, population, family, somatic, repeat, and methylation analyses
 - [Gene tests and standard formats](docs/gene-tests-and-standards.md): masks, GWAS-SSF, VRS 2.0, and RO-Crate
 - [Cluster filesystems and SLURM](docs/CLUSTER_FILESYSTEMS.md)
-- [Benchmarks and cloud tests](docs/benchmarks-and-gcs.md)
+- [Benchmark report (v0.6.2)](docs/benchmarks/current-release.md) and [Criterion / GCS tests](docs/benchmarks-and-gcs.md)
 - [Architecture](docs/architecture.md) and [file format specifications](docs/README.md#open-specifications)
 
 ## Stores of older releases

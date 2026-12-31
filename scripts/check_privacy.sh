@@ -36,7 +36,7 @@ check_regex "private key material" \
     '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' \
     'AGENTS\.md:'
 check_regex "cloud or API token" \
-    '(ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|"type"[[:space:]]*:[[:space:]]*"service_account")' \
+    '(ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk-(ant|proj)-[A-Za-z0-9_-]{20,}|"type"[[:space:]]*:[[:space:]]*"service_account")' \
     'AKIAIOSFODNN7EXAMPLE'
 
 # 3. Local workstation home paths (allow only generic synthetic placeholders and CI runner).
@@ -49,7 +49,8 @@ check_regex "local /Users/<user> path" \
 
 # 4. Institutional HPC/cluster root mounts and hostnames.
 check_regex "HPC/cluster mount or hostname" \
-    '((^|[^/A-Za-z0-9_-])/ifs/|(^|[^/A-Za-z0-9_-])/gpfs/|/data/cephfs|hpc-login-[0-9]+|hpc-cpu-[0-9]+)'
+    '((^|[^/A-Za-z0-9_-])/ifs/|(^|[^/A-Za-z0-9_-])/gpfs/|(^|[^/A-Za-z0-9_-])/work/groups/|/data/cephfs|hpc-login-[0-9]+|hpc-cpu-[0-9]+)' \
+    '^AGENTS\.md:'
 
 # 5. Private RFC-1918 IPv4 addresses (prefer RFC-5737 192.0.2.0/24 or 127.0.0.1 in tests/docs).
 check_regex "private RFC-1918 IPv4 address" \

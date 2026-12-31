@@ -179,6 +179,39 @@ for job in ("release",):
     if not re.search(r'CARGO_PROFILE_RELEASE_LTO:\s*"?off"?', jm.group(1)):
         err(f"[6] ci.yml `{job}` must set CARGO_PROFILE_RELEASE_LTO: \"off\" to avoid multi-binary ThinLTO storms")
 
+# 7. Release metadata consistency across Cargo.toml, CITATION.cff, pyproject.toml, README.md, and LICENSE.
+cargo_toml = (root / "Cargo.toml").read_text(encoding="utf-8")
+wp_block = re.search(r"^\[workspace\.package\]\n(.*?)(?=^\[|\Z)", cargo_toml, re.MULTILINE | re.DOTALL)
+cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', wp_block.group(1), re.MULTILINE).group(1) if wp_block else ""
+cargo_lic = re.search(r'^license\s*=\s*"([^"]+)"', wp_block.group(1), re.MULTILINE).group(1) if wp_block else ""
+
+cff_text = (root / "CITATION.cff").read_text(encoding="utf-8")
+cff_ver_m = re.search(r'^version:\s*["\']?([^"\'\s]+)["\']?', cff_text, re.MULTILINE)
+cff_lic_m = re.search(r'^license:\s*["\']?([^"\'\s]+)["\']?', cff_text, re.MULTILINE)
+cff_ver = cff_ver_m.group(1) if cff_ver_m else ""
+cff_lic = cff_lic_m.group(1) if cff_lic_m else ""
+
+py_toml = (root / "crates" / "warptile-py" / "pyproject.toml").read_text(encoding="utf-8")
+py_proj = re.search(r"^\[project\]\n(.*?)(?=^\[|\Z)", py_toml, re.MULTILINE | re.DOTALL)
+py_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', py_proj.group(1), re.MULTILINE) if py_proj else None
+py_ver = py_ver_m.group(1) if py_ver_m else ""
+
+readme_text = (root / "README.md").read_text(encoding="utf-8")
+
+if not cargo_ver or cargo_ver != cff_ver:
+    err(f"[7] version mismatch: Cargo.toml ({cargo_ver}) != CITATION.cff ({cff_ver})")
+if not cargo_ver or cargo_ver != py_ver:
+    err(f"[7] version mismatch: Cargo.toml ({cargo_ver}) != crates/warptile-py/pyproject.toml ({py_ver})")
+if cargo_ver and f"releases/tag/v{cargo_ver}" not in readme_text:
+    err(f"[7] version mismatch: README.md release badge does not reference releases/tag/v{cargo_ver}")
+if cargo_lic != "MIT" or cff_lic != "MIT":
+    err(f"[7] license mismatch: Cargo.toml ({cargo_lic}) / CITATION.cff ({cff_lic}) must both be MIT")
+if not (root / "LICENSE").is_file():
+    err("[7] missing required root license file: LICENSE")
+for legacy in ("LICENSE-MIT", "LICENSE-APACHE"):
+    if (root / legacy).exists():
+        err(f"[7] unexpected legacy license file: {legacy} (use single root LICENSE)")
+
 if errors:
     print("CI pre-flight guard FAILED:", file=sys.stderr)
     for e in errors:
@@ -187,6 +220,6 @@ if errors:
 
 print(
     f"CI pre-flight guard PASSED "
-    f"({merged} merged test files declared, 0 double-compile targets, release CGU>=8)."
+    f"({merged} merged test files declared, 0 double-compile targets, release CGU>=8, metadata v{cargo_ver})."
 )
 PY

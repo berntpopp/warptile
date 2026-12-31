@@ -17,6 +17,7 @@ User guides, operations notes, architecture reference, and file format specifica
 | --- | --- |
 | [Architecture](architecture.md) | Storage layout, crate map, bitmap and haplotype compression, V9 catalog, and verification checks. |
 | [Cluster filesystems and SLURM](CLUSTER_FILESYSTEMS.md) | Mount checks, file locking, and SLURM jobs on shared filesystems. |
+| [Benchmark report (v0.6.2)](benchmarks/current-release.md) | 1000 Genomes `chr22` (`N = 3,202`) benchmarks against `bcftools` and `PLINK 2`, with dataset provenance and reproducible commands. |
 | [Benchmarks and cloud tests](benchmarks-and-gcs.md) | Criterion benchmarks, GCE Spot VM scripts, and Google Cloud Storage parity tests. |
 
 ## Open specifications
