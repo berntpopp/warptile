@@ -64,10 +64,12 @@ impl SelectedAlleles {
     ) -> Result<Self, CoreError> {
         let contigs = meta.contigs.clone();
         let mut sites = meta.region_sites()?;
-        let mut listed = sites.longest_refs();
-        listed.retain(|(window, longest_ref)| is_wanted(*window, *longest_ref));
-        let windows = selection.windows(listed, &contigs);
-        let windows: Vec<WindowId> = windows.into_iter().collect();
+        let admitted = selection.windows(&mut sites, &contigs)?;
+        let listed = sites.longest_refs().into_iter();
+        let listed = listed.filter(|(window, longest_ref)| {
+            admitted.contains(window) && is_wanted(*window, *longest_ref)
+        });
+        let windows: Vec<WindowId> = listed.map(|(window, _)| window).collect();
         let everything = Scope {
             windows: windows.clone(),
             range: 0..u32::MAX,

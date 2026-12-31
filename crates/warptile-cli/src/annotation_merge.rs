@@ -28,7 +28,7 @@ use self::write::{
 };
 use crate::annotation_input::{AnnotationInput, InputOptions};
 use crate::annotation_layer::{
-    AnnotationLayer, GeneEffect, LayerHeader, LayerWindow, find_site, layer_path, magic_for_version,
+    AnnotationLayer, GeneEffect, LayerHeader, LayerWindow, layer_path, magic_for_version,
 };
 use crate::annotation_numbers::{NumberColumn, NumberDraft};
 use crate::annotation_parquet::open_annotations;
@@ -40,6 +40,7 @@ use crate::args_annotate::AnnotateArgs;
 use crate::cmd_annotate::sha256_of;
 use crate::gene_priors::spool_tempfile_in;
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
+use crate::store_meta_v2::find_pending_sites;
 use crate::store_open::open_store_for_read;
 
 /// Number of windows decoded, merged, and compressed per streaming batch.
@@ -471,81 +472,80 @@ fn merge_window(
                 rec.alt_bases.as_slice(),
                 rec.span,
             );
-            let Some(site_idx) = find_site(&labels, key) else {
-                continue;
-            };
-            let known_row: Vec<GeneEffect> = window
-                .rows
-                .get(site_idx)
-                .and_then(Option::as_deref)
-                .map(<[GeneEffect]>::to_vec)
-                .unwrap_or_default();
+            for site_idx in find_pending_sites(&labels, key, rec.svlen) {
+                let known_row: Vec<GeneEffect> = window
+                    .rows
+                    .get(site_idx)
+                    .and_then(Option::as_deref)
+                    .map(<[GeneEffect]>::to_vec)
+                    .unwrap_or_default();
 
-            let mut stored_any = false;
-            for (f_idx, (&rule, updates)) in plan
-                .new_num_rules
-                .iter()
-                .zip(num_updates.iter_mut())
-                .enumerate()
-            {
-                let of_allele = rec.of_allele.get(f_idx).copied().unwrap_or(f32::NAN);
-                let mut of_genes = Vec::new();
-                for (sym, id, vals) in &rec.of_genes {
-                    let val = vals.get(f_idx).copied().unwrap_or(f32::NAN);
-                    if val.is_nan() {
-                        continue;
-                    }
-                    let resolved = resolve_existing_genes(sym, id, &known_row, gene_lookup);
-                    if resolved.is_empty() {
-                        unresolved = unresolved.saturating_add(1);
-                    } else {
-                        for gid in resolved {
-                            of_genes.push((gid, val));
+                let mut stored_any = false;
+                for (f_idx, (&rule, updates)) in plan
+                    .new_num_rules
+                    .iter()
+                    .zip(num_updates.iter_mut())
+                    .enumerate()
+                {
+                    let of_allele = rec.of_allele.get(f_idx).copied().unwrap_or(f32::NAN);
+                    let mut of_genes = Vec::new();
+                    for (sym, id, vals) in &rec.of_genes {
+                        let val = vals.get(f_idx).copied().unwrap_or(f32::NAN);
+                        if val.is_nan() {
+                            continue;
                         }
-                    }
-                }
-                if !of_allele.is_nan() || !of_genes.is_empty() {
-                    stored_any = true;
-                    let entry = updates.entry(site_idx).or_insert((f32::NAN, Vec::new()));
-                    entry.0 = rule.pick(entry.0, of_allele);
-                    entry.1.extend(of_genes);
-                }
-            }
-            for (t_idx, g_key, val) in &rec.texts {
-                let Some(updates) = txt_updates.get_mut(*t_idx) else {
-                    continue;
-                };
-                match g_key {
-                    None => {
-                        stored_any = true;
-                        updates
-                            .entry((site_idx, None))
-                            .or_default()
-                            .push(Arc::from(val.as_str()));
-                    }
-                    Some((sym, id)) => {
                         let resolved = resolve_existing_genes(sym, id, &known_row, gene_lookup);
                         if resolved.is_empty() {
                             unresolved = unresolved.saturating_add(1);
                         } else {
-                            stored_any = true;
                             for gid in resolved {
-                                updates
-                                    .entry((site_idx, Some(gid)))
-                                    .or_default()
-                                    .push(Arc::from(val.as_str()));
+                                of_genes.push((gid, val));
+                            }
+                        }
+                    }
+                    if !of_allele.is_nan() || !of_genes.is_empty() {
+                        stored_any = true;
+                        let entry = updates.entry(site_idx).or_insert((f32::NAN, Vec::new()));
+                        entry.0 = rule.pick(entry.0, of_allele);
+                        entry.1.extend(of_genes);
+                    }
+                }
+                for (t_idx, g_key, val) in &rec.texts {
+                    let Some(updates) = txt_updates.get_mut(*t_idx) else {
+                        continue;
+                    };
+                    match g_key {
+                        None => {
+                            stored_any = true;
+                            updates
+                                .entry((site_idx, None))
+                                .or_default()
+                                .push(Arc::from(val.as_str()));
+                        }
+                        Some((sym, id)) => {
+                            let resolved = resolve_existing_genes(sym, id, &known_row, gene_lookup);
+                            if resolved.is_empty() {
+                                unresolved = unresolved.saturating_add(1);
+                            } else {
+                                stored_any = true;
+                                for gid in resolved {
+                                    updates
+                                        .entry((site_idx, Some(gid)))
+                                        .or_default()
+                                        .push(Arc::from(val.as_str()));
+                                }
                             }
                         }
                     }
                 }
-            }
-            if stored_any {
-                matched_sites.insert(site_idx);
-                if window.rows.get(site_idx).is_some_and(Option::is_none)
-                    && let Some(slot) = window.rows.get_mut(site_idx)
-                {
-                    *slot = Some(Vec::new());
-                    promoted_any = true;
+                if stored_any {
+                    matched_sites.insert(site_idx);
+                    if window.rows.get(site_idx).is_some_and(Option::is_none)
+                        && let Some(slot) = window.rows.get_mut(site_idx)
+                    {
+                        *slot = Some(Vec::new());
+                        promoted_any = true;
+                    }
                 }
             }
         }

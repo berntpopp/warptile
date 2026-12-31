@@ -5,6 +5,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large deletions in regions (#86)**: `in_bed(...)`, `--regions` and `--bed`
+  still left out `<DEL>`, `<DUP>` and other symbolic alleles without notice if they started in an
+  earlier `64 kb` window than the region.
+- **Annotation of insertions (#86)**: of several `<INS>` with different lengths at one position, only the
+  first got annotations. An input with `SVLEN` now goes to the insertion of this length, one without
+  to all. Annotate again to add what is missing.
+
 ### Changed
 
 - **CI builds once per profile**: `lint`, `test-libs`, `test-cli` and `release` replace eleven jobs that

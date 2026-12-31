@@ -16,7 +16,7 @@ use warptile_core::{CoreError, WindowId};
 
 use crate::annotation_input::{AnnotatedAllele, AnnotationInput, Interner};
 use crate::annotation_layer::{
-    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site, find_site_with_svlen,
+    AnnotationLayer, Effect, GeneEffect, LayerHeader, LayerWindow, find_site_with_svlen,
     magic_for_version,
 };
 use crate::annotation_merge::write::{
@@ -28,6 +28,7 @@ use crate::annotation_rules::NumberRule;
 use crate::annotation_text::{TextDraft, TextField, WindowText};
 use crate::gene_priors::spool_tempfile_in;
 use crate::store_meta_bin::ALLELES_WMETA_ZSTD_LEVEL;
+use crate::store_meta_v2::find_pending_sites;
 use crate::store_sites::{RegionSites, SiteBatch, SiteBlock};
 
 /// Windows whose sites are read and compressed together.
@@ -171,10 +172,10 @@ impl<'a> StreamJoin<'a> {
                     let labels = block.labels()?;
                     let found = alleles
                         .iter()
-                        .filter_map(|a| {
+                        .flat_map(|a| {
                             let (reference, alt) = (&a.ref_bases, &a.alt_bases);
                             let key = (a.pos_0based, &reference[..], &alt[..], a.span);
-                            Some((find_site(&labels, key)?, a))
+                            find_pending_sites(&labels, key, a.svlen).map(move |site| (site, a))
                         })
                         .collect();
                     drop(labels);

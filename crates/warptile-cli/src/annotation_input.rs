@@ -35,6 +35,8 @@ pub struct AnnotatedAllele {
     pub alt_bases: Vec<u8>,
     /// The reference bases that a symbolic allele spans.
     pub span: Option<u32>,
+    /// The length of `<INS>`. Without it, all insertions of the position are meant.
+    pub svlen: Option<i32>,
     pub effects: Vec<GeneEffect>,
     /// One per field, `NaN` if missing: first those of the allele as such, then those of each entry of
     /// `effects`.
@@ -331,6 +333,7 @@ impl AnnotationInput {
         };
         let event = event.filter(|_| alt.starts_with('<'));
         let span = event.map(|event| event.span(contig, position, &ref_bases, alt));
+        let svlen = event.and_then(|event| event.insertion_length(alt));
         let (effects, numbers, texts) = collected
             .intern(&mut self.genes, &mut self.effects)
             .map_err(|e| e.to_string())?;
@@ -343,6 +346,7 @@ impl AnnotationInput {
                 ref_bases,
                 alt_bases,
                 span,
+                svlen,
                 effects,
                 numbers,
                 texts,

@@ -93,7 +93,7 @@ pub async fn run_qc(args: &QcArgs) -> Result<Value, CoreError> {
         )
     } else if region_filter.active {
         let contigs = meta.contigs.clone();
-        let windows = region_filter.admitted_windows(&meta.region_sites()?, &contigs);
+        let windows = region_filter.admitted_windows(&mut meta.region_sites()?, &contigs)?;
         (None, Some((region_filter.to_assume_hom_ref(), windows)))
     } else {
         (None, None)

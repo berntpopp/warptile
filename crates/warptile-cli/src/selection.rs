@@ -52,6 +52,7 @@ use crate::filter::{
 use crate::region_set::{RegionSet, set_names};
 use crate::site_lists::SiteLists;
 use crate::store_meta::StoreMeta;
+use crate::store_sites::RegionSites;
 use crate::subject_table::SEX;
 
 /// Groups of samples and what to count in them.
@@ -341,9 +342,9 @@ impl Selection {
         })
     }
 
-    /// Whether a window can have selected alleles if its longest `REF` has at most `longest_ref`
+    /// Whether a window can have selected alleles if none of its alleles spans more than `longest`
     /// bases. The expression is false for all alleles of the others.
-    pub fn admits(&self, window: WindowId, longest_ref: u64, contigs: &ContigRegistry) -> bool {
+    pub fn admits(&self, window: WindowId, longest: u64, contigs: &ContigRegistry) -> bool {
         let Some(regions) = &self.regions else {
             return true;
         };
@@ -352,7 +353,7 @@ impl Selection {
         let last = first + u64::from(WINDOW_SIZE_BP) - 1;
         regions
             .iter()
-            .any(|region| region.admits(&chrom, first, last, longest_ref))
+            .any(|region| region.admits(&chrom, first, last, longest))
     }
 
     /// Adds what the user should know about the result to a status.
@@ -360,14 +361,25 @@ impl Selection {
         describe(status, selected, unknown, self.without_coverage);
     }
 
-    /// Windows with sites that can have selected alleles.
+    /// Whether the expression restricts the place of alleles.
+    pub const fn has_regions(&self) -> bool {
+        self.regions.is_some()
+    }
+
+    /// Windows of `sites` that can have selected alleles.
+    ///
+    /// # Errors
+    /// Same as [`RegionSites::longest_spans`].
     pub fn windows(
         &self,
-        longest_refs: Vec<(WindowId, u64)>,
+        sites: &mut RegionSites<'_>,
         contigs: &ContigRegistry,
-    ) -> BTreeSet<WindowId> {
-        let all = longest_refs.into_iter();
+    ) -> Result<BTreeSet<WindowId>, CoreError> {
+        if !self.has_regions() {
+            return Ok(sites.all_windows().into_iter().collect());
+        }
+        let all = sites.longest_spans()?.into_iter();
         let admitted = all.filter(|(window, longest)| self.admits(*window, *longest, contigs));
-        admitted.map(|(window, _)| window).collect()
+        Ok(admitted.map(|(window, _)| window).collect())
     }
 }

@@ -126,7 +126,8 @@ pub fn summarize_regions(
     write(&format!("{HEADER}{}\n", names.unwrap_or_default()))?;
     let contigs = meta.contigs.clone();
     let mut sites = meta.region_sites()?;
-    let admitted = selection.map(|s| s.windows(sites.longest_refs(), &contigs));
+    let admitted = selection.map(|s| s.windows(&mut sites, &contigs));
+    let admitted = admitted.transpose()?;
     if let (Some(selection), Some(admitted)) = (selection, &admitted) {
         let scopes = regions.iter().map(|region| {
             let mut windows = sites.windows(region.contig, &region.range);

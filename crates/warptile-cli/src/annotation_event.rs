@@ -23,6 +23,11 @@ impl<'a> Event<'a> {
         }
     }
 
+    /// The length of an insertion, which its end does not tell.
+    pub fn insertion_length(self, alt: &str) -> Option<i32> {
+        self.length.filter(|_| alt.starts_with("<INS"))
+    }
+
     /// The reference bases that the allele spans, as an import of genotypes counts them.
     pub fn span(self, contig: ContigId, pos_0based: u32, ref_bases: &[u8], alt: &str) -> u32 {
         symbolic_span(&SymbolicSvInput {

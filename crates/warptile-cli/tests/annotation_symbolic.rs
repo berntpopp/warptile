@@ -110,3 +110,46 @@ fn an_event_that_no_transcript_names_is_counted() {
     assert_eq!(report["input_symbolic"], 1);
     assert_eq!(report["alleles_annotated"], 1);
 }
+
+#[test]
+fn insertions_of_all_lengths_are_annotated() {
+    let store = Store::init(&["--plaintext"]);
+    let names = COHORT.lines().next().unwrap();
+    let insertion = |end: &str| format!("chr1\t1000\t.\tA\t<INS>\t.\tPASS\tSVTYPE=INS;{end}\n");
+    let event = |length: u32, genotypes: &str| {
+        let record = insertion(&format!("END=1000;SVLEN={length}"));
+        format!("{}\tGT\t{genotypes}\n", record.trim_end())
+    };
+    let events = [event(300, "0/1\t0/0"), event(900, "0/0\t0/1")].concat();
+    let cohort = store.write("cohort.vcf", &format!("{HEADER}{names}\n{events}"));
+    store.run("ingest", &["--input", &cohort]);
+    let columns = VEP.lines().next().unwrap();
+    let effect = insertion("END=1000;CSQ=insertion|coding_sequence_variant|HIGH|G1|E1");
+    let vep = store.write("vep.vcf", &format!("{HEADER}{columns}\n{effect}"));
+    store.run("annotate", &["--input", &vep]);
+    let expected = ["1000 <INS> G1 HIGH"; 2];
+    let summary = ["--mode", "summary", "--contig", "chr1"];
+    assert_eq!(rows(&store, &summary), expected);
+    assert_eq!(rows(&store, &["--where", "gene == G1"]), expected);
+
+    let field = "##INFO=<ID=score,Number=1,Type=Float,Description=\"Score\">\n";
+    let scored = insertion("END=1000;score=7");
+    let numbers = store.write(
+        "numbers.vcf",
+        &format!("{HEADER}{field}{columns}\n{scored}"),
+    );
+    let merge = ["--merge", "--input", &numbers, "--fields", "score"];
+    store.run("annotate", &merge);
+    assert_eq!(rows(&store, &["--where", "score == 7"]), expected);
+
+    // An input with a length is for that insertion only.
+    let field = field.replace("score", "other");
+    let scored = insertion("END=1000;SVLEN=900;other=9");
+    let numbers = store.write("longer.vcf", &format!("{HEADER}{field}{columns}\n{scored}"));
+    store.run(
+        "annotate",
+        &["--merge", "--input", &numbers, "--fields", "other"],
+    );
+    assert_eq!(rows(&store, &["--where", "score == 7"]), expected);
+    assert_eq!(rows(&store, &["--where", "other == 9"]), expected[..1]);
+}

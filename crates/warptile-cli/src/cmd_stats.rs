@@ -221,7 +221,7 @@ pub async fn run_stats(args: &StatsArgs) -> Result<Value, CoreError> {
     let report = {
         let contigs = meta.contigs.clone();
         let mut region_sites = meta.region_sites()?;
-        let mut windows_vec = region_filter.admitted_windows(&region_sites, &contigs);
+        let mut windows_vec = region_filter.admitted_windows(&mut region_sites, &contigs)?;
         if let Some(sel) = selected.as_ref().map(SelectedAlleles::by_window) {
             windows_vec.retain(|w| sel.contains_key(w));
         }

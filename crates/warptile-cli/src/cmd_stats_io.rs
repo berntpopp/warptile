@@ -152,19 +152,24 @@ impl RegionFilter {
     /// interval are kept (all windows if the filter is inactive).
     pub(crate) fn admitted_windows(
         &self,
-        sites: &RegionSites<'_>,
+        sites: &mut RegionSites<'_>,
         contigs: &ContigRegistry,
-    ) -> Vec<WindowId> {
-        let admitted = sites.longest_refs().into_iter().filter(|&(w, longest)| {
+    ) -> Result<Vec<WindowId>, CoreError> {
+        if !self.active {
+            let mut all = sites.all_windows();
+            all.retain(|w| contigs.name_of(w.contig).is_some());
+            return Ok(all);
+        }
+        let admitted = sites.longest_spans()?.into_iter().filter(|&(w, longest)| {
             let Some(list) = self.intervals.get(&w.contig) else {
-                return !self.active && contigs.name_of(w.contig).is_some();
+                return false;
             };
             let end = w.end_pos_0based().saturating_add(longest.saturating_sub(1));
             let idx = list.partition_point(|iv| u64::from(iv.1) <= w.start_pos_0based());
             contigs.name_of(w.contig).is_some()
                 && list.get(idx).is_some_and(|iv| u64::from(iv.0) < end)
         });
-        admitted.map(|(w, _)| w).collect()
+        Ok(admitted.map(|(w, _)| w).collect())
     }
 
     /// Converts an active filter into an [`AssumeHomRef`] interval mask for streaming analytics.
@@ -235,7 +240,7 @@ pub(crate) fn build_filtered_alleles_by_window(
     let contigs = meta.contigs.clone();
     let mut region_sites = meta.region_sites()?;
     let mut out: warptile_analytics::AllelesByWindow = BTreeMap::new();
-    let mut windows = region_filter.admitted_windows(&region_sites, &contigs);
+    let mut windows = region_filter.admitted_windows(&mut region_sites, &contigs)?;
     windows.retain(|w| {
         primary_autosomes.is_none_or(|prim| prim.contains(&w.contig))
             && selected.is_none_or(|sel| sel.contains_key(w))

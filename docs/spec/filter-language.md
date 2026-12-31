@@ -43,9 +43,9 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 - `@file` has one value per line; empty lines and lines that begin with `#` are skipped. An empty list
   is an error, and so is a region set without intervals.
 - `in_bed` takes 0-based half-open BED intervals, from a file or from a region set stored with
-  `warptile regions`, and holds if any base of `REF` is in one. A number widens each interval by that
-  many bases on both sides: `in_bed(exome_v8, 20)`.
-  A symbolic allele such as `<DEL>` has one base of `REF`, however long the deletion is.
+  `warptile regions`, and holds if any base of the allele is in one. A number widens each interval by
+  that many bases on both sides: `in_bed(exome_v8, 20)`.
+  The bases of an allele are those of `REF`; a symbolic one such as `<DEL>` has all up to its `END`.
   Chromosomes that the store does not have give a warning, and an error if it has none of them.
 - `#` begins a comment that ends with the line.
 - Parentheses can be nested 64 deep, and an expression can have 10,000 conditions with its definitions

@@ -366,3 +366,31 @@ fn bigwig_files_equal_their_text() {
     let err = cohort.error("s", "coverage", &args);
     assert!(err.contains("damaged bigWig"), "{err}");
 }
+
+#[test]
+fn min_depth_applies_to_the_groups_of_expressions() {
+    let cohort = Cohort::new();
+    cohort.store("all", |_, _| true);
+    let list = cohort.depth_files(|depth| depth.to_string());
+    cohort.run("all", "coverage", &["--list", &list]);
+    cohort.store("masked", |i, site| cohort.depth(i, site) >= 20);
+    let [traits, _] = cohort.traits();
+    let gwas = |store: &str, args: &[&str]| {
+        let out = cohort.path("groups.tsv");
+        let args = [args, &["--out", out.to_str().unwrap()]].concat();
+        cohort.run(store, "gwas", &args);
+        let text = fs::read_to_string(&out).unwrap();
+        let rows = text
+            .lines()
+            .map(|l| l.split('\t').map(ToOwned::to_owned).collect());
+        rows.collect::<Vec<Vec<String>>>()
+    };
+    let condition = "callrate(kit) >= 0.4 and af(kit) >= 0.05 and callrate(everyone) < 0.6";
+    let args = ["--phenotypes", &traits, "--group", "kit=sex == 1"];
+    let args = [&args[..], &["--where", condition]].concat();
+    let limit = ["--min-depth", "20"];
+    let expected = gwas("masked", &args);
+    let ours = gwas("all", &[&args[..], &limit].concat());
+    assert_same(&ours, &expected);
+    assert!((10..170).contains(&expected.len()), "{}", expected.len());
+}

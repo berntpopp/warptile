@@ -93,19 +93,18 @@ impl PendingSite<'_> {
     }
 }
 
-/// Finds an allele in `sites` (ascending by position), disambiguating symbolic alleles by `svlen`.
-pub(crate) fn find_pending_site(
-    sites: &[PendingSite<'_>],
-    (pos, ref_bases, alt_bases, span): (u32, &[u8], &[u8], Option<u32>),
+/// The places of an allele in `sites` (ascending by position). Without `svlen` these can be several
+/// `<INS>` of one position, whose lengths differ.
+pub(crate) fn find_pending_sites<'a>(
+    sites: &'a [PendingSite<'_>],
+    (pos, ref_bases, alt_bases, span): (u32, &'a [u8], &'a [u8], Option<u32>),
     svlen: Option<i32>,
-) -> Option<usize> {
+) -> impl Iterator<Item = usize> + 'a {
     let first = sites.partition_point(|s| s.pos_0based < pos);
-    sites
-        .get(first..)?
-        .iter()
-        .take_while(|s| s.pos_0based == pos)
-        .position(|s| s.matches_key(ref_bases, alt_bases, span, svlen))
-        .map(|i| first.saturating_add(i))
+    let here = sites.iter().enumerate().skip(first);
+    here.take_while(move |(_, s)| s.pos_0based == pos)
+        .filter(move |(_, s)| s.matches_key(ref_bases, alt_bases, span, svlen))
+        .map(|(at, _)| at)
 }
 
 /// Encodes `sorted_sites` (sorted by `(contig, pos_0based, allele_uid)`) into a compact v2

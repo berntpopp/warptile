@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use rayon::prelude::*;
 use warptile_catalog::allele_linear_locus;
 use warptile_core::{ContigId, CoreError, WindowId};
 use warptile_io::CohortVariantSite;
 
-use super::{SiteBlock, SiteBytes, SiteEntry, SiteFile, window_of};
+use super::{SiteBlock, SiteBytes, SiteEntry, SiteFile, WINDOWS_AT_ONCE, window_of};
+use crate::store_meta_v2::PendingSite;
 
 /// Part of `sites`, which must be sorted, in `window`.
 pub fn sites_of(sites: &[CohortVariantSite], window: WindowId) -> &[CohortVariantSite] {
@@ -55,18 +57,52 @@ impl<'a> RegionSites<'a> {
                 entries.map(|e| (e.window, length(e.raw_len))).collect()
             }
             Self::Loaded(sites) => {
-                let mut out: Vec<(WindowId, u64)> = Vec::new();
-                for site in *sites {
-                    let span = allele_linear_locus(&site.allele_uid)
-                        .map_or(0_u64, |(_, _, len)| u64::from(len));
-                    let bases = length(site.ref_bases.len()).max(span);
-                    let window = window_of(site);
-                    match out.last_mut() {
-                        Some((last, longest)) if *last == window => *longest = bases.max(*longest),
-                        _ => out.push((window, bases)),
-                    }
+                let windows = sites.chunk_by(|a, b| window_of(a) == window_of(b));
+                let longest = windows.filter_map(|sites| {
+                    let bases = sites.iter().map(|s| length(s.ref_bases.len())).max()?;
+                    Some((window_of(sites.first()?), bases))
+                });
+                longest.collect()
+            }
+        }
+    }
+
+    /// All windows that hold sites, ascending, and a number that no allele in it spans more
+    /// reference bases than. A file has to be decoded for this, as `<DEL>` and the like can span
+    /// many windows.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] on I/O errors, and checksum or decoding errors.
+    pub fn longest_spans(&mut self) -> Result<Vec<(WindowId, u64)>, CoreError> {
+        let length = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        match self {
+            Self::File(file) => {
+                let mut out = Vec::with_capacity(file.entries.len());
+                let entries = file.entries.clone();
+                for entries in entries.chunks(WINDOWS_AT_ONCE) {
+                    let bytes = file.read(entries)?;
+                    let spans = entries.par_iter().map(|entry| {
+                        let block = bytes.unpack(entry)?;
+                        let labels = block.labels()?;
+                        let spans = labels.iter().filter_map(PendingSite::symbolic_span);
+                        let longest = spans.max().map_or(0, u64::from);
+                        // Blocks spell out every base of `REF`.
+                        Ok((entry.window, longest.max(length(entry.raw_len))))
+                    });
+                    out.extend(spans.collect::<Result<Vec<_>, CoreError>>()?);
                 }
-                out
+                Ok(out)
+            }
+            Self::Loaded(sites) => {
+                let windows = sites.chunk_by(|a, b| window_of(a) == window_of(b));
+                let span = |s: &CohortVariantSite| {
+                    let span = allele_linear_locus(&s.allele_uid).map_or(0, |(_, _, n)| n);
+                    length(s.ref_bases.len()).max(span.into())
+                };
+                let longest = windows.filter_map(|sites| {
+                    Some((window_of(sites.first()?), sites.iter().map(span).max()?))
+                });
+                Ok(longest.collect())
             }
         }
     }

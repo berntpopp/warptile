@@ -96,6 +96,7 @@ pub(super) struct MergeRecord {
     pub(super) ref_bases: Vec<u8>,
     pub(super) alt_bases: Vec<u8>,
     pub(super) span: Option<u32>,
+    pub(super) svlen: Option<i32>,
     pub(super) of_allele: Vec<f32>,
     pub(super) of_genes: Vec<(String, String, Vec<f32>)>,
     pub(super) texts: Vec<MergeTextEntry>,
@@ -153,6 +154,7 @@ impl MergeRecord {
             ref_bases: allele.ref_bases.clone(),
             alt_bases: allele.alt_bases.clone(),
             span: allele.span,
+            svlen: allele.svlen,
             of_allele,
             of_genes,
             texts,
@@ -166,6 +168,10 @@ impl MergeRecord {
         w.write_u8(u8::from(self.span.is_some()));
         if let Some(span) = self.span {
             w.write_u32(span);
+        }
+        w.write_u8(u8::from(self.svlen.is_some()));
+        if let Some(svlen) = self.svlen {
+            w.write_raw(&svlen.to_le_bytes());
         }
         w.write_varint_u64(u64::try_from(self.of_allele.len()).unwrap_or(u64::MAX));
         for &v in &self.of_allele {
@@ -198,6 +204,11 @@ impl MergeRecord {
         let alt_bases = cur.read_bytes_u32()?.to_vec();
         let span = if cur.read_u8()? != 0 {
             Some(cur.read_u32()?)
+        } else {
+            None
+        };
+        let svlen = if cur.read_u8()? != 0 {
+            Some(i32::from_le_bytes(cur.read_array()?))
         } else {
             None
         };
@@ -238,6 +249,7 @@ impl MergeRecord {
             ref_bases,
             alt_bases,
             span,
+            svlen,
             of_allele,
             of_genes,
             texts,

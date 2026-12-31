@@ -370,6 +370,31 @@ fn expressions_make_the_same_masks() {
 }
 
 #[test]
+fn the_limit_is_for_the_frequency_among_the_tested() {
+    let store = Store::new();
+    let alleles = |tested: &dyn Fn(usize) -> bool| {
+        let mut text = String::from("SAMPLE\tvalue\n");
+        for i in (0..PEOPLE).filter(|i| tested(*i)) {
+            let _ = writeln!(text, "P{i}\t{}", i * 7919 % 401);
+        }
+        store.write("some.tsv", &text);
+        let args = ["--mask", "m=HIGH,missense_variant"];
+        let rows = store.table("gene-test", "some.tsv", &args);
+        rows.iter()
+            .filter(|r| r["GENE"] == "AAA")
+            .map(|r| r["ALLELES"].clone())
+            .collect::<Vec<_>>()
+    };
+    // 1200 has 4 carriers in the store, and one of them is among these 40 people.
+    assert_eq!(
+        alleles(&|i| (201..241).contains(&i) && i % 8 != 0 || i == 210),
+        ["0"; 0]
+    );
+    // 70100 has 50 carriers in the store, and one is among these.
+    assert_eq!(alleles(&|i| i % 8 != 0 || i == 8), ["5"]);
+}
+
+#[test]
 fn regions_are_tested_like_genes() {
     let store = Store::new();
     let bed = store.write(
