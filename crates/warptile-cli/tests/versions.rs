@@ -398,36 +398,59 @@ fn interrupted(full: &Store, command: &str, args: &[&str], persons: usize) {
     );
 }
 
+fn interrupted_changes_can_be_repeated(mut state: u64, first: &[&str]) {
+    let samples = &SAMPLES[..2];
+    let [old, new, third] = std::array::from_fn(|_| vcf(&mut state, samples));
+    let store = store_with(&["--plaintext"], first, &old);
+    let second = store.write("second.vcf", &new);
+    store.run(
+        "ingest",
+        &["--input", &second, "--keep-current", "--label", "dv"],
+    );
+    interrupted(&store, "callsets", &["--use-label", "dv"], 2);
+    if first == ["--bulk-load"] {
+        // The other commands do not treat bulk-loaded callsets differently.
+        return;
+    }
+    interrupted(&store, "callsets", &["--set-aside", "1"], 1);
+    let third = store.write("third.vcf", &third);
+    interrupted(&store, "ingest", &["--input", &third, "--make-current"], 2);
+}
+
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "requires debug crash/test-limit hooks (#42)"
 )]
-fn an_interrupted_change_can_be_repeated() {
-    let mut state = 9;
-    let samples = &SAMPLES[..2];
-    for first in [
-        vec![],
-        vec!["--bulk-load"],
-        vec!["--profile", "locus-bcf"],
-        vec!["--profile", "locus-gt", "--bulk-load"],
-    ] {
-        let [old, new, third] = std::array::from_fn(|_| vcf(&mut state, samples));
-        let store = store_with(&["--plaintext"], &first, &old);
-        let second = store.write("second.vcf", &new);
-        store.run(
-            "ingest",
-            &["--input", &second, "--keep-current", "--label", "dv"],
-        );
-        interrupted(&store, "callsets", &["--use-label", "dv"], 2);
-        if first == ["--bulk-load"] {
-            // The other commands do not treat bulk-loaded callsets differently.
-            continue;
-        }
-        interrupted(&store, "callsets", &["--set-aside", "1"], 1);
-        let third = store.write("third.vcf", &third);
-        interrupted(&store, "ingest", &["--input", &third, "--make-current"], 2);
-    }
+fn an_interrupted_change_of_logged_ingests_can_be_repeated() {
+    interrupted_changes_can_be_repeated(9, &[]);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn an_interrupted_change_of_a_bulk_load_can_be_repeated() {
+    interrupted_changes_can_be_repeated(10, &["--bulk-load"]);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn an_interrupted_change_of_locus_bcf_can_be_repeated() {
+    interrupted_changes_can_be_repeated(11, &["--profile", "locus-bcf"]);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn an_interrupted_change_of_locus_gt_can_be_repeated() {
+    interrupted_changes_can_be_repeated(12, &["--profile", "locus-gt", "--bulk-load"]);
 }
 
 #[test]

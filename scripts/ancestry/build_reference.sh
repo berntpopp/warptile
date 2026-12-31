@@ -112,7 +112,7 @@ seq 22 | xargs -P "$JOBS" -I {} bash -c 'chromosome {}'
 # least 50 kb away from them.
 rm -rf store
 "$WARPTILE" init --store store --plaintext --profile locus-gt > /dev/null
-bcftools concat -Ob -o all.bcf $(for c in $(seq 22); do echo "sites.$c.bcf"; done)
+bcftools concat -Ob -o all.bcf sites.{1..22}.bcf
 "$WARPTILE" ingest --store store --plaintext --bulk-load --input all.bcf --coord-system GRCh38 > /dev/null
 "$WARPTILE" relatedness --store store --plaintext --out related.tsv --unrelated unrelated.txt > /dev/null
 

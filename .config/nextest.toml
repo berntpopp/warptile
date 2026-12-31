@@ -4,26 +4,35 @@
 [profile.default]
 # Never mask flaky bugs with automatic retries.
 retries = 0
-# Report slow tests (such as randomized differential proptests) every 60s and only terminate
+# Report slow tests (such as randomized differential proptests) every 30s and only terminate
 # genuinely hung tests after 10 minutes.
-slow-timeout = { period = "60s", terminate-after = 10 }
+slow-timeout = { period = "30s", terminate-after = 20 }
 # Allow CLI subprocesses / mock HTTP servers a brief teardown window while still catching leaks.
 leak-timeout = "500ms"
-status-level = "pass"
+# One line per test that is slow or fails, not per test that passes: 1700 lines fewer to read.
+status-level = "slow"
 final-status-level = "slow"
 
 # Latency-SLA tests assert tight wall-clock bounds (< 20 ms / < 50 ms / < 200 ms / < 500 ms).
-# Schedule them exclusively so 32-way CPU contention from sibling tests never causes false failures.
+# Schedule them exclusively so 32-way CPU contention from sibling tests never causes false failures,
+# and first, because later all cores would have to wait until the running tests end.
 [[profile.default.overrides]]
 filter = 'binary(beacon_v2_tests) | binary(diagnose_tests) | binary(v9_lazy_migrate_tests) | binary(wave5_axis1_tests)'
 threads-required = "num-cpus"
+priority = 100
+
+# Tests of up to a minute start next. Started last, they would run alone while the other cores idle.
+[[profile.default.overrides]]
+filter = 'test(interrupted) | test(crash) | test(together) | test(changes_in_pages_and_parts) | test(random_cohorts) | test(differential_)'
+priority = 50
 
 [profile.ci]
 # Report every failure in a CI run instead of stopping at the first one.
 fail-fast = false
 retries = 0
-slow-timeout = { period = "60s", terminate-after = 10 }
+slow-timeout = { period = "30s", terminate-after = 20 }
 leak-timeout = "1s"
-status-level = "pass"
+status-level = "slow"
 final-status-level = "slow"
-failure-output = "immediate-final"
+# Once, at the end of the log.
+failure-output = "final"

@@ -35,6 +35,13 @@ expect_used = "deny"
 panic = "deny"
 cast_possible_truncation = "deny"
 indexing_slicing = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.metadata.cargo-shear]
+# Other crates include these with `#[path]`.
+ignored-paths = ["crates/warptile-core/tests/support/*.rs"]
 
 [workspace.dependencies]
 warptile-core = { path = "crates/warptile-core", version = "0.6.2" }

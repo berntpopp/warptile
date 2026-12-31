@@ -31,9 +31,10 @@ Keep vendor entry files (`CLAUDE.md`, `GEMINI.md`) as thin `@AGENTS.md` pointers
 
 ```bash
 make dev        # Check toolchain and fetch locked dependencies
-make quality    # rustfmt check, clippy --all-targets -D warnings, <650-line gate
+make hygiene    # Seconds, compiles nothing: fmt, <650 lines, privacy, typos, workflows, scripts
+make quality    # hygiene + clippy --all-targets -D warnings (also without default features)
 make test-fast  # Unit tests for libs and bins
-make ci-check   # quality + full workspace tests + rustdoc -D warnings
+make ci-check   # Everything CI runs for a pull request; run before pushing code
 make bench      # Quick criterion benchmark smoke run
 ```
 

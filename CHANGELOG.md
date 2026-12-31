@@ -11,7 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mostly compiled the same crates again. `release` (release-mode tests, `gs://` fault injection, Python
   wheel) runs on pushes to `main` and on demand, no longer on pull requests; `make release-check` runs
   the same locally; bcftools parity runs on
-  both. Changes that only touch documentation start no run.
+  both. Changes that only touch documentation run the hygiene checks only.
+- **`make ci-check` runs everything CI runs for a pull request**, with the same `make` targets: it now
+  includes spelling, workflow and shell checks, dependency checks, Clippy without default features and
+  Rust 1.95. `make dev` enables a pre-push hook with the checks that need no tests.
 - **Faster test builds**: the integration tests of `warptile-catalog`, `warptile-analytics` and
   `warptile-io` are one binary per crate (`tests/all.rs`) instead of 53. A new test file there needs
   a `mod` line; `make quality` reports a missing one. Dev and test builds of the library crates use

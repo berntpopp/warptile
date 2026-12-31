@@ -1,0 +1,7 @@
+#!/bin/sh
+# Enabled by `make dev`. What CI checks before and beside the tests; `git push --no-verify` skips it.
+set -e
+make hygiene deny
+if [ "$(./scripts/code_changed.sh "$(git merge-base HEAD origin/main)")" = code=true ]; then
+    make lint docs
+fi

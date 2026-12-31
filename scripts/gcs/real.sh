@@ -179,7 +179,7 @@ crashes() {
 }
 
 machines() { # first|second
-  local me=$1 store=$bucket/turns batch reads=0 writer delay number=0 stopped=0 sleeper pid
+  local me=$1 store=$bucket/turns batch reads=0 writer delay number=0 stopped=0 sleeper
   local mine=(1 3)
   [[ $me = first ]] || mine=(2 4)
   if [[ $me = first ]]; then
@@ -289,7 +289,7 @@ slowly() { # process seconds seconds
   kill -CONT "$1"
 }
 hour() {
-  local import export slow_import slow_export
+  local importing exporting slow_import slow_export
   python3 -I "$here/make_vcf.py" 1500 20000 >"$work/large.vcf"
   on disk "$work/large" init >/dev/null
   on disk "$work/large" ingest --input "$work/large.vcf" --bulk-load >/dev/null
@@ -301,19 +301,19 @@ hour() {
   SECONDS=0
   "$warptile" ingest --store "$bucket/slow" --local-state-dir "$work/slow" --plaintext \
     --input "$work/large.vcf" --bulk-load >/dev/null &
-  import=$!
+  importing=$!
   "$warptile" export --store "$bucket/fast" --local-state-dir "$work/fast" --plaintext \
     --format vcf --output "$work/slow.vcf" >/dev/null &
-  export=$!
-  slowly $import 0 0.1 &
+  exporting=$!
+  slowly $importing 0 0.1 &
   slow_import=$!
-  slowly $export 1 0 &
+  slowly $exporting 1 0 &
   slow_export=$!
   wait $slow_import
   wait $slow_export
-  wait $import || fail "the long import"
+  wait $importing || fail "the long import"
   passed "an import longer than a sign-in"
-  wait $export || fail "the long export"
+  wait $exporting || fail "the long export"
   grep -v '^##' "$work/slow.vcf" | sed 's/\r$//' | cmp - "$work/large.disk.body"
   passed "an export longer than a sign-in"
   unset RAYON_NUM_THREADS

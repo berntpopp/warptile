@@ -151,9 +151,16 @@ fn a_change_of_many_persons_answers_like_a_store_that_only_has_the_new_file() {
     ignore = "requires debug crash/test-limit hooks (#42)"
 )]
 fn many_persons_change_together_or_not_at_all() {
-    for profile in ["clinical-dual", "locus-bcf"] {
-        change_together_or_not_at_all(profile);
-    }
+    change_together_or_not_at_all("clinical-dual");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn many_persons_without_capsules_change_together_or_not_at_all() {
+    change_together_or_not_at_all("locus-bcf");
 }
 
 fn change_together_or_not_at_all(profile: &str) {

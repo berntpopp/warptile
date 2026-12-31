@@ -1,23 +1,15 @@
 name: CI
 
-# A private repository pays for every started minute of every job on 2 vCPUs. Therefore: few jobs,
-# one build per profile, and no run for changes that only touch documentation.
-#   lint, test   every pull request and push to main
-#   release      pushes to main and manual runs (`gh workflow run CI --ref <branch>`)
+# `hygiene` takes a minute and compiles nothing. The jobs that compile start only when it passes and
+# something other than documentation changed. Every check is a `make` target; `make ci-check` runs
+# those of a pull request locally, `make release-check` the job `release`.
+#   hygiene, lint, test   every pull request and push to main
+#   release               pushes to main and manual runs (`gh workflow run CI --ref <branch>`)
 
 on:
   push:
     branches: [main]
-    paths-ignore: &docs-only
-      - "docs/**"
-      - "*.md"
-      - "CITATION.cff"
-      - "LICENSE"
-      - ".zenodo.json"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/PULL_REQUEST_TEMPLATE.md"
   pull_request:
-    paths-ignore: *docs-only
   workflow_dispatch:
 
 permissions:
@@ -29,7 +21,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_TERM_COLOR: always
+  # Escape codes are noise in a downloaded log.
+  CARGO_TERM_COLOR: never
   # Disable incremental artifacts on ephemeral runners to keep disk usage and caches lean.
   CARGO_INCREMENTAL: "0"
   # Strip DWARF from CI binaries to avoid filling the runner disk across 100+ test binaries;
@@ -43,21 +36,27 @@ env:
   TMPDIR: /dev/shm
 
 jobs:
-  lint:
-    name: Lint, docs, MSRV & supply chain
+  hygiene:
+    name: Format, hygiene & supply chain
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
+          fetch-depth: 0 # to compare with the base
+      - name: Did anything but documentation change?
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: ./scripts/code_changed.sh "$BASE" >> "$GITHUB_OUTPUT"
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: cargo-deny,typos,zizmor
+          tool: cargo-deny,cargo-shear,typos,zizmor
       # install-action does not offer actionlint.
       - name: Install actionlint 1.7.12 (pinned sha256)
         run: |
@@ -66,27 +65,35 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum -c
           tar -xzf actionlint_1.7.12_linux_amd64.tar.gz -C bin actionlint
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Workflow and spelling hygiene
+      - name: Format, file size, privacy, workflows, scripts, spelling, unused and denied dependencies
         run: |
-          typos
-          actionlint
-          zizmor --offline .github/workflows
+          cargo fetch --locked
+          make hygiene deny
+
+  lint:
+    name: Lint, docs & MSRV
+    needs: hygiene
+    if: needs.hygiene.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Format, clippy, <650 lines, no-default-features, docs
-        run: make quality check-features docs
-      - name: Licenses, advisories and sources of dependencies
-        run: cargo deny --locked check
-      - name: Check workspace on MSRV
-        run: |
-          rustup toolchain install 1.95 --profile minimal --no-self-update
-          cargo +1.95 check --locked --workspace --all-targets
+      - name: Clippy with and without default features, rustdoc, oldest supported Rust
+        run: make lint docs msrv
 
   test:
     name: Tests (${{ matrix.target }})
+    needs: hygiene
+    if: needs.hygiene.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -96,12 +103,11 @@ jobs:
           - target: test-libs
           - target: test-cli
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest
@@ -110,23 +116,19 @@ jobs:
           shared-key: ${{ matrix.target }}
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The durability tests abort a command at each of its writes. Ubuntu hands every abort to its
-      # crash reporter, which reads the memory of the process and takes about a second.
-      - name: No crash reports
-        run: sudo sysctl -w kernel.core_pattern=core
       - name: Run ${{ matrix.target }}
         run: make ${{ matrix.target }}
       - name: Install bcftools
         if: matrix.target == 'test-cli'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
-      # With the binary that the tests have built; `make parity` would compile a release build.
       - name: Compare allele counts with bcftools on synthetic VCFs
         if: matrix.target == 'test-cli'
-        run: ./scripts/parity/run_synthetic.sh target/debug/warptile target/parity
+        run: make parity-debug
 
   release:
     name: Release build, gs:// & Python bindings
-    if: github.event_name != 'pull_request'
+    needs: hygiene
+    if: github.event_name != 'pull_request' && needs.hygiene.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -135,12 +137,11 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: "1.100.1"
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install --no-self-update
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest

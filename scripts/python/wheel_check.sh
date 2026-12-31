@@ -12,8 +12,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 python3 -m venv "$work/venv"
+# --release shares the dependencies with the binary; a dev build would compile them all again.
 "$work/venv/bin/pip" install --quiet --upgrade pip "maturin>=1.7,<2.0" pyarrow
-"$work/venv/bin/maturin" build --manifest-path crates/warptile-py/Cargo.toml --locked --out "$work/wheels"
+"$work/venv/bin/maturin" build --release --manifest-path crates/warptile-py/Cargo.toml --locked --out "$work/wheels"
 "$work/venv/bin/pip" install --quiet --force-reinstall "$work/wheels/"warptile-*.whl
 "$work/venv/bin/python" - <<'PY'
 import os, subprocess, tempfile

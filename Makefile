@@ -1,4 +1,9 @@
-.PHONY: dev check-fast check-features quality test-fast test-libs test-cli ci-check docs test-release release-check ci-sim-release parity gcs-check bench
+.PHONY: dev check-fast fmt-check file-size privacy ci-guard typos shellcheck actionlint zizmor shear hygiene deny lint quality docs msrv test-fast test-libs test-cli parity-debug ci-check test-release release-check ci-sim-release parity gcs-check bench
+
+# Cargo reports only warnings and errors when nobody watches (CI, scripts, agents).
+ifneq ($(shell [ -t 2 ] && echo tty),tty)
+export CARGO_TERM_QUIET ?= true
+endif
 
 # Auto-detect cargo-nextest (set USE_NEXTEST=0 to force plain `cargo test`).
 USE_NEXTEST ?= $(if $(shell cargo nextest --version >/dev/null 2>&1 && echo 1),1,0)
@@ -13,7 +18,13 @@ ifeq ($(USE_SHM_TMPDIR),1)
 SHM_OK := $(shell [ -d /dev/shm ] && [ -w /dev/shm ] && df -Pk /dev/shm 2>/dev/null | awk 'NR==2 && $$4 >= 2097152 { print 1 }')
 endif
 endif
-TEST_ENV := $(if $(SHM_OK),TMPDIR=/dev/shm,)
+# Many tests start the CLI hundreds of times. With one thread per core each, 32 tests on 32 cores
+# are 1000 threads that mostly wait for each other; 4 is what a CI runner has.
+TEST_THREADS ?= $(or $(RAYON_NUM_THREADS),4)
+# The durability tests abort a command at each of its writes. Ubuntu hands every abort to its crash
+# reporter, which takes up to a second; the kernel does not call it at a core size limit of 1 byte.
+NO_CRASH_REPORTS := $(if $(shell command -v prlimit),prlimit --core=1)
+TEST_ENV := $(if $(SHM_OK),TMPDIR=/dev/shm) RAYON_NUM_THREADS=$(TEST_THREADS) $(NO_CRASH_REPORTS)
 
 # Run tests with cargo-nextest when available, falling back to `cargo test`.
 # $(1) = cargo test/nextest target selector flags.
@@ -28,38 +39,80 @@ define run-tests
 	fi
 endef
 
+TOOLS := typos actionlint zizmor shellcheck cargo-deny cargo-nextest cargo-shear
+
 dev:
 	rustc --version
 	cargo --version
 	cargo fetch --locked
+	git config core.hooksPath .githooks
+	@for t in $(TOOLS); do command -v $$t >/dev/null || echo "missing: $$t (CONTRIBUTING.md says how to install it)"; done
 
 check-fast:
 	cargo check --locked --workspace --all-targets
 	cargo check --locked -p warptile-cli --no-default-features --all-targets
 
-check-features:
+# Checks that compile nothing: seconds, all at once, and every failure is shown.
+fmt-check:
+	@cargo fmt --all -- --check
+file-size:
+	@./scripts/check_file_size.sh
+privacy:
+	@./scripts/check_privacy.sh
+ci-guard:
+	@./scripts/check_ci_local.sh
+	@./scripts/code_changed.sh --selftest
+typos:
+	@typos
+shellcheck:
+	@git ls-files -z '*.sh' '*.sbatch' .githooks | xargs -0 shellcheck --severity=warning
+actionlint:
+	@actionlint
+zizmor:
+	@zizmor --offline --quiet .github/workflows
+shear:
+	@cargo shear --locked
+
+hygiene:
+	@$(MAKE) --no-print-directory --jobs --keep-going --output-sync=target \
+		fmt-check file-size privacy ci-guard typos shellcheck actionlint zizmor shear
+
+# Licenses, advisories and sources of the dependencies; fetches the advisory database.
+deny:
+	@cargo deny --locked check
+
+lint:
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo clippy --locked -p warptile-cli --no-default-features --all-targets -- -D warnings
 
-quality:
-	cargo fmt --all -- --check
-	cargo clippy --locked --workspace --all-targets -- -D warnings
-	./scripts/check_file_size.sh
-	./scripts/check_privacy.sh
-	./scripts/check_ci_local.sh
+quality: hygiene lint
+
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"$$/\1/p' Cargo.toml)
+
+msrv:
+	@rustup toolchain list | grep -q '^$(MSRV)' || rustup toolchain install $(MSRV) --profile minimal --no-self-update
+	cargo +$(MSRV) check --locked --workspace --all-targets
 
 test-fast:
 	$(call run-tests,--workspace --lib --bins,)
 
-ci-check: quality docs
-	$(call run-tests,--workspace,doc)
+# Everything that CI runs for a pull request, with the same commands (`ci-guard` compares them).
+ci-check: hygiene deny lint docs msrv test-libs test-cli parity-debug
 
-# The two halves of the tests in `ci-check`, which CI runs at the same time. Each is ONE Cargo
+# The two halves of the tests, which CI runs at the same time. Each is ONE Cargo
 # invocation: another selection of packages compiles the workspace crates again.
 test-libs:
 	$(call run-tests,--workspace --exclude warptile-cli,doc)
 
 test-cli:
 	$(call run-tests,-p warptile-cli,)
+
+# With the binary that `test-cli` has built; `make parity` compiles a release build.
+parity-debug:
+	@if command -v bcftools >/dev/null; then \
+		./scripts/parity/run_synthetic.sh "$${CARGO_TARGET_DIR:-target}/debug/warptile" "$${CARGO_TARGET_DIR:-target}/parity"; \
+	elif [ -n "$$CI" ]; then echo "bcftools is missing" >&2; exit 1; \
+	else echo "SKIPPED: comparison with bcftools, which is not installed (CI runs it)"; fi
 
 CLI_LEAN_FLAGS := --no-default-features --features mimalloc
 

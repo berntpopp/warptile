@@ -17,7 +17,6 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 coitrees.workspace = true
-crc32fast.workspace = true
 rayon.workspace = true
 serde.workspace = true
 warptile-codec.workspace = true
@@ -25,6 +24,7 @@ warptile-core.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
 fastrand.workspace = true
 criterion.workspace = true
 proptest.workspace = true

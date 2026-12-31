@@ -27,7 +27,8 @@ expression = "MIT"
 license-files = []
 
 [bans]
-multiple-versions = "warn"
+# A warning here prints 7000 lines that nobody acts on; `cargo tree --duplicates` lists them.
+multiple-versions = "allow"
 wildcards = "deny"
 
 [sources]

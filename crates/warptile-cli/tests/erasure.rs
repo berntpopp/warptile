@@ -285,8 +285,16 @@ fn interrupted_shred_of_a_logged_ingest_is_finished() {
     not(debug_assertions),
     ignore = "requires debug crash/test-limit hooks (#42)"
 )]
-fn interrupted_shred_without_capsules_is_finished() {
+fn interrupted_shred_of_locus_gt_is_finished() {
     shred_survives_every_crash("locus-gt", true, &["--plaintext"]);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn interrupted_shred_of_locus_bcf_is_finished() {
     shred_survives_every_crash("locus-bcf", false, &["--plaintext"]);
 }
 

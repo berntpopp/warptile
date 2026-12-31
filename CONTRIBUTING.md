@@ -10,12 +10,18 @@ Warptile is a 10-crate Rust workspace under `crates/` targeting **Rust Edition 2
 of **1.95** (pinned in `rust-toolchain.toml`).
 
 ```bash
-make dev        # Verify toolchain versions and fetch locked dependencies
-make quality    # cargo fmt --check, clippy --all-targets -D warnings, <= 649 line gate
+make dev        # Fetch dependencies, enable the pre-push hook, list missing tools
+make hygiene    # Seconds: format, file size, privacy, workflows, scripts, spelling, unused deps
+make quality    # hygiene + clippy with and without default features
 make test-fast  # Fast unit tests for workspace libraries and binaries
-make ci-check   # Full quality gate, workspace tests, and rustdoc -D warnings
+make ci-check   # Everything that CI runs for a pull request
 make docs       # Build workspace API documentation with warnings denied
 ```
+
+The checks need a few tools: `cargo install --locked typos-cli zizmor cargo-deny cargo-shear
+cargo-nextest`, [actionlint](https://github.com/rhysd/actionlint) and
+[ShellCheck](https://www.shellcheck.net). The pre-push hook runs `hygiene`, `deny`, `lint` and `docs`.
+The comparison with bcftools is skipped, with a message, if bcftools is not installed.
 
 Other targets in the `Makefile`:
 
@@ -30,7 +36,7 @@ For crate-scoped iteration, run `cargo test --locked -p <crate>` before running 
 In `warptile-catalog`, `warptile-analytics` and `warptile-io`, declare a new integration test file in
 `tests/all.rs`.
 
-CI runs `lint` and `test` for every pull request. Release-mode tests, `gs://` fault injection and the
+CI runs `hygiene` for every pull request, then `lint` and `test` if more than documentation changed. Release-mode tests, `gs://` fault injection and the
 Python wheel run only after the merge to `main`. When a change affects them, run `make release-check`
 before merging: it is the same command as in CI (needs `tabix`, Python 3 and network access for pip).
 
