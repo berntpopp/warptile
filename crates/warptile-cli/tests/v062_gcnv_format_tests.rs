@@ -148,10 +148,10 @@ fn run_gcnv_suite(profile: &str, bulk_load: bool) {
         "GENEA: 3 diploid samples (S4 ./. with CN=. stays missing)"
     );
 
-    let geneh = by_pos[&("chr4", "60007000")];
-    assert_eq!(geneh["AC"], "4", "GENEH: 0 + 1 + 2 + 1 = 4");
+    let multi_exon_del = by_pos[&("chr4", "60007000")];
+    assert_eq!(multi_exon_del["AC"], "4", "GENEH: 0 + 1 + 2 + 1 = 4");
     assert_eq!(
-        geneh["AN"], "8",
+        multi_exon_del["AN"], "8",
         "GENEH: single-digit autosomal GTs normalized to diploid (AN=8, not 4)"
     );
 
