@@ -57,7 +57,15 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
-          tool: cargo-deny,typos,actionlint,zizmor
+          tool: cargo-deny,typos,zizmor
+      # install-action does not offer actionlint.
+      - name: Install actionlint 1.7.12 (pinned sha256)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -sfLO https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum -c
+          tar -xzf actionlint_1.7.12_linux_amd64.tar.gz -C bin actionlint
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Workflow and spelling hygiene
         run: |
           typos
