@@ -169,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gone from the library. No store ever held their data.
 - **Smaller `warptile-catalog`**: `shard_staging`, the writers of window summary deltas and their types are gone from the
   library. No command called them. Stores that list such deltas are read as before.
+- **`make parity` compares every genotype** of a cohort export with its source after `bcftools norm -m -any`, also missing
+  and haploid ones, and prints the version of bcftools. Before, it compared only `AC` and `AN`.
 - **Benchmarks on equal terms**: the README compared a PCA on pruned alleles with `plink2` on all of them, and sizes of files
   with and without `INFO`. With the same pruning both tools are equally fast. `plink2` was missing for region exports.
 

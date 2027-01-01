@@ -38,6 +38,9 @@ statistics, on simulated traits.
 
 - Alleles with the same `POS` and `REF` share a record where the genotypes allow it, with the `ID` of the
   first. Which ones depends on the chosen samples; `--split-alleles` avoids this.
+- The store keeps one state of a person per position. A missing haploid call `.` becomes `./.`. Where a position
+  has several records and a person is haploid or half-called in only some of them, the called alleles stay
+  the same, but missing copies and their order can differ.
 - `INFO` has only the tags that Warptile computes. `FILTER` becomes `PASS` where the source had `.`, and contigs have
   no length. `GQ` is `.` where the source had none.
 - `plink2 --indep-pairwise` can keep other variants, because it depends on the order of variants at one

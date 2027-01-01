@@ -121,7 +121,7 @@ jobs:
       - name: Install bcftools
         if: matrix.target == 'test-cli'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends bcftools
-      - name: Compare allele counts with bcftools on synthetic VCFs
+      - name: Compare allele counts and genotypes with bcftools on synthetic VCFs
         if: matrix.target == 'test-cli'
         run: make parity-debug
 
