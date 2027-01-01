@@ -43,6 +43,7 @@ use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write};
+use crate::summary_tsv::frequency_text;
 use warptile_analytics::HaplotypeTrack;
 use warptile_io::meth_v2::{
     MethFileKind, MethV2Haplotype, MethV2ModKind, MethV2Reader, decode_legacy_v1_payload,
@@ -617,7 +618,7 @@ fn format_candidates_tsv(
             .map_or_else(|| ".".to_owned(), |p| p.saturating_add(1).to_string());
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
+            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
             c.rank,
             c.gene_symbol,
             meta.contigs.name_or_fallback(c.contig),
@@ -628,7 +629,7 @@ fn format_candidates_tsv(
             fmt_u8(c.mother_copies),
             c.internal_ac,
             c.internal_an,
-            c.internal_af,
+            frequency_text(c.internal_af),
             if c.clinvar_rescued { "yes" } else { "no" },
             fmt_f32(c.scores.alpha_missense),
             fmt_f32(c.scores.spliceai_ds_max),

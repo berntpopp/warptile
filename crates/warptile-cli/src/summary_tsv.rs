@@ -382,7 +382,7 @@ fn count_columns(counts: &SiteCounts) -> String {
     push_uint(&mut out, counts.ac);
     push_uint(&mut out, counts.an());
     // Formatting into a `String` cannot fail.
-    let _ = write!(out, "\t{:.6}", frequency(counts));
+    let _ = write!(out, "\t{}", frequency_text(frequency(counts)));
     push_uint(&mut out, counts.carrier_subjects);
     push_uint(&mut out, counts.hom_alt_subjects);
     if counts.hwe == [0; 3] {
@@ -406,6 +406,18 @@ fn frequency(counts: &SiteCounts) -> f64 {
         return 0.0;
     }
     count_to_f64(counts.ac) / count_to_f64(counts.an())
+}
+
+/// An allele frequency with six decimals, or as many more as six significant digits take, so that
+/// one copy in a large cohort is not written as zero.
+pub fn frequency_text(frequency: f64) -> String {
+    let mut decimals = 6_usize;
+    let mut limit = 0.1;
+    while frequency > 0.0 && frequency < limit {
+        decimals += 1;
+        limit /= 10.0;
+    }
+    format!("{frequency:.decimals$}")
 }
 
 /// Exact for every count below 2^53.

@@ -470,3 +470,31 @@ fn insertions_of_different_lengths_stay_apart_after_an_export() {
     store.run("export", &[&region[..], &["--output", &out]].concat());
     assert_eq!(lengths(&out), expected);
 }
+
+#[test]
+fn rare_allele_frequencies_keep_six_significant_digits() {
+    const SAMPLES: usize = 1_500;
+    let names: Vec<_> = (0..SAMPLES).map(|i| format!("s{i}")).collect();
+    let names = names.join("\t");
+    let calls = "\t0/0".repeat(SAMPLES - 1);
+    let store = Store::init(&["--plaintext"]);
+    let vcf = store.write(
+        "in.vcf",
+        &format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{names}\n\
+             chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1{calls}\n"
+        ),
+    );
+    store.run("ingest", &["--input", &vcf, "--bulk-load"]);
+    let [summary, prefix, sites, stats] =
+        ["summary.tsv", "qc", "sites.tsv", "stats.tsv"].map(|name| store.path(name));
+    store.run("query", &["--mode", "summary", "--out", &summary]);
+    store.run("qc", &["--out", &prefix, "--site-out", &sites]);
+    store.run("stats", &["--format", "tsv", "--out", &stats]);
+    // 1 / 3,000 had only three digits left with six decimals: 0.000333.
+    for path in [summary, sites, stats] {
+        let text = fs::read_to_string(&path).unwrap();
+        let fields = text.split(['\t', '\n']);
+        assert!(fields.clone().any(|c| c == "0.000333333"), "{path}: {text}");
+    }
+}

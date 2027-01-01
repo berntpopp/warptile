@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Large deletions in regions (#86)**: `in_bed(...)`, `--regions` and `--bed`
   still left out `<DEL>`, `<DUP>` and other symbolic alleles without notice if they started in an
   earlier `64 kb` window than the region.
+- **Rare allele frequencies**: `query --mode summary`, `qc --site-out`, `stats` and `diagnose` wrote frequencies
+  with six decimals, so that one copy among more than 2,000,000 became `0.000000`. They now have at
+  least six significant digits.
 - **Annotation of insertions (#86)**: of several `<INS>` with different lengths at one position, only the
   first got annotations. An input with `SVLEN` now goes to the insertion of this length, one without
   to all. Annotate again to add what is missing.

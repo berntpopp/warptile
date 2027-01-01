@@ -18,6 +18,7 @@ use crate::cmd_relatedness::name_of;
 use crate::region_set::RegionSet;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
+use crate::summary_tsv::frequency_text;
 
 /// Parsed genomic interval filter combining `--regions`, `--bed`, and optional `--exclude-bed`.
 #[derive(Debug, Default)]
@@ -487,7 +488,7 @@ fn push_summary_row(out: &mut String, section: &str, key: &str, samples: u64, s:
     let ts_tv = fmt_opt(s.ts_tv);
     let _ = writeln!(
         out,
-        "{section}\t{key}\t{samples}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ts_tv}\t{}\t{}\t{}\t{}\t{:.6}",
+        "{section}\t{key}\t{samples}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ts_tv}\t{}\t{}\t{}\t{}\t{}",
         s.records,
         s.snvs,
         s.indels,
@@ -503,7 +504,7 @@ fn push_summary_row(out: &mut String, section: &str, key: &str, samples: u64, s:
         s.doubletons,
         s.total_ac,
         s.total_an,
-        s.mean_af
+        frequency_text(s.mean_af)
     );
 }
 
