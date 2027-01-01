@@ -134,6 +134,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`callsets`** and `callsets --compare` show a CNV or SV callset with the `--modality` it was stored with, `sv-rd` or
   `sv-sr`. They showed `srs-wes`.
+- **Faster `sql`**: `variants` takes its counts from the stored window summaries, as `stats` does, and
+  reads a whole window at once where they do not apply, as `genotypes` always does now. Before, both
+  evaluated one allele at a time. Only the selected columns are computed. `tiles_decoded` in
+  `--format json` is `0` for windows with a summary.
 - **Faster `gwas`, `pca` and `ld`**: windows with spanning deletions are told apart before their
   callability is read.
 - **Faster `qc`**: it skips homozygous reference genotypes and counts kinship on all threads.

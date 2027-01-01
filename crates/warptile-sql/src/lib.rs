@@ -23,6 +23,7 @@ mod provider_variants;
 mod pushdown;
 mod store_ctx;
 mod stream_exec;
+mod window_table;
 
 use std::sync::Arc;
 

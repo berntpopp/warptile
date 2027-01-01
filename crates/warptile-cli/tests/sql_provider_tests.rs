@@ -161,8 +161,8 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(m1.windows_total, 3);
     assert_eq!(m1.windows_pruned_region, 2);
     assert_eq!(
-        m1.tiles_decoded, 1,
-        "only the 1 matching window tile should decode"
+        m1.tiles_decoded, 0,
+        "the stored summary of the window has the counts"
     );
 
     // 2. Consequence-bitmap pushdown: query ONLY loss_of_function -> prunes 2 windows via
@@ -183,7 +183,7 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(rows[0]["hom_alt_subjects"], 1);
     let m2 = session.metrics();
     assert_eq!(m2.windows_pruned_consequence, 2);
-    assert_eq!(m2.tiles_decoded, 1);
+    assert_eq!(m2.tiles_decoded, 0);
 
     // 3. `annotations` table reads ONLY .wtl.ann (`0` .wtl tile decodes!).
     session.reset_metrics();
@@ -244,7 +244,7 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     let lof_rows = warptile_sql::format_batches_json(&lof_eq).unwrap();
     assert_eq!(lof_rows.len(), 1);
     assert_eq!(lof_rows[0]["pos_1based"], 200_001);
-    assert_eq!(session.metrics().tiles_decoded, 1);
+    assert_eq!(session.metrics().tiles_decoded, 0);
 
     let neq = session
         .execute_sql(

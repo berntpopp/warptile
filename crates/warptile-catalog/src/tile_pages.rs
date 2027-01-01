@@ -56,7 +56,8 @@ impl WindowPageId {
     }
 
     /// First and last window of the page.
-    pub(crate) fn windows(self) -> (WindowId, WindowId) {
+    #[must_use]
+    pub fn windows(self) -> (WindowId, WindowId) {
         let first = self.windows << WINDOWS_SHIFT;
         let window = |window_idx| WindowId {
             contig: self.contig,
