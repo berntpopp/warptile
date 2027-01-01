@@ -305,3 +305,23 @@ fn erasures_and_cnv_changes_in_any_order_leave_the_calls_of_the_others() {
         assert_eq!(all_an(&store, &exome), all_an(&fresh, &exome), "{context}");
     }
 }
+
+/// Two callsets in one slot cannot change in one step, which must show before anything is written.
+#[test]
+fn a_label_of_an_exome_and_a_cnv_callset_is_refused_at_once() {
+    let store = Store::init(&["--plaintext"]);
+    for (modality, pos) in [("srs-wes", 100), ("sv-rd", 900)] {
+        let of = ["--subject-id", "1", "--modality", modality];
+        ingest(&store, &one_site_vcf("ann", pos), &of);
+        let kept = [&of[..], &["--keep-current", "--label", "new"]].concat();
+        ingest(&store, &one_site_vcf("ann", pos + 1), &kept);
+    }
+    let error = store.fail("callsets", &["--use-label", "new"]);
+    assert!(error.contains("--use"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    let record = store.path("store/warptile_meta/pending_erasure.bin");
+    assert!(!Path::new(&record).exists());
+    for id in ["2", "4"] {
+        store.run("callsets", &["--use", id]);
+    }
+}

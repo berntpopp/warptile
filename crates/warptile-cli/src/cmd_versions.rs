@@ -331,8 +331,10 @@ fn targets(
             && (desc.status == CallsetStatus::Active || desc.status.is_set_aside());
         if usable
             && (wanted.is_empty() || wanted.contains(&desc.subject.0))
-            && let Some(slot) = slot(engine, id)
+            && let Some((subject, modality, kind, _)) = slot(engine, id)
         {
+            // Callsets of several domains in one slot cannot change at once either.
+            let slot = (subject, modality, kind);
             by_slot.entry(slot).or_default().push((id, desc.status));
         }
     }
