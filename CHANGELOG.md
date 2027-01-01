@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not be told apart, and became one allele when the file was imported.
 - **`replace` in `locus-bcf` and `locus-gt` stores** dropped symbolic alleles without carriers although
   other samples are called for them.
+- **A running Beacon** kept counting erased people until a restart, except for V9 stores, and failed after
+  `compact` and `cleanup`. It now reopens every kind of store after a change.
 
 ### Changed
 

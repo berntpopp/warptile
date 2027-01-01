@@ -135,20 +135,21 @@ impl WarptileEngine {
     /// Checks the latest committed manifest sequence in KV without hydrating partitions (`H6`).
     ///
     /// # Errors
-    /// Returns KV or manifest decoding errors.
+    /// Returns KV errors.
     pub async fn latest_manifest_seq(&self) -> Result<Option<SnapshotSeq>, CoreError> {
-        Ok(self.manifests.load_latest().await?.map(|s| s.seq))
+        self.manifests.latest_seq().await
     }
 
-    /// Reopens a fresh root engine with the same storage, KV, config, and cryptor (`H6`).
+    /// Reopens a fresh read-only root engine, lazy or not, with the same storage, KV, config, and
+    /// cryptor (`H6`).
     ///
-    /// Used by long-running lazy services (e.g., Beacon v2) to reload cleanly after commits,
+    /// Used by long-running services (e.g., Beacon v2) to reload cleanly after commits,
     /// GDPR erasures, or page cleanups supersede the previous snapshot.
     ///
     /// # Errors
     /// Returns storage, KV, or decoding errors.
     pub async fn reopen_lazy_root(&self) -> Result<Self, CoreError> {
-        let mut fresh = Self::open_existing_with(
+        let mut fresh = Self::open_readonly(
             Arc::clone(&self.store),
             self.manifests.kv().clone(),
             self.config.clone(),

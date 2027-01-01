@@ -333,15 +333,15 @@ impl BeaconService {
         self.build_individuals_response(gran, authorized_subjects, t0)
     }
 
-    /// Async version of [`Self::handle_individuals`] supporting V9 `lazy_directory: true` engines
-    /// with automatic manifest-change invalidation and zero tile/callset/pack shard reads (`#29`).
+    /// Async version of [`Self::handle_individuals`] that also supports V9 `lazy_directory: true`
+    /// engines (`#29`) and reopens the store when a newer manifest was committed.
     pub async fn handle_individuals_async(
         &self,
         bearer_token: Option<&str>,
         duo_codes: Option<&str>,
         requested_granularity: Option<BeaconGranularity>,
     ) -> BeaconHttpResponse {
-        if !self.engine.is_lazy_readonly() || self.config.consent_registry.is_some() {
+        if self.config.consent_registry.is_some() {
             return self.handle_individuals(bearer_token, duo_codes, requested_granularity);
         }
         let t0 = Instant::now();
@@ -421,9 +421,6 @@ impl BeaconService {
         query: &BeaconVariantQuery,
         bearer_token: Option<&str>,
     ) -> BeaconHttpResponse {
-        if !self.engine.is_lazy_readonly() {
-            return self.handle_g_variants(query, bearer_token);
-        }
         // M1: enforce auth/access and validate assembly/contig/bases BEFORE touching cache or I/O!
         let access = match self.resolve_access(bearer_token, query.duo_codes.as_deref()) {
             Ok(a) => a,
