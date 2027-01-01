@@ -42,6 +42,11 @@ warptile inspect --store /data/cohort.wt
 | `locus-bcf` | Cohort tiles (`.wtl`) and call details (`.wtl.col`) | — | Cohort analyses needing `GQ` without per-sample export. Keeps `0/0` calls with at least 2 alternate reads. |
 | `locus-gt` | Cohort tiles (`.wtl`) only | — | GWAS, PRS, and PCA from genotypes alone. `GQ` is not stored, so `--min-gq` is unavailable. |
 
+An export of one callset (`--callset-id`) from a `lossless` capsule imported without `--bulk-load` has the
+header, `QUAL`, `FILTER`, `INFO` and sample values of the source. The `FORMAT` fields can be in another
+order, and one without any value is left out. Reference blocks of gVCF files keep `GQ` and `MIN_DP`, but not the `REF` base (`N`), `DP` and
+`PL`, so keep the source gVCF if you will call genotypes jointly.
+
 ### Coordinate systems (`--coord-system`)
 
 A store holds a single coordinate system, fixed by `init --coord-system` or the first ingest

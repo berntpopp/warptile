@@ -442,7 +442,8 @@ impl StatsSummary {
     }
 }
 
-/// Per-sample statistics row (`warptile stats --by-sample`, `bcftools stats` PSC parity).
+/// Per-sample statistics row (`warptile stats --by-sample`). Missing calls, `Ts` and `Tv` match `PSC`
+/// of `bcftools stats`; the other counts are per `ALT` allele of any class.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsSampleRow {
     /// Subject identifier.

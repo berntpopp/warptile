@@ -42,7 +42,9 @@ on `chrX`.
 test; Firth regression follows when `P < 0.05` or when there are fewer than 10 cases or controls per
 predictor.
 
-- `BETA` and `SE` match `plink2 --glm firth`; `P` is from the penalized likelihood ratio.
+- Where `TEST` is `FIRTH`, `BETA` and `SE` match `plink2 --glm firth`; `P` is from the penalized
+  likelihood ratio. Where it is `SCORE`, they are one-step estimates from the score test, which differ
+  from those of a fitted model.
 - `FIRTH_APPROX` marks tests that kept covariate effects fixed. This applies at `P >= 0.1` with
   fewer than 10 cases or controls per predictor and at least 1,000 samples; `--exact-firth` turns
   it off.

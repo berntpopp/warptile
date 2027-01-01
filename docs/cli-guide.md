@@ -78,8 +78,15 @@ Note that `gene-test --regions` takes a BED file path rather than a `chr:start-e
 
 ### Filtered variant counts (`warptile stats`)
 
-Counts variants by cohort, contig, sample group, consequence, or sample. Per-sample counts match
-`bcftools stats`.
+Counts variants by cohort, contig, sample group, consequence, or sample. Per-sample `N_MISSING`,
+`N_TS` and `N_TV` match the `PSC` lines of `bcftools stats`. The others count each `ALT` allele by itself
+and differ by definition:
+
+- `N_HOM_REF`, `N_HET`, `N_HOM_ALT` and `HET_HOM` cover all alleles. In `PSC`, het and hom-alt calls
+  are only those of SNVs.
+- `N_INDEL` leaves out changes of 50 bases or more, which are in `N_SV`.
+- `N_SINGLETONS` counts alleles with `AC = 1`, `PSC` records with one non-reference person, who can
+  be homozygous.
 
 ```bash
 warptile stats --store "$STORE" --regions chr1:1-50000000 --consequence lof,missense \
@@ -234,7 +241,7 @@ only on success. Cohort `vcf`/`bcf` exports write `GT` (and carrier `GQ`, no `DP
 | --- | --- | --- |
 | Phase (`\|` vs `/`) and allele order | Preserved (`PS`/`PGT`/`PID` appear in `--callset-id` exports) | Preserved on heterozygous calls |
 | Half-calls (`./1`) | Kept | Converted to missing |
-| `FILTER` | `PASS` if any carrier passed, `WARP_NONPASS` if none did, `.` without carriers | Same in `.pvar` |
+| `FILTER` (`vcf`, `bcf`) | `PASS` if all carriers passed, `WARP_NONPASS` if at least one did not, `.` without carriers | Not written, nor in `vcz` |
 
 ## Structural variants (SNV+SV ingest and SV-QTL)
 
