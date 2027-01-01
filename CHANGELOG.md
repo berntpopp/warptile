@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted, set aside and exchanged alone in `clinical-dual` and `biobank-dual` stores, also in existing ones. In
   `locus-bcf` and `locus-gt` stores this is still refused, and the message names the way out.
   Deleting or replacing one of two such callsets with `--partition somatic` removed the calls of both.
+- **Memory of `sql`**: a query holds at most half of the free memory. Before, it had no limit. Large sorts and
+  groupings of plaintext stores continue in temporary files in `$TMPDIR` that only the owner can read. For
+  encrypted stores nothing is written there, and a query above the limit fails and names it. `tsv` and
+  `json` without `--out`, and `json` with it, are written while the rows arrive instead of at the end. In
+  `json`, `rows` now comes first, with one row per line.
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
   Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
   change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome

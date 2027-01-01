@@ -127,6 +127,15 @@ Run read-only Apache DataFusion SQL on four tables (`variants`, `annotations`, `
 `genotypes`). Filters on position or consequence reduce the data read. Statements that modify data
 or settings (DDL, DML, `COPY`, `SET`) are disabled.
 
+A query holds at most half of the free memory. For plaintext stores, larger sorts and groupings continue
+in temporary files in `$TMPDIR`, which only you can read. They are removed in the end, but stay if the
+process is killed. **Encrypted stores never write them**, so that no decrypted genotypes reach the disk:
+a query above the limit fails and names the limit. Select a smaller region, fewer people or fewer
+columns, or leave out `ORDER BY`. Large joins can fail in the same way for every store.
+
+All formats are written while the rows arrive, so a query that fails halfway has already written some to
+standard output.
+
 > **SQL does not see VEP or SnpEff annotations.** `annotations` and `variants.consequence` contain
 > only classes added with `warptile annotate --consequence` (not `.wann` layers from `--vep` or
 > `--input`, nor local score sidecars from `diagnose --index-scores`). Without those tags, a filter
@@ -150,7 +159,7 @@ Table columns:
   `dosage`, `hom_alt`, `modality`.
 
 Supported `--format` values: `tsv` (default), `json`, `parquet`, `arrow-ipc`. In `tsv`, tabs and line breaks
-inside a value are written as `\t`, `\n` and `\r`.
+inside a value are written as `\t`, `\n` and `\r`. In `json`, `rows` is the first key.
 
 ## Annotation (`warptile annotate`)
 

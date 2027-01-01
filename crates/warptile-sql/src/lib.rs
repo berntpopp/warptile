@@ -29,8 +29,14 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use datafusion::common::human_readable_size;
+use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::prelude::{SQLOptions, SessionContext};
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use warptile_analytics::half_of_free_memory;
 use warptile_core::CoreError;
 
 pub use provider_genotypes::GenotypesTableProvider;
@@ -55,10 +61,55 @@ fn readonly_sql_options() -> SQLOptions {
         .with_allow_statements(false)
 }
 
+/// Memory of a session. Large sorts and groupings of a plaintext store continue in temporary files
+/// that only the owner can read; those of an encrypted store never leave the memory.
+#[derive(Clone, Copy)]
+struct MemoryLimit {
+    bytes: usize,
+    encrypted: bool,
+}
+
+impl MemoryLimit {
+    fn context(self) -> Result<SessionContext, CoreError> {
+        let mode = if self.encrypted {
+            DiskManagerMode::Disabled
+        } else {
+            DiskManagerMode::OsTmpDirectory
+        };
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(self.bytes)))
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(mode))
+            .build_arc()
+            .map_err(|e| CoreError::Codec(format!("limit SQL memory: {e}")))?;
+        let config = SessionConfig::new();
+        Ok(SessionContext::new_with_config_rt(config, runtime))
+    }
+
+    /// Error of a query, which tells what to do if the memory was not enough.
+    fn error(self, what: &str, e: &DataFusionError) -> CoreError {
+        let root = e.find_root();
+        if !matches!(root, DataFusionError::ResourcesExhausted(_)) {
+            return CoreError::Codec(format!("{what}: {e}"));
+        }
+        let limit = human_readable_size(self.bytes);
+        let reason = if self.encrypted {
+            " The store is encrypted, so the query cannot continue in temporary files."
+        } else {
+            ""
+        };
+        CoreError::Codec(format!(
+            "{what}: the query needs more than its memory limit of {limit} (half of the free \
+             memory).{reason} Select a smaller region, fewer people or fewer columns, leave out \
+             ORDER BY, or free more memory. {root}"
+        ))
+    }
+}
+
 /// Streaming cursor over `DataFusion` SQL output [`RecordBatch`]es (`M-8`).
 pub struct SqlBatchStream {
     schema: SchemaRef,
     inner: SendableRecordBatchStream,
+    memory: MemoryLimit,
 }
 
 impl SqlBatchStream {
@@ -72,13 +123,14 @@ impl SqlBatchStream {
     pub async fn next_batch(&mut self) -> Option<Result<RecordBatch, CoreError>> {
         std::future::poll_fn(|cx| futures_core::Stream::poll_next(self.inner.as_mut(), cx))
             .await
-            .map(|res| res.map_err(|e| CoreError::Codec(format!("SQL stream error: {e}"))))
+            .map(|res| res.map_err(|e| self.memory.error("SQL stream error", &e)))
     }
 }
 
 /// `DataFusion` SQL query session backed by an opened Warptile store.
 pub struct WarptileSqlSession {
     ctx: SessionContext,
+    memory: MemoryLimit,
     store: Arc<SqlStoreContext>,
 }
 
@@ -99,7 +151,18 @@ impl WarptileSqlSession {
     /// # Errors
     /// Returns [`CoreError::Codec`] if table registration fails.
     pub fn from_context(store: Arc<SqlStoreContext>) -> Result<Self, CoreError> {
-        let ctx = SessionContext::new();
+        let limit = usize::try_from(half_of_free_memory()).unwrap_or(usize::MAX);
+        Self::with_memory_limit(store, limit)
+    }
+
+    /// Like [`Self::from_context`], with a limit of `bytes` instead of half of the free memory.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Codec`] if table registration fails.
+    pub fn with_memory_limit(store: Arc<SqlStoreContext>, bytes: usize) -> Result<Self, CoreError> {
+        let encrypted = store.keyring().is_some();
+        let memory = MemoryLimit { bytes, encrypted };
+        let ctx = memory.context()?;
         let register = |name: &str, provider: Arc<dyn datafusion::catalog::TableProvider>| {
             ctx.register_table(name, provider)
                 .map_err(|e| CoreError::Codec(format!("register SQL table {name}: {e}")))?;
@@ -131,7 +194,7 @@ impl WarptileSqlSession {
             store.meta_dir().map(std::path::Path::to_path_buf),
             store.keyring().cloned(),
         )?;
-        Ok(Self { ctx, store })
+        Ok(Self { ctx, memory, store })
     }
 
     /// Executes a read-only SQL query and returns a lazy [`SqlBatchStream`] (constant RAM for
@@ -151,8 +214,13 @@ impl WarptileSqlSession {
         let inner = df
             .execute_stream()
             .await
-            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
-        Ok(SqlBatchStream { schema, inner })
+            .map_err(|e| self.memory.error("SQL execution failed", &e))?;
+        let memory = self.memory;
+        Ok(SqlBatchStream {
+            schema,
+            inner,
+            memory,
+        })
     }
 
     /// Executes a read-only SQL query against the registered Warptile tables and returns the
@@ -177,7 +245,7 @@ impl WarptileSqlSession {
         let batches = df
             .collect()
             .await
-            .map_err(|e| CoreError::Codec(format!("SQL execution failed: {e}")))?;
+            .map_err(|e| self.memory.error("SQL execution failed", &e))?;
         Ok((schema, batches))
     }
 
