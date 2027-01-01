@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--bgen-alleles ref-last`.
 - **`replace`** ignored the `--max-spanning-del-bp` with which the callset was imported, so that the same file
   changed `*` alleles, `AN` and `AF` of other people. Imports now record the limit.
+- **Cut-off VCF lines**: in files with one sample, a line without its sample column was stored as `./.`. Ingest now
+  refuses it, as in files with more samples.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

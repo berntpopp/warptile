@@ -412,7 +412,7 @@ fn finish_line<'a>(
         if (is_columnar || has_one_field)
             && let Some(list) = match (columns, sample_tail) {
                 (Some(columns), _) => columns.list_genotypes(expected, site.alts.len()),
-                (None, tail) => list_genotypes(tail.unwrap_or(""), expected, site.alts.len()),
+                (None, tail) => tail.and_then(|t| list_genotypes(t, expected, site.alts.len())),
             }
             .filter(is_listable)
         {

@@ -45,6 +45,21 @@ fn exported(store: &Store, args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn a_line_without_its_sample_column_is_refused() {
+    let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+    for (samples, count) in [("\ta", 1), ("\ta\tb", 2)] {
+        for flags in [&[][..], &["--bulk-load"]] {
+            let store = Store::init(&["--plaintext"]);
+            let text = format!("{HEADER}{columns}{samples}\nchr1\t200\t.\tA\tG\t.\t.\t.\tGT\n");
+            let input = store.write("cut.vcf", &text);
+            let error = store.fail("ingest", &[&["--input", &input], flags].concat());
+            let expected = format!("0 sample columns, but the header names {count}");
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+}
+
+#[test]
 fn a_quality_of_zero_is_not_a_missing_one() {
     // Calls in groups of six; the first line has more than 512 carriers, the second one few.
     let calls = |carrier: usize| {
