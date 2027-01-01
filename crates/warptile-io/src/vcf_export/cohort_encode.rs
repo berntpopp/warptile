@@ -85,18 +85,13 @@ fn to_f64(v: u64) -> f64 {
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
-fn frequencies(counts: &Counts) -> Vec<f32> {
+/// `None` without called alleles.
+fn frequencies(counts: &Counts) -> Vec<Option<f32>> {
     let an = to_f64(counts.an);
     counts
         .alts
         .iter()
-        .map(|&(ac, _)| {
-            if counts.an == 0 {
-                0.0
-            } else {
-                crate::vcf_tags::f64_to_f32(to_f64(ac) / an)
-            }
-        })
+        .map(|&(ac, _)| (counts.an > 0).then(|| crate::vcf_tags::f64_to_f32(to_f64(ac) / an)))
         .collect()
 }
 
@@ -134,7 +129,11 @@ pub(super) fn encode_text(record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
         counts.an.saturating_sub(counts.star),
         counts.star,
         join(counts.alts.iter().map(|(_, hom)| hom.to_string())),
-        join(frequencies(counts).iter().map(ToString::to_string)),
+        join(
+            frequencies(counts)
+                .iter()
+                .map(|f| f.map_or(".".to_owned(), |f| f.to_string()))
+        ),
     );
     if let Some(end) = record.end {
         let _ = write!(line, ";END={end}");
@@ -193,7 +192,7 @@ const BCF_INT16: u8 = 2;
 const BCF_INT32: u8 = 3;
 const BCF_FLOAT: u8 = 5;
 const BCF_CHAR: u8 = 7;
-const QUAL_MISSING: u32 = 0x7F80_0001;
+const FLOAT_MISSING: u32 = 0x7F80_0001;
 
 fn overflow(context: &'static str) -> CoreError {
     CoreError::IntegerOverflow { context }
@@ -280,7 +279,7 @@ fn write_bcf_shared(
     out.extend_from_slice(&contig.to_le_bytes());
     out.extend_from_slice(&pos.to_le_bytes());
     out.extend_from_slice(&rlen.to_le_bytes());
-    out.extend_from_slice(&QUAL_MISSING.to_le_bytes());
+    out.extend_from_slice(&FLOAT_MISSING.to_le_bytes());
     let n_info = 6_u32
         .saturating_add(u32::from(record.end.is_some()))
         .saturating_add(u32::from(record.svlen.is_some()));
@@ -317,7 +316,8 @@ fn write_bcf_shared(
     put_ints(out, &[Key::Af as i32])?;
     let freqs = frequencies(counts);
     put_descriptor(out, freqs.len(), BCF_FLOAT)?;
-    out.extend(freqs.iter().flat_map(|f| f.to_le_bytes()));
+    let bits = freqs.iter().map(|f| f.map_or(FLOAT_MISSING, f32::to_bits));
+    out.extend(bits.flat_map(u32::to_le_bytes));
     if let Some(end) = record.end {
         put_info(out, Key::End, &[u64::from(end)])?;
     }

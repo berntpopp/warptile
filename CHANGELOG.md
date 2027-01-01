@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cohort `vcf` and `bcf` headers** have the contig lengths of GRCh38, GRCh37 and T2T-CHM13 stores. They are
   left out if the assembly is only assumed: no `--coord-system` names another one than GRCh38 and no header of the
   input confirms it, or if a header has other lengths.
+- **`AF` in cohort `vcf` and `bcf` exports** is `.` and no longer `0` if nobody is called (`AN=0`).
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

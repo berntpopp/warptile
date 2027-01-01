@@ -246,3 +246,18 @@ fn the_header_has_the_contig_lengths_of_a_known_assembly() {
         assert_eq!(header(&sites, ParIntervals::grch38()), expected);
     }
 }
+
+#[test]
+fn a_site_without_calls_has_no_frequency() {
+    let sites = [site(ContigId(1), 99, b"A", b"C")];
+    let export = |format| without_calls(&sites, format, ParIntervals::grch38());
+    let text = String::from_utf8(export(CohortVcfFormat::Vcf)).unwrap();
+    assert!(
+        text.contains("\tAC=0;AN=0;AN_NON_STAR=0;STAR_AC=0;HOM_ALT=0;AF=.\t"),
+        "{text}"
+    );
+    // One float with the code of a missing value.
+    let missing = [0x15, 0x01, 0x00, 0x80, 0x7f];
+    let raw = export(CohortVcfFormat::Bcf);
+    assert!(raw.windows(missing.len()).any(|w| w == missing), "{raw:x?}");
+}
