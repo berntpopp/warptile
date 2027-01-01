@@ -64,6 +64,10 @@ treats sites missing from a variant-only store (zero reference blocks) as `0/0`,
 | `--pos`, `--start`, `--end` | 0-based (`[start, end)` half-open) | `query`, `an`, `annotate` |
 | `--regions chr:start-end` | 1-based inclusive (as in `bcftools -r`) | `export`, `ingest`, `stats`, `qc`, `pca` |
 
+`query --mode summary --start --end` lists the alleles whose `POS` is in the range, so that adjacent ranges count none
+twice. `--regions` takes all that overlap it, like `bcftools view -r`, also a `<DEL>` that starts before. For a summary
+of these, leave out `--start` and `--end` and give a BED file: `--where 'in_bed(@region.bed)'`.
+
 Note that `gene-test --regions` takes a BED file path rather than a `chr:start-end` string.
 
 ### `query` and `an`
@@ -238,6 +242,9 @@ this with `--write-index auto|tbi|csi|none` or `--no-index`. Output files are re
 only on success. Cohort `vcf`/`bcf` exports write `GT` (and carrier `GQ`, no `DP`) over selected
 `--samples`. Alleles that share `POS` and `REF` become one record where the genotypes of these samples
 allow it, so the records can differ between two selections; `--split-alleles` writes one per allele.
+
+These exports are `VCFv4.5`, which `vcftools` refuses (it reads up to `4.2`). For `vcftools`, change the first line:
+`warptile export ... --output - | sed '1s/VCFv4.5/VCFv4.2/' | vcftools --vcf - ...`.
 
 | Detail | `vcf`, `bcf`, `vcz` | `pgen` |
 | --- | --- | --- |

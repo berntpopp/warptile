@@ -45,7 +45,8 @@ warptile inspect --store /data/cohort.wt
 An export of one callset (`--callset-id`) from a `lossless` capsule imported without `--bulk-load` has the
 header, `QUAL`, `FILTER`, `INFO` and sample values of the source. The `FORMAT` fields can be in another
 order, and one without any value is left out. Reference blocks of gVCF files keep `GQ` and `MIN_DP`, but not the `REF` base (`N`), `DP` and
-`PL`, so keep the source gVCF if you will call genotypes jointly.
+`PL`, so keep the source gVCF if you will call genotypes jointly. `--bulk-load` also joins blocks, which changes their `GQ`
+and `END`.
 
 ### Coordinate systems (`--coord-system`)
 

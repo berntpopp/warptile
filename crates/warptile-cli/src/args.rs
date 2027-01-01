@@ -335,7 +335,8 @@ pub struct QueryArgs {
     /// Zero-based genomic position (for `carriers` and `witnesses`).
     #[arg(long, default_value_t = 0)]
     pub pos: u32,
-    /// Inclusive 0-based start for `consequence` and `summary` range queries.
+    /// Inclusive 0-based start for `consequence` and `summary` range queries. `summary` lists alleles
+    /// whose `POS` is in the range, also of deletions; `--where 'in_bed(@region.bed)'` and `export --regions` take all that overlap it.
     #[arg(long, default_value_t = 0)]
     pub start: u32,
     /// Exclusive 0-based end for `consequence` and `summary` range queries.
