@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster `gwas`, `pca` and `ld`**: windows with spanning deletions are told apart before their
+  callability is read.
 - **CI builds once per profile**: `lint`, `test-libs`, `test-cli` and `release` replace eleven jobs that
   mostly compiled the same crates again. `release` (release-mode tests, `gs://` fault injection, Python
   wheel) runs on pushes to `main` and on demand, no longer on pull requests; `make release-check` runs
