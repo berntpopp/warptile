@@ -510,6 +510,9 @@ first bytes of the elements come first, then all second bytes, and so on.
    `modality: u8 | allele_uid: 64 B | count: u32 | gflags: u8 | [gq: u8 if 0x01]`.
    `gflags`: `0x01` all calls share `gq`, `0x02` all heterozygous, `0x04` all
    homozygous ALT.
+   A call without an entry has the `GQ` of its site plane, which is `0` if the plane is a common
+   one, and is homozygous if the plane has two copies. Writers up to 0.6.2 list all calls of
+   common planes, later ones only those that differ.
 3. `total_calls × u16` shuffled `local` deltas; each group starts again from `0`.
 4. `u32-len` bytes of `gq`, one per call of the groups without `0x01`.
 5. `u32-len` homozygous bits of the groups without `0x02` and `0x04`: bit `i % 8` of

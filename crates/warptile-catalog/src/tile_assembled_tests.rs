@@ -390,3 +390,71 @@ fn parts_look_like_their_union() {
         assert_eq!(view.decode().unwrap(), union.view.decode().unwrap());
     }
 }
+
+/// The calls of `ids` for one allele, with a `GQ` of 37 if `has_gq` says so.
+fn calls_of(ids: std::ops::Range<u16>, has_gq: impl Fn(u16) -> bool) -> Vec<Fact> {
+    let call = |local: u16| {
+        let two = local.is_multiple_of(5);
+        Fact::Call(CallFact {
+            allele_uid: allele(START + 9, 1, b"C"),
+            subject: GlobalSubjectId::from_stripe_and_local(STRIPE, LocalSubjectId(local)),
+            modality: ModalitySlot::SrsWgs,
+            slot: SlotKind::Germline,
+            dosage: 1 + u8::from(two),
+            // As of a haploid call, which the tile does not tell from `0/1`.
+            hom: two || local == 1,
+            phased: false,
+            written_first: false,
+            pass: true,
+            gq: if has_gq(local) { 37 } else { 0 },
+            zero_gq: local == 2,
+            somatic: false,
+            somatic_vaf: None,
+            heteroplasmy: None,
+        })
+    };
+    ids.map(call).collect()
+}
+
+/// Around the number of carriers from which the tile itself has no `GQ`.
+#[test]
+fn sidecar_has_only_calls_that_the_tile_does_not_tell() {
+    let opts = TileBuildOptions::default();
+    let key = (ModalitySlot::SrsWgs, allele(START + 9, 1, b"C"));
+    let some = |local: u16| local % 7 == 3;
+    for carriers in [511, 512, 513] {
+        let without = encoded(&calls_of(0..carriers, |_| false), opts);
+        let aux = without.aux_data.as_ref().unwrap();
+        assert_eq!(aux.exact_call_attrs[&key], [(1, 0, true)], "{carriers}");
+
+        let all = calls_of(0..carriers, some);
+        let at_once = encoded(&all, opts);
+        let kept = &at_once.aux_data.as_ref().unwrap().exact_call_attrs[&key];
+        assert!(kept.iter().all(|(local, ..)| some(*local) || *local == 1));
+        let facts = facts_in(&at_once);
+        assert!(all.iter().all(|f| facts.contains_key(f)), "{carriers}");
+
+        // One more person; the sidecar of older versions lists every call.
+        let first = encoded(&calls_of(0..carriers - 1, some), opts);
+        let last = calls_of(carriers - 1..carriers, some);
+        for is_old in [false, true] {
+            let mut stored = cached(&first);
+            if is_old && carriers > 512 {
+                let mut aux = TileAuxData::clone(stored.aux.as_ref().unwrap());
+                for local in (0..carriers - 1).filter(|l| !some(*l) && *l != 1) {
+                    aux.insert_exact_call_attr(key.0, key.1, local, 0, local.is_multiple_of(5));
+                }
+                assert_eq!(aux.exact_call_attrs[&key].len(), usize::from(carriers - 1));
+                stored.aux = Some(Arc::new(aux));
+            }
+            let stored = AssembledTile::of_stored(stored, &everybody(), true);
+            let last = assemble_tile(WINDOW, STRIPE, None, &last, opts).unwrap();
+            let united = stored.unwrap().unwrap().unite(last).unwrap();
+            let united = united.encode(3).unwrap();
+            assert!(facts_in(&united) == facts, "{carriers} {is_old}");
+            if !is_old {
+                assert_eq!(united.aux_data, at_once.aux_data, "{carriers}");
+            }
+        }
+    }
+}
