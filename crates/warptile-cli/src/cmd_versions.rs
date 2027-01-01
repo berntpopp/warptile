@@ -9,7 +9,7 @@ use warptile_catalog::{CallsetDescriptor, CallsetStatus, ChangeReceipt, SlotKind
 use warptile_core::{CallsetDomain, CallsetId, CoreError, GlobalSubjectId, ModalitySlot};
 use warptile_io::CohortVariantSite;
 
-use crate::args::technology_name;
+use crate::args::callset_technology;
 use crate::args_catalog::CallsetsArgs;
 use crate::cleanup;
 use crate::cmd_coverage::subjects_named;
@@ -294,10 +294,7 @@ fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Map<Str
         ("callset_id", json!(id.0)),
         ("subject_id", json!(desc.as_ref().map(|c| c.subject.0))),
         ("sample_name", json!(sample.map(Sample::name))),
-        (
-            "technology",
-            json!(desc.map(|c| technology_name(c.modality))),
-        ),
+        ("technology", json!(desc.map(|c| callset_technology(&c)))),
     ];
     fields.map(|(k, v)| (k.to_owned(), v)).into_iter().collect()
 }

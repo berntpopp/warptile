@@ -206,3 +206,17 @@ fn a_deletion_beside_another_callset_survives_every_crash() {
         }
     }
 }
+
+#[test]
+fn the_list_names_the_kind_of_callset() {
+    let exome = common::one_site_vcf("ann", 99);
+    let store = store_of(
+        &["--plaintext"],
+        &[],
+        &[(&exome, WES), (&exome, CNV), (&exome, "sv-sr")],
+    );
+    let listed = store.run("callsets", &["--json"]);
+    let rows = listed["callsets"].as_array().unwrap().iter();
+    let names: Vec<_> = rows.map(|r| r["technology"].as_str().unwrap()).collect();
+    assert_eq!(names, [WES, CNV, "sv-sr"]);
+}

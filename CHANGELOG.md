@@ -80,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`callsets`** and `callsets --compare` show a CNV or SV callset with the `--modality` it was stored with, `sv-rd` or
+  `sv-sr`. They showed `srs-wes`.
 - **Faster `gwas`, `pca` and `ld`**: windows with spanning deletions are told apart before their
   callability is read.
 - **Faster `qc`**: it skips homozygous reference genotypes and counts kinship on all threads.
