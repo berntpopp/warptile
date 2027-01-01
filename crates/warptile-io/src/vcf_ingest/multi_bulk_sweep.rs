@@ -34,6 +34,8 @@ use crate::vcf_export::CohortVariantSite;
 pub(super) const MIN_MULTI_CHUNK_WINDOWS: u32 = 1;
 pub(super) const MAX_MULTI_CHUNK_WINDOWS: u32 = 256;
 pub(super) const MIN_MULTI_OPEN_RECORDS: usize = 64_000;
+/// Records that a genome has in a window, about.
+const RECORDS_PER_WINDOW: usize = 128;
 /// Cap on total un-deduplicated sites retained across wave cursors before an incremental parallel
 /// merge flushes & deduplicates them (#65.2 / B-H4).
 const MAX_RETAINED_SITES: usize = 2_000_000;
@@ -335,6 +337,15 @@ fn pick_next_step(
     Ok(min_choice.map(|(_, min_key)| (min_key, fronts)))
 }
 
+/// Windows of the first step, as if the input were genomes. [`adjust_chunk_windows`] then follows the
+/// records, but it does not enlarge the steps of genomes.
+pub(super) fn first_chunk_windows(samples: usize) -> u32 {
+    let records = samples.max(1).saturating_mul(RECORDS_PER_WINDOW);
+    u32::try_from(MIN_MULTI_OPEN_RECORDS / records)
+        .unwrap_or(MAX_MULTI_CHUNK_WINDOWS)
+        .clamp(MIN_MULTI_CHUNK_WINDOWS, MAX_MULTI_CHUNK_WINDOWS)
+}
+
 fn adjust_chunk_windows(
     chunk_windows: u32,
     open_records: usize,
@@ -542,6 +553,16 @@ mod tests {
         // Undeclared contigs fall after ranked contigs, ordered by ContigId.
         assert!(sweep_key((ContigId(2), 99), &rank) < sweep_key((ContigId(1), 0), &rank));
         assert!(sweep_key((ContigId(1), 5), &rank) < sweep_key((ContigId(3), 0), &rank));
+    }
+
+    #[test]
+    fn the_first_step_of_genomes_holds_few_records_but_many_windows_of_few_files() {
+        // One window per record and sample would be 250 windows of 256 files: 8 million records.
+        assert_eq!(first_chunk_windows(256), 1);
+        assert_eq!(first_chunk_windows(3), 166);
+        assert_eq!(first_chunk_windows(1), MAX_MULTI_CHUNK_WINDOWS);
+        assert_eq!(first_chunk_windows(0), MAX_MULTI_CHUNK_WINDOWS);
+        assert_eq!(first_chunk_windows(usize::MAX), MIN_MULTI_CHUNK_WINDOWS);
     }
 
     #[test]

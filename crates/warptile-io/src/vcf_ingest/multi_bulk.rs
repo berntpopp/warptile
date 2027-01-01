@@ -20,8 +20,8 @@ use super::bulk_stream_types::{StreamedCallsetMeta, StreamingBulkConfig, WindowF
 use super::held_capsules::HeldCapsules;
 use super::io_helpers::init_sample_capsules;
 use super::multi_bulk_sweep::{
-    FileCursor, MAX_MULTI_CHUNK_WINDOWS, MIN_MULTI_CHUNK_WINDOWS, MIN_MULTI_OPEN_RECORDS,
-    SweepConfig, build_contig_rank, sweep_wave,
+    FileCursor, MIN_MULTI_OPEN_RECORDS, SweepConfig, build_contig_rank, first_chunk_windows,
+    sweep_wave,
 };
 use super::notes::IngestNotes;
 use super::source::VariantSource;
@@ -296,16 +296,13 @@ pub fn stream_vcf_wave_bulk<F: FnMut(WindowFactChunk) -> Result<(), CoreError>>(
         .map(|(pf, n)| FileCursor::open(pf, options, profile, n, genome, snap))
         .collect::<Result<_, _>>()?;
     let max_open_records = config.max_open_records.max(MIN_MULTI_OPEN_RECORDS);
-    let initial_chunk_windows = u32::try_from(MIN_MULTI_OPEN_RECORDS / total_samples.max(1))
-        .unwrap_or(MAX_MULTI_CHUNK_WINDOWS)
-        .clamp(MIN_MULTI_CHUNK_WINDOWS, MAX_MULTI_CHUNK_WINDOWS);
     let contig_rank = build_contig_rank(wave);
     let cfg = SweepConfig {
         collapse_hom_ref,
         cryptor,
         raw_sections,
         skip_sealing,
-        initial_chunk_windows,
+        initial_chunk_windows: first_chunk_windows(total_samples),
         max_open_records,
     };
     let totals = sweep_wave(

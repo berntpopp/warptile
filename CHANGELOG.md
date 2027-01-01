@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `inbreeding_f` in `--format json` can differ in its last digits if genotypes are missing.
 - **Smaller stores without `GQ`**: tiles no longer list the calls of alleles with 512 carriers or more
   that have no `GQ`. Older versions read the new tiles.
+- **Less memory to ingest many files**: the first step of a wave is sized for genomes.
 - **CI builds once per profile**: `lint`, `test-libs`, `test-cli` and `release` replace eleven jobs that
   mostly compiled the same crates again. `release` (release-mode tests, `gs://` fault injection, Python
   wheel) runs on pushes to `main` and on demand, no longer on pull requests; `make release-check` runs
