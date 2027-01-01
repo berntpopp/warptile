@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_catalog::{BulkCallsetMeta, Fact, WarptileEngine, WindowFact, derive_callset_facts};
+use warptile_catalog::{
+    BulkCallsetMeta, BulkWindowIngestSession, Fact, WarptileEngine, WindowFact,
+    derive_callset_facts,
+};
 use warptile_core::{
     CoreError, EnvelopeCryptor, SexKaryotype, StorageProfile, SubjectStripeId, WindowId,
 };
@@ -26,26 +29,62 @@ pub(super) async fn ingest_spooled_bulk(
     params: ResolvedIngestParams,
     min_witness_ad: u16,
 ) -> Result<(u64, Vec<serde_json::Value>), CoreError> {
-    let (m, part, dom) = (params.modality, params.partition, params.domain);
-    let metas = planned.iter().zip(header_digests).map(|(p, d)| {
-        BulkCallsetMeta::from((p.callset, p.subject, m, part, Some(*d))).with_domain(dom)
-    });
-    let mut session = engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?;
+    let headers = header_digests.iter().copied().map(Some);
+    let mut bulk = SpooledBulk::begin(engine, planned, headers, params, min_witness_ad)?;
     let batch_size = (MAX_WAVE_RECORDS / callsets.avg_records_per_callset().max(1))
         .clamp(1, callset_batch().min(64));
-    let (skip_caps, min_dp) = (
-        params.storage_profile.is_locus_only(),
-        engine.staged_snapshot().policy.min_dp,
-    );
-    let mut per_callset = Vec::with_capacity(callsets.len());
-    let mut window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>> = BTreeMap::new();
-    let mut waiting_bytes = 0_usize;
-
     while !callsets.is_empty() {
         let batch = callsets.next_callset_batch(batch_size, cap_cryptor)?;
         if batch.is_empty() {
             break;
         }
+        bulk.add(engine, batch).await?;
+    }
+    bulk.finish(engine).await
+}
+
+/// Bulk import of whole callsets, whose facts become tiles without a detour through the log.
+pub(crate) struct SpooledBulk {
+    session: BulkWindowIngestSession,
+    params: ResolvedIngestParams,
+    min_witness_ad: u16,
+    per_callset: Vec<serde_json::Value>,
+    window_facts: BTreeMap<(SubjectStripeId, WindowId), Vec<Fact>>,
+    waiting_bytes: usize,
+}
+
+impl SpooledBulk {
+    pub(crate) fn begin(
+        engine: &mut WarptileEngine,
+        planned: &[PlannedCallset],
+        headers: impl IntoIterator<Item = Option<[u8; 32]>>,
+        params: ResolvedIngestParams,
+        min_witness_ad: u16,
+    ) -> Result<Self, CoreError> {
+        let (m, part, dom) = (params.modality, params.partition, params.domain);
+        let metas = planned.iter().zip(headers).map(|(p, header)| {
+            BulkCallsetMeta::from((p.callset, p.subject, m, part, header)).with_domain(dom)
+        });
+        Ok(Self {
+            session: engine.begin_bulk_window_ingest(metas, SexKaryotype::Unknown)?,
+            params,
+            min_witness_ad,
+            per_callset: Vec::with_capacity(planned.len()),
+            window_facts: BTreeMap::new(),
+            waiting_bytes: 0,
+        })
+    }
+
+    pub(crate) async fn add(
+        &mut self,
+        engine: &mut WarptileEngine,
+        batch: Vec<IngestedCallset>,
+    ) -> Result<(), CoreError> {
+        let (params, min_witness_ad) = (self.params, self.min_witness_ad);
+        let (skip_caps, min_dp) = (
+            params.storage_profile.is_locus_only(),
+            engine.staged_snapshot().policy.min_dp,
+        );
         let prepared: Vec<(_, _, BTreeSet<WindowFact>, _, _)> = batch
             .into_par_iter()
             .map(|item| {
@@ -72,36 +111,47 @@ pub(super) async fn ingest_spooled_bulk(
 
         let mut capsules = Vec::with_capacity(if skip_caps { 0 } else { prepared.len() });
         for (stripe, capsule, facts, counts, receipt) in prepared {
-            session.record_counts(counts.0, counts.1);
+            self.session.record_counts(counts.0, counts.1);
             capsules.extend(capsule);
-            per_callset.push(receipt);
-            waiting_bytes =
-                waiting_bytes.saturating_add(facts.len().saturating_mul(size_of::<Fact>()));
+            self.per_callset.push(receipt);
+            self.waiting_bytes = self
+                .waiting_bytes
+                .saturating_add(facts.len().saturating_mul(size_of::<Fact>()));
             for (window, fact) in facts {
-                window_facts.entry((stripe, window)).or_default().push(fact);
+                let waiting = self.window_facts.entry((stripe, window));
+                waiting.or_default().push(fact);
             }
         }
         if !capsules.is_empty() {
-            session
+            self.session
                 .seal_and_upload_capsule_chunk(engine, capsules)
                 .await?;
         }
-        if waiting_bytes >= MAX_WAITING_BYTES {
+        if self.waiting_bytes >= MAX_WAITING_BYTES {
             // shortcut: wave flushes re-merge staged windows; route dual-axis bulk to stream_vcf_bulk for >10k-sample multi-window cohorts
-            waiting_bytes = 0;
-            let chunk = std::mem::take(&mut window_facts);
-            session
+            self.waiting_bytes = 0;
+            let chunk = std::mem::take(&mut self.window_facts);
+            self.session
                 .compact_and_upload_window_chunk(engine, chunk)
                 .await?;
         }
+        Ok(())
     }
-    if !window_facts.is_empty() {
-        session
-            .compact_and_upload_window_chunk(engine, window_facts)
-            .await?;
+
+    /// Commits; returns the sequence number and a receipt per callset.
+    pub(crate) async fn finish(
+        mut self,
+        engine: &mut WarptileEngine,
+    ) -> Result<(u64, Vec<serde_json::Value>), CoreError> {
+        if !self.window_facts.is_empty() {
+            self.session
+                .compact_and_upload_window_chunk(engine, self.window_facts)
+                .await?;
+        }
+        let profile = self.params.storage_profile;
+        let report = commit_bulk_session(self.session, engine, profile).await?;
+        Ok((report.committed_seq, self.per_callset))
     }
-    let report = commit_bulk_session(session, engine, params.storage_profile).await?;
-    Ok((report.committed_seq, per_callset))
 }
 
 pub(super) async fn stream_ingested_callsets(

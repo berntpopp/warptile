@@ -24,13 +24,13 @@ use warptile_core::{
 };
 use warptile_io::{
     CohortVariantSite, IngestRegion, IngestedCallset, SpooledCallsets, VcfIngestOptions,
-    header_contigs, into_callset_submission, is_stdin_path, sample_names, spool_vcf_or_bcf_path,
+    header_contigs, is_stdin_path, sample_names, spool_vcf_or_bcf_path,
     validate_regions_against_header,
 };
 
 pub(crate) use self::append::try_append_disjoint_chromosomes;
 use crate::args::IngestArgs;
-use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first};
+use crate::cmd_ingest::{ResolvedIngestParams, SpooledBulk, commit_scope_first};
 use crate::cmd_write::{
     apply_scope_and_sync, finish_sites_after_commit, prepare_sites_for_commit,
     refresh_summaries_after_adding, stripes_of, sync_contig_ploidy_kinds,
@@ -166,22 +166,17 @@ pub(crate) async fn ingest_per_chrom_files(
     commit_scope_first(engine, args).await?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
 
-    let per_callset = stream_merged_callsets_to_engine(
+    let (committed_seq, per_callset) = stream_merged_callsets_to_engine(
         engine,
         &mut spooled_files,
         &planned,
         same_order,
         merged_header_sha,
-        (
-            params.storage_profile.is_locus_only(),
-            options.effective_min_witness_ad(),
-            params.domain,
-        ),
+        (params, options.effective_min_witness_ad()),
         cap_cryptor,
     )
     .await?;
 
-    let committed_seq = engine.flush().await?.seq.0;
     finish_sites_after_commit(&args.access, meta)?;
     refresh_summaries_after_adding(engine, meta, is_known, Some(&touched)).await;
     sync_contig_ploidy_kinds(engine, meta);
@@ -336,10 +331,12 @@ async fn stream_merged_callsets_to_engine(
     planned: &[PlannedCallset],
     same_order: bool,
     merged_header_sha: Option<[u8; 32]>,
-    (skip_caps, min_witness_ad, domain): (bool, u16, warptile_core::CallsetDomain),
+    (params, min_witness_ad): (ResolvedIngestParams, u16),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
-) -> Result<Vec<Value>, CoreError> {
-    let mut per_callset = Vec::with_capacity(planned.len());
+) -> Result<(u64, Vec<Value>), CoreError> {
+    let skip_caps = params.storage_profile.is_locus_only();
+    let headers = planned.iter().map(|_| merged_header_sha);
+    let mut bulk = SpooledBulk::begin(engine, planned, headers, params, min_witness_ad)?;
     if same_order {
         // Lockstep streaming: only ONE merged sample capsule in RAM at a time!
         for p in planned {
@@ -364,19 +361,11 @@ async fn stream_merged_callsets_to_engine(
                 check_and_merge_sample(path, &mut merged, item.data, &mut seen_contigs)?;
             }
             if let Some(data) = merged {
-                let entry = submit_merged_sample(
-                    engine,
-                    p,
-                    data,
-                    merged_header_sha,
-                    (skip_caps, min_witness_ad, domain),
-                    cap_cryptor,
-                )
-                .await?;
-                per_callset.push(entry);
+                let item = merged_sample(p, data, merged_header_sha, skip_caps, cap_cryptor)?;
+                bulk.add(engine, vec![item]).await?;
             }
         }
-        return Ok(per_callset);
+        return bulk.finish(engine).await;
     }
 
     // Bounded unordered fallback (<= MAX_UNORDERED_CHROM_SAMPLES).
@@ -403,19 +392,11 @@ async fn stream_merged_callsets_to_engine(
     }
     for p in planned {
         if let Some((data, _)) = by_sample.remove(&p.sample) {
-            let entry = submit_merged_sample(
-                engine,
-                p,
-                data,
-                merged_header_sha,
-                (skip_caps, min_witness_ad, domain),
-                cap_cryptor,
-            )
-            .await?;
-            per_callset.push(entry);
+            let item = merged_sample(p, data, merged_header_sha, skip_caps, cap_cryptor)?;
+            bulk.add(engine, vec![item]).await?;
         }
     }
-    Ok(per_callset)
+    bulk.finish(engine).await
 }
 
 fn check_and_merge_sample(
@@ -442,14 +423,13 @@ fn check_and_merge_sample(
     Ok(())
 }
 
-async fn submit_merged_sample(
-    engine: &mut WarptileEngine,
+fn merged_sample(
     p: &PlannedCallset,
     mut data: WarpCapsuleData,
     merged_header_sha: Option<[u8; 32]>,
-    (skip_caps, min_witness_ad, domain): (bool, u16, warptile_core::CallsetDomain),
+    skip_caps: bool,
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
-) -> Result<Value, CoreError> {
+) -> Result<IngestedCallset, CoreError> {
     sort_capsule_by_contig(&mut data);
     data.callset_id = p.callset;
     data.subject = p.subject;
@@ -463,25 +443,13 @@ async fn submit_merged_sample(
     } else {
         WarpCapsuleWriter::write(&data, cap_cryptor)?
     };
-    let item = IngestedCallset {
+    Ok(IngestedCallset {
         sample_name: p.sample.clone(),
         data,
         capsule_bytes,
         header_template_sha256,
         provenance,
-    };
-    let mut sub = into_callset_submission(item);
-    sub.min_witness_ad = min_witness_ad;
-    sub.domain = domain;
-    if skip_caps {
-        sub.capsule_bytes.clear();
-    }
-    let receipt = engine.ingest_callset(sub).await?;
-    Ok(json!({
-        "callset_id": p.callset.0,
-        "subject_id": p.subject.0,
-        "added_events": receipt.added_events,
-    }))
+    })
 }
 
 /// Merges actual source VCF header templates (preserving `##fileformat`, `##reference`,

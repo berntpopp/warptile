@@ -640,4 +640,5 @@ pub(super) fn callset_receipt(item: &IngestedCallset, added_events: u64) -> serd
 
 #[path = "cmd_ingest_spool.rs"]
 mod spool;
+pub(crate) use spool::SpooledBulk;
 use spool::{build_bulk_stream_cfg, ingest_spooled_bulk, stream_ingested_callsets};

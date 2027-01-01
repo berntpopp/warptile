@@ -620,3 +620,19 @@ fn multi_file_input_list_records_exact_on_the_fly_sha256_for_plain_and_gz() {
     assert_eq!(by_sample["S1"], want_sha1);
     assert_eq!(by_sample["S2"], want_sha2);
 }
+
+#[test]
+fn per_chromosome_files_become_tiles_and_no_log() {
+    let store = Store::init(&["--plaintext", "--profile", "locus-bcf"]);
+    let files = ["chr1", "chr2"].map(|chrom| {
+        let (_, body) = CHROM_RECORDS.iter().find(|r| r.0 == chrom).unwrap();
+        store.write(&format!("{chrom}.vcf"), &format!("{CHROM_HEADER}{body}"))
+    });
+    store.run(
+        "ingest",
+        &["--input", &files[0], "--input", &files[1], "--bulk-load"],
+    );
+    let files = common::files_below(std::path::Path::new(&store.path("store")));
+    let logs: Vec<_> = files.keys().filter(|f| f.contains("data/wal/")).collect();
+    assert!(logs.is_empty(), "{logs:?}");
+}
