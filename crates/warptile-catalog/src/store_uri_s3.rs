@@ -5,6 +5,8 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +24,7 @@ use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, HOST, IF_MATCH, IF_NONE_MATCH, RANGE};
 use url::Url;
 
+use crate::store_uri_s3_idle::{IDLE_LIMITS, IdleLimits, UploadBody, unless_idle};
 pub use crate::store_uri_s3_wire::S3StoreConfig;
 use crate::store_uri_s3_wire::{
     ListV2Page, compute_sigv4_authorization, encode_canonical_query, extract_meta_headers,
@@ -31,12 +34,14 @@ use crate::store_uri_s3_wire::{
 
 const MAX_RETRIES: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// S3-compatible [`ObjectStore`] supporting AWS S3, `MinIO`, Ceph RGW, and Cloudflare R2.
 #[derive(Clone)]
 pub struct S3ObjectStore {
     client: reqwest::Client,
+    /// Without the limit for an answer, which would count from the start of an upload.
+    uploader: reqwest::Client,
+    upload_idle: Duration,
     config: S3StoreConfig,
     base_url: Url,
     path_style: bool,
@@ -69,6 +74,10 @@ impl S3ObjectStore {
     /// Returns `object_store::Error::Generic` if the endpoint URL is invalid or uses `http://`
     /// without `allow_http = true`.
     pub fn new(config: S3StoreConfig) -> OsResult<Self> {
+        Self::with_limits(config, IDLE_LIMITS)
+    }
+
+    fn with_limits(config: S3StoreConfig, limits: IdleLimits) -> OsResult<Self> {
         let (raw_url, path_style) = match &config.endpoint {
             Some(ep) => (ep.clone(), true),
             None => (
@@ -87,14 +96,17 @@ impl S3ObjectStore {
             ));
         }
         // Disable redirects so SigV4 Authorization headers are never leaked across redirects.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| s3_err(format!("build S3 HTTP client: {e}")))?;
+        let builder = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+        };
+        let failed = |e| s3_err(format!("build S3 HTTP client: {e}"));
+        let client = builder().read_timeout(limits.answer).build();
         Ok(Self {
-            client,
+            client: client.map_err(failed)?,
+            uploader: builder().build().map_err(failed)?,
+            upload_idle: limits.upload,
             config,
             base_url,
             path_style,
@@ -188,12 +200,34 @@ impl S3ObjectStore {
         req.header(AUTHORIZATION, auth)
     }
 
-    async fn send_with_retry<F>(&self, label: &str, mut build_req: F) -> OsResult<reqwest::Response>
+    async fn send_with_retry<F>(&self, label: &str, build_req: F) -> OsResult<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        self.upload_with_retry(label, &Arc::default(), build_req)
+            .await
+    }
+
+    /// [`Self::send_with_retry`] for requests whose [`UploadBody`] counts in `sent`.
+    async fn upload_with_retry<F>(
+        &self,
+        label: &str,
+        sent: &Arc<AtomicUsize>,
+        mut build_req: F,
+    ) -> OsResult<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
         for attempt in 0..=MAX_RETRIES {
-            match build_req().send().await {
+            let answer = unless_idle(self.upload_idle, sent, build_req().send()).await;
+            let Some(answer) = answer else {
+                if attempt < MAX_RETRIES {
+                    continue;
+                }
+                let idle = self.upload_idle.as_secs();
+                return Err(s3_err(format!("{label}: no progress for {idle} s")));
+            };
+            match answer {
                 Ok(resp) => {
                     let s = resp.status();
                     let retryable = matches!(
@@ -378,10 +412,11 @@ impl ObjectStore for S3ObjectStore {
             }
         };
         let meta_headers = extract_meta_headers(&opts.attributes);
+        let sent = Arc::default();
         let resp = self
-            .send_with_retry(&format!("S3 PUT {location}"), || {
+            .upload_with_retry(&format!("S3 PUT {location}"), &sent, || {
                 let mut req = self.sign_request(
-                    self.client.put(url.clone()),
+                    self.uploader.put(url.clone()),
                     "PUT",
                     &url,
                     &c_uri,
@@ -392,7 +427,7 @@ impl ObjectStore for S3ObjectStore {
                 if let Some((ref name, ref val)) = mode_hdr {
                     req = req.header(name.clone(), val.as_str());
                 }
-                req.body(body.clone())
+                req.body(reqwest::Body::wrap(UploadBody::new(body.clone(), &sent)))
             })
             .await?;
         let status = resp.status();
@@ -603,44 +638,5 @@ impl ObjectStore for S3ObjectStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::io::{Read as _, Write as _};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn a_conditional_write_is_repeated_after_a_conflict_in_progress() {
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", server.local_addr().unwrap());
-        let answers = std::thread::spawn(move || {
-            for status in ["409 Conflict", "200 OK"] {
-                let (mut stream, _) = server.accept().unwrap();
-                let (mut request, mut buf) = (Vec::new(), [0; 4096]);
-                while !request.ends_with(b"payload") {
-                    let n = stream.read(&mut buf).unwrap();
-                    assert_ne!(n, 0);
-                    request.extend(buf.iter().take(n));
-                }
-                let head = format!("HTTP/1.1 {status}\r\n");
-                let rest = "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                stream.write_all((head + rest).as_bytes()).unwrap();
-            }
-        });
-        let store = S3ObjectStore::new(S3StoreConfig {
-            bucket: "b".to_owned(),
-            endpoint: Some(endpoint),
-            region: "us-east-1".to_owned(),
-            allow_http: true,
-            access_key_id: None,
-            secret_access_key: None,
-            session_token: None,
-        })
-        .unwrap();
-        let options = PutOptions::from(PutMode::Create);
-        let path = ObjPath::from("k");
-        let written = store.put_opts(&path, "payload".into(), options);
-        written.await.unwrap();
-        answers.join().unwrap();
-    }
-}
+#[path = "store_uri_s3_tests.rs"]
+mod tests;

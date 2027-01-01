@@ -30,6 +30,7 @@ fastrand.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
 http.workspace = true
+http-body.workspace = true
 object_store.workspace = true
 rayon.workspace = true
 reqwest.workspace = true

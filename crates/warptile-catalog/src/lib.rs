@@ -113,6 +113,7 @@ mod slot_swaps;
 mod store_lease;
 pub mod store_uri;
 pub mod store_uri_s3;
+mod store_uri_s3_idle;
 mod store_uri_s3_wire;
 mod stored_facts;
 #[doc(hidden)]
