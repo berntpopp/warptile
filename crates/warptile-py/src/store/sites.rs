@@ -48,7 +48,11 @@ pub(super) fn load_sites_for_windows(
                 MAGIC_V4 => load_v4(meta_dir, &wmeta, windows),
                 MAGIC_V3 => load_v3(&wmeta, windows),
                 MAGIC_V2 => load_v2(&wmeta, windows),
-                _ => Ok(BTreeMap::new()),
+                // Without this, a scan would show blank `ref` and `alt`.
+                _ => Err(CoreError::Codec(format!(
+                    "{} has an unknown version; update the Python package",
+                    wmeta.display()
+                ))),
             };
         }
     }
@@ -336,6 +340,14 @@ fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
 mod tests {
     use super::*;
     use warptile_core::wire::WireWriter;
+
+    #[test]
+    fn an_unknown_version_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alleles.wmeta"), b"WMTA\x05\x00\x00\x00").unwrap();
+        let (window, _) = WindowId::from_linear_pos(ContigId(1), 1);
+        assert!(load_sites_for_windows(dir.path(), &BTreeSet::from([window])).is_err());
+    }
 
     #[test]
     fn decode_v2_payload_reads_svlen_flag_and_rejects_reserved_bit() {
