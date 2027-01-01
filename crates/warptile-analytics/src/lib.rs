@@ -116,8 +116,8 @@ pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_diagnose::{
-    DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams, DiagnoseReport, DiagnoseRequest,
-    InheritanceClass, PedigreeSanity, ProbandPhaseMap,
+    CURATED_GERMLINE_ICRS, DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams,
+    DiagnoseReport, DiagnoseRequest, InheritanceClass, PedigreeSanity, ProbandPhaseMap,
 };
 pub use analytics_diagnose_hpo::{
     GeneHpoMatch, HpoPrioritizer, PhenopacketQuery, normalize_hpo_id,
