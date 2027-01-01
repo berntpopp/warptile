@@ -15,7 +15,7 @@ mod bulk_stream;
 mod bulk_stream_types;
 mod cells;
 mod collapse;
-mod columns;
+pub(crate) mod columns;
 mod columns_calls;
 mod columns_coverage;
 mod columns_phase;

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gwas --case-control --model genotypic`** gave far too small p-values if cases and controls are
   unbalanced. Firth's likelihood ratio test now replaces the score test where its p-value is below
   `0.05` or there are few cases.
+- **Missing genotypes of PGEN and BGEN files** became `0/0` if another variant at the position had a
+  call, and `*` under a deletion of the same person. Import such files again to correct a store.
 
 ### Changed
 
