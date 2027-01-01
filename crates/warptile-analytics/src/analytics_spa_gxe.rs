@@ -11,7 +11,7 @@ use warptile_core::{
 use crate::analytics::usize_to_f64;
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_gwas::GwasRegion;
-use crate::analytics_linalg::{dot, is_explained};
+use crate::analytics_linalg::{dot, is_explained, orthogonalise};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats::{StudentT, regularized_beta, slope_of};
 use warptile_catalog::engine::WarptileEngine;
@@ -398,12 +398,7 @@ fn test_trait_interaction(
 /// What the orthonormal `basis` leaves of a trait, all 0 if it [explains](is_explained) the trait.
 fn residuals_of(y: &[f64], basis: &[Vec<f64>]) -> Vec<f64> {
     let mut out = y.to_vec();
-    for b in basis {
-        let proj = dot(&out, b);
-        for (yi, &bi) in out.iter_mut().zip(b) {
-            *yi -= proj * bi;
-        }
-    }
+    orthogonalise(&mut out, basis);
     if is_explained(dot(&out, &out), y.iter().copied()) {
         out.fill(0.0);
     }
