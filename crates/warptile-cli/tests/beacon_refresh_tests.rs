@@ -233,3 +233,34 @@ async fn a_running_beacon_knows_a_contig_that_was_added() {
         assert_eq!(known["responseSummary"]["exists"], true, "{v9}: {known}");
     }
 }
+
+#[tokio::test]
+async fn an_idle_connection_is_closed_before_the_limit_for_a_request() {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let server = serve(&store, &[]).await;
+    let address = server.1.strip_prefix("http://").unwrap();
+    let mut idle = std::net::TcpStream::connect(address).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_public_address_without_tokens_gives_a_warning() {
+    use std::io::{BufRead as _, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let child = Command::new(env!("CARGO_BIN_EXE_warptile"))
+        .args(["serve", "--plaintext", "--bind", "0.0.0.0:0", "--store"])
+        .arg(&store)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server(child, String::new());
+    let (send, lines) = std::sync::mpsc::channel();
+    let stderr = BufReader::new(server.0.stderr.take().unwrap());
+    std::thread::spawn(move || stderr.lines().try_for_each(|line| send.send(line.unwrap())));
+    let line = lines.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(line.contains("without a token"), "{line}");
+}

@@ -44,6 +44,8 @@ const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Maximum wall-clock time allowed for reading a request or writing a response (blocks slowloris).
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum wall-clock time for the request headers, so that idle connections do not block others for long.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Runs `warptile serve --beacon-v2`, binding `args.bind` and serving until shutdown.
 ///
@@ -92,6 +94,13 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
         .local_addr()
         .map_err(|e| CoreError::Storage(format!("local_addr: {e}")))?;
     tracing::info!(addr = %local_addr, assembly = %assembly, "warptile Beacon v2 server listening");
+
+    if !local_addr.ip().is_loopback() && args.duo_tokens.is_none() {
+        tracing::warn!(
+            addr = %local_addr,
+            "other machines can query this Beacon without a token; use --duo-tokens or bind 127.0.0.1"
+        );
+    }
 
     serve_listener(listener, beacon).await?;
     Ok(json!({ "status": "stopped", "bind": local_addr.to_string() }))
@@ -272,12 +281,13 @@ pub async fn handle_connection(
     mut stream: TcpStream,
     beacon: Arc<LiveBeacon>,
 ) -> Result<(), CoreError> {
-    let deadline = tokio::time::Instant::now() + CONNECTION_IO_TIMEOUT;
+    let start = tokio::time::Instant::now();
+    let deadline = start + CONNECTION_IO_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     let header_end;
     loop {
-        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(start + HEADER_TIMEOUT, stream.read(&mut chunk))
             .await
             .map_err(|_| CoreError::Storage("HTTP request header read timed out".to_owned()))?
             .map_err(|e| CoreError::Storage(format!("read HTTP request: {e}")))?;

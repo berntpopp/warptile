@@ -120,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   start, so that people who had withdrawn were still counted. If a file is missing or invalid, queries now get status 503
   until it is repaired. An empty `--duo-tokens` map is refused also without `--duo-registry`.
 - **A running Beacon** answered status 400 for contigs that were added since its start.
+- **Beacon**: a connection that sends no request is closed after 3 s, no longer 10 s, and `serve` warns if a public
+  `--bind` address is open without `--duo-tokens`.
 
 ### Changed
 
