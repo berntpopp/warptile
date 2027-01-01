@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`s3://` stores**: an ingest no longer fails when S3 answers `409 Conflict` to a write once.
 - **Traits without variance left**: `gwas`, also with `--related` or `--interaction`, and `gene-test` gave genome-wide
   significant p-values for a quantitative trait that is constant or fully explained by the covariates. These are now `NA`.
+- **`meth assoc`** tested sites at which all people have the same methylation, which gave false p-values and a
+  too high `lambda_gc`. It skips them.
 
 ### Changed
 
