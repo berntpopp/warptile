@@ -3,12 +3,16 @@
 //! - #83.3b: 10ms pre-flight validation of VEP binary, `--custom` files + `.tbi`/`.csi`, and plugins
 //! - #83.3c: Allow incremental `--vep` after `annotate --merge` preserving existing merged columns
 //! - #82.4: `warptile coverage` bigWig failure diagnostics (sample name, path, `min/max/mean`)
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 mod common;
 
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::time::Duration;
 
 use common::Store;
 
@@ -547,6 +551,53 @@ fn coverage_bigwig_failure_reports_sample_path_and_summary_stats() {
             && err2.contains("mean="),
         "expected sample, path, and bigWig summary stats in error, got: {err2}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_annotate_leaves_neither_its_sites_nor_vep() {
+    let store = Store::init(&["--plaintext"]);
+    let vcf1 = store.write("c1.vcf", cohort1_vcf());
+    store.run("ingest", &["--input", &vcf1, "--subject-id", "1"]);
+    let pid_file = PathBuf::from(store.path("vep.pid"));
+    let script = format!(
+        "#!/bin/sh\necho $$ > {0}.new; mv {0}.new {0}; exec sleep 300\n",
+        pid_file.display()
+    );
+    let vep = store.write("slow_vep.sh", &script);
+    make_executable(&vep);
+    let temp = store.path("temp");
+    fs::create_dir(&temp).unwrap();
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{what}");
+    };
+    for signal in ["-INT", "-TERM", "-KILL"] {
+        let mut command = store.command("annotate", &["--vep", &vep, "--fields", "SCORE"]);
+        let mut annotate = command.env("TMPDIR", &temp).spawn().unwrap();
+        wait_until("VEP did not start", &|| pid_file.exists());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 1, "the sites");
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let kill = |args: &[&str]| {
+            let mut kill = Command::new("kill");
+            kill.args(args).stderr(Stdio::null());
+            kill.status().unwrap().success()
+        };
+        assert!(kill(&[signal, &annotate.id().to_string()]));
+        annotate.wait().unwrap();
+        wait_until(&format!("{signal}: the sites are left"), &|| {
+            fs::read_dir(&temp).unwrap().count() == 0
+        });
+        wait_until(&format!("{signal}: VEP still runs"), &|| {
+            !kill(&["-0", pid.trim()])
+        });
+        fs::remove_file(&pid_file).unwrap();
+    }
 }
 
 #[cfg(unix)]
