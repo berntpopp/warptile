@@ -324,7 +324,7 @@ records. Counts below `--min-count` are hidden for both carriers and non-carrier
 reported as `exists: false`, like an absent one, and `info.note` of every answer says so. Access can be
 restricted by DUO consent codes, and requests without valid permission are refused. Both consent
 files are read again when they change, so a withdrawn consent applies from the next request. While one of them
-is missing or invalid, queries get status 503 and the reason is logged. Replace the files with `mv`, so
+is missing or invalid, queries get status 503 and the reason is logged; `/healthz` still answers. Replace the files with `mv`, so
 that no request meets a file that is half written. New samples and contigs are also seen without a restart, but
 the VRS ids of a new contig use `--reference` only after one. On a public `--bind` address without `--duo-tokens`, the server warns
 that anyone who reaches it can query. For remote

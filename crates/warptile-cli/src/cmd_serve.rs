@@ -300,7 +300,7 @@ pub async fn handle_connection(
                 deadline,
                 413,
                 &json!({
-                    "meta": {"beaconId": beacon.current().0.beacon_id(), "apiVersion": "v2.0.0"},
+                    "meta": {"beaconId": beacon.service().beacon_id(), "apiVersion": "v2.0.0"},
                     "error": {"errorCode": 413, "errorMessage": "request body too large"}
                 }),
                 0,
@@ -341,7 +341,7 @@ pub async fn handle_connection(
             deadline,
             413,
             &json!({
-                "meta": {"beaconId": beacon.current().0.beacon_id(), "apiVersion": "v2.0.0"},
+                "meta": {"beaconId": beacon.service().beacon_id(), "apiVersion": "v2.0.0"},
                 "error": {"errorCode": 413, "errorMessage": "request body too large"}
             }),
             0,
@@ -504,14 +504,19 @@ async fn dispatch_http(
     bearer: Option<&str>,
     header_duo: Option<&str>,
 ) -> BeaconHttpResponse {
-    let (service, has_consent) = beacon.current();
-    if !has_consent && matches!(path, "/api/individuals" | "/api/g_variants") {
+    // `/healthz` and the description of the service do not depend on the consent files.
+    let service = if matches!(path, "/api/individuals" | "/api/g_variants") {
+        beacon.with_consent()
+    } else {
+        Some(beacon.service())
+    };
+    let Some(service) = service else {
         return http_err(
-            service.beacon_id(),
+            beacon.service().beacon_id(),
             503,
             "the consent files of this Beacon cannot be read",
         );
-    }
+    };
     match (method, path) {
         ("GET", "/healthz") => BeaconHttpResponse {
             status: 200,

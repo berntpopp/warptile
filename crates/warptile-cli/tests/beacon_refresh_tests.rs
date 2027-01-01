@@ -160,7 +160,7 @@ async fn absent_may_mean_few_and_invalid_requests_are_refused() {
     }
 }
 
-fn write_registry(path: &Path, people: std::ops::RangeInclusive<u64>) {
+fn write_registry(path: &Path, people: impl IntoIterator<Item = u64>) {
     let mut registry = ConsentRegistry::new();
     for id in people {
         registry.set_consent(GlobalSubjectId(id), SubjectConsent::parse("GRU").unwrap());
@@ -207,6 +207,80 @@ async fn a_running_beacon_applies_changed_consent_and_stops_without_valid_files(
     fs::write(&tokens, r#"{"another": "GRU"}"#).unwrap();
     let refused = get(&server, "individuals").await;
     assert_eq!(refused["error"]["errorCode"], 403);
+}
+
+async fn serve_with_consent(store: &Path, registry: &Path) -> Server {
+    let tokens = registry.with_extension("tokens");
+    fs::write(&tokens, r#"{"token": "GRU"}"#).unwrap();
+    let paths = [registry.to_str().unwrap(), tokens.to_str().unwrap()];
+    serve(
+        store,
+        &["--duo-registry", paths[0], "--duo-tokens", paths[1]],
+    )
+    .await
+}
+
+/// Longer than the server reads files again that do not change.
+const SETTLED: Duration = Duration::from_millis(2_500);
+
+#[tokio::test]
+async fn a_consent_file_with_the_old_size_and_time_is_still_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let consent = dir.path().join("c.wcon");
+    write_registry(&consent, 1..=12);
+    let old = fs::metadata(&consent).unwrap();
+    let server = serve_with_consent(&store, &consent).await;
+    for _ in 0..2 {
+        assert_eq!(counts(&server).await, (12.into(), 7.into(), 24.into()));
+        tokio::time::sleep(SETTLED).await;
+    }
+    assert_eq!(counts(&server).await, (12.into(), 7.into(), 24.into()));
+
+    // Person 0 is not in the store. Written in place, with the time set back as by `cp -p`.
+    let other = dir.path().join("other.wcon");
+    write_registry(&other, (2..=12).chain([0]));
+    fs::write(&consent, fs::read(&other).unwrap()).unwrap();
+    let file = fs::File::options().write(true).open(&consent).unwrap();
+    file.set_modified(old.modified().unwrap()).unwrap();
+    assert_eq!(fs::metadata(&consent).unwrap().len(), old.len());
+    assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_broken_consent_file_is_not_read_for_every_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let consent = dir.path().join("c.wcon");
+    write_registry(&consent, 1..=12);
+    let server = serve_with_consent(&store, &consent).await;
+    let megabyte = 1 << 20;
+    fs::write(&consent, vec![b'x'; megabyte]).unwrap();
+    let bytes_read = || -> usize {
+        let io = fs::read_to_string(format!("/proc/{}/io", server.0.id())).unwrap();
+        let line = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+        line.unwrap().parse().unwrap()
+    };
+    let health = || async {
+        let url = format!("{}/healthz", server.1);
+        assert!(reqwest::get(url).await.unwrap().status().is_success());
+    };
+    // Not even once for this, although the file has just changed.
+    let before = bytes_read();
+    health().await;
+    assert!(get(&server, "info").await["response"].is_object());
+    assert!(bytes_read() - before < megabyte);
+
+    for _ in 0..2 {
+        assert_eq!(get(&server, "individuals").await["error"]["errorCode"], 503);
+        tokio::time::sleep(SETTLED).await;
+    }
+    let before = bytes_read();
+    for _ in 0..10 {
+        assert_eq!(get(&server, "individuals").await["error"]["errorCode"], 503);
+    }
+    assert!(bytes_read() - before < 2 * megabyte);
 }
 
 #[tokio::test]

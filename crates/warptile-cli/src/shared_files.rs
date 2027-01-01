@@ -171,7 +171,7 @@ pub struct FileId {
 }
 
 impl FileId {
-    pub fn of(meta: &Metadata) -> Self {
+    fn of(meta: &Metadata) -> Self {
         let modified = meta.modified().ok();
         let modified = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
         Self {
