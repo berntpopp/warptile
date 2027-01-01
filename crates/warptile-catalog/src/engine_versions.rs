@@ -112,15 +112,12 @@ impl WarptileEngine {
         content: &CallsetSubmission,
     ) -> Result<CallsetDescriptor, CoreError> {
         let desc = self.usable_callset(content.callset_id)?;
-        if (
-            content.subject,
-            content.modality,
-            content.partition,
-            content.domain,
-        ) != (desc.subject, desc.modality, desc.partition, desc.domain)
+        // A capsule does not say its domain, so `content.domain` is not compared; `desc` has it.
+        if (content.subject, content.modality, content.partition)
+            != (desc.subject, desc.modality, desc.partition)
         {
             return Err(CoreError::Storage(format!(
-                "the capsule of callset {} belongs to another subject, modality, partition or domain",
+                "the capsule of callset {} belongs to another subject, modality or partition",
                 desc.callset_id.0
             )));
         }
