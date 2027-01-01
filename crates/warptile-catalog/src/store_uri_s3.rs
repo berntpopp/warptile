@@ -188,12 +188,7 @@ impl S3ObjectStore {
         req.header(AUTHORIZATION, auth)
     }
 
-    async fn send_with_retry<F>(
-        &self,
-        label: &str,
-        retry_conflict: bool,
-        mut build_req: F,
-    ) -> OsResult<reqwest::Response>
+    async fn send_with_retry<F>(&self, label: &str, mut build_req: F) -> OsResult<reqwest::Response>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
@@ -208,7 +203,10 @@ impl S3ObjectStore {
                             | StatusCode::BAD_GATEWAY
                             | StatusCode::SERVICE_UNAVAILABLE
                             | StatusCode::GATEWAY_TIMEOUT
-                    ) || (retry_conflict && s == StatusCode::CONFLICT);
+                            // Another request was in progress. It may have failed, so that even
+                            // a conditional write is not refused yet; that would be a 412.
+                            | StatusCode::CONFLICT
+                    );
                     if retryable && attempt < MAX_RETRIES {
                         tokio::time::sleep(Duration::from_millis(100_u64 << attempt)).await;
                         continue;
@@ -231,7 +229,7 @@ impl S3ObjectStore {
         let (url, c_uri, c_query) = self.object_url(location);
         let range_hdr = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
         let resp = self
-            .send_with_retry(&format!("S3 GET range {location}"), true, || {
+            .send_with_retry(&format!("S3 GET range {location}"), || {
                 self.sign_request(
                     self.client.get(url.clone()),
                     "GET",
@@ -295,7 +293,7 @@ impl S3ObjectStore {
         }
         let (url, c_uri, c_query) = self.bucket_url(&params);
         let resp = self
-            .send_with_retry("S3 LIST", true, || {
+            .send_with_retry("S3 LIST", || {
                 self.sign_request(
                     self.client.get(url.clone()),
                     "GET",
@@ -380,9 +378,8 @@ impl ObjectStore for S3ObjectStore {
             }
         };
         let meta_headers = extract_meta_headers(&opts.attributes);
-        let retry_conflict = matches!(opts.mode, PutMode::Overwrite);
         let resp = self
-            .send_with_retry(&format!("S3 PUT {location}"), retry_conflict, || {
+            .send_with_retry(&format!("S3 PUT {location}"), || {
                 let mut req = self.sign_request(
                     self.client.put(url.clone()),
                     "PUT",
@@ -452,7 +449,7 @@ impl ObjectStore for S3ObjectStore {
             None => None,
         };
         let resp = self
-            .send_with_retry(&format!("S3 {method} {location}"), true, || {
+            .send_with_retry(&format!("S3 {method} {location}"), || {
                 let builder = if options.head {
                     self.client.head(url.clone())
                 } else {
@@ -534,7 +531,7 @@ impl ObjectStore for S3ObjectStore {
                 let loc = res?;
                 let (url, c_uri, c_query) = s3.object_url(&loc);
                 let resp = s3
-                    .send_with_retry(&format!("S3 DELETE {loc}"), true, || {
+                    .send_with_retry(&format!("S3 DELETE {loc}"), || {
                         s3.sign_request(
                             s3.client.delete(url.clone()),
                             "DELETE",
@@ -602,5 +599,48 @@ impl ObjectStore for S3ObjectStore {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_conditional_write_is_repeated_after_a_conflict_in_progress() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let answers = std::thread::spawn(move || {
+            for status in ["409 Conflict", "200 OK"] {
+                let (mut stream, _) = server.accept().unwrap();
+                let (mut request, mut buf) = (Vec::new(), [0; 4096]);
+                while !request.ends_with(b"payload") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    request.extend(buf.iter().take(n));
+                }
+                let head = format!("HTTP/1.1 {status}\r\n");
+                let rest = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all((head + rest).as_bytes()).unwrap();
+            }
+        });
+        let store = S3ObjectStore::new(S3StoreConfig {
+            bucket: "b".to_owned(),
+            endpoint: Some(endpoint),
+            region: "us-east-1".to_owned(),
+            allow_http: true,
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+        })
+        .unwrap();
+        let options = PutOptions::from(PutMode::Create);
+        let path = ObjPath::from("k");
+        let written = store.put_opts(&path, "payload".into(), options);
+        written.await.unwrap();
+        answers.join().unwrap();
     }
 }

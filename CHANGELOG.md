@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also refuses a list of alleles of an unknown version, which gave blank `ref` and `alt`.
 - **`callsets --use`** refused a CNV callset (`sv-rd`, `sv-sr`) that was set aside, in stores with capsules.
 - **Damaged or crafted store files** can no longer take all memory when they are unpacked.
+- **`s3://` stores**: an ingest no longer fails when S3 answers `409 Conflict` to a write once.
 
 ### Changed
 
