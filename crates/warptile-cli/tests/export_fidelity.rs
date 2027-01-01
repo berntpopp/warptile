@@ -498,3 +498,53 @@ fn rare_allele_frequencies_keep_six_significant_digits() {
         assert!(fields.clone().any(|c| c == "0.000333333"), "{path}: {text}");
     }
 }
+
+/// Lengths are written for a declared assembly and for one that the input confirms, never for the
+/// default alone.
+#[test]
+fn cohort_headers_have_lengths_of_a_known_assembly_only() {
+    let contig = |name: &str, length: &str| format!("##contig=<ID={name}{length}>\n");
+    let (b37, b38) = (",length=249250621", ",length=248956422");
+    let chr_m = contig("chrM", ",length=16569");
+    for (lines, declared, expected) in [
+        (contig("chr1", b38), None, b38),
+        (contig("chr1", b38), Some("GRCh38"), b38),
+        // GRCh37 without --coord-system, with and without lengths.
+        (contig("1", b37), None, ""),
+        (contig("1", ""), None, ""),
+        (contig("1", ""), Some("GRCh37"), b37),
+        (contig("1", b37), Some("GRCh37"), b37),
+        (contig("1", b38), Some("GRCh37"), ""),
+        // `chrM` has this length in b37, too.
+        (format!("{}{chr_m}", contig("chr1", "")), None, ""),
+        (String::new(), None, ""),
+    ] {
+        for flags in [&[][..], &["--bulk-load"], &["--profile", "locus-bcf"]] {
+            let store = Store::init(&["--plaintext"]);
+            let name = if lines.contains("ID=1") { "1" } else { "chr1" };
+            let vcf = format!(
+                "##fileformat=VCFv4.2\n{lines}\
+                 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+                 {name}\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+            );
+            let vcf = store.write("in.vcf", &vcf);
+            let mut args = vec!["--input", &vcf];
+            args.extend_from_slice(flags);
+            args.extend(declared.iter().flat_map(|name| ["--coord-system", name]));
+            store.run("ingest", &args);
+            for region in [&[][..], &["--regions", "chr1:1-200"]] {
+                let out = store.path("out.vcf");
+                let args = [&["--format", "vcf", "--output", &out], region].concat();
+                store.run("export", &args);
+                let header = fs::read_to_string(&out).unwrap();
+                let line = header.lines().find(|l| l.starts_with("##contig=")).unwrap();
+                assert!(
+                    line.ends_with(&format!("chr1{expected}>"))
+                        || line.ends_with(&format!("=1{expected}>")),
+                    "{lines} {declared:?} {flags:?}: {line}"
+                );
+            }
+        }
+    }
+}

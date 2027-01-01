@@ -4,6 +4,7 @@
 //! kept phase give unphased genotypes in ascending order. Haploid calls (`1`) and half-calls (`./1`)
 //! are written as they were called, see [`call_width`]; an uncalled subject is missing (`./.`), never `0/0`.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use rayon::prelude::*;
@@ -42,6 +43,10 @@ pub struct CohortSample {
 
 /// Header-level settings of a cohort export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings of an export"
+)]
 pub struct CohortVcfOptions {
     /// Byte format.
     pub format: CohortVcfFormat,
@@ -51,6 +56,8 @@ pub struct CohortVcfOptions {
     pub split_alleles: bool,
     /// Write `FORMAT/GQ` for carriers (`false` when the store has no genotype qualities).
     pub quality: bool,
+    /// Write the contig lengths of the assembly; only if the data are known to be of that one.
+    pub contig_lengths: bool,
 }
 
 /// Allele counts of one output record.
@@ -137,15 +144,24 @@ impl<W: Write> CohortVcfWriter<W> {
         options: CohortVcfOptions,
         par: ParIntervals,
     ) -> Result<Self, CoreError> {
-        let mut used: Vec<ContigId> = sites.iter().map(|s| s.contig).collect();
-        used.sort_unstable();
-        used.dedup();
-        let used: Vec<(ContigId, String, ContigPloidyKind)> = used
-            .into_iter()
-            .map(|id| (id, contigs.name_or_fallback(id), contigs.ploidy_kind(id)))
+        let mut ends: BTreeMap<ContigId, u32> = BTreeMap::new();
+        for site in sites {
+            let end = ends.entry(site.contig).or_default();
+            *end = site_end(site).max(*end);
+        }
+        let used: Vec<(ContigId, String, ContigPloidyKind)> = ends
+            .keys()
+            .map(|&id| (id, contigs.name_or_fallback(id), contigs.ploidy_kind(id)))
             .collect();
-        let names = used.iter().map(|(_, name, _)| name.as_str());
-        let header = header_text(names, &samples, options);
+        // A site beyond the end shows that the store holds another assembly than it says.
+        let length = |id: ContigId| {
+            let length = par.contig_length(id).filter(|_| options.contig_lengths);
+            length.filter(|length| ends.get(&id).is_some_and(|end| end <= length))
+        };
+        let named = used
+            .iter()
+            .map(|(id, name, _)| (name.as_str(), length(*id)));
+        let header = header_text(named, &samples, options);
         let mut sink = Output::new(writer, options.format);
         if options.format == CohortVcfFormat::Bcf {
             let len = u32::try_from(header.len().saturating_add(1)).map_err(|_| {

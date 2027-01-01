@@ -85,6 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changed `*` alleles, `AN` and `AF` of other people. Imports now record the limit.
 - **Cut-off VCF lines**: in files with one sample, a line without its sample column was stored as `./.`. Ingest now
   refuses it, as in files with more samples.
+- **Cohort `vcf` and `bcf` headers** have the contig lengths of GRCh38, GRCh37 and T2T-CHM13 stores. They are
+  left out if the assembly is only assumed: no `--coord-system` names another one than GRCh38 and no header of the
+  input confirms it, or if a header has other lengths.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

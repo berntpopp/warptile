@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ContigId;
+
 /// Sex-chromosome karyotype used to compute expected locus ploidy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SexKaryotype {
@@ -45,6 +47,91 @@ pub struct ParIntervals {
 const ASSEMBLY_NAMES: [&[&str]; 2] = [
     &["GRCh38", "grch38", "hg38"],
     &["GRCh37", "grch37", "hg19", "b37"],
+];
+
+/// Lengths of `chr1` to `chr22`, `chrX`, `chrY` and `chrM`.
+const GRCH38_LENGTHS: &[u32] = &[
+    248_956_422,
+    242_193_529,
+    198_295_559,
+    190_214_555,
+    181_538_259,
+    170_805_979,
+    159_345_973,
+    145_138_636,
+    138_394_717,
+    133_797_422,
+    135_086_622,
+    133_275_309,
+    114_364_328,
+    107_043_718,
+    101_991_189,
+    90_338_345,
+    83_257_441,
+    80_373_285,
+    58_617_616,
+    64_444_167,
+    46_709_983,
+    50_818_468,
+    156_040_895,
+    57_227_415,
+    16_569,
+];
+
+/// Without `chrM`, which differs between `hg19` and `b37`.
+const GRCH37_LENGTHS: &[u32] = &[
+    249_250_621,
+    243_199_373,
+    198_022_430,
+    191_154_276,
+    180_915_260,
+    171_115_067,
+    159_138_663,
+    146_364_022,
+    141_213_431,
+    135_534_747,
+    135_006_516,
+    133_851_895,
+    115_169_878,
+    107_349_540,
+    102_531_392,
+    90_354_753,
+    81_195_210,
+    78_077_248,
+    59_128_983,
+    63_025_520,
+    48_129_895,
+    51_304_566,
+    155_270_560,
+    59_373_566,
+];
+
+const CHM13_LENGTHS: &[u32] = &[
+    248_387_328,
+    242_696_752,
+    201_105_948,
+    193_574_945,
+    182_045_439,
+    172_126_628,
+    160_567_428,
+    146_259_331,
+    150_617_247,
+    134_758_134,
+    135_127_769,
+    133_324_548,
+    113_566_686,
+    101_161_492,
+    99_753_195,
+    96_330_374,
+    84_276_897,
+    80_542_538,
+    61_707_364,
+    66_210_255,
+    45_090_682,
+    51_324_926,
+    154_259_566,
+    62_460_029,
+    16_569,
 ];
 
 /// All spellings of the assembly `descriptor`, the canonical one first. Empty unless it is the plain
@@ -104,6 +191,22 @@ impl ParIntervals {
         } else {
             None
         }
+    }
+
+    /// Length of a chromosome (`1..=25`) in the assembly with these regions, if it is a known one.
+    #[must_use]
+    pub fn contig_length(&self, contig: ContigId) -> Option<u32> {
+        let lengths = if *self == Self::grch38() {
+            GRCH38_LENGTHS
+        } else if *self == Self::grch37() {
+            GRCH37_LENGTHS
+        } else if *self == Self::t2t_chm13v2() {
+            CHM13_LENGTHS
+        } else {
+            return None;
+        };
+        let index = usize::from(contig.0).checked_sub(1)?;
+        lengths.get(index).copied()
     }
 
     /// Returns `true` if `pos_0based` falls within `x_par`.

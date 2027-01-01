@@ -23,7 +23,8 @@ use warptile_catalog::{
 };
 use warptile_core::duo::{AccessRequest, ConsentRegistry};
 use warptile_core::vrs::{grch38_refget_accession, is_grch38_assembly, refget_accession};
-use warptile_core::{CoreError, assembly_names};
+use warptile_core::{CoreError, ParIntervals, assembly_names};
+use warptile_io::canonical_human_contig_id;
 
 #[path = "cmd_serve_http.rs"]
 mod http;
@@ -176,43 +177,6 @@ pub fn load_duo_tokens(path: &Path) -> Result<BTreeMap<String, AccessRequest>, C
     Ok(out)
 }
 
-/// Official `GRCh38` primary assembly contig lengths (`NC_000001.11`..`NC_012920.1`).
-/// Used to reject mismatched `GRCh37`/`hg19`/`CHM13` `--reference` FASTAs on `GRCh38` stores.
-fn grch38_primary_contig_len(name: &str) -> Option<usize> {
-    let bare = name
-        .strip_prefix("chr")
-        .or_else(|| name.strip_prefix("CHR"))
-        .unwrap_or(name);
-    match bare {
-        "1" => Some(248_956_422),
-        "2" => Some(242_193_529),
-        "3" => Some(198_295_559),
-        "4" => Some(190_214_555),
-        "5" => Some(181_538_259),
-        "6" => Some(170_805_979),
-        "7" => Some(159_345_973),
-        "8" => Some(145_138_636),
-        "9" => Some(138_394_717),
-        "10" => Some(133_797_422),
-        "11" => Some(135_086_622),
-        "12" => Some(133_275_309),
-        "13" => Some(114_364_328),
-        "14" => Some(107_043_718),
-        "15" => Some(101_991_189),
-        "16" => Some(90_338_345),
-        "17" => Some(83_257_441),
-        "18" => Some(80_373_285),
-        "19" => Some(58_617_616),
-        "20" => Some(64_444_167),
-        "21" => Some(46_709_983),
-        "22" => Some(50_818_468),
-        "X" | "x" => Some(156_040_895),
-        "Y" | "y" => Some(57_227_415),
-        "M" | "m" | "MT" | "mt" => Some(16_569),
-        _ => None,
-    }
-}
-
 /// Loads reference FASTA sequences to compute authentic Refget `SQ.*` digests and enable exact
 /// VRS 2.0 indel repeat justification.
 ///
@@ -230,6 +194,7 @@ pub fn load_reference_fasta_into_config(
         .map_err(|e| CoreError::Storage(format!("open FASTA {}: {e}", fasta_path.display())))?;
     let reader = BufReader::new(file);
     let is_grch38 = is_grch38_assembly(&cfg.assembly_id);
+    let grch38 = ParIntervals::grch38();
     let mut current_name: Option<String> = None;
     let mut current_seq: Vec<u8> = Vec::new();
     let mut matched_contigs = 0_usize;
@@ -238,8 +203,9 @@ pub fn load_reference_fasta_into_config(
             return Ok(false);
         }
         if is_grch38
-            && let Some(expected_len) = grch38_primary_contig_len(name)
-            && seq.len() != expected_len
+            && let Some(contig) = canonical_human_contig_id(name)
+            && let Some(expected_len) = grch38.contig_length(contig)
+            && u32::try_from(seq.len()) != Ok(expected_len)
         {
             return Err(CoreError::Codec(format!(
                 "reference FASTA contig {name:?} has length {} bp, expected official GRCh38 length {expected_len} bp (possible GRCh37/hg19 assembly mismatch)",

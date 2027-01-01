@@ -454,6 +454,7 @@ fn export_cohort_summary<W: Write>(
         genotypes: false,
         split_alleles: false,
         quality: false,
+        contig_lengths: false,
     };
     let par = engine.par_intervals().clone();
     let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options, par)?;

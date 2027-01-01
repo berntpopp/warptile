@@ -41,7 +41,7 @@ const INFO_LINES: &str = "\
 ";
 
 pub(super) fn header_text<'a>(
-    contigs: impl Iterator<Item = &'a str>,
+    contigs: impl Iterator<Item = (&'a str, Option<u32>)>,
     samples: &[CohortSample],
     options: CohortVcfOptions,
 ) -> String {
@@ -53,8 +53,9 @@ pub(super) fn header_text<'a>(
         "##FILTER=<ID={NONPASS},Description=\"At least one carrier call did not pass its source \
          filters\">\n##source=warptile"
     );
-    for name in contigs {
-        let _ = writeln!(out, "##contig=<ID={name}>");
+    for (name, length) in contigs {
+        let length = length.map_or(String::new(), |length| format!(",length={length}"));
+        let _ = writeln!(out, "##contig=<ID={name}{length}>");
     }
     out.push_str(INFO_LINES);
     if options.genotypes {

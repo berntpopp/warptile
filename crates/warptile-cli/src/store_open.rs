@@ -353,7 +353,7 @@ async fn open_for_query(
 }
 
 /// Coordinate system of a store that names none, and of input that names none either.
-const DEFAULT_COORD_SYSTEM: &str = "GRCh38";
+pub(crate) const DEFAULT_COORD_SYSTEM: &str = "GRCh38";
 
 /// Coordinate system of the alleles in `engine`.
 #[must_use]

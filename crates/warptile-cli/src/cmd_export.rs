@@ -6,14 +6,14 @@ use std::path::Path;
 use serde_json::json;
 use tracing::warn;
 use warptile_analytics::GwasRegion;
-use warptile_capsule::WarpCapsuleReader;
+use warptile_capsule::{VcfHeaderTemplate, WarpCapsuleReader};
 use warptile_catalog::{CallsetStatus, GenotypeCell, GenotypePlanes, WarptileEngine};
-use warptile_core::{CallsetId, CoreError, EnvelopeCryptor, SexKaryotype};
+use warptile_core::{CallsetId, ContigId, CoreError, EnvelopeCryptor, SexKaryotype};
 use warptile_io::{
     CallsetExport, CohortSample, CohortVariantSite, CohortVcfFormat, CohortVcfOptions,
     CohortVcfWriter, IndexFormat, PgenGenotype, PgenIndex, PgenSample, PgenSiteMeta, SiteList,
-    VcfExportOptions, call_width, encode_pgen_planes, write_psam, write_pvar_header,
-    write_pvar_row,
+    VcfExportOptions, call_width, canonical_human_contig_id, encode_pgen_planes, write_psam,
+    write_pvar_header, write_pvar_row,
 };
 
 use crate::args_export::{ExportArgs, ExportFormatArg, WriteIndexArg};
@@ -30,6 +30,7 @@ use crate::output::{OutputFile, is_bgzf_name, is_stdout, with_suffix};
 use crate::selection::{SelectedAlleles, Tested};
 use crate::slot_view;
 use crate::store_meta::StoreMeta;
+use crate::store_open::DEFAULT_COORD_SYSTEM;
 
 /// Stated in every cohort genotype export.
 pub const PHASE_NOTE: &str =
@@ -90,6 +91,8 @@ pub async fn run_export(args: &ExportArgs) -> Result<serde_json::Value, CoreErro
     } else {
         meta.ensure_alleles_loaded()?;
         meta.ensure_samples_loaded()?;
+        // They only confirm the assembly, so that an export without names does not need them.
+        let _ = meta.ensure_headers_loaded();
     }
     let mut status = match (args.format, args.callset_id) {
         (ExportFormatArg::Vcf | ExportFormatArg::Bcf, Some(cid)) => {
@@ -370,6 +373,31 @@ pub(crate) fn write_cohort_scope(
     write_cohort(engine, meta, args, scope)
 }
 
+/// Tells whether the data are of the assembly that the store names: the default can be an assumption,
+/// which the contig lengths in the headers of the input have to confirm.
+fn is_assembly_known(engine: &WarptileEngine, meta: &StoreMeta) -> bool {
+    let named = engine.coord_system();
+    let mut known = named.is_some_and(|name| name != DEFAULT_COORD_SYSTEM);
+    let lines = meta
+        .headers
+        .templates()
+        .flat_map(VcfHeaderTemplate::meta_lines);
+    for fields in lines.filter_map(|line| line.strip_prefix("##contig=<")) {
+        let fields = || fields.trim_end_matches('>').split(',');
+        let id = fields().find_map(|f| canonical_human_contig_id(f.strip_prefix("ID=")?));
+        let length = fields().find_map(|f| f.strip_prefix("length=")?.parse::<u32>().ok());
+        let expected = id.and_then(|id| engine.par_intervals().contig_length(id));
+        if let (Some(id), Some(length), Some(expected)) = (id, length, expected) {
+            if length != expected {
+                return false;
+            }
+            // `chrM` is the same in several assemblies.
+            known |= id != ContigId(25);
+        }
+    }
+    known
+}
+
 fn write_cohort(
     engine: &WarptileEngine,
     meta: &StoreMeta,
@@ -382,6 +410,7 @@ fn write_cohort(
         split_alleles: args.split_alleles,
         // GT-only stores hold a constant placeholder instead of a genotype quality.
         quality: !engine.storage_profile().is_gt_only(),
+        contig_lengths: is_assembly_known(engine, meta),
     };
     let columns = scope
         .samples

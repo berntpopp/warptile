@@ -231,6 +231,8 @@ pub(crate) async fn try_run_v9_lazy_region_export(
         let scope = build_v9_region_scope(&engine, sites).await?;
         match args.format {
             ExportFormatArg::Vcf | ExportFormatArg::Bcf => {
+                // They only confirm the assembly.
+                let _ = meta.ensure_headers_loaded();
                 write_cohort_scope(&engine, &meta, args, &scope)?
             }
             ExportFormatArg::Pgen => write_pgen_scope(&engine, &meta, args, &scope)?,
