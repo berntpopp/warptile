@@ -61,6 +61,9 @@ Output includes per-group counts and `P_MISSING` (Fisher's exact test for differ
 - **Models and conditioning**: `--model additive|dominant|recessive|hetonly|genotypic` (2-df joint
   additive + dominance; for case-control traits a score test, and Firth's likelihood ratio test
   where its p-value is below `0.05` or there are few cases) and `--condition chr:pos:ref:alt,...` (1-based).
+  With fewer than 10 cases or controls per predictor, `genotypic` fits every allele with Firth's method, without the
+  approximation of the other models: for 3,202 people, 80 cases and 10 covariates this took 18 times as long as with as
+  many cases as controls.
   With `genotypic`, `T_STAT` belongs to both effects together and is never negative: `T_STAT^2 / 2` is the
   `F` statistic, or for case-control traits `T_STAT^2` the chi-squared statistic with two degrees of freedom.
 - **Related samples**: Pass `--related related.tsv` (from `warptile relatedness`) for REML/GLS
