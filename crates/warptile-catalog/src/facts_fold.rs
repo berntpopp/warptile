@@ -83,11 +83,13 @@ fn window_deltas<'a>(
         .collect()
 }
 
-/// Subjects and modalities that lose a band, whose runs must therefore become exact.
+/// Subjects and modalities that lose a band or a single copy, whose runs must therefore become exact.
 fn edited_slots(deltas: &[(Fact, i64)]) -> BTreeSet<(GlobalSubjectId, ModalitySlot)> {
     deltas
         .iter()
-        .filter(|(fact, sign)| *sign < 0 && matches!(fact, Fact::Band(_)))
+        .filter(|(fact, sign)| {
+            *sign < 0 && matches!(fact, Fact::Band(_) | Fact::Ploidy(_) | Fact::Phase(_))
+        })
         .map(|(fact, _)| (fact.subject(), fact.modality()))
         .collect()
 }

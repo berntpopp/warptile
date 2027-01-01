@@ -544,7 +544,7 @@ pub(crate) fn assemble_tile(
         section.own_calls = own
             .map(|(allele_idx, [missing, single])| {
                 let missing = bitmap_from_u16s(&missing);
-                // Callsets may differ. As in queries, a missing call wins.
+                // As in queries, should callsets not have been settled.
                 let mut single = bitmap_from_u16s(&single);
                 single.andnot_inplace(&missing);
                 OwnCalls {

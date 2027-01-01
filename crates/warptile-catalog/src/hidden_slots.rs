@@ -11,9 +11,10 @@ use warptile_core::{
 };
 
 use crate::engine::WarptileEngine;
-use crate::facts::{Fact, SlotKind};
+use crate::facts::{Fact, SlotKind, WindowFact};
+use crate::facts_clear::united_callsets;
 use crate::manifest::CallsetDescriptor;
-use crate::model::CallsetStatus;
+use crate::model::{CallsetStatus, CallsetSubmission};
 
 /// Germline slots that get a new callset while facts of a deleted one may still be stored.
 #[derive(Debug, Default)]
@@ -115,6 +116,39 @@ impl WarptileEngine {
              change does not have",
             desc.callset_id.0
         )))
+    }
+
+    /// The stored facts that the facts `new` of `submission` replace, and what replaces them: in a slot
+    /// with other current callsets, both together.
+    pub(crate) fn joined_to_slot(
+        &self,
+        submission: &CallsetSubmission,
+        new: BTreeSet<WindowFact>,
+    ) -> Result<(BTreeSet<WindowFact>, BTreeSet<WindowFact>), CoreError> {
+        let (subject, modality) = (submission.subject, submission.modality);
+        let (stripe, slot) = (subject.stripe_id()?, SlotKind::of(submission.partition));
+        if self.may_hide_facts(subject, modality, submission.partition) {
+            return Ok((
+                self.collect_slot_facts(stripe, subject, modality, slot)?,
+                new,
+            ));
+        }
+        let is_beside = |id: &CallsetId| {
+            self.partitions.callsets.get(id).is_some_and(|c| {
+                c.status == CallsetStatus::Active
+                    && c.modality == modality
+                    && c.partition == submission.partition
+            })
+        };
+        if !self.partitions.callsets_of(subject).iter().any(is_beside) {
+            return Ok((BTreeSet::new(), new));
+        }
+        let windows = new.iter().map(|(window, _)| *window).collect();
+        let slot = (subject, modality, slot);
+        let old = self.collect_facts_of_slots(stripe, &[slot], Some(&windows))?;
+        let old = old.into_iter().next().unwrap_or_default();
+        let all = united_callsets(&old, new);
+        Ok((old, all))
     }
 
     /// Whether facts of a deleted callset, or of one that was set aside, may be stored for a slot

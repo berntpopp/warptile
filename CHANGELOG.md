@@ -5,6 +5,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Make your stores again from the source files.** Stores of version 0.6.2 and before can hold wrong genotypes, which
+this version does not repair. See [getting started](docs/getting-started.md).
+
 ### Added
 
 - `warptile export --split-alleles` writes one `vcf`/`bcf` record per allele. Without it, which alleles
@@ -35,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `json`, `rows` now comes first, with one row per line.
 - **Two callers of one person, a half call and no call**: if one file had `0/.` or a single copy and the
   other `./.` for the same allele, each with a reference block there, `compact`, further imports and
-  `delete --shred-subject` failed with `invalid own-record calls`. The person now counts as not called for
-  that allele after a compaction too, as queries answered before it.
+  `delete --shred-subject` failed with `invalid own-record calls`. The half call now
+  counts, before and after a compaction.
 - **Erasing a person of a file with several people**: the CLI guide now says exactly what `delete --shred-subject`
   leaves, namely calls of the others that show positions and in `clinical-dual` stores also alleles that only the
   erased person had, and how to make a store without them. `delete` prints a note and sets
@@ -162,6 +165,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Two callers of one person (`srs-wes`, `sv-rd`, `sv-sr`), one with a missing or half call**: for each allele, a call
+  with the allele now wins over one without it, then a complete call over a half call, and any call over no call.
+  Before, `0/1` beside `./.` with a reference block there read `./.`, and `0/1` beside `0/.` read `./1`. Calls that
+  differ are joined as before (`0/0` and `0/1` give `0/1`, `0/0` and `./1` give `./1`), see
+  [docs/compatibility.md](docs/compatibility.md#several-callers-of-one-person). Inside one file, `./.` on the record of
+  an allele still wins over a reference block. To correct a person of an existing store, import the files into a new
+  one. `status` shows `ingest_rules_version: 3` for what was imported by the new rule.
 - **`callsets`** and `callsets --compare` show a CNV or SV callset with the `--modality` it was stored with, `sv-rd` or
   `sv-sr`. They showed `srs-wes`.
 - **Faster `sql`**: `variants` takes its counts from the stored window summaries, as `stats` does, and

@@ -158,7 +158,9 @@ pub struct CallsetDescriptor {
 ///   A no-call with `FORMAT/CN` became a carrier of any caller's allele, and a missing genotype of a
 ///   `PGEN` or `BGEN` file `0/0` or `*` where another variant or a deletion covered it.
 /// - `2`: both are not called; only `<DEL>` and `<DUP>` of GATK gCNV files are called from `CN`.
-pub const INGEST_RULES_VERSION: u16 = 2;
+/// - `3`: between current callsets of one person in one slot, a complete call wins over a half call and
+///   both win over no call. No call won before, then a half call.
+pub const INGEST_RULES_VERSION: u16 = 3;
 
 /// Header template hash index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

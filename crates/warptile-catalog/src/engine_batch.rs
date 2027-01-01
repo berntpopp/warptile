@@ -17,6 +17,7 @@ use crate::engine_commit::BulkRegistration;
 use crate::engine_ops::ensure_active_callset;
 use crate::engine_slot_capsules::ensure_facts_of;
 use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
+use crate::facts_clear::united_callsets;
 use crate::frame::len_u64;
 use crate::manifest::{CallsetDescriptor, INGEST_RULES_VERSION};
 use crate::memwal::ENTRY_BASE_BYTES;
@@ -190,7 +191,7 @@ impl WarptileEngine {
         for content in contents {
             let own = derive_callset_facts(content, self.staged.policy.min_dp)?;
             ensure_facts_of(&desc, &own)?;
-            facts.extend(own);
+            facts = united_callsets(&facts, own);
             change.beside.insert(content.callset_id);
         }
         self.ensure_beside(&desc, &change.beside)?;

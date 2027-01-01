@@ -49,6 +49,7 @@ mod engine_summary;
 mod engine_versions;
 mod engine_writer;
 pub mod facts;
+mod facts_clear;
 mod facts_differ;
 mod facts_fold;
 mod facts_joined;

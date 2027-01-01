@@ -50,6 +50,38 @@ callsets of the same person.
 - `plink2` writes BGEN files with `REF` last by default, and Warptile reads the first allele as `REF`. Export with
   `plink2 --export bgen-1.2 ref-first`.
 
+## Several callers of one person
+
+`--modality srs-wes`, `sv-rd` and `sv-sr` of one person are read together, as one genotype per allele. An allele that
+one file carries is never lost. From the weakest to the strongest call: `./.`, `0/.`, `0/0`, `./1`, `0/1`, `1/1`. The
+stronger one wins:
+
+| One file | Other file | Result |
+| --- | --- | --- |
+| any call | `./.` | the call |
+| `0/0`, `0/1` or `1/1` | `0/.` | the complete call |
+| `0/1` or `1/1` | `./1` | the complete call |
+| `0/0` or `0/.` | `./1` | `./1` |
+| `0/0` | `0/1` | `0/1` |
+| `0/0` or `0/1` | `1/1` | `1/1` |
+| `0` | `0/.` or `0/0` | `0` |
+| `0` | `./1`, `0/1`, `1/1` or `1` | `1` |
+| `1` | any call | `1` |
+
+As in `plink --merge-mode 1`, calls win over missing ones; for two different complete calls `plink` gives no call. A
+reference block counts as `0/0` for alleles without a record in the same file. A position has one number of copies: if
+several files call it and one has a haploid call there, of whichever allele, it is haploid for all alleles of the
+person, so `./1` of A>G in one file and `0` for A>T in the other give `1` for A>G. Inside one file, `./.` on the
+record of an allele wins over a block. In `clinical-dual` and `biobank-dual` stores, removing one file gives what the
+other says alone; `locus-*` stores keep only the joined genotype and refuse to remove one of them.
+
+Two details can differ although genotypes and counts do not:
+
+- After `--bulk-load`, and after a compaction, calls without an allele can be written phased where a file mixes phased
+  and unphased calls or two files of a person differ in phase: `0|0` for `0/0`, `0|.` for `0/.`.
+- In `locus-gt` stores, an allele that two callers report for one person can have `WARP_NONPASS` instead of `PASS` in
+  `FILTER`, or the other way round, depending on how and when it was imported.
+
 ## Statistics
 
 | Command | Against | Result |

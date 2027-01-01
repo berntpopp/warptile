@@ -55,6 +55,10 @@ fn file(
 }
 
 fn ingest(store: &Store, profile: &str, file: &File) {
+    ingest_with(store, profile, file, false);
+}
+
+fn ingest_with(store: &Store, profile: &str, file: &File, bulk: bool) {
     let input = store.write("in.vcf", &file.text);
     let subject = file.person.to_string();
     let callset = (file.person * 10 + file.caller).to_string();
@@ -64,6 +68,7 @@ fn ingest(store: &Store, profile: &str, file: &File) {
         &args[..],
         &ids,
         &["--profile", profile, "--allow-empty-genotypes"],
+        if bulk { &["--bulk-load"] } else { &[] },
     ]
     .concat();
     store.run("ingest", &args);
@@ -97,7 +102,7 @@ fn a_half_call_of_one_caller_and_no_call_of_another_can_be_compacted() {
                 ingest(&store, profile, file);
             }
             let before = answers(&store);
-            let is_listed = |line: &String| line.contains("AC=1;AN=2;") && line.contains("\t./.");
+            let is_listed = |line: &String| line.contains("AC=1;AN=3;") && line.contains("\t0/.");
             assert!(before.iter().any(is_listed), "{profile}: {before:?}");
             store.run("compact", &["--force"]);
             assert_eq!(answers(&store), before, "{profile}");
@@ -107,6 +112,114 @@ fn a_half_call_of_one_caller_and_no_call_of_another_can_be_compacted() {
             assert_eq!(answers(&store), before, "{profile}");
         }
     }
+}
+
+fn assert_same(answers: &BTreeSet<String>, expected: &BTreeSet<String>, what: &str) {
+    let (more, less) = (answers - expected, expected - answers);
+    assert!(
+        more.is_empty() && less.is_empty(),
+        "{what}: {more:#?}, not {less:#?}"
+    );
+}
+
+/// The genotype of a person for whom one caller says `a` and another `b`.
+fn joined(a: &'static str, b: &'static str) -> &'static str {
+    const WEAK_TO_STRONG: [&str; 8] = ["./.", "0/.", "0/0", "0", "./1", "0/1", "1/1", "1"];
+    let is_called = a != "./." && b != "./.";
+    if ["0", "1"].iter().any(|gt| [a, b].contains(gt)) && is_called {
+        return if a.contains('1') || b.contains('1') {
+            "1"
+        } else {
+            "0"
+        };
+    }
+    let rank = |gt: &str| WEAK_TO_STRONG.iter().position(|g| *g == gt);
+    if rank(a) >= rank(b) { a } else { b }
+}
+
+/// The genotype of the first sample at each position of the `VCF` export.
+fn exported(store: &Store) -> Vec<(usize, String)> {
+    let export = store.path("out.vcf");
+    store.run("export", &["--format", "vcf", "--output", &export]);
+    let text = fs::read_to_string(export).unwrap();
+    let lines = text.lines().filter(|l| !l.starts_with('#'));
+    lines
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let gt = fields[9].split(':').next().unwrap();
+            (fields[1].parse().unwrap(), gt.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_of_two_callers_with_the_allele_wins_then_the_more_complete_one() {
+    let pairs = GENOTYPES.iter().flat_map(|a| GENOTYPES.map(|b| (*a, b)));
+    let pairs: Vec<(usize, &str, &str)> = (1_000..)
+        .step_by(10)
+        .zip(pairs)
+        .map(|(p, (a, b))| (p, a, b))
+        .collect();
+    let calls = |second: bool| -> Vec<(usize, &str, &str)> {
+        let calls = pairs
+            .iter()
+            .map(|&(p, a, b)| (p, "G", if second { b } else { a }));
+        calls.collect()
+    };
+    let everywhere: Vec<(usize, &str, &str)> = pairs.iter().map(|p| (p.0, "G", "0/1")).collect();
+    // A carrier keeps the lines of all alleles in the export.
+    let carrier = file(2, 0, None, &everywhere);
+    let genotypes = |choose: &dyn Fn(&'static str, &'static str) -> &'static str| {
+        let all = GENOTYPES
+            .iter()
+            .flat_map(|a| GENOTYPES.map(|b| choose(a, b).to_owned()));
+        (1_000..)
+            .step_by(10)
+            .zip(all)
+            .collect::<Vec<(usize, String)>>()
+    };
+    for profile in PROFILES {
+        for block in [None, Some((900, 1_800))] {
+            let files = [
+                file(1, 0, block, &calls(false)),
+                file(1, 1, block, &calls(true)),
+            ];
+            for (reversed, bulk) in [(false, false), (true, false), (false, true), (true, true)] {
+                let store = Store::init(&["--plaintext"]);
+                ingest(&store, profile, &carrier);
+                let order = if reversed { [1, 0] } else { [0, 1] };
+                ingest_with(&store, profile, &files[order[0]], bulk);
+                ingest_with(&store, profile, &files[order[1]], false);
+                let what = format!("{profile}, {block:?}, reversed {reversed}, bulk {bulk}");
+                assert_eq!(exported(&store), genotypes(&joined), "{what}");
+                store.run("compact", &["--force"]);
+                assert_eq!(exported(&store), genotypes(&joined), "{what}, compacted");
+                if bulk || profile.starts_with("locus") {
+                    continue;
+                }
+                store.run("delete", &["--callset-id", "11"]);
+                assert_eq!(exported(&store), genotypes(&|a, _| a), "{what}, alone");
+            }
+        }
+    }
+}
+
+/// Sample, position and allele of every genotype of a `VCF` with one allele per line that has it.
+fn carried(vcf: &str) -> BTreeSet<[String; 3]> {
+    let rows: Vec<Vec<&str>> = vcf
+        .lines()
+        .filter(|l| !l.starts_with("##"))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    let mut out = BTreeSet::new();
+    for row in &rows[1..] {
+        for (name, gt) in rows[0].iter().zip(row).skip(9) {
+            if gt.split(':').next().unwrap().contains('1') {
+                out.insert([*name, row[1], row[4]].map(str::to_owned));
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -128,6 +241,7 @@ fn neither_order_nor_compaction_changes_an_answer() {
             files.push(file(person, caller, block, &calls));
         }
     }
+    let of_files: BTreeSet<_> = files.iter().flat_map(|f| carried(&f.text)).collect();
     for profile in PROFILES {
         let mut expected = None;
         for compact_halfway in [false, true] {
@@ -147,13 +261,15 @@ fn neither_order_nor_compaction_changes_an_answer() {
                 }
                 let what = format!("{profile}, reversed {reversed}, halfway {compact_halfway}");
                 let before = answers(&store);
-                assert_eq!(
-                    *expected.get_or_insert_with(|| before.clone()),
-                    before,
-                    "{what}"
-                );
+                let expected = expected.get_or_insert_with(|| before.clone());
+                assert_same(&before, expected, &what);
                 store.run("compact", &["--force"]);
-                assert_eq!(answers(&store), before, "{what}, compacted");
+                assert_same(&answers(&store), expected, &format!("{what}, compacted"));
+                let export = store.path("split.vcf");
+                let args = ["--split-alleles", "--format", "vcf", "--output", &export];
+                store.run("export", &args);
+                let of_store = carried(&fs::read_to_string(export).unwrap());
+                assert_eq!(of_store, of_files, "{what}: no carried allele gets lost");
             }
         }
     }

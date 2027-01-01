@@ -13,10 +13,17 @@ use warptile_core::{CallabilityBand, GlobalSubjectId, ModalitySlot};
 use crate::facts::{BandFact, Fact, PhaseKind, allele_scan_locus};
 use crate::facts_runs::{CoverIndex, cut, pieces};
 
-type Slot = (GlobalSubjectId, ModalitySlot);
+/// Facts and what replaces each.
+pub(crate) type Changes = Vec<(Fact, Vec<Fact>)>;
+pub(crate) type Slot = (GlobalSubjectId, ModalitySlot);
 
 /// The positions of a fact that joins the single copies of several lines, like a run.
 fn joined_lines(fact: &Fact) -> Option<BandFact> {
+    span_of(fact).filter(|b| b.end_0based_excl.saturating_sub(b.start_0based) > 1)
+}
+
+/// The positions of a fact about single copies, as a band.
+fn span_of(fact: &Fact) -> Option<BandFact> {
     let (start_0based, end_0based_excl) = match fact {
         Fact::Ploidy(p) => (p.start_0based, p.end_0based_excl),
         Fact::Phase(p) if matches!(p.kind, PhaseKind::Half | PhaseKind::CalledFirst) => {
@@ -24,7 +31,7 @@ fn joined_lines(fact: &Fact) -> Option<BandFact> {
         }
         _ => return None,
     };
-    (end_0based_excl.saturating_sub(start_0based) > 1).then(|| BandFact {
+    Some(BandFact {
         subject: fact.subject(),
         modality: fact.modality(),
         start_0based,
@@ -56,7 +63,7 @@ fn slots_with_joined_lines<'a>(facts: impl Iterator<Item = &'a Fact> + Clone) ->
 }
 
 /// Positions at which `facts` say something about the genotype of each of `slots`.
-fn evidence<'a>(
+pub(crate) fn evidence<'a>(
     facts: impl Iterator<Item = &'a Fact> + Clone,
     slots: &BTreeSet<Slot>,
 ) -> BTreeMap<Slot, Bitmap> {
@@ -94,7 +101,7 @@ fn evidence<'a>(
 pub(crate) fn exact_lines<'a>(
     facts: impl Iterator<Item = &'a Fact> + Clone,
     slots: &BTreeSet<Slot>,
-) -> Vec<(Fact, Vec<Fact>)> {
+) -> Changes {
     let mut joined = slots_with_joined_lines(facts.clone());
     joined.retain(|slot| slots.contains(slot));
     if joined.is_empty() {
@@ -115,7 +122,7 @@ pub(crate) fn exact_lines<'a>(
 pub(crate) fn lines_apart<'a>(
     facts: impl Iterator<Item = &'a Fact> + Clone,
     others: impl Iterator<Item = &'a Fact> + Clone,
-) -> Vec<(Fact, Vec<Fact>)> {
+) -> Changes {
     let mut joined = slots_with_joined_lines(facts.clone());
     if joined.is_empty() {
         return Vec::new();
@@ -137,7 +144,15 @@ pub(crate) fn lines_apart<'a>(
     apart.collect()
 }
 
-pub(crate) fn replace_counts(counts: &mut BTreeMap<Fact, i64>, changes: Vec<(Fact, Vec<Fact>)>) {
+/// `fact` without `positions`, if it has any of them.
+pub(crate) fn without(fact: &Fact, positions: &Bitmap) -> Option<(Fact, Vec<Fact>)> {
+    let span = span_of(fact)?;
+    let parts = cut(&span, positions);
+    let is_whole = parts.as_slice() == [span];
+    (!is_whole).then(|| (*fact, parts.iter().map(|b| with_span(*fact, b)).collect()))
+}
+
+pub(crate) fn replace_counts(counts: &mut BTreeMap<Fact, i64>, changes: Changes) {
     for (old, new) in changes {
         counts.remove(&old);
         counts.extend(new.into_iter().map(|fact| (fact, 1)));
@@ -145,7 +160,7 @@ pub(crate) fn replace_counts(counts: &mut BTreeMap<Fact, i64>, changes: Vec<(Fac
 }
 
 /// Same as [`replace_counts`] for a list of distinct facts, which it leaves unsorted.
-pub(crate) fn replace_list(facts: &mut Vec<Fact>, changes: Vec<(Fact, Vec<Fact>)>) {
+pub(crate) fn replace_list(facts: &mut Vec<Fact>, changes: Changes) {
     if changes.is_empty() {
         return;
     }

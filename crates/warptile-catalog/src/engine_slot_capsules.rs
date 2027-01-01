@@ -94,7 +94,7 @@ impl WarptileEngine {
             let (places, slots): (Vec<usize>, Vec<_>) = slots.into_iter().unzip();
             for (place, facts) in places
                 .into_iter()
-                .zip(self.collect_facts_of_slots(stripe, &slots)?)
+                .zip(self.collect_facts_of_slots(stripe, &slots, None)?)
             {
                 found.push((place, facts_kept_by(self.storage_profile(), facts)?));
             }

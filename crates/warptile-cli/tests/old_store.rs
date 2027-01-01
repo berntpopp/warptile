@@ -126,7 +126,7 @@ fn data_added_to_an_old_store_does_not_hide_the_old_data() {
     }
     let (status, data, policy) = run(&store, "query", &SUMMARY);
     assert_eq!((data, policy), (0, 1), "{status}");
-    assert_eq!(status["ingest_rules_version"], 2);
+    assert_eq!(status["ingest_rules_version"], 3);
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn a_new_store_does_not_warn() {
     let (status, data, policy) = run(&store, "query", &SUMMARY);
     assert_eq!((data, policy), (0, 0));
     assert_eq!(status["total_an"], 4);
-    assert_eq!(status["ingest_rules_version"], 2);
+    assert_eq!(status["ingest_rules_version"], 3);
     assert_eq!(status["policy"]["min_gq"], 0);
 }
 

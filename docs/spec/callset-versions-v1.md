@@ -150,6 +150,21 @@ from a file without the line ([CLI guide](../cli-guide.md#files-with-several-peo
 `SvSplitRead` in its descriptor. Each domain can have a current callset. Facts do not record a domain,
 and a fact that two callsets share is stored once, so those of one callset cannot be taken out alone.
 
+Before facts of a further callset are stored with those of the others, they are settled for each allele:
+
+1. The record of the allele decides what a callset says; without one, the call at its position, which can be a
+   reference block.
+2. From the lowest to the highest: no call (`./.`), a half call without the allele (`0/.`), a complete call without it
+   (`0/0`, `0`), a half call with it (`./1`), a complete call with it (`0/1`, `1/1`, `1`). The highest stays, and the
+   facts of a lower one on this allele are not stored. So an allele that a current callset carries is carried.
+3. If both are equally high, the facts of both are stored: homozygous if one of them is.
+
+A position has one number of copies and one mark for half calls, whatever alleles its lines have. So where several
+callsets call a position and one of them has a haploid call there, of whichever allele, the position is haploid for all
+alleles afterwards: `./1` and `0/1` become `1`, `0/.` and `0/0` become `0`.
+
+So the order of the imports does not matter. This is the rule of version `3` of `ingest_rules`.
+
 When one of several current callsets in a slot is replaced, deleted, set aside or exchanged for another:
 
 - In profiles with capsules, all facts of the slot are exchanged for those of the callsets that are current

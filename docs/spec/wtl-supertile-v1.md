@@ -219,7 +219,8 @@ exact sequence:
    `0: u16 | allele_idx: u32 | 0: u32 | 0x20 + copies: u8 | subjects: u32-len Portable Roaring`:
    the records of the allele call these subjects on `copies` (`0` or `1`) alleles, fewer
    than another record at the position. For this allele the entry replaces their call.
-   No subject is in both entries of an allele. If callsets of a subject differ, `0` counts.
+   No subject is in both entries of an allele. Callsets of a subject that differ are settled before
+   they are stored together, see [callset versions, section 7](callset-versions-v1.md#7-several-domains-in-one-slot).
 7. **Compact `allele_idx: u32` `WitnessPlane` (`WWIT`) & Fallback Stream**:
    `is_canonical_compact: u8 (0|1) | u32-len WWIT payload | fallback_count: u32 | fallback_count × 78 B raw witness | [if !is_canonical_compact: (compact_count + fallback_count) × orig_rank: u32]`
    (see Section 6.5).

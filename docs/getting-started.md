@@ -254,3 +254,7 @@ Stores of version 0.6.2 and before (`ingest_rules_version: 1`) can hold these er
    second import into the same one adds everybody again.
 
 Version 0.6.2 does not repair anything in this way: it reads the file by its own rules.
+
+In stores with `ingest_rules_version: 2` and before, a missing or half call of one caller (`srs-wes`, `sv-rd`, `sv-sr`)
+can hide the complete call of another one of the same person, see
+[compatibility](compatibility.md#several-callers-of-one-person). Import the files into a new store to correct it.

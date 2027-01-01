@@ -98,28 +98,15 @@ impl WarptileEngine {
                 submission.partition, submission.subject.0, submission.modality, submission.domain
             )));
         }
-        let hidden = if self.may_hide_facts(
-            submission.subject,
-            submission.modality,
-            submission.partition,
-        ) {
-            self.collect_slot_facts(
-                submission.subject.stripe_id()?,
-                submission.subject,
-                submission.modality,
-                SlotKind::of(submission.partition),
-            )?
-        } else {
-            BTreeSet::new()
-        };
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
         // The facts replace the rows, which take several times their memory.
         submission.records = Vec::new();
         submission.ref_blocks = Vec::new();
         submission.spanning_deletions = Vec::new();
         submission.witnesses = Vec::new();
-        let (retracted, added) = encode_fact_changes(&hidden, &facts)?;
-        drop((hidden, facts));
+        let (old, facts) = self.joined_to_slot(&submission, facts)?;
+        let (retracted, added) = encode_fact_changes(&old, &facts)?;
+        drop((old, facts));
         let change = SlotChange {
             retracted,
             added,
