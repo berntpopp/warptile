@@ -6,7 +6,6 @@
 //! - GA4GH `Crypt4GH` v1 (`.c4gh`) streaming & multi-recipient encryption/decryption
 //! - KMS-wrapped stripe keyrings (`WKEYENC1`) + rollback/resurrection defense + HMAC-SHA256 cert
 //! - DUO RBAC `ConsentRegistry` (`WCON\x01`) + Axis-3 cohort masking
-//! - Lock-free distributed `stage_shard` + `commit_batch` with `expected_shards` & late-shard rejection
 
 #![allow(
     clippy::unwrap_used,
@@ -21,7 +20,6 @@ use std::io::{Cursor, Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -31,7 +29,6 @@ use warptile_capsule::{
 };
 use warptile_catalog::{
     DiskCacheConfig, DiskCacheObjectStore, StoreUri, StoreUriOptions, coalesce_ranges,
-    commit_batch, random_blob_pack_id, stage_shard,
 };
 use warptile_core::c4gh::{C4ghKeyPair, decrypt_c4gh, encrypt_c4gh};
 use warptile_core::duo::{AccessRequest, ConsentRegistry, SubjectConsent};
@@ -382,8 +379,8 @@ fn range_coalescer_merges_nearby_leaf_ranges_into_single_rtt() {
     assert_eq!(plan.mapping[2], (1, 0, 2000));
 }
 
-#[tokio::test]
-async fn c4gh_kms_duo_and_distributed_shard_staging_end_to_end() {
+#[test]
+fn c4gh_kms_and_duo_end_to_end() {
     // 1. Crypt4GH v1 streaming & multi-recipient encryption/decryption.
     let alice = C4ghKeyPair::generate().unwrap();
     let bob = C4ghKeyPair::generate().unwrap();
@@ -477,46 +474,4 @@ async fn c4gh_kms_duo_and_distributed_shard_staging_end_to_end() {
             .authorized_count,
         3
     );
-
-    // 4. Lock-free parallel shard staging + atomic coordinator commit_batch with expected_shards.
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let p0 = random_blob_pack_id().unwrap();
-    let p1 = random_blob_pack_id().unwrap();
-    let (s0, s1) = tokio::join!(
-        stage_shard(
-            &store,
-            "b1",
-            "w0",
-            vec![SubjectStripeId(0)],
-            vec![p0],
-            vec![(
-                format!("data/packs/p_{}.blob", p0.0),
-                Bytes::from_static(b"b0")
-            )],
-            10,
-        ),
-        stage_shard(
-            &store,
-            "b1",
-            "w1",
-            vec![SubjectStripeId(1)],
-            vec![p1],
-            vec![(
-                format!("data/packs/p_{}.blob", p1.0),
-                Bytes::from_static(b"b1")
-            )],
-            12,
-        )
-    );
-    assert!(s0.unwrap().verify_checksum() && s1.unwrap().verify_checksum());
-    // Reserved shard ID "COMMITTED" must be rejected cleanly.
-    assert!(
-        stage_shard(&store, "b1", "COMMITTED", vec![], vec![], vec![], 1)
-            .await
-            .is_err()
-    );
-    let committed = commit_batch(&store, "b1", &["w0", "w1"]).await.unwrap();
-    assert_eq!(committed.shard_count, 2);
-    assert_eq!(committed.total_callsets, 22);
-    assert_eq!(committed.committed_shards, vec!["w0", "w1"]);
 }

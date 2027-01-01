@@ -11,8 +11,7 @@ use crate::compact_pages::{
     KIND_ANNOTATIONS, KIND_TILES, damaged, expect_kind, finish, open, read_near, seal, write_near,
 };
 use crate::frame::{len_u64, to_usize};
-use crate::lsm_summary::SummaryDeltaRef;
-use crate::manifest::{AnnotationTableRef, StripeStateRef, WindowSummaryRef};
+use crate::manifest::{AnnotationTableRef, StripeStateRef, SummaryDeltaRef, WindowSummaryRef};
 use crate::packed::{Place, data_id, piece_key, stated_length};
 use crate::tile_parts::TilePart;
 

@@ -18,7 +18,6 @@ use warptile_core::{
 
 use crate::blob_pack::CapsuleLocation;
 use crate::frame::{json_err, len_u64, map_as_vec, to_usize};
-use crate::lsm_summary::SummaryDeltaRef;
 use crate::manifest_directory::ManifestDirectoryRoot;
 use crate::memwal::WalSegmentRef;
 use crate::meta_catalog::CatalogMetaRef;
@@ -56,6 +55,22 @@ pub struct StripeStateRef {
     /// Further tiles, with the data of other people, from the oldest on. See [`TilePart`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<TilePart>,
+}
+
+/// Reference to a segment of count changes on top of a [`WindowSummaryRef`]. The tile pages have a place
+/// for it, but no command has ever written one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryDeltaRef {
+    /// Object key of the binary `WSMD` delta segment.
+    pub object_key: String,
+    /// Compressed object length in bytes.
+    pub byte_len: u64,
+    /// Manifest snapshot sequence at which this delta was committed.
+    pub snapshot_seq: u64,
+    /// Number of stripes whose generation watermarks are recorded in this delta.
+    pub stripe_count: u32,
+    /// Number of allele count deltas in this segment.
+    pub allele_count: u32,
 }
 
 /// Reference to a stored `.wsum` summary, see [`crate::WindowSummary`].

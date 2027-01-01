@@ -1,29 +1,21 @@
 //! Native in-catalog metadata (`contigs`, sharded `alleles`, sharded `samples`, `.wtl.ann`
-//! annotations), 2-level manifest directory access, and LSM delta-summary operations on
-//! [`WarptileEngine`] (#29).
+//! annotations) and 2-level manifest directory access on [`WarptileEngine`] (#29).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Bytes;
 use warptile_core::{
-    AlleleUid, ConsequenceSet, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId, SnapshotSeq,
+    AlleleUid, ConsequenceSet, ContigId, ContigPloidyKind, CoreError, GlobalSubjectId,
     SubjectStripeId, WindowId,
 };
 
 use crate::allele_pages::{CatalogAlleleRecord, CatalogSampleRecord, SampleMetadataPage};
-use crate::engine::{DATA_PREFIX, WarptileEngine};
-use crate::frame::{fresh_object_uid, len_u64, put_create_bytes};
-use crate::lsm_summary::{LsmWindowSummary, SummaryDeltaRef, WindowSummaryDelta};
-use crate::manifest::WindowSummaryRef;
+use crate::engine::WarptileEngine;
 use crate::manifest_directory::{ManifestDirectoryRoot, PagedCatalogDirectory};
 use crate::meta_catalog::{
     CatalogContigEntry, CatalogContigRegistry, CatalogMetaRef, load_alleles_in_window,
     load_alleles_in_windows, load_contigs, load_samples_in_stripe,
 };
-use crate::packed::read_stored;
-use crate::query_region::SiteCounts;
 use crate::tile_pages::WindowPageId;
-use crate::window_summary::allele_list_digest;
 
 impl WarptileEngine {
     /// Stages a contig entry in the unified catalog metadata (committed atomically by [`Self::flush`]).
@@ -368,217 +360,6 @@ impl WarptileEngine {
             }
         }
         Ok(out)
-    }
-
-    /// Appends an immutable [`WindowSummaryDelta`] (`WSMD`) segment to `window`'s summary log
-    /// without rewriting existing `.wsum` base objects (`O(batch)` I/O).
-    ///
-    /// # Errors
-    /// Returns [`CoreError::NotFound`] if `window` has no compacted tile, or encoding/storage
-    /// errors.
-    pub async fn append_window_summary_delta(
-        &mut self,
-        delta: &WindowSummaryDelta,
-    ) -> Result<SummaryDeltaRef, CoreError> {
-        self.ensure_writable()?;
-        if self
-            .partitions
-            .tiles_of_window(delta.window)
-            .next()
-            .is_none()
-        {
-            return Err(CoreError::NotFound(format!(
-                "cannot attach summary delta: window {:?} has no compacted tile",
-                delta.window
-            )));
-        }
-        if let Some(existing) = self.partitions.window_summary(delta.window)
-            && let Some(max_seq) = existing.deltas.iter().map(|d| d.snapshot_seq).max()
-            && delta.snapshot_seq.0 <= max_seq
-        {
-            return Err(CoreError::Codec(format!(
-                "window summary delta snapshot_seq {} must be strictly greater than existing max {max_seq} for {:?}",
-                delta.snapshot_seq.0, delta.window
-            )));
-        }
-        let encoded = delta.encode()?;
-        let byte_len = len_u64(encoded.len(), "summary delta length")?;
-        let uid = fresh_object_uid()?;
-        let object_key = format!(
-            "{DATA_PREFIX}/summaries/deltas/c{:05}_w{:010}_{uid}.wsmd",
-            delta.window.contig.0, delta.window.window_idx
-        );
-        put_create_bytes(&self.store, &object_key, Bytes::from(encoded)).await?;
-        let delta_ref = SummaryDeltaRef {
-            object_key,
-            byte_len,
-            snapshot_seq: delta.snapshot_seq.0,
-            stripe_count: u32::try_from(delta.watermarks.len()).unwrap_or(u32::MAX),
-            allele_count: u32::try_from(delta.allele_deltas.len()).unwrap_or(u32::MAX),
-        };
-        let mut summary = self
-            .partitions
-            .window_summary(delta.window)
-            .cloned()
-            .unwrap_or_else(|| WindowSummaryRef {
-                object_key: String::new(),
-                byte_len: 0,
-                deltas: Vec::new(),
-            });
-        summary.deltas.push(delta_ref.clone());
-        self.partitions
-            .set_window_summary(delta.window, summary, &mut self.dirty_partitions);
-        self.staged.has_summary_deltas = true;
-        Ok(delta_ref)
-    }
-
-    /// Loads and folds all appended [`WindowSummaryDelta`] segments for `window` into an
-    /// [`LsmWindowSummary`]. When a base `.wsum` object exists, use
-    /// [`Self::load_lsm_window_summary_with_alleles`] to fold deltas onto the decoded base counts.
-    ///
-    /// # Errors
-    /// Returns object-store or decoding errors.
-    pub async fn load_lsm_window_summary(
-        &self,
-        window: WindowId,
-    ) -> Result<Option<LsmWindowSummary>, CoreError> {
-        self.load_lsm_window_summary_with_alleles(window, &[]).await
-    }
-
-    /// Loads the optional `.wsum` base summary (for `listed_alleles`) and folds all appended
-    /// [`WindowSummaryDelta`] segments onto it in order.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::Codec`] or [`CoreError::Storage`] if a referenced base `.wsum` or
-    /// delta object is missing/corrupt or if folding fails.
-    pub async fn load_lsm_window_summary_with_alleles(
-        &self,
-        window: WindowId,
-        listed_alleles: &[AlleleUid],
-    ) -> Result<Option<LsmWindowSummary>, CoreError> {
-        let Some(summary_ref) = self.partitions.window_summary(window) else {
-            return Ok(None);
-        };
-        if summary_ref.deltas.is_empty() && summary_ref.object_key.is_empty() {
-            return Ok(None);
-        }
-        let mut lsm = if summary_ref.object_key.is_empty() {
-            LsmWindowSummary::new(window)
-        } else {
-            if listed_alleles.is_empty() {
-                return Err(CoreError::Codec(format!(
-                    "window {window:?} has a base .wsum summary; pass exact listed_alleles via \
-                     load_lsm_window_summary_with_alleles"
-                )));
-            }
-            let base_wsum = self.fetch_summary(summary_ref)?;
-            let digest = allele_list_digest(listed_alleles);
-            if !base_wsum.covers(&digest) || base_wsum.rows().len() != listed_alleles.len() {
-                return Err(CoreError::Codec(format!(
-                    "base .wsum allele list digest mismatch for {window:?}; rebuild base summary \
-                     before folding LSM deltas"
-                )));
-            }
-            let mut base_counts: BTreeMap<AlleleUid, SiteCounts> = BTreeMap::new();
-            let distinct = base_wsum.distinct();
-            for (uid, &row_idx) in listed_alleles.iter().zip(base_wsum.rows().iter()) {
-                let idx = usize::try_from(row_idx)
-                    .map_err(|_| CoreError::Codec("base .wsum row index overflow".to_owned()))?;
-                let counts = distinct.get(idx).copied().ok_or_else(|| {
-                    CoreError::Codec(format!("base .wsum row index {idx} out of bounds"))
-                })?;
-                base_counts.insert(*uid, counts);
-            }
-            let watermarks: BTreeMap<SubjectStripeId, (u64, u64)> = self
-                .partitions
-                .tiles_of_window(window)
-                .map(|t| (t.stripe, (t.generation, t.folded_lsn)))
-                .collect();
-            LsmWindowSummary::from_base(window, watermarks, base_counts)
-        };
-        if summary_ref.deltas.is_empty() && lsm.counts.is_empty() {
-            return Ok(None);
-        }
-        for dref in &summary_ref.deltas {
-            let raw = read_stored(&self.store, &dref.object_key).await?;
-            let delta = WindowSummaryDelta::decode(&raw)?;
-            lsm.apply_delta(&delta)?;
-        }
-        Ok(Some(lsm))
-    }
-
-    /// Compacts `window`'s LSM delta chain into a single checkpoint delta if it has at least
-    /// `min_deltas` uncompacted segments, replacing the delta list atomically on next [`Self::flush`].
-    ///
-    /// # Errors
-    /// Returns object-store, encoding, or decoding errors.
-    pub async fn compact_window_summary_deltas(
-        &mut self,
-        window: WindowId,
-        min_deltas: usize,
-    ) -> Result<bool, CoreError> {
-        self.compact_window_summary_deltas_with_alleles(window, &[], min_deltas)
-            .await
-    }
-
-    /// Like [`Self::compact_window_summary_deltas`], folding any existing `.wsum` base summary for
-    /// `listed_alleles` into the compacted checkpoint so subsequent reads never double-count.
-    ///
-    /// # Errors
-    /// Returns [`CoreError::NotFound`] if `window` lacks a tile, or encoding/storage errors.
-    pub async fn compact_window_summary_deltas_with_alleles(
-        &mut self,
-        window: WindowId,
-        listed_alleles: &[AlleleUid],
-        min_deltas: usize,
-    ) -> Result<bool, CoreError> {
-        self.ensure_writable()?;
-        if self.partitions.tiles_of_window(window).next().is_none() {
-            return Err(CoreError::NotFound(format!(
-                "cannot compact summary deltas: window {window:?} has no compacted tile"
-            )));
-        }
-        let Some(mut lsm) = self
-            .load_lsm_window_summary_with_alleles(window, listed_alleles)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if lsm.uncompacted_deltas < min_deltas {
-            return Ok(false);
-        }
-        let highest_folded = self
-            .partitions
-            .window_summary(window)
-            .and_then(|s| s.deltas.iter().map(|d| d.snapshot_seq).max())
-            .unwrap_or(0);
-        let seq = SnapshotSeq(self.committed.seq.0.saturating_add(1).max(highest_folded));
-        let ckpt = lsm.compact_to_checkpoint(seq)?;
-        let encoded = ckpt.encode()?;
-        let byte_len = len_u64(encoded.len(), "compacted summary delta length")?;
-        let uid = fresh_object_uid()?;
-        let object_key = format!(
-            "{DATA_PREFIX}/summaries/deltas/c{:05}_w{:010}_ckpt_{uid}.wsmd",
-            window.contig.0, window.window_idx
-        );
-        put_create_bytes(&self.store, &object_key, Bytes::from(encoded)).await?;
-        let ckpt_ref = SummaryDeltaRef {
-            object_key,
-            byte_len,
-            snapshot_seq: seq.0,
-            stripe_count: u32::try_from(ckpt.watermarks.len()).unwrap_or(u32::MAX),
-            allele_count: u32::try_from(ckpt.allele_deltas.len()).unwrap_or(u32::MAX),
-        };
-        // Checkpoint subsumes any prior `.wsum` base + delta chain.
-        let summary = WindowSummaryRef {
-            object_key: String::new(),
-            byte_len: 0,
-            deltas: vec![ckpt_ref],
-        };
-        self.partitions
-            .set_window_summary(window, summary, &mut self.dirty_partitions);
-        self.staged.has_summary_deltas = true;
-        Ok(true)
     }
 
     /// Opens a lazy 2-level [`PagedCatalogDirectory`] rooted at the current committed snapshot's

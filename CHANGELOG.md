@@ -155,6 +155,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cargo nextest run -p warptile-catalog cleanup::`.
 - **Smaller `warptile-codec`**: the unused modules `fsst` (`FsstSymbolTable`, `WIDX`), `snv` and `roaring_view_lut` are
   gone from the library. No store ever held their data.
+- **Smaller `warptile-catalog`**: `shard_staging`, the writers of window summary deltas and their types are gone from the
+  library. No command called them. Stores that list such deltas are read as before.
 
 ## [0.6.2] - 2026-12-30
 

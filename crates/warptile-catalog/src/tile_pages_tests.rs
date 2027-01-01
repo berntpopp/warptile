@@ -58,6 +58,17 @@ fn examples() -> Vec<(WindowId, StripeStateRef)> {
     let mut odd = tile(31, "data/tiles/x#18446744073709551000-3-id.007");
     odd.generation = u64::MAX;
     odd.folded_lsn = 0;
+    odd.window_summary = Some(WindowSummaryRef {
+        object_key: String::new(),
+        byte_len: 0,
+        deltas: vec![SummaryDeltaRef {
+            object_key: "data/summaries/deltas/x.wsmd".to_owned(),
+            byte_len: 8,
+            snapshot_seq: u64::MAX,
+            stripe_count: 1,
+            allele_count: u32::MAX,
+        }],
+    });
     let old = tile(16, "data/tiles/c00007_w0000000256/s16.wtl");
     vec![
         (window(256), old),
