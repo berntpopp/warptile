@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use object_store::ObjectStore;
 use warptile_codec::RoaringBitmap;
+use warptile_core::duo::ConsentMask;
 use warptile_core::{CoreError, ModalitySlot, SnapshotSeq, SubjectStripeId, WindowId};
 
 use crate::blob_pack::BlobPackManager;
@@ -224,7 +225,7 @@ impl WarptileEngine {
     /// Returns KV or vector decoding errors.
     pub async fn count_active_subjects_lazy(&self) -> Result<u64, CoreError> {
         let vectors = self.load_vectors_lazy().await?;
-        Ok(count_active_in_vectors(&vectors))
+        Ok(count_active_in_vectors(&vectors, None))
     }
 
     /// Resolves germline carriers of `query` strictly within `allowed_stripes` (skipping all
@@ -375,17 +376,26 @@ fn mark_window_engine_readonly(engine: &mut WarptileEngine) {
     engine.guard = Some(Arc::new(ReadOnlyWindowGuard));
 }
 
-/// Counts distinct active subjects across all modality slots from preloaded state vectors.
+/// Counts distinct active subjects across all modality slots from preloaded state vectors, only
+/// those in `permitted` if given.
 pub(crate) fn count_active_in_vectors(
     vectors: &BTreeMap<SubjectStripeId, StripeMvccVector>,
+    permitted: Option<&ConsentMask>,
 ) -> u64 {
     let mut total = 0_u64;
-    for vec in vectors.values() {
+    for (stripe, vec) in vectors {
         let mut union = RoaringBitmap::new();
         for slot in ModalitySlot::ALL {
             union.or_inplace(&vec.effective_active(slot));
         }
-        total = total.saturating_add(union.cardinality());
+        total = total.saturating_add(match permitted {
+            None => union.cardinality(),
+            Some(mask) => {
+                let locals = mask.by_stripe.get(stripe).into_iter().flatten();
+                let active = locals.filter(|l| union.contains(u32::from(l.0))).count();
+                u64::try_from(active).unwrap_or(u64::MAX)
+            }
+        });
     }
     total
 }

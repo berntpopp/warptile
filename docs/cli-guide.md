@@ -312,6 +312,7 @@ warptile serve --store "$STORE" --beacon-v2 --bind 127.0.0.1:8080 \
 
 The Beacon returns presence (`boolean`), `count`, or `aggregated` summaries—never individual-level
 records. Counts below `--min-count` are hidden for both carriers and non-carriers. Access can be
-restricted by DUO consent codes, and requests without valid permission are refused. For remote
+restricted by DUO consent codes, and requests without valid permission are refused. Both consent
+files are read at startup, so restart the server after a consent is withdrawn. For remote
 stores, pass `--disk-cache-dir` to enable an encrypted local NVMe read cache
 (`--disk-cache-max-bytes`, default 1 GiB).

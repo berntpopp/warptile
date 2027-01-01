@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use warptile_core::duo::ConsentMask;
 use warptile_core::{CoreError, SnapshotSeq, SubjectStripeId, WindowId};
 
 use crate::deletion_vectors::StripeMvccVector;
@@ -121,17 +122,18 @@ impl LazyBeaconCache {
         Ok(loaded)
     }
 
-    /// Counts distinct active subjects for the latest snapshot using cached `Vectors` (`0` tile
+    /// Counts distinct active (and `permitted`) subjects for the latest snapshot using cached `Vectors` (`0` tile
     /// reads).
-    pub(super) async fn count_active_subjects(&self) -> Result<u64, CoreError> {
+    pub(super) async fn count_active_subjects(
+        &self,
+        permitted: Option<&ConsentMask>,
+    ) -> Result<u64, CoreError> {
         let root = self.refresh_if_stale().await?;
         if !root.is_lazy_readonly() {
-            return root
-                .live_subjects(None)
-                .map(|v| u64::try_from(v.len()).unwrap_or(u64::MAX));
+            return Ok(count_active_in_vectors(&root.vectors, permitted));
         }
         let vectors = self.shared_vectors(&root).await?;
-        Ok(count_active_in_vectors(&vectors))
+        Ok(count_active_in_vectors(&vectors, permitted))
     }
 
     /// Returns a hydrated single-window engine for `window` using true LRU eviction and

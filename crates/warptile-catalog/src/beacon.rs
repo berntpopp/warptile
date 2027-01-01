@@ -15,12 +15,11 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use warptile_capsule::ReadOnlyStripeKeyring;
-use warptile_codec::RoaringBitmap as Bitmap;
-use warptile_core::duo::AccessRequest;
+use warptile_core::duo::{AccessRequest, ConsentMask};
 use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
-    ModalitySlot, SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
+    SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
 };
 use warptile_stripe::StripeBitset;
 
@@ -30,6 +29,7 @@ pub use crate::beacon_types::{
 };
 use crate::engine::WarptileEngine;
 use crate::model::LocusQuery;
+use crate::query_lazy::count_active_in_vectors;
 
 #[path = "beacon_lazy.rs"]
 mod lazy;
@@ -185,19 +185,10 @@ impl BeaconService {
         }
     }
 
-    /// Counts distinct active subjects across all stripes and modalities in the engine.
-    fn total_active_subjects(&self) -> u64 {
-        let mut total = 0_u64;
-        for stripe in self.engine.known_stripes() {
-            if let Some(vec) = self.engine.stripe_vector(stripe) {
-                let mut union = Bitmap::new();
-                for slot in ModalitySlot::ALL {
-                    union.or_inplace(&vec.effective_active(slot));
-                }
-                total = total.saturating_add(union.cardinality());
-            }
-        }
-        total
+    /// Subjects that the consent registry permits for `access`, or `None` without a registry.
+    fn permitted(&self, access: &AccessRequest) -> Option<ConsentMask> {
+        let registry = self.config.consent_registry.as_ref();
+        registry.map(|r| r.authorize(access))
     }
 
     /// Handles `GET /api/info` (`beaconInfoResponse` v2.0).
@@ -323,13 +314,11 @@ impl BeaconService {
             Err(resp) => return resp,
         };
         let gran = self.effective_granularity(requested_granularity);
-        let authorized_subjects = match &self.config.consent_registry {
-            Some(reg) => reg.authorize(&access).authorized_count,
-            None if self.engine.is_lazy_readonly() => {
-                return self.err_response(500, "beacon requires hydrated catalog engine");
-            }
-            None => self.total_active_subjects(),
-        };
+        if self.engine.is_lazy_readonly() {
+            return self.err_response(500, "beacon requires hydrated catalog engine");
+        }
+        let permitted = self.permitted(&access);
+        let authorized_subjects = count_active_in_vectors(&self.engine.vectors, permitted.as_ref());
         self.build_individuals_response(gran, authorized_subjects, t0)
     }
 
@@ -341,16 +330,16 @@ impl BeaconService {
         duo_codes: Option<&str>,
         requested_granularity: Option<BeaconGranularity>,
     ) -> BeaconHttpResponse {
-        if self.config.consent_registry.is_some() {
-            return self.handle_individuals(bearer_token, duo_codes, requested_granularity);
-        }
         let t0 = Instant::now();
         // M1: enforce auth/access BEFORE any catalog I/O.
-        if let Err(resp) = self.resolve_access(bearer_token, duo_codes) {
-            return resp;
-        }
+        let access = match self.resolve_access(bearer_token, duo_codes) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
         let gran = self.effective_granularity(requested_granularity);
-        let authorized_subjects = match self.lazy_cache.count_active_subjects().await {
+        let permitted = self.permitted(&access);
+        let counted = self.lazy_cache.count_active_subjects(permitted.as_ref());
+        let authorized_subjects = match counted.await {
             Ok(n) => n,
             Err(e) => {
                 tracing::error!(error = %e, "lazy V9 Beacon individual count failed");

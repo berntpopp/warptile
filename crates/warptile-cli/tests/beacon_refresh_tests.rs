@@ -10,6 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
+use warptile_core::GlobalSubjectId;
+use warptile_core::duo::{ConsentRegistry, SubjectConsent};
 
 struct Server(Child, String);
 
@@ -105,6 +107,25 @@ async fn a_running_beacon_forgets_an_erased_person() {
     let dir = tempfile::tempdir().unwrap();
     let store = store_of_12(dir.path());
     let server = serve(&store, &[]).await;
+    assert_eq!(counts(&server).await, (12.into(), 7.into(), 24.into()));
+    warptile(&store, "delete", &["--shred-subject", "1"]);
+    assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
+}
+
+#[tokio::test]
+async fn consent_counts_only_people_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let mut registry = ConsentRegistry::new();
+    for id in 1..=20 {
+        registry.set_consent(GlobalSubjectId(id), SubjectConsent::parse("GRU").unwrap());
+    }
+    let (consent, tokens) = (dir.path().join("c.wcon"), dir.path().join("t.json"));
+    fs::write(&consent, registry.encode_wire().unwrap()).unwrap();
+    fs::write(&tokens, r#"{"token": "GRU"}"#).unwrap();
+    let paths = [consent.to_str().unwrap(), tokens.to_str().unwrap()];
+    let args = ["--duo-registry", paths[0], "--duo-tokens", paths[1]];
+    let server = serve(&store, &args).await;
     assert_eq!(counts(&server).await, (12.into(), 7.into(), 24.into()));
     warptile(&store, "delete", &["--shred-subject", "1"]);
     assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
