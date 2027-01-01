@@ -28,6 +28,8 @@ pub struct ParsedWeights {
     pub specs: Vec<BatchPrsTraitSpec>,
     /// Number of rows whose locus and alleles match no stored site.
     pub unknown_rows: usize,
+    /// Number of those that match one with `REF` and `ALT` exchanged.
+    pub swapped_rows: usize,
     /// The first of those rows as `TRAIT CHROM:POS:REF:ALT`.
     pub unknown_examples: Vec<String>,
 }
@@ -37,6 +39,17 @@ struct Row<'a> {
     trait_name: &'a str,
     allele: Allele<'a>,
     weight: f64,
+}
+
+impl Row<'_> {
+    /// The row with `REF` and `ALT` exchanged.
+    const fn swapped(&self) -> Self {
+        let mut allele = self.allele;
+        if let Allele::Unknown { locus, .. } | Allele::Named { locus, .. } = &mut allele {
+            std::mem::swap(&mut locus.ref_bases, &mut locus.alt_bases);
+        }
+        Self { allele, ..*self }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -110,9 +123,16 @@ pub fn parse_prs_weights_tsv(
     )?;
     // Loads the index if its format cannot be read window by window.
     meta.region_sites()?;
-    let found = find_alleles(&rows, &meta.window_alleles()?)?;
+    let sites = meta.window_alleles()?;
+    let found = find_alleles(&rows, &sites)?;
 
-    let mut out = ParsedWeights::default();
+    let unknown = rows.iter().zip(&found).filter(|(_, (_, known))| !known);
+    let swapped: Vec<Row<'_>> = unknown.map(|(row, _)| row.swapped()).collect();
+    let swapped = find_alleles(&swapped, &sites)?;
+    let mut out = ParsedWeights {
+        swapped_rows: swapped.iter().filter(|(_, known)| *known).count(),
+        ..ParsedWeights::default()
+    };
     let mut trait_indices: HashMap<&str, usize> = HashMap::new();
     // The rows of a trait usually follow each other.
     let mut last: Option<(&str, usize)> = None;

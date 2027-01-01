@@ -140,6 +140,10 @@ Computes polygenic scores for one or more traits, using `.wdos` dosages when ava
 `--hard-calls` is set). Missing genotypes default to cohort mean imputation (`--no-mean-imputation`
 scores them as `0`). Haploid male calls on `chrX` contribute `0` or `1`.
 
+Each row of the weights is `TRAIT CHROM POS REF ALT WEIGHT`, with the weight of `ALT`. Rows that match no
+stored allele do not count, and a warning says how many there are and how many would match with `REF` and
+`ALT` exchanged.
+
 ## Kinship, LD, PCA, and ancestry (`relatedness`, `ld`, `pca`, `ancestry`)
 
 ```bash

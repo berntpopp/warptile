@@ -45,6 +45,13 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         dosage_use::open_store(&args.access, args.hard_calls).await?;
     warn_about_basis(&engine, false);
     let weights = parse_prs_weights_tsv(&args.weights, &mut meta)?;
+    if weights.unknown_rows > 0 {
+        eprintln!(
+            "warning: {} weights are not part of the scores, because the store has no such allele; \
+             {} of them would match with REF and ALT exchanged. A weight must be that of ALT",
+            weights.unknown_rows, weights.swapped_rows
+        );
+    }
     meta.ensure_samples_loaded()?;
     let options = PrsOptions {
         mean_imputation: !args.no_mean_imputation,
@@ -66,6 +73,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         "missing_genotypes": output.missing_genotypes.iter().sum::<u64>(),
         "unknown_weight_rows": weights.unknown_rows,
         "unknown_weight_examples": weights.unknown_examples,
+        "swapped_weight_rows": weights.swapped_rows,
     });
     dosages.describe(&mut result);
     if let Some(out_path) = &args.out {

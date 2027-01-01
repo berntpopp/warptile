@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0.05` or there are few cases.
 - **Missing genotypes of PGEN and BGEN files** became `0/0` if another variant at the position had a
   call, and `*` under a deletion of the same person. Import such files again to correct a store.
+- **`prs` warns of weights that match no stored allele**, and says how many would match with `REF` and
+  `ALT` exchanged (`swapped_weight_rows`). They were left out without notice.
 
 ### Changed
 

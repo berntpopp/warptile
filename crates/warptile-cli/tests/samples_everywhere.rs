@@ -297,3 +297,25 @@ fn keep_and_samples_work_together() {
     assert_eq!(pca["projected"]["samples"], 12, "{pca}");
     assert_eq!(table.lines().count(), 1 + 36);
 }
+
+#[test]
+fn prs_warns_of_weights_without_an_allele() {
+    let store = Store::init(&["--plaintext"]);
+    let input = store.write("in.vcf", &common::one_site_vcf("S1", 100));
+    store.run("ingest", &["--input", &input]);
+    let header = "TRAIT\tCHROM\tPOS\tREF\tALT\tWEIGHT\n";
+    for (rows, unknown, swapped) in [
+        ("T\tchr1\t100\tA\tG\t1\n", 0, 0),
+        ("T\tchr1\t100\tG\tA\t1\nT\tchr1\t200\tG\tA\t1\n", 2, 1),
+    ] {
+        let weights = store.write("weights.tsv", &format!("{header}{rows}"));
+        let out = store.output("prs", &["--weights", &weights]);
+        assert!(out.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["unknown_weight_rows"], unknown);
+        assert_eq!(status["swapped_weight_rows"], swapped);
+        let warning = String::from_utf8(out.stderr).unwrap();
+        let expected = format!("{unknown} weights are not part of the scores");
+        assert_eq!(warning.contains(&expected), unknown > 0, "{warning}");
+    }
+}
