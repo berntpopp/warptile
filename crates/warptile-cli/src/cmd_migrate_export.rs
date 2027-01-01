@@ -130,7 +130,7 @@ pub(crate) async fn open_v9_lazy_root_guarded(
 
 /// Attempts to execute a region-scoped cohort export via V9 `WMDR` + `WALP`/`WCSP` lazy hydration.
 ///
-/// Uses exact `select_sites` overlap semantics (`pos_0based < hi && pos_0based + ref_len > lo`)
+/// Uses exact `select_sites` overlap semantics (`pos_0based < hi && end_0based_excl > lo`)
 /// and hydrates every window holding a selected site's anchor (`B1`), while enforcing reader
 /// guards, shared-file consistency, and pending GDPR erasure checks (`B2`).
 pub(crate) async fn try_run_v9_lazy_region_export(
@@ -246,7 +246,7 @@ pub(crate) async fn try_run_v9_lazy_region_export(
 }
 
 /// Queries V9 `WALP` pages on each requested contig up to region end and filters using the exact
-/// `select_sites` overlap rule (`pos_0based < hi && pos_0based + ref_len > lo`) so deletions/MNVs
+/// `select_sites` overlap rule (`pos_0based < hi && end_0based_excl > lo`) so deletions/MNVs
 /// starting before region start or in a preceding 64 kb window are never dropped (`B1`).
 async fn collect_overlapping_walp_sites(
     engine: &WarptileEngine,
@@ -265,22 +265,20 @@ async fn collect_overlapping_walp_sites(
             .query_catalog_alleles_in_region(contig, 0, max_end)
             .await?
         {
-            let len = u32::try_from(rec.ref_bases.len().max(1)).unwrap_or(u32::MAX);
-            let rec_end = rec.pos_0based.saturating_add(len);
-            let overlaps = regions
-                .iter()
-                .any(|&(c, lo, hi)| c == rec.contig && rec.pos_0based < hi && rec_end > lo);
-            if overlaps {
-                sites.push(CohortVariantSite {
-                    contig: rec.contig,
-                    pos_0based: rec.pos_0based,
-                    record_id: rec.record_id,
-                    ref_bases: rec.ref_bases,
-                    alt_bases: rec.alt_bases,
-                    allele_uid: rec.allele_uid,
-                    variant_class: rec.variant_class,
-                    svlen: None,
-                });
+            let site = CohortVariantSite {
+                contig: rec.contig,
+                pos_0based: rec.pos_0based,
+                record_id: rec.record_id,
+                ref_bases: rec.ref_bases,
+                alt_bases: rec.alt_bases,
+                allele_uid: rec.allele_uid,
+                variant_class: rec.variant_class,
+                svlen: None,
+            };
+            let (start, site_end) = (site.pos_0based, site.end_0based_excl());
+            let is_here = |&(c, lo, hi): &_| c == site.contig && start < hi && site_end > lo;
+            if regions.iter().any(is_here) {
+                sites.push(site);
             }
         }
     }

@@ -224,8 +224,7 @@ pub fn select_sites<'a>(
         .sorted_sites()?
         .iter()
         .filter(|site| {
-            let len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);
-            let end = site.pos_0based.saturating_add(len);
+            let end = site.end_0based_excl();
             let is_here = |&(c, lo, hi): &_| c == site.contig && site.pos_0based < hi && end > lo;
             (parsed.is_empty() || parsed.iter().any(is_here))
                 && selected.is_none_or(|s| s.contains(&site.allele_uid))
