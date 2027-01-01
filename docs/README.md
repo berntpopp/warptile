@@ -54,6 +54,7 @@ Every binary file format, filter grammar, and statistical method used by Warptil
 | [VEP Seen-Allele Sidecar (`.vep_seen`)](spec/wvep-seen-v1.md) | Record of alleles already annotated by VEP for incremental runs. |
 | [Coverage Layer (`.wcov` v1)](spec/wcov-layer-v1.md) | Banded sequencing-depth and capture-kit target tracks for `--min-depth`. |
 | [Dosage Layer (`.wdos` v1)](spec/wdos-layer-v1.md) | Imputed dosage (`FORMAT/DS` or `GP`) storage for `gwas` and `prs`. |
+| [Structural Variant `FORMAT` Values (`sv_format.wsv` v2)](spec/sv-format-v2.md) | `CN`, `QS`, `NP`, `PE`, and `SR` of carriers for `--where`. |
 | [Region Set (`.wreg` v1)](spec/wreg-regions-v1.md) | Named merged BED interval sets referenced by `in_bed(NAME)`. |
 | [`WLOC` v1 (REGENIE Step-1 LOCO)](spec/wloc-v1.md) | Saved REGENIE step-1 ridge predictions for `--save-loco` and `--load-loco`. |
 | [`WHPG` v1 (`PhasedHaplotypeGraph`)](spec/whpg-v1.md) | Persistent haplotype graph for one genomic window. |

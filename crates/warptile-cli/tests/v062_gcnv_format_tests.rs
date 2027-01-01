@@ -394,15 +394,15 @@ fn audit_h2_h3_h5_m2_hom_cn_sex_chrom_per_carrier_and_encrypted_erasure() {
         &["--input", &vcf_path, "--modality", "srs-wes", "--bulk-load"],
     );
 
-    // H5: sv_format.wsv must be encrypted (`WTSV\x02`), not plaintext (`WTSV\x01`).
+    // H5: sv_format.wsv must be encrypted (`WTSV\x04`), not plaintext (`WTSV\x03`).
     let wsv_path = store
         .store_dir()
         .join("warptile_meta")
         .join("sv_format.wsv");
     let raw = std::fs::read(&wsv_path).unwrap();
     assert!(
-        raw.starts_with(b"WTSV\x02"),
-        "expected encrypted WTSV\\x02 sidecar"
+        raw.starts_with(b"WTSV\x04"),
+        "expected encrypted WTSV\\x04 sidecar"
     );
 
     let all_tsv = store.path("audit_all.tsv");

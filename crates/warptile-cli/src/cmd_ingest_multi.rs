@@ -13,7 +13,7 @@ use warptile_core::{
 };
 use warptile_io::{
     CohortVariantSite, PlannedFile, ReferenceGenome, StreamedCallsetMeta, StreamingBulkConfig,
-    VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
+    SvCallMetric, VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
 };
 
 use crate::args::{CapsuleModeArg, IngestArgs, IngestFormatArg};
@@ -37,6 +37,7 @@ use crate::ingest_plan::{
 };
 use crate::run_record::{name_of, timestamp};
 use crate::sample_values::{self, ImportValues};
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{WriteMode, open_store_for_write_mode, settle_coord_system};
 
@@ -58,6 +59,7 @@ struct MultiWaveTotals {
     sites: Vec<CohortVariantSite>,
     site_dedup_at: usize,
     imports: WaveImports,
+    sv_metrics: Vec<SvCallMetric>,
 }
 
 impl Default for MultiWaveTotals {
@@ -75,6 +77,7 @@ impl Default for MultiWaveTotals {
             sites: Vec::new(),
             site_dedup_at: INITIAL_SITE_DEDUP_THRESHOLD,
             imports: Vec::new(),
+            sv_metrics: Vec::new(),
         }
     }
 }
@@ -111,6 +114,7 @@ impl MultiWaveTotals {
             self.aligned = self.aligned.saturating_add(notes.aligned_lines());
             self.unaligned = self.unaligned.saturating_add(notes.unaligned_lines());
             self.from_cn = self.from_cn.saturating_add(notes.called_from_cn());
+            self.sv_metrics.extend(notes.take_sv_metrics());
         }
         Ok(())
     }
@@ -277,10 +281,6 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
     )
     .await?;
     record_seqcol(&meta, seqcol)?;
-    if options.notes.has_sv_metrics() {
-        let cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
-        crate::selection::persist_sv_metrics(&meta, options.notes.take_sv_metrics(), cryptor)?;
-    }
     Ok(report)
 }
 
@@ -306,6 +306,7 @@ async fn commit_multi_waves(
     register_samples(engine, meta, sample_map, params.karyotype, planned)?;
     meta.import_log().add_many(engine, totals.imports)?;
     meta.save_without_sites()?;
+    persist_sv_metrics(engine, meta, totals.sv_metrics, &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;

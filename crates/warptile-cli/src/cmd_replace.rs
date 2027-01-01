@@ -31,6 +31,7 @@ use crate::import_log::ImportedFile;
 use crate::ingest_plan::PlannedCallset;
 use crate::named_sites::plan_aside;
 use crate::sample_values::{self, ImportValues, PendingValues};
+use crate::selection::persist_sv_metrics;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{
@@ -116,6 +117,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     meta.save_without_sites()?;
+    persist_sv_metrics(&engine, &meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
     sub.min_witness_ad = options.effective_min_witness_ad();
@@ -145,13 +147,6 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         dosages,
         values,
         &options,
-    )?;
-    let sv_cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
-    crate::selection::replace_subject_sv_metrics(
-        &meta,
-        old_desc.subject,
-        options.notes.take_sv_metrics(),
-        sv_cryptor,
     )?;
     Ok(report)
 }

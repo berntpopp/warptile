@@ -28,6 +28,7 @@ use crate::dosage_layer::{Dosages, Person, Writer as DosageWriter};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 
 /// Executes `warptile ingest` for UK Biobank `BGEN v1.2` (`zlib`/`zstd`/uncompressed) or PLINK 2
@@ -214,6 +215,7 @@ pub(crate) async fn ingest_imputed_file(
     meta.import_log()
         .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save_without_sites()?;
+    persist_sv_metrics(engine, meta, Vec::new(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(active_session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;

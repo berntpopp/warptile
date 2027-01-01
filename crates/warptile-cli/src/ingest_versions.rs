@@ -27,6 +27,7 @@ use crate::ingest_plan::{
 };
 use crate::named_sites::{AsidePlan, plan_aside};
 use crate::sample_columns::Sample;
+use crate::selection::persist_sv_metrics;
 use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::sort_and_dedup_sites;
@@ -141,6 +142,7 @@ pub async fn ingest(
             .add(engine, import, new.iter().map(|p| p.callset))?;
         meta.save_without_sites()?;
         commit_scope_first(engine, args).await?;
+        persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
         prepare_sites_for_commit(&args.access, engine, meta)?;
         let out = store(
             engine,

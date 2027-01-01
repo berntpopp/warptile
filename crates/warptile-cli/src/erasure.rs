@@ -315,7 +315,7 @@ impl PendingErasure {
         let sv_cryptor = keyring
             .as_deref()
             .map(|k| k as &dyn warptile_core::EnvelopeCryptor);
-        crate::selection::erase_sv_metrics(meta, &keep, sv_cryptor)?;
+        crate::selection::erase_sv_metrics(engine, meta, sv_cryptor)?;
         meta.import_log().erase(engine, meta, self.purge)?;
         let lists = meta.site_lists();
         lists.erase_stars(engine, self.stars.clone()).await?;

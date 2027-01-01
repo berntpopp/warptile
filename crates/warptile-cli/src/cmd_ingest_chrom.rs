@@ -23,8 +23,8 @@ use warptile_core::{
     CallsetId, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId, LocusAnchor,
 };
 use warptile_io::{
-    CohortVariantSite, IngestRegion, IngestedCallset, SpooledCallsets, VcfIngestOptions,
-    header_contigs, is_stdin_path, sample_names, spool_vcf_or_bcf_path,
+    CohortVariantSite, IngestRegion, IngestedCallset, SpooledCallsets, SvCallMetric,
+    VcfIngestOptions, header_contigs, is_stdin_path, sample_names, spool_vcf_or_bcf_path,
     validate_regions_against_header,
 };
 
@@ -41,6 +41,7 @@ use crate::ingest_plan::{
     check_new_callsets_in_domain, register_samples,
 };
 use crate::sample_values::ImportValues;
+use crate::selection::{persist_sv_metrics, renumber_sv_metrics};
 use crate::store_meta::StoreMeta;
 
 /// Upper bound on in-RAM buffered samples when per-chromosome files list samples in differing
@@ -113,7 +114,7 @@ pub(crate) async fn ingest_per_chrom_files(
     values: Option<&ImportValues>,
 ) -> Result<Value, CoreError> {
     let cap_cryptor = cryptor.filter(|_| !params.storage_profile.is_locus_only());
-    let (mut spooled_files, all_sites, imports, sample_order, same_order, header_shas) =
+    let (mut spooled_files, all_sites, imports, sample_order, same_order, header_shas, sv) =
         spool_chrom_files(paths, meta, args, params, options)?;
 
     let first_path = paths
@@ -164,6 +165,7 @@ pub(crate) async fn ingest_per_chrom_files(
     meta.import_log().add_many(engine, import_pairs)?;
     meta.save_without_sites()?;
     commit_scope_first(engine, args).await?;
+    persist_sv_metrics(engine, meta, sv, &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
 
     let (committed_seq, per_callset) = stream_merged_callsets_to_engine(
@@ -199,6 +201,7 @@ type SpooledChromSet = (
     Vec<String>,
     bool,
     Vec<[u8; 32]>,
+    Vec<SvCallMetric>,
 );
 
 fn spool_chrom_files(
@@ -221,7 +224,7 @@ fn spool_chrom_files(
 
     let mut spooled_files = Vec::with_capacity(paths.len());
     let mut seen_contigs: BTreeSet<ContigId> = BTreeSet::new();
-    let mut all_sites: Vec<CohortVariantSite> = Vec::new();
+    let (mut all_sites, mut sv_metrics) = (Vec::new(), Vec::new());
     let mut imports = Vec::with_capacity(paths.len());
     let mut sample_order: Vec<String> = Vec::new();
     let mut same_order = true;
@@ -273,10 +276,13 @@ fn spool_chrom_files(
         }
         let cur_names: Vec<String> = spooled.planned().map(|(s, ..)| s.to_owned()).collect();
         if sample_order.is_empty() {
-            sample_order = cur_names;
+            sample_order.clone_from(&cur_names);
         } else if cur_names != sample_order {
             same_order = false;
         }
+        let mut sv = options.notes.take_sv_metrics();
+        renumber_sv_metrics(&mut sv, params.callset_id, &cur_names, &sample_order);
+        sv_metrics.append(&mut sv);
         all_sites.extend(file_sites);
         imports.push(import.finish()?);
         spooled_files.push((path.clone(), spooled));
@@ -295,6 +301,7 @@ fn spool_chrom_files(
         sample_order,
         same_order,
         header_shas,
+        sv_metrics,
     ))
 }
 

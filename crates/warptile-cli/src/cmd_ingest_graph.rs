@@ -19,6 +19,7 @@ use crate::cmd_write::{
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::PlannedCallset;
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
@@ -77,6 +78,7 @@ async fn ingest_graph_records(
         (input, None, values.as_ref()),
     )?;
     commit_scope_first(engine, args).await?;
+    persist_sv_metrics(engine, meta, Vec::new(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;

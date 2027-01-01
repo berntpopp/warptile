@@ -37,7 +37,7 @@ pub use self::people::{Chosen, LeftOut, Tested, choose};
 pub use self::reads::Scope;
 use self::reads::SettledCounts;
 pub(crate) use self::sv_metrics::{
-    SV_FORMAT_FILE, SvMetricStore, erase_sv_metrics, persist_sv_metrics, replace_subject_sv_metrics,
+    SV_FORMAT_FILE, SvMetricStore, erase_sv_metrics, persist_sv_metrics, renumber_sv_metrics,
 };
 pub use self::window::WindowInput;
 use crate::annotation_layer::{AnnotationLayer, LayerHeader};
@@ -323,9 +323,7 @@ impl Selection {
             let zygosity = filter.uses_hets_or_homs().then(|| groups.zygosity(engine));
             let sv_metrics = filter
                 .uses_sv_metrics()
-                .then(|| {
-                    SvMetricStore::load(&meta_for_sv, engine.cryptor().map(std::sync::Arc::as_ref))
-                })
+                .then(|| SvMetricStore::load(engine, &meta_for_sv))
                 .transpose()?;
             Ok(Self {
                 text_fields: text_fields.unwrap_or_default(),

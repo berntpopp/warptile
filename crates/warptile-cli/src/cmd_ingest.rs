@@ -37,6 +37,7 @@ use crate::ingest_plan::{
 pub(crate) use crate::ingest_plan::{maybe_prune_superseded, next_subject_id};
 use crate::ingest_versions;
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 pub(crate) use graph::{
@@ -167,9 +168,6 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     };
     record_seqcol(meta, seqcol)?;
     report_notes(input_path, &options, &mut report)?;
-    if options.notes.has_sv_metrics() {
-        crate::selection::persist_sv_metrics(meta, options.notes.take_sv_metrics(), cryptor)?;
-    }
     maybe_prune_superseded(engine, args.prune_superseded, &mut report).await?;
     Ok(report)
 }
@@ -315,7 +313,7 @@ async fn ingest_vcf_by_callset(
             cap_cryptor,
             args,
             params,
-            options.effective_min_witness_ad(),
+            options,
             sample_map,
             &mut callsets,
             &incoming_sites,
@@ -353,6 +351,7 @@ async fn ingest_vcf_by_callset(
         (import_file, dosage_src, import_vals),
     )?;
     commit_scope_first(engine, args).await?;
+    persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let min_witness_ad = options.effective_min_witness_ad();
     let (committed_seq, per_callset) = if callsets.len() > FEW_CALLSETS {
@@ -486,6 +485,7 @@ async fn ingest_vcf_bulk_streaming(
     let t_meta_save = Instant::now();
     meta.site_lists().save(output.site_list.as_deref())?;
     let dosages = check_and_register(engine, meta, sample_map, params, &planned, input)?;
+    persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(active_session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;

@@ -525,7 +525,7 @@ fn record_carrier_sv_metrics(
     if dosage > 0 && fields.sv_metrics.any_present() {
         mode.options.notes.record_sv_metric(SvCallMetric {
             allele_uid: alt.allele_uid,
-            subject: capsule.subject,
+            callset: capsule.callset_id,
             metrics: fields.sv_metrics,
         });
     }

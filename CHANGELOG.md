@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
+  Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
+  change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome
+  stored none; ingest or `replace` these files again. Values of a version that was matched by sample
+  name were filed under the next free person id and stayed after `delete --shred-subject`; the next ingest or
+  delete removes them, unless that id was given to another person since. Older releases cannot read the
+  new `sv_format.wsv`: after a change with this version, `cn` and the like need this version or a newer one.
 - **Large deletions in regions (#86)**: `in_bed(...)`, `--regions` and `--bed`
   still left out `<DEL>`, `<DUP>` and other symbolic alleles without notice if they started in an
   earlier `64 kb` window than the region.

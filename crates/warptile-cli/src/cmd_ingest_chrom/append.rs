@@ -9,7 +9,7 @@ use warptile_core::{
     CallsetDomain, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
     PartitionKind,
 };
-use warptile_io::{CohortVariantSite, SpooledCallsets};
+use warptile_io::{CohortVariantSite, SpooledCallsets, VcfIngestOptions};
 
 use super::{
     collect_capsule_contigs, merge_capsule_data, merge_header_templates, sort_capsule_by_contig,
@@ -24,6 +24,7 @@ use crate::dosage_import;
 use crate::dosage_layer::{Dosages, Person};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, register_samples};
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 
 /// Attempts sequential per-chromosome append when an incoming single file targets subjects that
@@ -40,7 +41,7 @@ pub(crate) async fn try_append_disjoint_chromosomes(
     cryptor: Option<&dyn EnvelopeCryptor>,
     args: &IngestArgs,
     params: ResolvedIngestParams,
-    min_witness_ad: u16,
+    options: &VcfIngestOptions,
     sample_map: Option<&SampleMap>,
     callsets: &mut SpooledCallsets,
     incoming_sites: &[CohortVariantSite],
@@ -122,7 +123,7 @@ pub(crate) async fn try_append_disjoint_chromosomes(
         cryptor,
         args,
         params,
-        min_witness_ad,
+        options.effective_min_witness_ad(),
         &existing_slots,
         callsets,
     )
@@ -136,9 +137,17 @@ pub(crate) async fn try_append_disjoint_chromosomes(
     apply_scope_and_sync(engine, meta, args, params.modality)?;
     register_samples(engine, meta, sample_map, params.karyotype, &new_planned)?;
     meta.index_sites(incoming_sites.to_vec());
-    meta.import_log().add(engine, input.finish()?, new_cids)?;
+    meta.import_log()
+        .add(engine, input.finish()?, new_cids.iter().copied())?;
     meta.save_without_sites()?;
     commit_scope_first(engine, args).await?;
+    // The callsets are numbered as the input was.
+    let extended: Vec<_> = existing_slots
+        .iter()
+        .map(|slot| slot.2)
+        .zip(new_cids)
+        .collect();
+    persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &extended)?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let _receipts = engine.change_callsets(changes).await?;
     let committed_seq = engine.flush().await?.seq.0;
