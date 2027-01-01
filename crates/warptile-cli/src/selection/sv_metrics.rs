@@ -4,9 +4,9 @@
 //! backwards compatibility with v0.5/v0.6 stores (`#87.3`). Layout: `docs/spec/sv-format-v2.md`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
+use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
 use tokio::runtime::Handle;
@@ -27,15 +27,16 @@ pub(crate) const SV_FORMAT_FILE: &str = "sv_format.wsv";
 /// v0.6.2: entries name the person instead of the callset.
 const MAGIC_PLAIN_V1: &[u8; 5] = b"WTSV\x01";
 const MAGIC_ENC_V1: &[u8; 5] = b"WTSV\x02";
-/// Followed by the `CRC32` of the rest.
+/// Followed by the `CRC32` of the rest: the list of callsets and the entries.
 const MAGIC_PLAIN: &[u8; 5] = b"WTSV\x03";
+/// Followed by the list of callsets, which is additional data of the encrypted entries after it.
 const MAGIC_ENC: &[u8; 5] = b"WTSV\x04";
 const AAD: &[u8] = b"warptile:sv_format:v1";
 /// Dedicated reserved subject slot for sidecar envelope encryption (never a real person).
 const SV_METRICS_SUBJECT: GlobalSubjectId = GlobalSubjectId(u64::MAX - 2);
 const ZSTD_LEVEL: i32 = 3;
-/// An entry has at least 73 bytes and needs more than one when compressed, so real files are far
-/// below this ratio at any size.
+/// An entry has at least 73 bytes. If all have the same values, it takes half a byte when compressed,
+/// a ratio of about 145, so real files are far below this one.
 const MAX_RATIO: u64 = 1_024;
 
 const BIT_CN: u8 = 1 << 0;
@@ -63,7 +64,8 @@ fn is_stored(callsets: &CallsetTable, callset: CallsetId) -> bool {
 
 /// Adds the SV `FORMAT` metrics of new callsets to `warptile_meta/sv_format.wsv`. Call it before the
 /// commit of the callsets: until then no reader shows them, and after a crash the next call drops
-/// them, also one without values (`new` is empty). `extended` are pairs of a callset and the one that replaces it with the same calls and more.
+/// them, also one without values (`new` is empty), which reads only the list of callsets if there is
+/// nothing to drop. `extended` are pairs of a callset and the one that replaces it with the same calls and more.
 /// SNV-only stores get no file.
 ///
 /// # Errors
@@ -80,8 +82,14 @@ pub(crate) fn persist_sv_metrics(
     }
     let cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
     let callsets = &engine.partitions().callsets;
+    if new.is_empty()
+        && let Some(listed) = listed_callsets(&path)?
+        && listed.iter().all(|id| is_stored(callsets, *id))
+        && !extended.iter().any(|(old, _)| listed.contains(old))
+    {
+        return callsets.ensure_read();
+    }
     let mut entries = read_entries(&path, callsets, cryptor)?;
-    let before = entries.len();
     entries.retain(|(_, callset), _| is_stored(callsets, *callset));
     callsets.ensure_read()?;
     let successor: BTreeMap<_, _> = extended.iter().copied().collect();
@@ -89,9 +97,6 @@ pub(crate) fn persist_sv_metrics(
         .iter()
         .filter_map(|(&(uid, old), &m)| Some(((uid, *successor.get(&old)?), m)))
         .collect();
-    if new.is_empty() && carried.is_empty() && entries.len() == before {
-        return Ok(());
-    }
     entries.extend(carried);
     entries.extend(
         new.into_iter()
@@ -214,21 +219,61 @@ fn write_map(
     let payload = encode_entries(entries)?;
     let compressed = zstd::bulk::compress(&payload, ZSTD_LEVEL)
         .map_err(|e| CoreError::Codec(format!("compress {SV_FORMAT_FILE}: {e}")))?;
+    let listed: BTreeSet<_> = entries.keys().map(|(_, callset)| *callset).collect();
+    let count = u32::try_from(listed.len()).map_err(|_| CoreError::IntegerOverflow {
+        context: "sv_format callset count (u32)",
+    })?;
+    let mut body = WireWriter::new();
+    body.write_u32(count);
+    for callset in listed {
+        body.write_u64(callset.0);
+    }
     if let Some(c) = cryptor {
-        let sealed = c.encrypt_with_aad(SV_METRICS_SUBJECT, &compressed, AAD)?;
-        let mut out = Vec::with_capacity(MAGIC_ENC.len().saturating_add(sealed.len()));
-        out.extend_from_slice(MAGIC_ENC);
-        out.extend_from_slice(&sealed);
+        let aad = [AAD, body.as_slice()].concat();
+        let sealed = c.encrypt_with_aad(SV_METRICS_SUBJECT, &compressed, &aad)?;
+        let out = [MAGIC_ENC.as_slice(), body.as_slice(), &sealed].concat();
         atomic_write_private_bytes(path, &out)
     } else {
-        let mut out = Vec::with_capacity(MAGIC_PLAIN.len().saturating_add(compressed.len()));
-        out.extend_from_slice(MAGIC_PLAIN);
-        let mut body = WireWriter::with_capacity(compressed.len());
         body.write_raw(&compressed);
-        out.extend_from_slice(&body.crc32().to_le_bytes());
-        out.extend_from_slice(body.as_slice());
-        atomic_write_bytes(path, &out)
+        let crc = body.crc32().to_le_bytes();
+        atomic_write_bytes(
+            path,
+            &[MAGIC_PLAIN.as_slice(), &crc, body.as_slice()].concat(),
+        )
     }
+}
+
+/// The callsets with entries, without reading these, or `None` for a file of v0.6.2. Damage shows when
+/// the entries are read.
+fn listed_callsets(path: &Path) -> Result<Option<Vec<CallsetId>>, CoreError> {
+    let failed = |e| CoreError::Storage(format!("read {}: {e}", path.display()));
+    let mut file = BufReader::new(fs::File::open(path).map_err(failed)?);
+    let mut magic = [0; 5];
+    file.read_exact(&mut magic).map_err(failed)?;
+    let mut word = [0; 4];
+    if magic == *MAGIC_PLAIN {
+        file.read_exact(&mut word).map_err(failed)?;
+    } else if magic != *MAGIC_ENC {
+        return Ok(None);
+    }
+    file.read_exact(&mut word).map_err(failed)?;
+    let mut ids = Vec::new();
+    for _ in 0..u32::from_le_bytes(word) {
+        let mut id = [0; 8];
+        file.read_exact(&mut id).map_err(failed)?;
+        ids.push(CallsetId(u64::from_le_bytes(id)));
+    }
+    Ok(Some(ids))
+}
+
+/// Splits the list of callsets, with its length, from what follows.
+fn split_list(body: &[u8]) -> Result<(&[u8], &[u8]), CoreError> {
+    let count = WireCursor::new(body).read_u32()?;
+    let size =
+        usize::try_from(u64::from(count).saturating_mul(8).saturating_add(4)).unwrap_or(usize::MAX);
+    body.split_at_checked(size).ok_or_else(|| {
+        CoreError::Codec(format!("{SV_FORMAT_FILE}: the list of callsets is cut off"))
+    })
 }
 
 fn encode_entries(entries: &Entries) -> Result<Vec<u8>, CoreError> {
@@ -284,20 +329,23 @@ fn read_entries(
         let crc = c.read_u32()?;
         let body = c.read_slice(c.remaining())?;
         verify_crc32(body, crc)?;
-        Cow::Borrowed(body)
+        Cow::Borrowed(split_list(body)?.1)
     } else if let Some(body) = raw.strip_prefix(MAGIC_PLAIN_V1) {
         Cow::Borrowed(body)
-    } else if let Some(body) = raw
-        .strip_prefix(MAGIC_ENC)
-        .or_else(|| raw.strip_prefix(MAGIC_ENC_V1))
-    {
+    } else if raw.starts_with(MAGIC_ENC) || raw.starts_with(MAGIC_ENC_V1) {
+        let (_, body) = raw.split_at_checked(MAGIC_ENC.len()).unwrap_or_default();
+        let (list, body) = if by_person {
+            (&[][..], body)
+        } else {
+            split_list(body)?
+        };
         let c = cryptor.ok_or_else(|| {
             CoreError::DecryptionFailed(format!(
                 "{}: encrypted sv_format sidecar requires store keyring",
                 path.display()
             ))
         })?;
-        Cow::Owned(c.decrypt_with_aad(SV_METRICS_SUBJECT, body, AAD)?)
+        Cow::Owned(c.decrypt_with_aad(SV_METRICS_SUBJECT, body, &[AAD, list].concat())?)
     } else {
         return Err(CoreError::Codec(format!(
             "{}: invalid magic",

@@ -596,7 +596,36 @@ fn copy_number_files_are_checked() {
         fs::write(&path, damaged).unwrap();
         store.fail("query", &["--mode", "summary", "--where", "cn == 1"]);
     }
-    // Person 1 has callset 1, and the old file has no checksum.
-    fs::write(&path, [b"WTSV\x01", &bytes[9..]].concat()).unwrap();
+    // Person 1 has callset 1, and the old file has neither a checksum nor a list of callsets.
+    fs::write(&path, [b"WTSV\x01", &bytes[21..]].concat()).unwrap();
     assert_eq!(copy_numbers(&store), [0, 1]);
+}
+
+/// An import without copy numbers reads only the list of callsets, unless one of them is left over from
+/// a crash. Its number can also be below that of a stored one.
+#[test]
+fn imports_do_not_unpack_the_copy_numbers_of_others() {
+    for flags in [&["--plaintext"][..], &[]] {
+        let store = Store::init(flags);
+        let file = deletion(&store, "one.vcf", "ann", "chr1", 1);
+        store.run(
+            "ingest",
+            &[&["--input", &file, "--callset-id", "5"], &SV[..]].concat(),
+        );
+        let path = store.path("store/warptile_meta/sv_format.wsv");
+        let bytes = fs::read(&path).unwrap();
+        let at = if flags.is_empty() { 9 } else { 13 };
+        assert_eq!(bytes[at..at + 8], 5_u64.to_le_bytes());
+        let graph = store.write("g.rgfa", RGFA);
+        let other = ["--input", &graph, "--subject-id", "9", "--callset-id", "3"];
+
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        store.duplicate().run("ingest", &other);
+        // Callset 3 is not stored, so its entries must go before the number is given again.
+        damaged[at] = 3;
+        fs::write(&path, &damaged).unwrap();
+        store.fail("ingest", &other);
+    }
 }
