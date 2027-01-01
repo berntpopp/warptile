@@ -24,7 +24,7 @@ use warptile_stripe::{ColumnValue, DetachedColumn, DetachedColumnKind};
 use crate::facts::{CallFact, StarFact};
 use crate::frame::{
     MAGIC_TILE_AUX_V1, MAGIC_TILE_AUX_V2, MAGIC_TILE_AUX_V3, MAGIC_TILE_AUX_V4, decode_frame,
-    decode_json_frame, encode_frame, map_as_vec,
+    decode_json_frame, encode_frame, map_as_vec, unpack,
 };
 
 /// Zstd compression level for `MAGIC_TILE_AUX_V2`/`V3`/`V4` binary payloads.
@@ -300,18 +300,15 @@ impl TileAuxData {
         };
         if raw.starts_with(&MAGIC_TILE_AUX_V4) {
             let compressed = decode_frame(MAGIC_TILE_AUX_V4, raw)?;
-            let decompressed = zstd::stream::decode_all(compressed)
-                .map_err(|e| CoreError::Codec(format!("TileAuxData v4 zstd decompress: {e}")))?;
+            let decompressed = unpack(compressed, "TileAuxData v4")?;
             wire_v4::decode_binary_v4(&decompressed)
         } else if raw.starts_with(&MAGIC_TILE_AUX_V3) {
             let compressed = decode_frame(MAGIC_TILE_AUX_V3, raw)?;
-            let decompressed = zstd::stream::decode_all(compressed)
-                .map_err(|e| CoreError::Codec(format!("TileAuxData v3 zstd decompress: {e}")))?;
+            let decompressed = unpack(compressed, "TileAuxData v3")?;
             wire::decode_binary_v3(&decompressed)
         } else if raw.starts_with(&MAGIC_TILE_AUX_V2) {
             let compressed = decode_frame(MAGIC_TILE_AUX_V2, raw)?;
-            let decompressed = zstd::stream::decode_all(compressed)
-                .map_err(|e| CoreError::Codec(format!("TileAuxData zstd decompress: {e}")))?;
+            let decompressed = unpack(compressed, "TileAuxData v2")?;
             wire::decode_binary_v2(&decompressed)
         } else {
             CoreError::reject_newer(MAGIC_TILE_AUX_V4, raw)?;

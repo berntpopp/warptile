@@ -150,3 +150,14 @@ fn packs_come_back() {
     let page = encode_packs(&refs).unwrap();
     assert_eq!(decode_packs(&page).unwrap(), packs);
 }
+
+/// 100 KB that would unpack to more than 1 GiB, with a valid checksum.
+#[test]
+fn a_page_that_would_fill_the_memory_is_refused() {
+    let zeros = std::io::Read::take(std::io::repeat(0), (1 << 30) + 1);
+    let packed = zstd::stream::encode_all(zeros, 1).unwrap();
+    assert!(packed.len() < 1 << 20);
+    let page = encode_frame(MAGIC_KV_PARTITION_V2, &packed).unwrap();
+    let error = open(&page).err().unwrap().to_string();
+    assert!(error.contains("exceeds"), "{error}");
+}

@@ -12,7 +12,7 @@ use warptile_core::{
 use crate::blob_pack::{BlobPackDescriptor, BlobSlotEntry, CapsuleLocation};
 use crate::callset_page::{CALLSETS_PER_PAGE, CS_BUCKET_SHIFT, CallsetPage, Run, STRIPE_SHIFT};
 use crate::callset_stored::{SubjectPage, SubjectRun};
-use crate::frame::{decode_frame, encode_frame, len_u64, to_usize};
+use crate::frame::{decode_frame, encode_frame, len_u64, to_usize, unpack};
 use crate::karyotype_block::KaryotypeBlock;
 use crate::manifest::CallsetDescriptor;
 use crate::model::CallsetStatus;
@@ -42,8 +42,7 @@ pub(crate) fn seal(w: &WireWriter) -> Result<Vec<u8>, CoreError> {
 
 pub(crate) fn open(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     let body = decode_frame(MAGIC_KV_PARTITION_V2, bytes)?;
-    zstd::stream::decode_all(body)
-        .map_err(|e| CoreError::Codec(format!("decompress a catalog page: {e}")))
+    unpack(body, "a catalog page")
 }
 
 pub(crate) fn expect_kind(r: &mut WireCursor<'_>, kind: u8) -> Result<(), CoreError> {

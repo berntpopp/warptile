@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use warptile_catalog::frame::{decode_frame, encode_frame};
+use warptile_catalog::frame::{decode_frame, encode_frame, unpack};
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{CoreError, SexKaryotype};
 
@@ -146,8 +146,7 @@ fn write_attribute(w: &mut WireWriter, column: &TextColumn) -> Result<(), CoreEr
 /// Returns framing and decoding errors.
 pub fn decode(shard: u64, bytes: &[u8]) -> Result<SampleColumns, CoreError> {
     CoreError::reject_newer(MAGIC_SAMPLES, bytes)?;
-    let body = zstd::stream::decode_all(decode_frame(MAGIC_SAMPLES, bytes)?)
-        .map_err(|e| damaged(&format!("decompress: {e}")))?;
+    let body = unpack(decode_frame(MAGIC_SAMPLES, bytes)?, "sample table")?;
     let r = &mut WireCursor::new(&body);
     let n = index(r.read_varint_u64()?)?;
     let mut next = r.read_varint_u64()?;
