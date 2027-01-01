@@ -20,7 +20,7 @@ use warptile_io::CohortVariantSite;
 use super::{
     ALLELES_WMETA_FILE, LEGACY_ALLELES_JSON_FILE, StoreMeta, read_text, remove_file_if_exists,
 };
-use crate::store_lock::{LockProbe, META_DIR, atomic_write_bytes, probe_write_lock, sync_dir};
+use crate::store_lock::{META_DIR, atomic_write_bytes, sync_dir};
 use crate::store_meta_bin::{
     decode_alleles_wmeta, encode_alleles_wmeta, extract_cohort_site, record_is_indexable,
     sort_and_dedup_sites,
@@ -266,9 +266,9 @@ impl StoreMeta {
     }
 
     /// Overlays staged sites onto a reader's `StoreMeta` only when the snapshot already includes
-    /// them (a real data commit after staging) or a crashed writer left live WAL calls behind.
-    /// While a writer is still running pre-commit (including after `ensure_writer()`'s header-only
-    /// claim commit), returns without touching `self` so no `AC=0, AN=0` sites leak.
+    /// them (a real data commit after staging) or the log has live calls of them. Before the writer
+    /// acknowledged any (including after `ensure_writer()`'s header-only claim commit), returns
+    /// without touching `self` so no `AC=0, AN=0` sites leak.
     ///
     /// # Errors
     /// Returns read, decoding, or tile query errors.
@@ -284,7 +284,9 @@ impl StoreMeta {
             return Ok(());
         }
         if !pending.is_committed_in(&engine.current_snapshot())? {
-            if probe_write_lock(state_root) != LockProbe::Free {
+            // Calls that a running or crashed writer acknowledged are read already, so that their
+            // alleles must be listed, whether the writer lives or not.
+            if engine.staged_snapshot() == &*engine.current_snapshot() {
                 return Ok(());
             }
             let uids: Vec<AlleleUid> = pending.sites.iter().map(|s| s.allele_uid).collect();

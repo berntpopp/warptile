@@ -62,6 +62,15 @@ fn queries_and_exports_agree_after_an_interrupted_ingest() {
             .as_u64()
             .unwrap();
         assert_eq!(summary(&store), (active, active * 2), "point {point}");
+        // Seen from another machine, nobody can tell whether the writer still runs.
+        let lease = store.path("store/warptile_meta/.write.lease");
+        if let Ok(text) = fs::read_to_string(&lease) {
+            let mut remote: serde_json::Value = serde_json::from_str(&text).unwrap();
+            remote["host"] = "another-machine".into();
+            fs::write(&lease, remote.to_string()).unwrap();
+            assert_eq!(summary(&store), (active, active * 2), "remote, {point}");
+            fs::write(&lease, text).unwrap();
+        }
         if active > 0 {
             assert_eq!(exported_samples(&store), active, "point {point}");
         }

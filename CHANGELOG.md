@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Rare allele frequencies**: `query --mode summary`, `qc --site-out`, `stats` and `diagnose` wrote frequencies
   with six decimals, so that one copy among more than 2,000,000 became `0.000000`. They now have at
   least six significant digits.
+- **Reading while an ingest runs or after it crashed**: seen from another machine, its samples were
+  listed, but their new variants were missing from `export`, `query` and `stats` without notice until the
+  next command that changes the store.
 - **Annotation of insertions (#86)**: of several `<INS>` with different lengths at one position, only the
   first got annotations. An input with `SVLEN` now goes to the insertion of this length, one without
   to all. Annotate again to add what is missing.
