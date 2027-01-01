@@ -109,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`diagnose`** called heterozygous variants on `chrX` outside of the PARs `autosomal_dominant`. Their `INHERITANCE`
   is now `heterozygous_xl`; limits and score are the same.
 - **`gbz svqtl`** left out traits in small units, such as `1e-8`, without notice.
+- **`gwas --case-control`** and **`gene-test`** lost alleles that all cases and hardly any control have, with any
+  `--model`: Firth's test gave up after 100 steps.
 
 ### Changed
 
