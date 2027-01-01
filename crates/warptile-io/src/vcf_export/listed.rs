@@ -144,6 +144,7 @@ pub(super) fn for_each_listed_record(
             };
             line = line.saturating_add(1);
             contig = site.as_ref().map(|s| s.contig).or(contig);
+            let site = site.filter(|s| !s.is_position_only());
             let recs = match &call {
                 Some(call) => pending.records_of(call, site.as_ref(), contig)?,
                 None => Vec::new(),

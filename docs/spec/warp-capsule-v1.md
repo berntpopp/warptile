@@ -267,7 +267,10 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
   ended by a line feed.
 - An allele that no remaining subject carries is erased when subjects are shredded, deleted or replaced: its
   `ALT` becomes empty. The same holds for `*`. A line that is left with `*` only loses its `ID` and `END`,
-  and a line without `ALT`s is reduced to flag `0x01`. Lines keep their numbers.
+  and a line that loses its last `ALT` is erased. Lines keep their numbers.
+- An erased line keeps its contig and `POS` in profiles with capsules, with an empty `REF`, no `ALT` and no other
+  field, because the hom-ref runs stand for the lines inside them: "this person is reference here" is the call
+  of somebody else. In locus-only profiles it is reduced to flag `0x01`.
 
 Capsules without a list may have records whose `ALT` equals `REF`: these are source lines without `ALT`, and
 the blocks made of them are marked as listed, too, as are those of calls without an allele that starts there. gVCF reference blocks are not listed; they stay blocks of

@@ -107,7 +107,7 @@ fn erased_alleles_leave_no_trace() {
         gone(300, "A", "C"),
     ];
     let after = list
-        .without_alleles(&erase, &BTreeSet::new())
+        .without_alleles(&erase, &BTreeSet::new(), false)
         .unwrap()
         .unwrap();
     let mut second = site(200, "GACT", &["", "G"]);
@@ -127,15 +127,29 @@ fn erased_alleles_leave_no_trace() {
     );
     // Nobody calls the `*` at 300 any more either.
     let stars = BTreeSet::from([(ContigId(0), 300)]);
-    let without_star = list.without_alleles(&erase, &stars).unwrap().unwrap();
+    let without_star = list
+        .without_alleles(&erase, &stars, false)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         decode(&without_star),
         [None, Some(second), None, Some(site(400, "A", &["T"]))]
     );
+    // With positions for the hom-ref runs of capsules, nothing else of the line is left.
+    let kept = list.without_alleles(&erase, &stars, true).unwrap().unwrap();
+    let mut bare = site(100, "", &[]);
+    (bare.record_id, bare.qual, bare.phased_ref) = (None, None, false);
+    let mut bare_star = bare.clone();
+    bare_star.pos_0based = 300;
+    let lines = decode(&kept);
+    assert_eq!(lines.first(), Some(&Some(bare)));
+    assert_eq!(lines.get(2), Some(&Some(bare_star)));
+    let again = SiteList::open(&kept).unwrap();
+    assert_eq!(again.without_alleles(&erase, &stars, true).unwrap(), None);
     let list = SiteList::open(&after).unwrap();
     assert_eq!(list.callsets().len(), 2);
     assert!(
-        list.without_alleles(&erase, &BTreeSet::new())
+        list.without_alleles(&erase, &BTreeSet::new(), false)
             .unwrap()
             .is_none()
     );

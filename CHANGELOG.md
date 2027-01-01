@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other `./.` for the same allele, each with a reference block there, `compact`, further imports and
   `delete --shred-subject` failed with `invalid own-record calls`. The person now counts as not called for
   that allele after a compaction too, as queries answered before it.
+- **Reference calls lost after an erasure**: when a person of an `ingest --bulk-load` was erased, deleted or
+  replaced, sites that only this person carried left the list shared by the file. The `0/0` calls of the others there
+  were then lost, so that `AN` was too low, as soon as their callset became current again (`callsets --use`) or a CNV
+  callset beside it changed. The list now keeps the bare position, without `REF`, `ALT` and `ID`. Sites removed by an
+  older version do not come back; import the file into a new store.
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
   Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
   change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome

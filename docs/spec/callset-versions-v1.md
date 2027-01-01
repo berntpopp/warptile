@@ -129,6 +129,10 @@ line or a reference block. The tile then holds an own-record call (flag `0x20` o
 carrier must not change that: a store that never held the erased person says the same.
 
 - In profiles with capsules the capsule of the other person has the line, so the call stays in the tile.
+  For a bulk load the site list keeps the bare position of the line, without `REF`, `ALT`, `ID` and the other
+  fields ([`.warp`](warp-capsule-v1.md), section 4.1). It shows that some person of the file had an allele
+  there, not which one. It stays also if nobody else has a call at the position, because that would take
+  reading all capsules of the load, and goes with the list when the last callset of the load does.
 - In locus-only profiles nothing else names the allele, and its site list loses the `ALT`. The answer itself
   would tell that the file had the allele, because `AN` differs from that of any other allele at the position.
   Therefore the calls on the records of an allele that no current callset of any stripe carries are removed

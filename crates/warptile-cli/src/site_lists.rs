@@ -232,7 +232,9 @@ impl SiteLists {
             engine.partitions().callsets.ensure_read()?;
             let gone = gone.iter().filter(|s| !needed.contains(&s.allele_uid));
             let gone: Vec<CohortVariantSite> = gone.cloned().collect();
-            if let Some(kept) = list.without_alleles(&gone, &stars)? {
+            // Only capsules with genotypes have hom-ref runs over the lines.
+            let keep_positions = !engine.storage_profile().is_locus_only();
+            if let Some(kept) = list.without_alleles(&gone, &stars, keep_positions)? {
                 self.save(Some(&kept))?;
             }
         }
