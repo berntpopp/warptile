@@ -24,8 +24,8 @@ authors:
 license: MIT
 url: https://github.com/berntpopp/warptile
 repository-code: https://github.com/berntpopp/warptile
-version: "0.6.2"
-date-released: "2026-12-30"
+version: "0.7.0"
+date-released: "2027-01-02"
 keywords:
   - genomics
   - bioinformatics
