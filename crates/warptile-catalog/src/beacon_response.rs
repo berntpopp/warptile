@@ -9,6 +9,22 @@ use warptile_core::duo::AccessRequest;
 use super::{BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery};
 
 impl BeaconService {
+    /// The same in every answer, so that it does not tell whether this one hides something.
+    pub(super) fn suppression_info(&self) -> Value {
+        let k = self.config.min_count_threshold;
+        let mut info = json!({ "minCountThreshold": k });
+        if k > 0
+            && let Some(map) = info.as_object_mut()
+        {
+            let note = format!(
+                "exists:false also covers results where fewer than {k} people carry the allele, \
+                 lack it, or were evaluated"
+            );
+            map.insert("note".to_owned(), json!(note));
+        }
+        info
+    }
+
     pub(super) fn build_variant_response(
         &self,
         query: &BeaconVariantQuery,
@@ -105,6 +121,7 @@ impl BeaconService {
                 }
             },
             "responseSummary": Value::Object(summary),
+            "info": self.suppression_info(),
             "response": {
                 "resultSets": [Value::Object(result_set)]
             }

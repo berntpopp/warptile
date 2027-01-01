@@ -44,9 +44,8 @@ pub(super) fn parse_variant_query_params(
         .cloned()
         .ok_or_else(|| "missing alternateBases parameter".to_owned())?;
     let assembly_id = params.get("assemblyId").cloned();
-    let requested_granularity = params
-        .get("requestedGranularity")
-        .and_then(|s| parse_granularity(s));
+    let requested_granularity =
+        parse_granularity(params.get("requestedGranularity").map(String::as_str))?;
     let duo_codes = params
         .get("duoCode")
         .cloned()
@@ -96,11 +95,11 @@ pub(super) fn parse_variant_query_body(
         .get("assemblyId")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let requested_granularity = root
-        .pointer("/query/requestedGranularity")
-        .or_else(|| rp.get("requestedGranularity"))
-        .and_then(Value::as_str)
-        .and_then(parse_granularity);
+    let requested_granularity = parse_granularity(
+        root.pointer("/query/requestedGranularity")
+            .or_else(|| rp.get("requestedGranularity"))
+            .and_then(Value::as_str),
+    )?;
     let duo_codes = root
         .pointer("/query/duoCode")
         .or_else(|| rp.get("duoCode"))
@@ -118,12 +117,19 @@ pub(super) fn parse_variant_query_body(
     })
 }
 
-pub(super) fn parse_granularity(s: &str) -> Option<BeaconGranularity> {
+pub(super) fn parse_granularity(
+    requested: Option<&str>,
+) -> Result<Option<BeaconGranularity>, String> {
+    let Some(s) = requested else {
+        return Ok(None);
+    };
     match s.trim().to_ascii_lowercase().as_str() {
-        "boolean" => Some(BeaconGranularity::Boolean),
-        "count" => Some(BeaconGranularity::Count),
-        "aggregated" | "record" => Some(BeaconGranularity::Aggregated),
-        _ => None,
+        "boolean" => Ok(Some(BeaconGranularity::Boolean)),
+        "count" => Ok(Some(BeaconGranularity::Count)),
+        "aggregated" | "record" => Ok(Some(BeaconGranularity::Aggregated)),
+        _ => Err(format!(
+            "unknown requestedGranularity {s:?}; use boolean, count or aggregated"
+        )),
     }
 }
 

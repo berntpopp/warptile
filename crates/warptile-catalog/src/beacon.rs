@@ -290,6 +290,7 @@ impl BeaconService {
                 "returnedGranularity": gran,
             },
             "responseSummary": Value::Object(response_summary),
+            "info": self.suppression_info(),
             "response": { "resultSets": [Value::Object(result_set)] }
         });
         BeaconHttpResponse {
@@ -389,6 +390,13 @@ impl BeaconService {
                     "symbolic or breakend structural-variant query {alt_upper:?} is not supported \
                      by linear Beacon v2 allele lookup; refusing to return a false-negative exists:false"
                 ),
+            ));
+        }
+        let is_base = |b: u8| b"ACGTUNRYSWKMBDHV".contains(&b);
+        if !ref_upper.bytes().chain(alt_upper.bytes()).all(is_base) {
+            return Err(self.err_response(
+                400,
+                "referenceBases and alternateBases must be IUPAC nucleotide codes",
             ));
         }
         let (norm_pos, norm_ref, norm_alt) =

@@ -130,3 +130,31 @@ async fn consent_counts_only_people_in_the_store() {
     warptile(&store, "delete", &["--shred-subject", "1"]);
     assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
 }
+
+#[tokio::test]
+async fn absent_may_mean_few_and_invalid_requests_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let server = serve(&store, &["--min-count", "8"]).await;
+    let variant = "g_variants?referenceName=chr1&start=1000&referenceBases=A";
+    let hidden = get(&server, &format!("{variant}&alternateBases=G")).await;
+    let absent = get(&server, &format!("{variant}&alternateBases=T")).await;
+    assert_eq!(hidden["responseSummary"]["exists"], false);
+    assert!(
+        hidden["info"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("fewer than 8")
+    );
+    // Nothing tells a hidden allele from an absent one.
+    assert_eq!(hidden["info"], absent["info"]);
+    assert_eq!(hidden["responseSummary"], absent["responseSummary"]);
+    assert_eq!(hidden["response"], absent["response"]);
+    for bad in [
+        format!("{variant}&alternateBases=XQ"),
+        format!("{variant}&alternateBases=G&requestedGranularity=bogus"),
+        "individuals?requestedGranularity=bogus".to_owned(),
+    ] {
+        assert_eq!(get(&server, &bad).await["error"]["errorCode"], 400, "{bad}");
+    }
+}

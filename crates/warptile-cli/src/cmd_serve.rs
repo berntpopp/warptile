@@ -555,10 +555,11 @@ async fn dispatch_http(
         ("GET", "/api/service-info") => service.handle_service_info(),
         ("GET", "/api/individuals") => {
             let duo = params.get("duoCode").map(String::as_str).or(header_duo);
-            let gran = params
-                .get("requestedGranularity")
-                .and_then(|s| parse_granularity(s));
-            service.handle_individuals_async(bearer, duo, gran).await
+            let gran = params.get("requestedGranularity").map(String::as_str);
+            match parse_granularity(gran) {
+                Ok(gran) => service.handle_individuals_async(bearer, duo, gran).await,
+                Err(msg) => http_err(service.beacon_id(), 400, &msg),
+            }
         }
         ("POST", "/api/individuals") => {
             let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -570,9 +571,11 @@ async fn dispatch_http(
             let gran = parsed
                 .pointer("/query/requestedGranularity")
                 .or_else(|| parsed.get("requestedGranularity"))
-                .and_then(Value::as_str)
-                .and_then(parse_granularity);
-            service.handle_individuals_async(bearer, duo, gran).await
+                .and_then(Value::as_str);
+            match parse_granularity(gran) {
+                Ok(gran) => service.handle_individuals_async(bearer, duo, gran).await,
+                Err(msg) => http_err(service.beacon_id(), 400, &msg),
+            }
         }
         ("GET", "/api/g_variants") => {
             if let Some(vt) = params
