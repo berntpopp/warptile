@@ -413,8 +413,8 @@ impl ImputedWindowStream {
         let everywhere = run_over_slice(&unique_positions);
 
         let sample_count = self.slots.count();
-        let mut missing_by_sample: BTreeMap<u32, Vec<(u32, AlleleUid)>> = BTreeMap::new();
-        for slab in open.missing_rows.chunks(64) {
+        let mut missing_by_sample: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (slab, first_row) in open.missing_rows.chunks(64).zip((0_u32..).step_by(64)) {
             if slab.iter().all(|(_, _, r)| r.is_empty()) {
                 continue;
             }
@@ -422,10 +422,7 @@ impl ImputedWindowStream {
             transpose_rows_to_cols(&row_slices, sample_count, |sample, mut mask| {
                 let entry = missing_by_sample.entry(sample).or_default();
                 while mask != 0 {
-                    let bit = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
-                    if let Some(&(pos, uid, _)) = slab.get(bit) {
-                        entry.push((pos, uid));
-                    }
+                    entry.push(first_row.saturating_add(mask.trailing_zeros()));
                     mask &= mask.wrapping_sub(1);
                 }
             });
@@ -458,7 +455,12 @@ impl ImputedWindowStream {
             let Some((stripe_idx, local)) = self.slots.get(sample_u32) else {
                 continue;
             };
-            if let Some(mut missing) = missing_by_sample.remove(&sample_u32) {
+            if let Some(rows) = missing_by_sample.remove(&sample_u32) {
+                let rows = rows.iter().filter_map(|row| {
+                    let row = open.missing_rows.get(usize::try_from(*row).ok()?)?;
+                    Some((row.0, row.1))
+                });
+                let mut missing: Vec<(u32, AlleleUid)> = rows.collect();
                 missing.sort_unstable();
                 let missing_pos: Vec<u32> = missing.iter().map(|m| m.0).collect();
                 let runs = coverage_runs(&unique_positions, &line_counts, &missing_pos);
