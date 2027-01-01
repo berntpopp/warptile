@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warns if an annotation has no frequency that it knows.
 - **`ingest` of BGEN files** warns that the first allele is taken as `REF`, as in UK Biobank files. `plink2` writes `REF`
   last unless the file is made with `--export bgen-1.2 ref-first`; `REF` and `ALT` were exchanged without notice.
+- **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed
 
