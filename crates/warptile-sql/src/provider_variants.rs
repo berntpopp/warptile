@@ -66,6 +66,8 @@ pub fn variants_schema() -> SchemaRef {
         Field::new("hom_alt_subjects", DataType::UInt64, false),
         Field::new("callable_subjects", DataType::UInt64, false),
         Field::new("consequence", DataType::Utf8, false),
+        // Last, so that the positions of the other columns stay. `end` would be an SQL keyword.
+        Field::new("end_1based", DataType::UInt32, false),
     ]))
 }
 
@@ -308,6 +310,7 @@ struct VariantsBatchBuilder {
     hom_alt_subjects: UInt64Builder,
     callable_subjects: UInt64Builder,
     consequence: StringBuilder,
+    end_1: UInt32Builder,
     rows: usize,
 }
 
@@ -329,6 +332,7 @@ impl VariantsBatchBuilder {
             hom_alt_subjects: UInt64Builder::new(),
             callable_subjects: UInt64Builder::new(),
             consequence: StringBuilder::new(),
+            end_1: UInt32Builder::new(),
             rows: 0,
         }
     }
@@ -377,6 +381,7 @@ impl VariantsBatchBuilder {
         self.callable_subjects
             .append_value(res.an.callable_subjects);
         self.consequence.append_value(consequence);
+        self.end_1.append_value(site.end_0based_excl());
         self.rows = self.rows.saturating_add(1);
     }
 
@@ -397,6 +402,7 @@ impl VariantsBatchBuilder {
             Arc::new(self.hom_alt_subjects.finish()),
             Arc::new(self.callable_subjects.finish()),
             Arc::new(self.consequence.finish()),
+            Arc::new(self.end_1.finish()),
         ];
         self.rows = 0;
         RecordBatch::try_new(schema, cols)

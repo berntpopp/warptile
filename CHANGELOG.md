@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `warptile export --split-alleles` writes one `vcf`/`bcf` record per allele. Without it, which alleles
   share a record depends on the chosen samples.
+- SQL table `variants` has `end_1based`, the last base, also of symbolic alleles such as `<DEL>`.
 
 ### Fixed
 

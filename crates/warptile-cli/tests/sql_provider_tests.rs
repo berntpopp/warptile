@@ -614,3 +614,34 @@ fn warptile_sql_cli_outputs_json_tsv_parquet_and_arrow_ipc() {
     let ipc_rows: usize = ipc_reader.map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(ipc_rows, 2);
 }
+
+/// Two deletions of one position differ in SQL by more than their identifier.
+#[test]
+fn symbolic_alleles_of_one_position_have_their_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (store, input) = (path("store"), path("sv.vcf"));
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=242193529>\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+        chr2\t7000\t.\tA\t<DEL>\t.\t.\tEND=7900\tGT\t0/1\n\
+        chr2\t7000\t.\tA\t<DEL>\t.\t.\tEND=250000\tGT\t0/1\n\
+        chr2\t9000\t.\tACG\tA\t.\t.\t.\tGT\t0/1\n";
+    fs::write(&input, vcf).unwrap();
+    run_json(&["init", "--store", &store, "--plaintext"]);
+    run_json(&[
+        "ingest",
+        "--store",
+        &store,
+        "--plaintext",
+        "--input",
+        &input,
+    ]);
+    let query = "SELECT pos_1based, end_1based FROM variants ORDER BY 1, 2";
+    let args = ["sql", "--store", &store, "--plaintext", query];
+    let out = Command::new(warptile_bin()).args(args).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows, ["7000\t7900", "7000\t250000", "9000\t9002"]);
+}

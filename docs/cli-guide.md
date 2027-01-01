@@ -138,7 +138,8 @@ warptile sql --store "$STORE" --format parquet --out chr1_lof.parquet \
 Table columns:
 - `variants`: `contig`, `pos_0based`, `pos_1based`, `ref`, `alt`, `allele_uid`, `ac`,
   `an_non_star`, `an_total`, `star_ac`, `af`, `carrier_subjects`, `hom_alt_subjects`,
-  `callable_subjects`, `consequence`.
+  `callable_subjects`, `consequence`, `end_1based` (last base, also of symbolic alleles such as
+  `<DEL>`; insertions of different lengths differ only in `allele_uid`, so join on that).
 - `annotations`: `contig`, `pos_0based`, `pos_1based`, `allele_uid`, `consequence`.
 - `subjects`: `subject_id`, `stripe_id`, `sample_name`, `karyotype`.
 - `genotypes`: `contig`, `pos_0based`, `pos_1based`, `allele_uid`, `subject_id`, `stripe_id`,
