@@ -185,6 +185,8 @@ Conflicting transcript values take the maximum by default (minimum for scores li
 `LOEUF`, nearest-to-zero for `DISTANCE`; override with `FIELD:min`, `FIELD:max`, `FIELD:abs`).
 Missing scores stay `NA`.
 
+If the command is killed, it stops VEP too. A VEP that a wrapper script starts without `exec` keeps running.
+
 Attach canonical 9-class consequence tags directly with `--contig`, `--pos` (or `--allele`), and
 `--consequence missense,loss-of-function,synonymous,splice,intronic,intergenic,regulatory,structural,repeat-expansion`.
 
