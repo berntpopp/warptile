@@ -424,9 +424,21 @@ impl WarptileStoreHandle {
             request.batch_size
         };
 
-        let windows = Self::select_windows(&engine, region);
+        let mut windows = Self::select_windows(&engine, region);
         let window_set: BTreeSet<WindowId> = windows.iter().copied().collect();
         let sidecar_sites = load_sites_for_windows(&self.meta_dir, &window_set)?;
+        // Without these sites nothing is known about the windows, so that all must be read.
+        if let Some(r) = region
+            && !sidecar_sites.is_empty()
+        {
+            let overlapping = sidecar_sites
+                .values()
+                .filter(|s| site_overlaps_region(s, r));
+            let hit: BTreeSet<WindowId> = overlapping
+                .map(|s| WindowId::from_linear_pos(s.contig, s.pos_0based).0)
+                .collect();
+            windows.retain(|w| hit.contains(w) || w.window_idx >= r.start_0based / WINDOW_SIZE_BP);
+        }
         let stripes = engine.known_stripes();
         let mut annotations = AlleleAnnotationTable::new(WindowId {
             contig: ContigId(0),
@@ -559,9 +571,8 @@ impl WarptileStoreHandle {
                     return;
                 }
                 let lo = w.window_idx.saturating_mul(WINDOW_SIZE_BP);
-                let hi = lo.saturating_add(WINDOW_SIZE_BP);
-                // Include preceding window if a multi-bp deletion near its right edge could overlap.
-                if hi <= r.start_0based.saturating_sub(WINDOW_SIZE_BP) || lo >= r.end_0based_excl {
+                // Large deletions can reach the region from any window before it.
+                if lo >= r.end_0based_excl {
                     return;
                 }
             }

@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bases and granularities get status 400, no longer an answer.
 - **`ingest`** refuses options that belong to another input format, such as `--rgfa` with a VCF. They were
   ignored without notice.
+- **Python `scan(region=...)`** left out symbolic alleles that start before the region and reach into it. It
+  also refuses a list of alleles of an unknown version, which gave blank `ref` and `alt`.
 
 ### Changed
 

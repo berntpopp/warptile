@@ -186,3 +186,55 @@ fn store_handle_scans_uncompacted_wal_and_compacted_tiles_lazily() {
     // Subject 1 (1/1 at chr1:70000) was shredded -> only subject 2 (0/1) remains => AC = 1.
     assert_eq!(after_shred_ac, 1);
 }
+
+#[test]
+fn a_region_finds_deletions_that_start_far_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("store");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t1000\t.\tA\t<DEL>\t50\tPASS\tEND=3000\tGT\t0/1\n\
+chr1\t5000\t.\tA\t<DEL>\t50\tPASS\tEND=900000\tGT\t0/1\n";
+    let mut headers = HeaderTemplateStore::new();
+    let mut contigs = ContigRegistry::grch38_default();
+    let opts = VcfIngestOptions {
+        base_callset_id: CallsetId(1),
+        base_subject_id: GlobalSubjectId(1),
+        ..VcfIngestOptions::default()
+    };
+    let callsets = ingest_vcf_str(vcf, &opts, &mut headers, &mut contigs, None).unwrap();
+    rt.block_on(async {
+        let mut engine = WarptileEngine::open_local(&store_path, EngineConfig::default())
+            .await
+            .unwrap();
+        for item in callsets {
+            engine
+                .ingest_callset(into_callset_submission(item))
+                .await
+                .unwrap();
+        }
+        engine.flush().await.unwrap();
+    });
+    let meta = store_path.join("warptile_meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    std::fs::write(
+        meta.join("contigs.json"),
+        serde_json::to_vec(&contigs).unwrap(),
+    )
+    .unwrap();
+    let rows = |region: Option<&str>| -> usize {
+        let h = WarptileStoreHandle::open(&store_path, None, None, true).unwrap();
+        let req = ScanRequest {
+            region: region.map(str::to_owned),
+            ..ScanRequest::default()
+        };
+        h.scan(&req).unwrap().map(|b| b.unwrap().num_rows()).sum()
+    };
+    assert_eq!(rows(None), 2);
+    assert_eq!(rows(Some("chr1:2000-2100")), 1);
+    assert_eq!(rows(Some("chr1:500000-500100")), 1);
+    assert_eq!(rows(Some("chr1:3500-3600")), 0);
+}
