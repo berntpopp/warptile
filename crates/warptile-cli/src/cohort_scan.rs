@@ -13,7 +13,9 @@ use warptile_catalog::{
 use warptile_core::{
     CallabilityBand, ContigId, CoreError, GlobalSubjectId, PartitionKind, SexKaryotype,
 };
-use warptile_io::{CohortVariantSite, CohortVcfWriter, ContigRegistry, site_batches};
+use warptile_io::{
+    CohortVariantSite, CohortVcfWriter, ContigRegistry, separator_hint, site_batches,
+};
 
 use crate::args_export::ExportArgs;
 use crate::cohort_names::scope_samples;
@@ -234,14 +236,21 @@ pub fn select_sites<'a>(
 }
 
 /// Parses `chr`, `chr:pos` or `chr:start-end` (1-based inclusive) into a 0-based half-open range.
-fn parse_region(text: &str, contigs: &ContigRegistry) -> Result<(ContigId, u32, u32), CoreError> {
+///
+/// # Errors
+/// Returns [`CoreError::NotFound`] or [`CoreError::Codec`] for an unknown contig or bad syntax.
+pub(crate) fn parse_region(
+    text: &str,
+    contigs: &ContigRegistry,
+) -> Result<(ContigId, u32, u32), CoreError> {
     if let Some(contig) = contigs.id_of(text) {
         return Ok((contig, 0, u32::MAX));
     }
     let bad = || CoreError::Codec(format!("--regions: expected chr:start-end, got {text:?}"));
-    let (name, span) = text
-        .rsplit_once(':')
-        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {text:?}")))?;
+    let (name, span) = text.rsplit_once(':').ok_or_else(|| {
+        let hint = separator_hint(text);
+        CoreError::NotFound(format!("--regions: contig {text:?}{hint}"))
+    })?;
     let contig = contigs
         .id_of(name)
         .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {name:?}")))?;
@@ -273,5 +282,10 @@ mod tests {
         for bad in ["chr1:0-4", "chr1:9-5", "chr1:x", "nope:1-2", "nope"] {
             assert!(parse_region(bad, &contigs).is_err(), "{bad}");
         }
+        // What is left of chr1:5,000-6,000 after the split at commas.
+        let error = |text| parse_region(text, &contigs).unwrap_err().to_string();
+        assert!(error("000-6").contains("without thousands separators"));
+        assert!(!error("nope").contains("thousands"));
+        assert!(!error("99").contains("thousands"));
     }
 }

@@ -134,7 +134,8 @@ pub use vcf_ingest::{
 pub use vcf_ingest::{
     IngestRegion, NormalizedVariant, SymbolicSvInput, header_contigs, is_stdin_path,
     normalize_alt_bytes, normalize_indel_with_ref, normalize_variant_on_genome, open_text,
-    sample_count, sample_names, symbolic_span, unusual_source, validate_regions_against_header,
+    sample_count, sample_names, separator_hint, symbolic_span, unusual_source,
+    validate_regions_against_header,
 };
 pub use vcz::{
     VCZ_COMPRESSOR_ZSTD, VCZ_FILTER_BYTE_SHUFFLE, VCZ_MAX_ALLELES, VCZ_MAX_CHUNK_BYTES,

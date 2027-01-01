@@ -11,7 +11,7 @@ pub(crate) use caps::collect_capsule_call_rejections;
 use warptile_analytics::{StatsCountReport, StatsSummary};
 use warptile_catalog::{AssumeHomRef, allele_linear_locus};
 use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, WindowId};
-use warptile_io::{CohortVariantSite, ContigRegistry, IngestRegion};
+use warptile_io::{CohortVariantSite, ContigRegistry, IngestRegion, separator_hint};
 
 use crate::analytics_input::listed_alleles;
 use crate::cmd_relatedness::name_of;
@@ -289,7 +289,8 @@ fn resolve_contig_name(name: &str, contigs: &ContigRegistry) -> Result<ContigId,
     if let Some(id) = contigs.id_of(&with_chr) {
         return Ok(id);
     }
-    Err(CoreError::NotFound(format!("contig {name:?}")))
+    let hint = separator_hint(name);
+    Err(CoreError::NotFound(format!("contig {name:?}{hint}")))
 }
 
 /// Parses a REGENIE `--set-list` file (`SET CHROM POS ALLELE1,ALLELE2,...`), optionally restricted

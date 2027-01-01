@@ -13,14 +13,14 @@ use serde_json::json;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{EngineConfig, LazyOpenStats, StoreUri, WarptileEngine};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor, WindowId};
-use warptile_io::{CohortVariantSite, ContigRegistry};
+use warptile_io::CohortVariantSite;
 
 use crate::args::StoreAccessArgs;
 use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cleanup::announce_reader;
 use crate::cmd_export::{write_cohort_scope, write_pgen_scope};
 use crate::cmd_export_arrow::export_arrow;
-use crate::cohort_scan::{CohortScope, ScopeSample, count_every_call, select_sites};
+use crate::cohort_scan::{CohortScope, ScopeSample, count_every_call, parse_region, select_sites};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::erasure;
@@ -171,7 +171,7 @@ pub(crate) async fn try_run_v9_lazy_region_export(
             let parsed_regions: Vec<(ContigId, u32, u32)> = args
                 .regions
                 .iter()
-                .map(|r| parse_region_spec(r.trim(), &root_meta.contigs))
+                .map(|r| parse_region(r.trim(), &root_meta.contigs))
                 .collect::<Result<_, _>>()?;
 
             let mut needed_windows: BTreeSet<WindowId> = BTreeSet::new();
@@ -359,33 +359,4 @@ fn make_names_unique_v9(samples: &mut [ScopeSample]) {
             sample.name = format!("{}.S{}", sample.name, sample.subject.0);
         }
     }
-}
-
-/// Parses `chr`, `chr:pos`, or `chr:start-end` (1-based inclusive) into a 0-based half-open range,
-/// matching `cohort_scan::parse_region`.
-pub(crate) fn parse_region_spec(
-    text: &str,
-    contigs: &ContigRegistry,
-) -> Result<(ContigId, u32, u32), CoreError> {
-    if let Some(contig) = contigs.id_of(text) {
-        return Ok((contig, 0, u32::MAX));
-    }
-    let bad = || CoreError::Codec(format!("--regions: expected chr:start-end, got {text:?}"));
-    let (name, span) = text
-        .rsplit_once(':')
-        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {text:?}")))?;
-    let contig = contigs
-        .id_of(name)
-        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {name:?}")))?;
-    let (start, end) = span.split_once('-').unwrap_or((span, span));
-    let start: u32 = start.parse().map_err(|_| bad())?;
-    let end: u32 = if end.is_empty() {
-        u32::MAX
-    } else {
-        end.parse().map_err(|_| bad())?
-    };
-    if start == 0 || end < start {
-        return Err(bad());
-    }
-    Ok((contig, start - 1, end))
 }

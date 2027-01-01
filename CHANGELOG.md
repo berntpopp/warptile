@@ -89,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left out if the assembly is only assumed: no `--coord-system` names another one than GRCh38 and no header of the
   input confirms it, or if a header has other lengths.
 - **`AF` in cohort `vcf` and `bcf` exports** is `.` and no longer `0` if nobody is called (`AN=0`).
+- **Regions with thousands separators** (`chr1:5,000-6,000`): the message about an unknown contig now names the reason.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed
