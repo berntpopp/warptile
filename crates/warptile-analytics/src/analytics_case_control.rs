@@ -25,7 +25,7 @@ use crate::analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
 use crate::analytics_stats::{Slope, StudentT, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
-const FIRTH_BELOW: f64 = 0.05;
+pub(crate) const FIRTH_BELOW: f64 = 0.05;
 /// With more than one carrier among this many subjects, Firth's likelihood visits every subject.
 const SUBJECTS_PER_CARRIER: u64 = 10;
 /// With fewer cases or controls per predictor, any allele can move the covariate effects, so that

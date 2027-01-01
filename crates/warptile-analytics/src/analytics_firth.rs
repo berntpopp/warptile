@@ -416,6 +416,18 @@ impl Penalised {
         Some(change)
     }
 
+    /// Likelihood ratio statistic of all coefficients behind the first `covariates`, together.
+    pub(crate) fn likelihood_ratio(&self, covariates: usize) -> Option<f64> {
+        let visited = self.visited();
+        let at = |change: &[f64]| self.at(&visited, change);
+        let mut change = vec![0.0; self.width];
+        let now = at(&change)?;
+        let without = climb(at, covariates, &mut change, now, VALUE)?;
+        let value = without.value;
+        let with = climb(at, self.width, &mut change, without, VALUE)?;
+        Some((2.0 * (with.value - value)).max(0.0))
+    }
+
     /// Estimate and signed root of the likelihood ratio statistic. `starts` are changes of the
     /// covariate effects that may be close to the maximum without the allele.
     ///

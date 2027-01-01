@@ -10,9 +10,14 @@ use std::borrow::Cow;
 use warptile_core::{ContigPloidyKind, SexKaryotype, WindowId};
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_case_control::{CaseControlCounts, CaseControlModel, NullCache, TraitKind};
+use crate::analytics_case_control::{
+    CaseControlCounts, CaseControlModel, FIRTH_BELOW, NullCache, TraitKind,
+};
 use crate::analytics_dosages::Difference;
+use crate::analytics_firth::Penalised;
 use crate::analytics_gwas::{GwasPlan, GwasTraitResult, Model};
+use crate::analytics_null::Null;
+use crate::analytics_projection::Projection;
 use crate::analytics_sites::{SiteGenotypes, expected_copies};
 use crate::analytics_stats::regularized_beta;
 use warptile_catalog::query::QueryContext;
@@ -243,7 +248,7 @@ impl GwasPlan {
     /// covariate, weight, missing-genotype, and relatedness adjustment (`#35 A-H1 & M5`).
     ///
     /// Uses polarization over `(g_add, g_het, g_add + g_het)` to obtain the exact adjusted
-    /// partial correlation `rho`, returning `F(2, df)` for quantitative traits and score
+    /// partial correlation `rho`, returning `F(2, df)` for quantitative traits and score or Firth
     /// `ChiSq_2` for case-control traits. Leaves `beta`/`se` as `None` (no marginal additive
     /// mixing) and returns `p_value = None` when fewer than 3 genotype classes exist.
     fn test_genotypic(
@@ -343,7 +348,8 @@ fn linear_genotypic_from_regress(
 }
 
 /// Exact 2-df joint genotypic test directly on `CaseControlModel` (`Related` quantitative `F(2, df)`
-/// or `CaseControl` logistic/mixed score `ChiSq_2`) via `Null::project` polarization.
+/// or `CaseControl` logistic/mixed score `ChiSq_2`, replaced by Firth's likelihood ratio test below
+/// [`FIRTH_BELOW`]) via `Null::project` polarization.
 fn test_genotypic_model(
     model: &CaseControlModel,
     add_site: &SiteGenotypes,
@@ -365,12 +371,24 @@ fn test_genotypic_model(
         res.se = None;
         res.t_stat = None;
         res.p_value = None;
-        let tested = project_genotypic_trait(trait_ref, add_site, het_site, sum_site, slot);
+        let mut tested = project_genotypic_trait(trait_ref, add_site, het_site, sum_site, slot);
+        let mut test = crate::CaseControlTest::Score;
+        // As for one degree of freedom, the score test is only good enough far from significance.
+        if is_binary
+            && let Some((_, p_val)) = tested
+            && (p_val < FIRTH_BELOW
+                || trait_ref
+                    .effort([cc.cases.n, cc.controls.n], 0)
+                    .always_firth)
+        {
+            test = crate::CaseControlTest::Firth;
+            tested = firth_genotypic(trait_ref, [add_site, het_site, sum_site], slot);
+        }
         if let Some((stat, p_val)) = tested {
             res.t_stat = Some(stat);
             res.p_value = Some(p_val);
             if is_binary {
-                cc.test = crate::CaseControlTest::Score;
+                cc.test = test;
             }
         }
         results.push(res);
@@ -443,40 +461,48 @@ fn extract_genotypic_entries(
     entries
 }
 
-fn project_genotypic_trait(
+/// Subjects of the trait without a genotype, ascending.
+fn excluded_subjects(
     t: &crate::analytics_case_control::Trait,
     add_site: &SiteGenotypes,
-    het_site: &SiteGenotypes,
-    sum_site: &SiteGenotypes,
-    cache_slot: &mut Option<(Vec<u32>, Option<crate::analytics_null::Null>)>,
-) -> Option<(f64, f64)> {
-    let mut excluded: Vec<u32> = add_site
-        .missing
-        .iter()
-        .chain(&add_site.absent)
-        .copied()
-        .filter(|&s| t.y(s).is_some())
-        .collect();
+) -> Vec<u32> {
+    let gone = add_site.missing.iter().chain(&add_site.absent).copied();
+    let mut excluded: Vec<u32> = gone.filter(|&s| t.y(s).is_some()).collect();
     excluded.sort_unstable();
     excluded.dedup();
+    excluded
+}
+
+/// The covariates alone without `excluded`, `None` if they have no fit.
+fn null_without<'a>(
+    t: &'a crate::analytics_case_control::Trait,
+    excluded: &[u32],
+    cache_slot: &'a mut Option<(Vec<u32>, Option<Null>)>,
+) -> Option<&'a Null> {
     let null = if excluded.is_empty() {
         &t.null
     } else {
         let hit = cache_slot
             .as_ref()
-            .is_some_and(|(prev, _)| prev == &excluded);
+            .is_some_and(|(prev, _)| prev == excluded);
         if !hit {
-            let fitted = t.null_without(&excluded);
-            *cache_slot = Some((excluded.clone(), fitted));
+            *cache_slot = Some((excluded.to_vec(), t.null_without(excluded)));
         }
         cache_slot.as_ref()?.1.as_ref()?
     };
-    if !null.fitted {
-        return None;
-    }
-    let pa = null.project(&extract_genotypic_entries(t, add_site, &excluded), &t.rows)?;
-    let ph = null.project(&extract_genotypic_entries(t, het_site, &excluded), &t.rows)?;
-    let ps = null.project(&extract_genotypic_entries(t, sum_site, &excluded), &t.rows)?;
+    null.fitted.then_some(null)
+}
+
+/// Joint score statistic of `[additive, heterozygous, their sum]`, `None` if one explains the other.
+fn joint_score(
+    t: &crate::analytics_case_control::Trait,
+    [add_site, het_site, sum_site]: [&SiteGenotypes; 3],
+    excluded: &[u32],
+    project: impl Fn(&[(usize, f64)]) -> Option<Projection>,
+) -> Option<f64> {
+    let pa = project(&extract_genotypic_entries(t, add_site, excluded))?;
+    let ph = project(&extract_genotypic_entries(t, het_site, excluded))?;
+    let ps = project(&extract_genotypic_entries(t, sum_site, excluded))?;
     let a11 = pa.variance()?;
     let a22 = ph.variance()?;
     let a12 = 0.5 * (ps.left() - a11 - a22);
@@ -485,7 +511,61 @@ fn project_genotypic_trait(
         return None;
     }
     let (b1, b2) = (pa.score, ph.score);
-    let quad = ((a22 * b1 * b1 - 2.0 * a12 * b1 * b2 + a11 * b2 * b2) / det).max(0.0);
+    Some(((a22 * b1 * b1 - 2.0 * a12 * b1 * b2 + a11 * b2 * b2) / det).max(0.0))
+}
+
+/// Firth's penalised likelihood ratio test with two degrees of freedom, as (root of the statistic, P).
+fn firth_genotypic(
+    t: &crate::analytics_case_control::Trait,
+    sites: [&SiteGenotypes; 3],
+    cache_slot: &mut Option<(Vec<u32>, Option<Null>)>,
+) -> Option<(f64, f64)> {
+    let [add_site, het_site, _] = sites;
+    let excluded = excluded_subjects(t, add_site);
+    let null = null_without(t, &excluded, cache_slot)?;
+    let dosages = |site| {
+        let mut out = vec![0.0; t.y.len()];
+        for (s, dosage) in extract_genotypic_entries(t, site, &excluded) {
+            if let Some(out) = out.get_mut(s) {
+                *out = dosage;
+            }
+        }
+        out
+    };
+    let mut likelihood = Penalised::new(t.width.saturating_add(2));
+    let genotypes = dosages(add_site).into_iter().zip(dosages(het_site));
+    let subjects = null.eta.iter().zip(&t.y).zip(genotypes).enumerate();
+    for (s, ((&eta, &y), (add, het))) in subjects.filter(|(_, ((eta, _), _))| !eta.is_nan()) {
+        likelihood.predictors.extend_from_slice(t.row(s));
+        likelihood.predictors.extend([add, het]);
+        likelihood.subjects.push((eta, y));
+    }
+    let mut ratio = likelihood.likelihood_ratio(t.width)?;
+    if null.relatives.is_some() {
+        // The likelihood takes the polygenic effects as known, see `Trait::allow_for_relatives`.
+        let related = joint_score(t, sites, &excluded, |e| null.project(e, &t.rows))?;
+        let known = joint_score(t, sites, &excluded, |e| {
+            null.project_without_relatives(e, &t.rows)
+        })?;
+        if known > 0.0 {
+            ratio *= related / known;
+        }
+    }
+    Some((ratio.sqrt(), (-0.5 * ratio).exp()))
+}
+
+fn project_genotypic_trait(
+    t: &crate::analytics_case_control::Trait,
+    add_site: &SiteGenotypes,
+    het_site: &SiteGenotypes,
+    sum_site: &SiteGenotypes,
+    cache_slot: &mut Option<(Vec<u32>, Option<Null>)>,
+) -> Option<(f64, f64)> {
+    let excluded = excluded_subjects(t, add_site);
+    let null = null_without(t, &excluded, cache_slot)?;
+    let quad = joint_score(t, [add_site, het_site, sum_site], &excluded, |entries| {
+        null.project(entries, &t.rows)
+    })?;
     if t.kind == TraitKind::CaseControl {
         let p = (-0.5 * quad).exp().clamp(0.0, 1.0);
         return Some((quad.sqrt(), p));

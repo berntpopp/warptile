@@ -55,7 +55,8 @@ Output includes per-group counts and `P_MISSING` (Fisher's exact test for differ
 ### Genetic models, conditioning, related samples, and LOCO
 
 - **Models and conditioning**: `--model additive|dominant|recessive|hetonly|genotypic` (2-df joint
-  additive + dominance) and `--condition chr:pos:ref:alt,...` (1-based).
+  additive + dominance; for case-control traits a score test, and Firth's likelihood ratio test
+  where its p-value is below `0.05` or there are few cases) and `--condition chr:pos:ref:alt,...` (1-based).
 - **Related samples**: Pass `--related related.tsv` (from `warptile relatedness`) for REML/GLS
   (quantitative) or `GMMAT` penalized quasi-likelihood (case-control). `GMMAT` underestimates the
   polygenic share of binary traits; when families have several cases, consider restricting to

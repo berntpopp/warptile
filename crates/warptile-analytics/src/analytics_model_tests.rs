@@ -287,3 +287,29 @@ fn genotypic_case_control_and_related_match_between_carriers_and_planes_with_dos
         assert!(p_plane < 1e-10, "{kind:?}: p={p_plane:e}");
     }
 }
+
+#[test]
+fn genotypic_case_control_is_not_significant_for_one_homozygous_case() {
+    // 20 cases among 1,000: one of them is the only homozygote, and no case is among 10
+    // heterozygotes. The score test gives 2e-11.
+    let y = (0..1_000).map(|s| Some(f64::from(u8::from(s < 20))));
+    let model =
+        CaseControlModel::new(TraitKind::CaseControl, &[y.collect()], None, &[], 1_000).unwrap();
+    let site = SiteGenotypes {
+        carriers: std::iter::once((0, 2))
+            .chain((500..510).map(|s| (s, 1)))
+            .collect(),
+        ..SiteGenotypes::default()
+    };
+    let (het, sum) = (
+        GeneticModel::HetOnly.code(&site),
+        GeneticModel::code_sum_add_het(&site),
+    );
+    let (found, groups) =
+        test_genotypic_model(&model, &site, &het, &sum, true, &mut NullCache::new());
+    // From an independent fit with `scipy`.
+    let expected = 0.007_919_647;
+    let p = found[0].p_value.unwrap();
+    assert!((p - expected).abs() < 1e-5, "{p}");
+    assert_eq!(groups[0].test, crate::CaseControlTest::Firth);
+}
