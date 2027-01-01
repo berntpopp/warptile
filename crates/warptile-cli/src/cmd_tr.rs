@@ -210,10 +210,10 @@ pub(crate) fn load_tr_catalog(
     }
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .map_err(|e| CoreError::Storage(format!("read_dir {}: {e}", dir.display())))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wtr"))
-        .collect();
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| CoreError::Storage(format!("tr dir entry: {e}")))?;
+    paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("wtr"));
     paths.sort();
     for path in paths {
         load_one(&path, &mut combined)?;
