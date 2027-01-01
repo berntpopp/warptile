@@ -15,9 +15,9 @@ use crate::{
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
     KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
     LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
-    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport, RohParams,
-    RohReport, RohRequest, RohSegment, SexEvidence, SitePlan, StatsCountConfig, StatsCountReport,
-    StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport,
+    ReferenceWeight, RohParams, RohReport, RohRequest, RohSegment, SexEvidence, SitePlan,
+    StatsCountConfig, StatsCountReport, StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 impl AnalyticsEngine for WarptileEngine {
@@ -252,11 +252,14 @@ impl AnalyticsEngine for WarptileEngine {
     fn score_prs_batch_dosages(
         &self,
         traits: &[BatchPrsTraitSpec],
+        references: &[ReferenceWeight],
         modality: Option<ModalitySlot>,
         options: PrsOptions,
         dosages: Option<DosageSource>,
     ) -> Result<BatchPrsOutput, CoreError> {
-        crate::analytics_matmul::score_prs_batch_dosages(self, traits, modality, options, dosages)
+        crate::analytics_matmul::score_prs_batch_dosages(
+            self, traits, references, modality, options, dosages,
+        )
     }
 
     fn pca(&self, plan: &SitePlan, options: PcaOptions) -> Result<Pca, CoreError> {

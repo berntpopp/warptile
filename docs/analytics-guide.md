@@ -144,9 +144,15 @@ Computes polygenic scores for one or more traits, using `.wdos` dosages when ava
 `--hard-calls` is set). Missing genotypes default to cohort mean imputation (`--no-mean-imputation`
 scores them as `0`). Haploid male calls on `chrX` contribute `0` or `1`.
 
-Each row of the weights is `TRAIT CHROM POS REF ALT WEIGHT`, with the weight of `ALT`. Rows that match no
-stored allele do not count, and a warning says how many there are and how many would match with `REF` and
-`ALT` exchanged.
+Each row of the weights is `TRAIT CHROM POS REF ALT WEIGHT`, with the weight of `ALT`. For a single base, the row
+may name the two alleles the other way round than the store: it then counts the copies of the reference base, as
+`plink2 --score` does for a weight of `REF`. That is what is left without the copies of all other bases at the
+position and of `*`. `reference_weight_rows` of the status says for how many rows this was so. Alleles are those
+of the forward strand.
+
+Other rows that match no stored allele do not count, and a warning says how many there are. Insertions and deletions
+are not turned round: where the store has `AT>A`, a row `A AT` may be the same variant or an insertion that the store
+does not have. The warning says how many rows this concerns.
 
 ## Kinship, LD, PCA, and ancestry (`relatedness`, `ld`, `pca`, `ancestry`)
 

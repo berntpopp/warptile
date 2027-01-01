@@ -44,8 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Missing genotypes of PGEN and BGEN files** became `0/0` if another variant at the position had a
   call, and `*` under a deletion of the same person. To correct them, import the file
   into a new store: a second import into the same one adds everybody again.
-- **`prs` warns of weights that match no stored allele**, and says how many would match with `REF` and
-  `ALT` exchanged (`swapped_weight_rows`). They were left out without notice.
+- **`prs` left out weights of the reference allele** without notice. It now counts the copies of a reference base if a
+  row names `REF` and `ALT` the other way round (`reference_weight_rows`), like `plink2 --score`.
+- **`prs` warns of weights that match no stored allele**, and says how many would match an insertion or deletion
+  with `REF` and `ALT` exchanged (`swapped_weight_rows`). They were left out without notice.
 - **No-calls with `FORMAT/CN`** became carriers in the callsets of every tool. This now happens only for
   `<DEL>` and `<DUP>` of GATK gCNV files (`CN`, `NP` and `QS`), and ingest reports how often
   (`genotypes_called_from_cn`). To correct a store, import each other file with

@@ -138,7 +138,7 @@ pub use analytics_ld_matrix::{
     format_ld_matrix_coo, format_ld_matrix_mtx, format_ld_matrix_tsv,
 };
 pub use analytics_loco::{LocoOptions, LocoPrediction};
-pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions, ReferenceWeight};
 pub use analytics_meta::{
     CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneMode, MetaGeneOptions, MetaGeneResult,
     VariantSummary, meta_analyze_gene, meta_analyze_gene_checked,

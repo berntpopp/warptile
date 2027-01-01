@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
-use warptile_analytics::BatchPrsTraitSpec;
+use warptile_analytics::{BatchPrsTraitSpec, ReferenceWeight};
 use warptile_catalog::{allele_linear_locus, map_in_order};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, LocusAnchor, WindowId,
@@ -26,6 +26,8 @@ const PIECE: usize = 1 << 18;
 #[derive(Debug, Default)]
 pub struct ParsedWeights {
     pub specs: Vec<BatchPrsTraitSpec>,
+    /// Weights of single bases that the store has as `REF`.
+    pub references: Vec<ReferenceWeight>,
     /// Number of rows whose locus and alleles match no stored site.
     pub unknown_rows: usize,
     /// Number of those that match one with `REF` and `ALT` exchanged.
@@ -129,17 +131,23 @@ pub fn parse_prs_weights_tsv(
     let unknown = rows.iter().zip(&found).filter(|(_, (_, known))| !known);
     let swapped: Vec<Row<'_>> = unknown.map(|(row, _)| row.swapped()).collect();
     let swapped = find_alleles(&swapped, &sites)?;
-    let mut out = ParsedWeights {
-        swapped_rows: swapped.iter().filter(|(_, known)| *known).count(),
-        ..ParsedWeights::default()
-    };
+    let others = other_bases(&swapped, &sites)?;
+    let mut swapped = swapped.into_iter().zip(others);
+    let mut out = ParsedWeights::default();
     let mut trait_indices: HashMap<&str, usize> = HashMap::new();
     // The rows of a trait usually follow each other.
     let mut last: Option<(&str, usize)> = None;
     for (row, (uid, is_known)) in rows.iter().zip(found) {
+        let ((_, is_swapped), others) = if is_known {
+            Default::default()
+        } else {
+            swapped.next().unwrap_or_default()
+        };
+        let is_reference = !others.is_empty();
         if let (false, Allele::Unknown { chrom, locus } | Allele::Named { chrom, locus, .. }) =
-            (is_known, row.allele)
+            (is_known || is_reference, row.allele)
         {
+            out.swapped_rows = out.swapped_rows.saturating_add(usize::from(is_swapped));
             out.unknown_rows = out.unknown_rows.saturating_add(1);
             if out.unknown_examples.len() < LISTED_ROWS {
                 out.unknown_examples.push(format!(
@@ -162,7 +170,13 @@ pub fn parse_prs_weights_tsv(
             }),
         };
         last = Some((row.trait_name, idx));
-        if let (Some(spec), Some(uid)) = (out.specs.get_mut(idx), uid) {
+        if is_reference {
+            out.references.push(ReferenceWeight {
+                trait_idx: idx,
+                others,
+                weight: row.weight,
+            });
+        } else if let (Some(spec), Some(uid)) = (out.specs.get_mut(idx), uid) {
             spec.weights.push((uid, row.weight));
         }
     }
@@ -407,6 +421,71 @@ fn find_in_window(
         last = Some((locus, found));
         out.push((nth, found));
     }
+    Ok(out)
+}
+
+/// For each allele that replaces a single base by another, all stored alleles that replace this base.
+/// Nothing for others: whether `A>AT` is an exchanged deletion or an insertion that the store does not
+/// have, only the reference genome could tell.
+fn other_bases(
+    found: &[Found],
+    sites: &WindowAlleles<'_>,
+) -> Result<Vec<Vec<AlleleUid>>, CoreError> {
+    let mut out = vec![Vec::new(); found.len()];
+    let loci = found.iter().enumerate().filter_map(|(nth, (uid, known))| {
+        let (contig, pos, _) = allele_linear_locus(&uid.filter(|_| *known)?)?;
+        Some((WindowId::from_linear_pos(contig, pos).0, pos, nth))
+    });
+    let mut loci: Vec<(WindowId, u32, usize)> = loci.collect();
+    loci.par_sort_unstable();
+    let windows: Vec<_> = loci.chunk_by(|a, b| a.0 == b.0).collect();
+    map_in_order(
+        &windows,
+        |here| {
+            let mut found_here = Vec::with_capacity(here.len());
+            let Some(&(window, ..)) = here.first() else {
+                return Ok(found_here);
+            };
+            let block = sites.labels_of(window)?;
+            let labels = block.labels()?;
+            for of_pos in here.chunk_by(|a, b| a.1 == b.1) {
+                let Some(&(_, pos, _)) = of_pos.first() else {
+                    continue;
+                };
+                let first = labels.partition_point(|site| site.pos_0based < pos);
+                let labels = labels.iter().skip(first);
+                let mut bases = Vec::new();
+                let mut others = Vec::new();
+                for site in labels.take_while(|site| site.pos_0based == pos) {
+                    if let (Some(from), Some(to)) = (site.ref_bases.first(), site.alt_bases.first())
+                        && to.is_ascii_alphabetic()
+                        && !to.eq_ignore_ascii_case(from)
+                    {
+                        let uid = materialize_site(site)?.allele_uid;
+                        others.push(uid);
+                        if (site.ref_bases.len(), site.alt_bases.len()) == (1, 1) {
+                            bases.push(uid);
+                        }
+                    }
+                }
+                for &(_, _, nth) in of_pos {
+                    let uid = found.get(nth).and_then(|(uid, _)| *uid);
+                    if uid.is_some_and(|uid| bases.contains(&uid)) {
+                        found_here.push((nth, others.clone()));
+                    }
+                }
+            }
+            Ok::<_, CoreError>(found_here)
+        },
+        |part| {
+            for (nth, others) in part {
+                if let Some(slot) = out.get_mut(nth) {
+                    *slot = others;
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 

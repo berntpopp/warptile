@@ -48,7 +48,8 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     if weights.unknown_rows > 0 {
         eprintln!(
             "warning: {} weights are not part of the scores, because the store has no such allele; \
-             {} of them would match with REF and ALT exchanged. A weight must be that of ALT",
+             {} of them would match with REF and ALT exchanged, but may also be other insertions \
+             or deletions",
             weights.unknown_rows, weights.swapped_rows
         );
     }
@@ -60,7 +61,13 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let source = dosages.source.clone();
     let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
-    let mut output = engine.score_prs_batch_dosages(&weights.specs, modality, options, source)?;
+    let mut output = engine.score_prs_batch_dosages(
+        &weights.specs,
+        &weights.references,
+        modality,
+        options,
+        source,
+    )?;
     if let Some(chosen) = chosen {
         // Only now, so that a score does not depend on who else is chosen.
         keep_scores(&mut output, &chosen);
@@ -71,6 +78,7 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         "matched_alleles_per_trait": output.matched_alleles_per_trait,
         "mean_imputation": options.mean_imputation,
         "missing_genotypes": output.missing_genotypes.iter().sum::<u64>(),
+        "reference_weight_rows": weights.references.len(),
         "unknown_weight_rows": weights.unknown_rows,
         "unknown_weight_examples": weights.unknown_examples,
         "swapped_weight_rows": weights.swapped_rows,
