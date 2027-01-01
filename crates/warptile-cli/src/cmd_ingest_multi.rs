@@ -21,7 +21,8 @@ use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings,
-    maybe_prune_superseded, open_genome, planned_from_stream, report_notes, upload_bulk_capsules,
+    maybe_prune_superseded, open_genome, planned_from_stream, record_seqcol, report_notes,
+    upload_bulk_capsules, verify_seqcol,
 };
 use crate::cmd_ingest_chrom::{ingest_per_chrom_files, is_same_subject_chrom_split};
 use crate::cmd_write::{
@@ -182,9 +183,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         .filter(|_| !storage_profile.is_locus_only());
     let values = ImportValues::read(&args.values, &mut meta)?;
     let genome = open_genome(args.reference.as_deref())?;
-    if let Some(ref_path) = args.reference.as_deref() {
-        crate::cmd_ingest::record_and_verify_seqcol(&meta, ref_path)?;
-    }
+    let seqcol = verify_seqcol(&meta, args.reference.as_deref())?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let mut options =
         build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
@@ -208,6 +207,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
             values.as_ref(),
         )
         .await?;
+        record_seqcol(&meta, seqcol)?;
         if let Some(first) = paths.first() {
             report_notes(first, &options, &mut out)?;
         }
@@ -276,6 +276,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         (cap_cryptor.is_some(), genome.is_some()),
     )
     .await?;
+    record_seqcol(&meta, seqcol)?;
     if options.notes.has_sv_metrics() {
         let cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
         crate::selection::persist_sv_metrics(&meta, options.notes.take_sv_metrics(), cryptor)?;

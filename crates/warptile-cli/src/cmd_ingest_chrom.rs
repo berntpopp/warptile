@@ -30,7 +30,7 @@ use warptile_io::{
 
 pub(crate) use self::append::try_append_disjoint_chromosomes;
 use crate::args::IngestArgs;
-use crate::cmd_ingest::{ResolvedIngestParams, SpooledBulk, commit_scope_first};
+use crate::cmd_ingest::{ResolvedIngestParams, commit_scope_first, spool::SpooledBulk};
 use crate::cmd_write::{
     apply_scope_and_sync, finish_sites_after_commit, prepare_sites_for_commit,
     refresh_summaries_after_adding, stripes_of, sync_contig_ploidy_kinds,

@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A running Beacon** kept counting erased people until a restart, except for V9 stores, and failed after
   `compact` and `cleanup`. It now reopens every kind of store after a change.
 - **Beacon with a consent registry** counted people of the registry who are not in the store.
+- **`ingest --reference`**: a failed import with the wrong FASTA locked out the right one.
 
 ### Changed
 
