@@ -516,3 +516,55 @@ fn issue71_b2_h3_m2_cross_ps_stays_biallelic_zero_obs_skips_and_two_gene_no_scor
         "M2: GENE_NOSCORE leaked GENE_SCORE's CADD score ({p_score:.4e} vs {p_noscore:.4e})"
     );
 }
+
+#[test]
+fn alleles_without_a_result_of_firths_test_are_counted() {
+    let store = Store::new();
+    let mut vcf = vcf_header(60);
+    for site in 1..=4 {
+        let _ = write!(vcf, "chr1\t{site}000\t.\tA\tG\t50\tPASS\t.\tGT:GQ");
+        for i in 0..60 {
+            let call = if i % (site + 4) == 1 { "0/1" } else { "0/0" };
+            let _ = write!(vcf, "\t{call}:99");
+        }
+        vcf.push('\n');
+    }
+    let vcf = store.write("in.vcf", &vcf);
+    store.run("ingest", &["--plaintext", "--input", &vcf]);
+    // Firth's test finds no maximum for the extreme value of one of the three cases.
+    let (mut traits, mut covariates) = ("S\tT\n".to_owned(), "S\tc\n".to_owned());
+    for i in 0..60 {
+        let _ = writeln!(traits, "S{i:03}\t{}", u8::from(i < 3));
+        let value = if i == 0 { 1_000_000 } else { i * 37 % 61 };
+        let _ = writeln!(covariates, "S{i:03}\t{value}");
+    }
+    let traits = store.write("traits.tsv", &traits);
+    let covariates = store.write("covariates.tsv", &covariates);
+    let regions = store.write("regions.bed", "chr1\t0\t5000\tR\n");
+    let out = store.path("out.tsv");
+    let args = [
+        ["--phenotypes", &traits],
+        ["--regions", &regions],
+        ["--max-af", "0.5"],
+        ["--collapse-copies", "0"],
+        ["--out", &out],
+    ]
+    .concat();
+    for (more, failed) in [(&["--covariates", &covariates][..], 5), (&[], 0)] {
+        let args = [&["--plaintext", "--case-control"], &args[..], more].concat();
+        let status = store.run("gene-test", &args);
+        assert_eq!(status["failed_firth_fits"], failed, "{status}");
+        let row = &read_tsv(&out)[0];
+        assert_eq!(row["ALLELES"], "4");
+        assert_eq!(row["P_SKAT"] == "NA", failed > 0, "{row:?}");
+    }
+    let args = ["--phenotypes", &traits, "--covariates", &covariates];
+    let args = [&args[..], &["--plaintext", "--case-control", "--out", &out]].concat();
+    let status = store.run("gwas", &args);
+    assert_eq!(status["failed_firth_fits"], 4, "{status}");
+    let rows = read_tsv(&out);
+    assert!(
+        rows.iter()
+            .all(|row| row["TEST"] == "NA_FIRTH" && row["P"] == "NA")
+    );
+}

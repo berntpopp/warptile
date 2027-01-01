@@ -554,6 +554,13 @@ fn finalize_gwas_result(
         }
         set(&mut result, "skipped_traits", json!(output.skipped_traits));
     }
+    set(&mut result, "failed_firth_fits", json!(output.failed_fits));
+    if output.failed_fits > 0 {
+        tracing::warn!(
+            "Firth's test found no result for {} tests, which are NA_FIRTH in the column TEST",
+            output.failed_fits
+        );
+    }
     describe_rejected(&mut result, engine);
     traits.describe(&mut result);
     describe_tests(&mut result, args, output, all_tests);

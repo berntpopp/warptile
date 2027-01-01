@@ -204,6 +204,7 @@ async fn check(tables: &[(Table, CaseControlTest, f64)], cases: usize, n: usize)
                     assert_eq!((r.beta, r.p_value), (None, None));
                     continue;
                 }
+                CaseControlTest::Failed => panic!("{table:?}"),
             };
             let tolerance = if firth_accuracy == FirthAccuracy::Fast {
                 tolerance

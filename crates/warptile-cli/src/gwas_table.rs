@@ -94,6 +94,8 @@ pub struct GwasOutput {
     pub preview: Vec<serde_json::Value>,
     /// Traits skipped with explicit reasons (e.g. covariate separation in multi-trait batch; `#41`).
     pub skipped_traits: BTreeMap<String, String>,
+    /// Tests of an allele and a trait for which Firth's test found no maximum.
+    pub failed_fits: usize,
 }
 
 /// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `results.out_path`,
@@ -181,6 +183,7 @@ pub fn test_region(
                 output.preview.append(&mut part.preview);
                 output.preview.truncate(PREVIEW_LIMIT);
                 output.skipped_traits.extend(part.skipped_traits);
+                output.failed_fits = output.failed_fits.saturating_add(part.failed_fits);
                 write(&part.text)
             },
         )?;
@@ -219,6 +222,7 @@ struct Part {
     text: String,
     preview: Vec<serde_json::Value>,
     skipped_traits: BTreeMap<String, String>,
+    failed_fits: usize,
 }
 
 impl Part {
@@ -231,6 +235,11 @@ impl Part {
     ) -> Result<Self, CoreError> {
         let mut part = Self {
             sites: sites.len(),
+            failed_fits: sites
+                .iter()
+                .flat_map(|site| &site.case_control)
+                .filter(|counts| counts.test == CaseControlTest::Failed)
+                .count(),
             ..Self::default()
         };
         if let Some(first) = sites.first() {
@@ -390,6 +399,7 @@ const fn test_name(test: CaseControlTest) -> &'static str {
         CaseControlTest::Firth => "FIRTH",
         CaseControlTest::ApproximateFirth => "FIRTH_APPROX",
         CaseControlTest::Spa => "SPA",
+        CaseControlTest::Failed => "NA_FIRTH",
     }
 }
 

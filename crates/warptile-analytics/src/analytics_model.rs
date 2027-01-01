@@ -381,15 +381,19 @@ fn test_genotypic_model(
                     .effort([cc.cases.n, cc.controls.n], 0)
                     .always_firth)
         {
-            test = crate::CaseControlTest::Firth;
             tested = firth_genotypic(trait_ref, [add_site, het_site, sum_site], slot);
+            test = if tested.is_some() {
+                crate::CaseControlTest::Firth
+            } else {
+                crate::CaseControlTest::Failed
+            };
         }
         if let Some((stat, p_val)) = tested {
             res.t_stat = Some(stat);
             res.p_value = Some(p_val);
-            if is_binary {
-                cc.test = test;
-            }
+        }
+        if is_binary && (tested.is_some() || test == crate::CaseControlTest::Failed) {
+            cc.test = test;
         }
         results.push(res);
         if is_binary {

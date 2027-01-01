@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gbz svqtl`** left out traits in small units, such as `1e-8`, without notice.
 - **`gwas --case-control`** and **`gene-test`** lost alleles that all cases and hardly any control have, with any
   `--model`: Firth's test gave up after 100 steps.
+- **`gwas --case-control`** and **`gene-test`** count the tests for which Firth's test found no maximum
+  (`failed_firth_fits`) and warn. `TEST` of `gwas` is then `NA_FIRTH`. SKAT, SKAT-O, ACAT-V and STAAR-O left such alleles
+  out without notice.
 
 ### Changed
 

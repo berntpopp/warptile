@@ -48,6 +48,8 @@ predictor.
 - `FIRTH_APPROX` marks tests that kept covariate effects fixed. This applies at `P >= 0.1` with
   fewer than 10 cases or controls per predictor and at least 1,000 samples; `--exact-firth` turns
   it off.
+- `TEST` is `NA_FIRTH` and the statistics are `NA` if Firth's test found no maximum. `failed_firth_fits` in the
+  closing JSON counts these tests, and a warning says so.
 - `--fast-firth` adds a faster approximation for sites with at most 10% carriers.
 - `--spa` is for unbalanced traits. It uses the score test up to `|Z| = 2`, then a saddlepoint
   approximation, then exact Firth below `--firth-p-threshold` (default `0.01`).

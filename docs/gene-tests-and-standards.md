@@ -40,6 +40,9 @@ warptile gene-test --store "$STORE" --phenotypes status.tsv --case-control --cov
   bidirectional `MAC >= 2` signals are preserved on clinical WES cohorts; `0` disables collapsing, and `10`
   reproduces legacy biobank collapsing. The closing JSON reports `collapse_copies`, `multi_allele_rows`,
   and `fully_collapsed_rows`, and logs a warning if at least half of multi-allele rows fully collapse.
+- `failed_firth_fits` in the closing JSON counts the tests of an allele or a set of a case-control trait for which
+  Firth's test found no maximum, such as with a covariate that has an extreme value in a case. `ALLELES` counts such
+  alleles, but SKAT, SKAT-O, ACAT-V and STAAR-O leave them out, and a warning says so.
 - `--control-mask NAME=TERMS` (repeatable) and `--exclude-from-gene-p NAMES` test negative-control
   calibration masks (such as `N=synonymous_variant`) in the same single pass while strictly excluding them
   from `MASK = ALL` omnibus `--gene-p` combinations and from `--export-summary` federated exports.

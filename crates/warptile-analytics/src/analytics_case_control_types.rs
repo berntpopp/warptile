@@ -16,6 +16,8 @@ pub enum CaseControlTest {
     ApproximateFirth,
     /// Partial-CGF logistic Saddlepoint Approximation (`SPA`).
     Spa,
+    /// The genotype varies, but Firth's likelihood has no maximum or none was found.
+    Failed,
 }
 
 /// Where Firth's test of case-control traits may be approximated.

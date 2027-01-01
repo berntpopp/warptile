@@ -1,5 +1,8 @@
 //! Offending covariate diagnosis for logistic null-model separation (`#84.4`).
 
+use std::sync::Arc;
+
+use super::Trait;
 use crate::analytics_null::Null;
 
 /// Whether a covariate has two values among the subjects of a trait.
@@ -127,4 +130,16 @@ fn is_univariate_separator(y: &[f64], col: &[f64], taking_part: &[bool]) -> bool
         }
     }
     false
+}
+
+/// Traits with the same subjects and covariates need the predictors only once.
+pub(super) fn share_rows(traits: &mut [Trait]) {
+    for nth in 1..traits.len() {
+        let (before, rest) = traits.split_at_mut(nth);
+        if let Some(t) = rest.first_mut()
+            && let Some(same) = before.iter().find(|other| other.rows == t.rows)
+        {
+            (t.rows, t.views) = (Arc::clone(&same.rows), Arc::clone(&same.views));
+        }
+    }
 }
