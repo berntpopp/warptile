@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use warptile_core::{AlleleUid, CoreError, LocusAnchor};
 
+use crate::analytics_linalg::is_explained;
+
 #[path = "analytics_svqtl_graph.rs"]
 mod graph;
 pub use crate::analytics_gwas::wsyl::{
@@ -213,7 +215,9 @@ pub fn run_dark_gene_svqtl(
 
         let sum_gg: f64 = g_res.iter().map(|v| v * v).sum();
         let total_ss: f64 = y_res.iter().map(|v| v * v).sum();
-        if sum_gg <= 1e-12 || total_ss <= 1e-12 {
+        if is_explained(sum_gg, g_sub.iter().copied())
+            || is_explained(total_ss, y_sub.iter().copied())
+        {
             continue;
         }
         let cross_gy: f64 = g_res.iter().zip(y_res.iter()).map(|(g, y)| g * y).sum();
@@ -232,7 +236,7 @@ pub fn run_dark_gene_svqtl(
         }
         #[allow(clippy::cast_precision_loss)]
         let df = df_usize as f64;
-        let sigma2 = (rss / df).max(1e-30);
+        let sigma2 = (rss / df).max(1e-30 * total_ss);
         let se = (sigma2 / sum_gg).sqrt();
         let t_stat = beta / se;
         let p_value = crate::analytics_stats::StudentT::new(df)
@@ -417,27 +421,30 @@ mod tests {
             })
             .collect();
 
-        let report = run_dark_gene_svqtl(
-            &[SvQtlAlleleInput {
-                gene: "CYP2D6".to_owned(),
-                anchor,
-                allele_uid: uid,
-                label: "CYP2D6*5_DEL".to_owned(),
-                dosages,
-            }],
-            &SvQtlTrait {
-                trait_name: "CYP2D6_TPM".to_owned(),
-                values,
-                covariates: vec![cov],
-            },
-            0.01,
-        )
-        .unwrap();
+        // The units of the trait do not matter.
+        for unit in [1.0, 1e-9] {
+            let report = run_dark_gene_svqtl(
+                &[SvQtlAlleleInput {
+                    gene: "CYP2D6".to_owned(),
+                    anchor: anchor.clone(),
+                    allele_uid: uid,
+                    label: "CYP2D6*5_DEL".to_owned(),
+                    dosages: dosages.clone(),
+                }],
+                &SvQtlTrait {
+                    trait_name: "CYP2D6_TPM".to_owned(),
+                    values: values.iter().map(|value| value * unit).collect(),
+                    covariates: vec![cov.clone()],
+                },
+                0.01,
+            )
+            .unwrap();
 
-        assert_eq!(report.hits.len(), 1);
-        assert!((report.hits[0].beta - 2.5).abs() < 0.05);
-        assert!(report.hits[0].p_value < 1e-10);
-        assert_eq!(report.bubbles.len(), 1);
+            assert_eq!(report.hits.len(), 1);
+            assert!((report.hits[0].beta / unit - 2.5).abs() < 0.05);
+            assert!(report.hits[0].p_value < 1e-10);
+            assert_eq!(report.bubbles.len(), 1);
+        }
     }
 
     #[test]

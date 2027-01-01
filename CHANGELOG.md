@@ -106,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sex == F` found nobody.
 - **`diagnose`** called heterozygous variants on `chrX` outside of the PARs `autosomal_dominant`. Their `INHERITANCE`
   is now `heterozygous_xl`; limits and score are the same.
+- **`gbz svqtl`** left out traits in small units, such as `1e-8`, without notice.
 
 ### Changed
 
