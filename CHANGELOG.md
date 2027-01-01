@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   combined one, which could flag a normal depth.
 - **`diagnose --max-gnomad-af`** ignored `AF_grpmax_joint`, `AF_joint`, `AF_exomes` and `AF_genomes`. It now uses them, and
   warns if an annotation has no frequency that it knows.
+- **`ingest` of BGEN files** warns that the first allele is taken as `REF`, as in UK Biobank files. `plink2` writes `REF`
+  last unless the file is made with `--export bgen-1.2 ref-first`; `REF` and `ALT` were exchanged without notice.
 
 ### Changed
 

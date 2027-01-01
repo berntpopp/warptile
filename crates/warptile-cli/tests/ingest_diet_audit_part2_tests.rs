@@ -375,3 +375,31 @@ fn m1_make_current_multi_file_and_sequential_chrom_append_respect_min_witness_ad
         "sequential chromosome append with --min-witness-ad 2 must suppress ad_alt=1 on both contigs"
     );
 }
+
+#[test]
+fn bgen_import_warns_that_the_first_allele_is_ref() {
+    let record = BgenVariantRecord {
+        variant_id: "v0".to_owned(),
+        rsid: "rs0".to_owned(),
+        chrom: "chr1".to_owned(),
+        pos_1based: 5000,
+        alleles: vec!["A".to_owned(), "G".to_owned()],
+        calls: vec![BgenGenotypeProb::from_gp([0.0, 1.0, 0.0])],
+    };
+    let samples = ["S0".to_owned()];
+    let mut bgen = Vec::new();
+    write_bgen_v12_with_compression(&mut bgen, &samples, &[record], BgenCompression::Zlib, true)
+        .unwrap();
+    for format in [&[][..], &["--format", "bgen"]] {
+        let store = Store::init(&["--plaintext"]);
+        let input = store.path("plink.bgen");
+        fs::write(&input, &bgen).unwrap();
+        let out = store.output("ingest", &[&["--input", &input], format].concat());
+        assert!(out.status.success());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr.matches("ref-first").count(), 1, "{stderr}");
+        // The report on stdout stays valid.
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["format"], "bgen");
+    }
+}

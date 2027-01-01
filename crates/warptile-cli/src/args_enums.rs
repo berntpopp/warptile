@@ -14,7 +14,8 @@ pub enum IngestFormatArg {
     Vcf,
     /// `BCFv2.2`.
     Bcf,
-    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`.
+    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`. The first
+    /// allele is taken as `REF`; `plink2` writes it first with `--export bgen-1.2 ref-first` only.
     Bgen,
     /// PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen`/`.pvar`/`.psam`).
     Pgen,

@@ -87,7 +87,14 @@ pub(crate) async fn ingest_imputed_file(
     let handle = tokio::runtime::Handle::current();
 
     let (format_label, dosage_field) = match format {
-        IngestFormatArg::Bgen => ("bgen", DosageField::Gp),
+        IngestFormatArg::Bgen => {
+            tracing::warn!(
+                "BGEN files do not say which allele is REF: the first one is taken, as in UK Biobank \
+                 files. plink2 writes REF last unless the file is made with `--export bgen-1.2 \
+                 ref-first`; without it, REF and ALT are exchanged"
+            );
+            ("bgen", DosageField::Gp)
+        }
         IngestFormatArg::Pgen => ("pgen", DosageField::Ds),
         other => {
             return Err(CoreError::Codec(format!(
