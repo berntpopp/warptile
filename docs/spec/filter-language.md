@@ -99,8 +99,9 @@ each gene and also for an allele without genes; see `wann-layer-v1.md`.
 `cn`, `qs`, `np`, `pe` and `sr` differ between the carriers of an allele. The expression is evaluated for each
 carrier with the metrics of that carrier alone, and an allele is selected if it holds for any of them. So
 `np >= 5 and (qs >= 200 or cn == 0)` never joins the `np` of one carrier with the `qs` of another,
-`not (np < 5)` asks for a carrier with at least 5, and `missing(qs)` for one without `QS`. An allele without
-such metrics is evaluated once with these fields missing.
+`not (np < 5)` asks for a carrier with at least 5, and `missing(qs)` for one without `QS` but with another of these
+metrics. Carriers with none of the five are not evaluated, unless this holds for all carriers of the allele: then the
+expression is evaluated once with these fields missing.
 
 ## Missing values
 
