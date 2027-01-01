@@ -268,7 +268,14 @@ pub(super) fn parse_batch<'a>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for line in &mut parsed {
-        state.note_call_positions(&mut line.site);
+        let of_samples = if line.format.len.is_some() {
+            ctx.header.sample_count
+        } else {
+            1
+        };
+        let ends = (0..of_samples).map(|sample| line.block_end(sample));
+        let end = ends.max().filter(|_| line.site.real_alts.is_empty());
+        state.note_call_positions(&mut line.site, end.unwrap_or(0));
         let site = &line.site;
         if site.info_end.is_some_and(|end| end <= site.pos_0based)
             && site.precomputed_alts.iter().any(|a| a.is_sym_sv)

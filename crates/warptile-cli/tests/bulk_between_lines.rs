@@ -11,6 +11,7 @@ use std::fs;
 use common::{HEADER, Store};
 
 const PROFILES: [&str; 4] = ["clinical-dual", "biobank-dual", "locus-bcf", "locus-gt"];
+const END: &str = "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n";
 const GENOTYPES: [&str; 8] = ["0/0", "0/1", "1/1", "0/.", "./1", "./.", "0", "1"];
 
 /// Next value below `below` of a linear congruential generator.
@@ -155,8 +156,22 @@ fn a_bulk_load_answers_like_an_import_beside_another_caller() {
         }
         others.push(vcf(name, &own));
     }
+    // Reference blocks, which reach over a line and end before the next one.
+    let mut cohort = vcf(&names.join("\t"), &lines);
+    for i in (4..40).step_by(8) {
+        let block = names
+            .iter()
+            .map(|_| GENOTYPES[[0, 3, 5, 6][next(&mut state, 4)]]);
+        let (block, line) = (
+            block.collect::<Vec<_>>().join("\t"),
+            format!("chr1\t{}\t", 100 * i),
+        );
+        let (start, end) = (100 * i - 30, 100 * i + 60);
+        let text = format!("chr1\t{start}\t.\tN\t<*>\t.\t.\tEND={end}\tGT\t{block}\n{line}");
+        cohort = cohort.replacen(&line, &text, 1);
+    }
     compare(&Files {
-        cohort: vcf(&names.join("\t"), &lines),
+        cohort: cohort.replacen(HEADER, &format!("{HEADER}{END}"), 1),
         others,
     });
 }
@@ -211,6 +226,40 @@ fn phased_runs_of_two_callers_end_at_their_own_unphased_call() {
                 store.run("compact", &["--force"]);
                 assert!(genotypes(&store).contains(&expected), "{what}, compacted");
             }
+        }
+    }
+}
+
+#[test]
+fn a_run_does_not_bridge_over_the_rest_of_a_half_called_block() {
+    let header = HEADER.to_owned() + END;
+    let text = vcf(
+        "S1\tS2",
+        &[
+            (1_950, "0|0\t0|0".to_owned()),
+            (2_301, "0|0\t0|0".to_owned()),
+        ],
+    );
+    let block = "\nchr1\t1651\t.\tN\t<*>\t.\t.\tEND=1951\tGT\t0/.\t0/0\nchr1\t1950";
+    let text = text
+        .replace(HEADER, &header)
+        .replacen("\nchr1\t1950", block, 1);
+    let other = vcf("S3", &[(1_951, "0/1".to_owned())]);
+    for profile in PROFILES {
+        for more in [
+            &["--modality", "srs-wes"][..],
+            &["--modality", "srs-wes", "--bulk-load"],
+        ] {
+            let store = Store::init(&["--plaintext"]);
+            ingest(&store, profile, &text, [1, 1], more);
+            ingest(&store, profile, &other, [3, 3], &["--modality", "srs-wes"]);
+            let is_half = |line: &String| {
+                line.starts_with("chr1\t1951")
+                    && line.contains("AC=1;AN=5;")
+                    && line.contains("\t0/.")
+            };
+            let found = answers(&store);
+            assert!(found.iter().any(is_half), "{profile}, {more:?}: {found:#?}");
         }
     }
 }

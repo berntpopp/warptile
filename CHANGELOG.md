@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A half-called reference block after `--bulk-load`**: `0/.` on a block up to 1951 read `0/0` at 1951 if a line inside
+  the block and the next one behind it were hom-ref, so that `AN` was too high.
 - **Phase of two callers of one person**: `0/.` of one file could be written `0|.` if the other one had phased calls
   before it.
 - **Half calls after `--bulk-load`**: equal half calls or haploid calls of neighbouring lines (`0/.` at 100
