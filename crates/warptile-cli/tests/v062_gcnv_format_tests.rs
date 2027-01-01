@@ -13,6 +13,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -464,4 +465,70 @@ fn audit_h2_h3_h5_m2_hom_cn_sex_chrom_per_carrier_and_encrypted_erasure() {
         0,
         "H5: S1 CN=4 scrubbed on shred"
     );
+}
+
+/// Genotypes of the samples on the line of `alt` in a cohort export.
+fn genotypes(store: &Store, alt: &str) -> Vec<String> {
+    let out = store.path("out.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let text = std::fs::read_to_string(out).unwrap();
+    let line = text.lines().find(|l| l.split('\t').nth(4) == Some(alt));
+    let cells = line.unwrap().split('\t').skip(9);
+    cells
+        .map(|c| c.split(':').next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn only_gcnv_no_calls_of_del_and_dup_are_called_from_cn() {
+    let input = |format: &str, rest: &str| {
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=242193529>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n\
+             ##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n\
+             ##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\n",
+        );
+        // All start at one position, where S1 has a call for `<DEL>` only.
+        for (alt, end, cells) in [
+            ("<DEL>", 90_000, ["0/0:2", "./.:1", "./.:2"]),
+            ("<DUP>", 80_000, ["./.:3", "./.:1", "./.:5"]),
+            ("<CNV>", 70_000, ["./.:3", "0/1:1", "./.:5"]),
+        ] {
+            write!(
+                vcf,
+                "chr2\t60000\t.\tN\t{alt}\t.\tPASS\tEND={end}\t{format}"
+            )
+            .unwrap();
+            for cell in cells {
+                write!(vcf, "\t{cell}{rest}").unwrap();
+            }
+            vcf.push('\n');
+        }
+        vcf
+    };
+    let gcnv = input("GT:CN:NP:QS", ":5:300");
+    let other = input("GT:CN", "");
+    for (profile, load) in [
+        ("locus-bcf", &["--bulk-load"][..]),
+        ("clinical-dual", &["--bulk-load"]),
+        ("clinical-dual", &[]),
+    ] {
+        for (text, calls, del, dup) in [
+            (&gcnv, 3, ["0/0", "0/1", "./."], ["0/1", "./.", "1/1"]),
+            (&other, 0, ["0/0", "./.", "./."], ["./.", "./.", "./."]),
+        ] {
+            let store = Store::new(profile);
+            let vcf = store.write("in.vcf", text);
+            let (report, stderr) = store.run("ingest", &[&["--input", &vcf][..], load].concat());
+            let case = format!("{profile} {load:?} {calls}");
+            assert_eq!(genotypes(&store, "<DEL>"), del, "{case}");
+            assert_eq!(genotypes(&store, "<DUP>"), dup, "{case}");
+            assert_eq!(genotypes(&store, "<CNV>"), ["./.", "0/1", "./."], "{case}");
+            assert_eq!(report["genotypes_called_from_cn"], calls, "{case}");
+            assert_eq!(stderr.contains("FORMAT/CN"), calls > 0, "{case}: {stderr}");
+        }
+    }
 }

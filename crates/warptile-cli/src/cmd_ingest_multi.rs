@@ -52,6 +52,7 @@ struct MultiWaveTotals {
     conflicting: u64,
     aligned: u64,
     unaligned: u64,
+    from_cn: u64,
     stream_compact_ms: f64,
     sites: Vec<CohortVariantSite>,
     site_dedup_at: usize,
@@ -68,6 +69,7 @@ impl Default for MultiWaveTotals {
             conflicting: 0,
             aligned: 0,
             unaligned: 0,
+            from_cn: 0,
             stream_compact_ms: 0.0,
             sites: Vec::new(),
             site_dedup_at: INITIAL_SITE_DEDUP_THRESHOLD,
@@ -107,6 +109,7 @@ impl MultiWaveTotals {
             self.conflicting = self.conflicting.saturating_add(notes.conflicting_calls());
             self.aligned = self.aligned.saturating_add(notes.aligned_lines());
             self.unaligned = self.unaligned.saturating_add(notes.unaligned_lines());
+            self.from_cn = self.from_cn.saturating_add(notes.called_from_cn());
         }
         Ok(())
     }
@@ -312,7 +315,7 @@ async fn commit_multi_waves(
     };
     emit_note_warnings(
         params.storage_profile,
-        (capped, totals.conflicting, totals.unaligned),
+        (capped, totals.conflicting, totals.unaligned, totals.from_cn),
     );
     let mut out = json!({
         "status": "ingested",
@@ -337,6 +340,7 @@ async fn commit_multi_waves(
         "meta_save_ms": meta_save_ms,
         "capped_gq_calls": capped,
         "conflicting_duplicate_calls": totals.conflicting,
+        "genotypes_called_from_cn": totals.from_cn,
     });
     if let Some(obj) = out.as_object_mut() {
         if totals.all_missing {

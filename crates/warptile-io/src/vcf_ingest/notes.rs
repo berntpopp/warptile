@@ -57,6 +57,7 @@ pub struct IngestNotes {
     unaligned_lines: AtomicU64,
     data_lines: AtomicU64,
     called_genotypes: AtomicU64,
+    called_from_cn: AtomicU64,
     gvcf_non_ref_lines: AtomicU64,
     uncalled_with_evidence: AtomicU64,
     sv_metrics: Mutex<Vec<SvCallMetric>>,
@@ -99,6 +100,12 @@ impl IngestNotes {
     #[must_use]
     pub fn called_genotypes(&self) -> u64 {
         self.called_genotypes.load(Ordering::Relaxed)
+    }
+
+    /// No-calls of `<DEL>` and `<DUP>` that got a genotype from `FORMAT/CN`.
+    #[must_use]
+    pub fn called_from_cn(&self) -> u64 {
+        self.called_from_cn.load(Ordering::Relaxed)
     }
 
     /// Data lines whose `ALT` column included a `gVCF` `<NON_REF>` or `<*>` symbolic allele.
@@ -147,6 +154,10 @@ impl IngestNotes {
 
     pub(super) fn add_capped_gq(&self) {
         self.capped_gq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_called_from_cn(&self) {
+        self.called_from_cn.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn add_called_genotypes(&self, count: u64) {

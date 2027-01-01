@@ -92,6 +92,15 @@ impl ParsedLine<'_> {
         Some(copies.or_else(of_long).unwrap_or(0).min(COMPLETE))
     }
 
+    /// As [`Self::called_copies`], for the genotype that is stored, which `FORMAT/CN` can complete.
+    fn copies_by_cn(&self, sample: usize) -> Option<u8> {
+        let notes = IngestNotes::default();
+        let fields = self.samples.fields(sample, &self.format, &notes);
+        let mut fields = fields.ok()?;
+        fields.normalize_gcnv_gt(&self.site, self.format.is_gcnv());
+        Some(fields.gt.called_ploidy().min(COMPLETE))
+    }
+
     pub(super) fn is_germline(&self) -> bool {
         self.partition == PartitionKind::GermlineDiploid
     }
@@ -99,7 +108,11 @@ impl ParsedLine<'_> {
     /// Ascending samples whose genotype has fewer than two called copies, and their number.
     pub(super) fn incomplete_calls(&self, samples: usize) -> Vec<(u32, u8)> {
         let incomplete = |sample: u32| {
-            let copies = self.called_copies(usize::try_from(sample).ok()?)?;
+            let index = usize::try_from(sample).ok()?;
+            let mut copies = self.called_copies(index)?;
+            if copies < COMPLETE && self.format.has_cn() {
+                copies = self.copies_by_cn(index).unwrap_or(copies);
+            }
             (copies < COMPLETE).then_some((sample, copies))
         };
         if let Some(cells) = self.samples.listed_cells() {

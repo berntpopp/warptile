@@ -68,13 +68,14 @@ impl SampleFields {
     /// - Single-digit autosomal `GT` (`0` -> `0/0`, `1` -> `0/1`, `2` -> `1/1`) becomes diploid so
     ///   it does not trigger false `PloidyException::Haploid` (`AN=1`), while keeping true non-PAR
     ///   sex-chromosome haploid calls intact.
-    /// - Missing `GT` (`./.` or `.`) with explicit non-missing `FORMAT/CN` is rescued:
-    ///   - On `<DUP>`/`<CNV>`: `CN == 3` -> `0/1`, `CN >= 4` -> `1/1`.
+    /// - Missing `GT` (`./.` or `.`) with explicit non-missing `FORMAT/CN` is rescued if `is_gcnv`.
+    ///   A no-call of other callers is a decision, and `<CNV>` does not tell what an allele is.
+    ///   - On `<DUP>`: `CN == 3` -> `0/1`, `CN >= 4` -> `1/1`.
     ///   - On `<DEL>`: `CN == 1` -> `0/1`, `CN == 0` -> `1/1`.
     ///   - When `FORMAT/CN` is also missing (`.`), `./.` remains missing (`Band0Uncallable`).
     ///
     /// Returns `true` when a previously uncalled (`./.`) genotype was rescued into a called `GT`.
-    pub(super) fn normalize_gcnv_gt(&mut self, site: &SiteContext) -> bool {
+    pub(super) fn normalize_gcnv_gt(&mut self, site: &SiteContext, is_gcnv: bool) -> bool {
         if site.contig_kind != ContigPloidyKind::Autosome
             || !site
                 .precomputed_alts
@@ -122,7 +123,7 @@ impl SampleFields {
                 None => {}
             }
         }
-        if self.gt.called_ploidy() > 0 {
+        if !is_gcnv || self.gt.called_ploidy() > 0 {
             return false;
         }
         let Some(cn) = self.sv_metrics.cn.filter(|v| v.is_finite() && *v >= 0.0) else {
@@ -135,10 +136,10 @@ impl SampleFields {
                 .map(|a| a.alt_idx_1based)
         };
         let rescued = if cn >= 3.5 {
-            find_alt(|k| matches!(k, CnvKind::Dup | CnvKind::Cnv))
+            find_alt(|k| matches!(k, CnvKind::Dup))
                 .map(|idx| GenotypeCall::diploid(Some(idx), Some(idx), false))
         } else if cn >= 2.5 {
-            find_alt(|k| matches!(k, CnvKind::Dup | CnvKind::Cnv))
+            find_alt(|k| matches!(k, CnvKind::Dup))
                 .map(|idx| GenotypeCall::diploid(Some(0), Some(idx), false))
         } else if (0.5..1.5).contains(&cn) {
             find_alt(|k| matches!(k, CnvKind::Del))
