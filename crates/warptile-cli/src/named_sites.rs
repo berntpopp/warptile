@@ -376,6 +376,14 @@ async fn plan_with_every_call(
         })?;
         left.retain(|(place, s)| leaves.contains(place) || named.contains(&s.allele_uid));
     }
+    // Site lists have neither `END` nor `SVLEN`, so they cannot name symbolic alleles.
+    let symbolic = left.iter().filter(|(_, s)| s.alt_bases.starts_with(b"<"));
+    let symbolic: Vec<(usize, &CohortVariantSite)> = symbolic.copied().collect();
+    let mut stays = HashSet::new();
+    for_each_call(engine, &symbolic, &others, |site, _| {
+        stays.insert(site);
+    })?;
+    left.retain(|(place, _)| !stays.contains(place));
     plan.going = left.iter().map(|(_, s)| s.allele_uid).collect();
 
     // Carried alleles are in the capsules anyway.

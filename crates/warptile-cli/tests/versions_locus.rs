@@ -433,3 +433,32 @@ fn cleaning_up_keeps_what_the_other_versions_need() {
         }
     }
 }
+
+#[test]
+fn a_replacement_keeps_symbolic_sites_that_others_are_called_for() {
+    let text = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Length\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tann\tbob\tcas\n\
+        chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t200\t.\tA\t<DEL>\t.\tPASS\tEND=900\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t300\t.\tA\t<INS>\t.\tPASS\tEND=300;SVLEN=70\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t400\t.\tA\tT\t.\tPASS\t.\tGT\t0/1\t0/0\t0/1\n";
+    let store = fresh(&["--plaintext"], "locus-bcf", &[text]);
+    let without = |line: &&str| {
+        !["chr1\t100", "chr1\t200", "chr1\t300"]
+            .iter()
+            .any(|p| line.starts_with(p))
+    };
+    let lines: Vec<&str> = text.lines().filter(without).collect();
+    let input = store.write("new.vcf", &one_sample(&lines.join("\n"), 0));
+    let ids = ["--old-callset-id", "1", "--new-callset-id", "9"];
+    store.run("replace", &[&ids[..], &["--input", &input]].concat());
+    let out = store.path("after.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let text = fs::read_to_string(out).unwrap();
+    let rows = text.lines().filter(|l| !l.starts_with('#'));
+    let positions: Vec<&str> = rows.map(|l| l.split('\t').nth(1).unwrap()).collect();
+    assert_eq!(positions, ["100", "200", "300", "400"]);
+}

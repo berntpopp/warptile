@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`export --regions`** left out symbolic alleles that start before the region and reach into it.
 - **`SVLEN` in cohort `vcf` and `bcf` exports**: insertions of different lengths at one position could
   not be told apart, and became one allele when the file was imported.
+- **`replace` in `locus-bcf` and `locus-gt` stores** dropped symbolic alleles without carriers although
+  other samples are called for them.
 
 ### Changed
 
