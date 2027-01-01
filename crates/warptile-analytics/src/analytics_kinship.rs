@@ -189,7 +189,7 @@ impl From<SitePlanes> for Site {
 }
 
 /// The subjects of three planes, as in [`Genotypes::Listed`].
-fn list(planes: &[u64], words: usize) -> Vec<u32> {
+pub(crate) fn list(planes: &[u64], words: usize) -> Vec<u32> {
     let plane = |nth: usize| planes.iter().skip(nth.saturating_mul(words)).take(words);
     let mut out = Vec::new();
     for (start, ((het, hom), missing)) in (0_u32..)

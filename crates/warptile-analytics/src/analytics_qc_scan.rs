@@ -1,5 +1,7 @@
 //! Position-group flushing and per-sample/per-site accumulation helpers for single-pass `warptile qc`.
 
+use std::collections::BTreeSet;
+
 use warptile_core::{AlleleUid, ContigId, ContigPloidyKind};
 
 use super::is_mendel_error;
@@ -23,6 +25,15 @@ pub(crate) struct SampleAcc {
     pub(crate) f_het_called: u64,
     pub(crate) f_het_obs_hom: u64,
     pub(crate) f_het_exp_hom: f64,
+    /// Autosomal positions where the sample is not called homozygous for the reference.
+    others: u64,
+    /// Polymorphic autosomal sites where it is heterozygous, where it has no diploid genotype, and
+    /// the homozygosity expected at the latter.
+    poly_het: u64,
+    poly_uncalled: u64,
+    poly_uncalled_exp_hom: f64,
+    /// [`QcScanState::auto_positions`] before this one are in `roh`.
+    roh_next: usize,
     pub(crate) x_called: u32,
     pub(crate) x_het: u32,
     pub(crate) x_exp_hom: f64,
@@ -34,6 +45,8 @@ pub(crate) struct BufferedAllele {
     pub(crate) pos: u32,
     pub(crate) uid: AlleleUid,
     pub(crate) gt: Vec<u8>,
+    /// Samples with another state than 0, and that state.
+    pub(crate) others: Vec<(usize, u8)>,
     pub(crate) ts_tv: Option<bool>,
     pub(crate) ac: u64,
     pub(crate) an: u64,
@@ -50,6 +63,12 @@ pub(crate) struct QcScanState<'a> {
     pub(crate) trio_errors: Vec<u64>,
     pub(crate) total_sites: u64,
     pub(crate) autosomal_sites: u64,
+    /// Polymorphic ones of a single allele, and their sum of expected homozygosities.
+    pub(crate) poly_sites: u64,
+    pub(crate) poly_exp_hom: f64,
+    /// Autosomal positions so far, from the last gap that ends every run of homozygosity. Samples
+    /// are homozygous at those they have not been told of.
+    pub(crate) auto_positions: Vec<u32>,
     pub(crate) autosomal_covered_bp: u64,
     pub(crate) auto_last_contig: Option<ContigId>,
     pub(crate) auto_last_pos: u32,
@@ -224,19 +243,11 @@ impl QcScanState<'_> {
         let is_singleton = first.ac == 1;
         match kind {
             ContigPloidyKind::Autosome => {
-                self.autosomal_sites = self.autosomal_sites.saturating_add(1);
-                if self.auto_last_contig == Some(contig) {
-                    let gap = pos.saturating_sub(self.auto_last_pos);
-                    if gap <= self.options.roh_max_gap_bp {
-                        self.autosomal_covered_bp =
-                            self.autosomal_covered_bp.saturating_add(u64::from(gap));
-                    }
-                }
-                self.auto_last_contig = Some(contig);
-                self.auto_last_pos = pos;
+                self.start_autosomal_position(contig, pos);
 
-                let (mut dip_called, mut dip_alt) = (0_u64, 0_u64);
-                for &s in &first.gt {
+                let (mut dip_called, mut dip_alt) =
+                    (u64_usize(n.saturating_sub(first.others.len())), 0_u64);
+                for &(_, s) in &first.others {
                     if is_diploid_non_star(s) {
                         dip_called = dip_called.saturating_add(1);
                         dip_alt = dip_alt.saturating_add(u64::from(s & GT_DOSAGE_MASK));
@@ -251,18 +262,35 @@ impl QcScanState<'_> {
                     None
                 };
 
-                for (acc, &state) in self.samples.iter_mut().zip(&first.gt) {
-                    accumulate_autosome_sample(
-                        acc,
-                        state,
-                        first.ts_tv,
-                        is_singleton,
-                        poly_exp_hom,
-                        contig,
-                        pos,
-                        self.options,
-                    );
+                if let Some(eh) = poly_exp_hom {
+                    self.poly_sites = self.poly_sites.saturating_add(1);
+                    self.poly_exp_hom += eh;
                 }
+
+                for &(sidx, state) in &first.others {
+                    let Some(acc) = self.samples.get_mut(sidx) else {
+                        continue;
+                    };
+                    acc.others = acc.others.saturating_add(1);
+                    accumulate_general_sample(acc, state, first.ts_tv, is_singleton);
+                    let is_called = is_diploid_non_star(state);
+                    if let Some(eh) = poly_exp_hom {
+                        if !is_called {
+                            acc.poly_uncalled = acc.poly_uncalled.saturating_add(1);
+                            acc.poly_uncalled_exp_hom += eh;
+                        } else if state & GT_DOSAGE_MASK == 1 {
+                            acc.poly_het = acc.poly_het.saturating_add(1);
+                        }
+                    }
+                    if !is_called || state & GT_DOSAGE_MASK == 1 {
+                        acc.leave_hom(contig, &self.auto_positions, self.options);
+                    }
+                    if is_called && state & GT_DOSAGE_MASK == 1 {
+                        acc.roh
+                            .close(self.options.roh_min_bp, self.options.roh_min_sites);
+                    }
+                }
+                self.auto_positions.push(pos);
 
                 if let Some(kin) = self.kinship.as_mut()
                     && first.ts_tv.is_some()
@@ -312,22 +340,23 @@ impl QcScanState<'_> {
         group: &[BufferedAllele],
         n: usize,
     ) {
-        if kind == ContigPloidyKind::Autosome {
-            self.autosomal_sites = self.autosomal_sites.saturating_add(1);
-            if self.auto_last_contig == Some(contig) {
-                let gap = pos.saturating_sub(self.auto_last_pos);
-                if gap <= self.options.roh_max_gap_bp {
-                    self.autosomal_covered_bp =
-                        self.autosomal_covered_bp.saturating_add(u64::from(gap));
-                }
-            }
-            self.auto_last_contig = Some(contig);
-            self.auto_last_pos = pos;
-        }
-        for sidx in 0..n {
+        let is_autosome = kind == ContigPloidyKind::Autosome;
+        let samples: Vec<usize> = if is_autosome {
+            self.start_autosomal_position(contig, pos);
+            let others = group.iter().flat_map(|a| &a.others);
+            let others: BTreeSet<usize> = others.map(|&(sidx, _)| sidx).collect();
+            others.into_iter().collect()
+        } else {
+            (0..n).collect()
+        };
+        for sidx in samples {
             let Some(acc) = self.samples.get_mut(sidx) else {
                 continue;
             };
+            if is_autosome {
+                acc.others = acc.others.saturating_add(1);
+                acc.leave_hom(contig, &self.auto_positions, self.options);
+            }
             let mut any_called = false;
             let mut any_missing = false;
             let mut any_hap = false;
@@ -407,7 +436,84 @@ impl QcScanState<'_> {
                 }
             }
         }
+        if is_autosome {
+            self.auto_positions.push(pos);
+        }
     }
+
+    fn start_autosomal_position(&mut self, contig: ContigId, pos: u32) {
+        self.autosomal_sites = self.autosomal_sites.saturating_add(1);
+        let gap = pos.saturating_sub(self.auto_last_pos);
+        if self.auto_last_contig == Some(contig) && gap <= self.options.roh_max_gap_bp {
+            self.autosomal_covered_bp = self.autosomal_covered_bp.saturating_add(u64::from(gap));
+        } else {
+            self.end_positions();
+        }
+        self.auto_last_contig = Some(contig);
+        self.auto_last_pos = pos;
+    }
+
+    /// Tells every sample of the positions so far and forgets these.
+    fn end_positions(&mut self) {
+        if let Some(contig) = self.auto_last_contig {
+            for acc in &mut self.samples {
+                acc.leave_hom(contig, &self.auto_positions, self.options);
+                acc.roh_next = 0;
+            }
+        }
+        self.auto_positions.clear();
+    }
+
+    /// Ends all runs of homozygosity, and adds to each sample what it shares with the others.
+    pub(crate) fn finish(&mut self) {
+        self.end_positions();
+        for acc in &mut self.samples {
+            acc.roh
+                .close(self.options.roh_min_bp, self.options.roh_min_sites);
+            let hom_ref = self.autosomal_sites.saturating_sub(acc.others);
+            acc.n_called = acc.n_called.saturating_add(hom_ref);
+            acc.n_hom_ref = acc.n_hom_ref.saturating_add(hom_ref);
+            acc.f_het_called = self.poly_sites.saturating_sub(acc.poly_uncalled);
+            acc.f_het_obs_hom = acc.f_het_called.saturating_sub(acc.poly_het);
+            acc.f_het_exp_hom = self.poly_exp_hom - acc.poly_uncalled_exp_hom;
+        }
+    }
+}
+
+impl SampleAcc {
+    /// Adds the positions before the current one, the next of `positions`, where the sample is
+    /// homozygous. The caller handles the current one.
+    fn leave_hom(&mut self, contig: ContigId, positions: &[u32], options: &QcOptions) {
+        let hom = positions.get(self.roh_next..).unwrap_or_default();
+        self.roh_next = positions.len().saturating_add(1);
+        if let (Some(&first), Some(&last)) = (hom.first(), hom.last()) {
+            self.roh.observe_hom(
+                contig,
+                first,
+                options.roh_min_bp,
+                options.roh_min_sites,
+                options.roh_max_gap_bp,
+            );
+            self.roh.extend(last, hom.len().saturating_sub(1));
+        }
+    }
+}
+
+/// Samples whose state is not 0, two called copies of the reference, and their states.
+pub(crate) fn not_hom_ref(states: &[u8]) -> Vec<(usize, u8)> {
+    let mut out = Vec::new();
+    for (nth, states) in states.chunks(64).enumerate() {
+        // Most chunks are of zeros, which the compiler tests with vectors.
+        if states.iter().fold(0, |all, s| all | s) != 0 {
+            let numbered = (nth.saturating_mul(64)..).zip(states.iter().copied());
+            out.extend(numbered.filter(|&(_, s)| s != 0));
+        }
+    }
+    out
+}
+
+pub(crate) fn u64_usize(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 const fn is_diploid_non_star(state: u8) -> bool {
@@ -419,49 +525,6 @@ fn state_at(gt_buf: &[u8], idx: u32) -> u8 {
         .get(usize::try_from(idx).unwrap_or(usize::MAX))
         .copied()
         .unwrap_or(GT_MISSING)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tight per-sample autosomal QC update helper"
-)]
-fn accumulate_autosome_sample(
-    acc: &mut SampleAcc,
-    state: u8,
-    ts_tv: Option<bool>,
-    is_singleton: bool,
-    poly_exp_hom: Option<f64>,
-    contig: ContigId,
-    pos: u32,
-    options: &QcOptions,
-) {
-    accumulate_general_sample(acc, state, ts_tv, is_singleton);
-    if !is_diploid_non_star(state) {
-        return;
-    }
-    match state & GT_DOSAGE_MASK {
-        0 | 2 => {
-            if let Some(eh) = poly_exp_hom {
-                acc.f_het_called = acc.f_het_called.saturating_add(1);
-                acc.f_het_obs_hom = acc.f_het_obs_hom.saturating_add(1);
-                acc.f_het_exp_hom += eh;
-            }
-            acc.roh.observe_hom(
-                contig,
-                pos,
-                options.roh_min_bp,
-                options.roh_min_sites,
-                options.roh_max_gap_bp,
-            );
-        }
-        _ => {
-            if let Some(eh) = poly_exp_hom {
-                acc.f_het_called = acc.f_het_called.saturating_add(1);
-                acc.f_het_exp_hom += eh;
-            }
-            acc.roh.close(options.roh_min_bp, options.roh_min_sites);
-        }
-    }
 }
 
 fn accumulate_general_sample(

@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_catalog::AssumeHomRef;
 use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId};
 
 use crate::analytics_depth::DepthFilter;
+use crate::analytics_kinship::list;
+use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
 use crate::analytics_stats_count::types::{
     GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR,
 };
@@ -351,6 +354,14 @@ impl RohTracker {
         self.sites = 0;
     }
 
+    /// Adds more homozygous sites without a gap, up to `last`, to a run that was just observed.
+    pub(crate) fn extend(&mut self, last: u32, sites: usize) {
+        self.last = last;
+        self.sites = self
+            .sites
+            .saturating_add(u32::try_from(sites).unwrap_or(u32::MAX));
+    }
+
     pub(crate) fn observe_hom(
         &mut self,
         contig: ContigId,
@@ -372,125 +383,152 @@ impl RohTracker {
     }
 }
 
-/// Dense upper-triangle KING-robust kinship accumulator with exact jointly-called per-pair
-/// heterozygote denominators (`N_het_i_joint = total_het[i] - het_i_missing_j[i, j]`).
+/// Lists are used if fewer than one in this many samples is in them.
+const SUBJECTS_PER_LISTED: usize = 10;
+/// Sites whose pairs are counted together.
+const SITES_AT_ONCE: usize = 1 << 16;
+
+/// KING-robust kinship of all pairs over their jointly called sites, counted by the block kernel of
+/// `warptile relatedness`. Its memory does not grow with the number of sites.
 pub(crate) struct KinshipAcc {
     n: usize,
-    het_total: Vec<u32>,
-    het_both: Vec<u32>,
-    ibs0: Vec<u32>,
-    /// Sites where sample `i` (`i < j`) is diploid het AND sample `j` is uncalled.
-    het_i_miss_j: Vec<u32>,
-    /// Sites where sample `j` (`i < j`) is diploid het AND sample `i` is uncalled.
-    het_j_miss_i: Vec<u32>,
+    /// Sites not counted yet, as in [`crate::analytics_kinship`].
+    lists: Vec<Vec<u32>>,
+    complete: Dense<2>,
+    incomplete: Dense<3>,
+    waiting: usize,
+    tiles: Vec<KinshipTile>,
+}
+
+/// Pairs of two blocks of samples.
+struct KinshipTile {
+    blocks: (usize, usize),
+    /// Per pair, in rows of [`SUBJECTS_PER_BLOCK`]: jointly called heterozygous sites of each
+    /// sample, those of both, and sites with different homozygotes.
+    sums: Vec<[u32; 4]>,
 }
 
 impl KinshipAcc {
     pub(crate) fn new(n: usize) -> Self {
-        let tri = n.saturating_mul(n.saturating_sub(1)) / 2;
+        let blocks = n.div_ceil(SUBJECTS_PER_BLOCK);
+        let pairs = (0..blocks).flat_map(|a| (a..blocks).map(move |b| (a, b)));
         Self {
             n,
-            het_total: vec![0; n],
-            het_both: vec![0; tri],
-            ibs0: vec![0; tri],
-            het_i_miss_j: vec![0; tri],
-            het_j_miss_i: vec![0; tri],
+            lists: Vec::new(),
+            complete: Dense::default(),
+            incomplete: Dense::default(),
+            waiting: 0,
+            tiles: pairs
+                .map(|blocks| KinshipTile {
+                    blocks,
+                    sums: vec![[0; 4]; SUBJECTS_PER_BLOCK * SUBJECTS_PER_BLOCK],
+                })
+                .collect(),
         }
-    }
-
-    fn pair_idx(&self, i: usize, j: usize) -> usize {
-        let (a, b) = if i < j { (i, j) } else { (j, i) };
-        a.saturating_mul(self.n.saturating_mul(2).saturating_sub(a).saturating_sub(1)) / 2
-            + b.saturating_sub(a).saturating_sub(1)
     }
 
     /// Accumulates one autosomal biallelic diploid site using shared state bytes.
     pub(crate) fn add_site(&mut self, states: &[u8]) {
-        let mut hets = Vec::new();
-        let mut hom_refs = Vec::new();
-        let mut hom_alts = Vec::new();
-        let mut uncalled = Vec::new();
-        for (i, &state) in states.iter().enumerate() {
-            if (state & (GT_ABSENT | GT_MISSING | GT_HAPLOID | GT_STAR)) != 0 {
-                uncalled.push(i);
-                continue;
-            }
-            match state & GT_DOSAGE_MASK {
-                0 => hom_refs.push(i),
-                1 => {
-                    if let Some(slot) = self.het_total.get_mut(i) {
-                        *slot = slot.saturating_add(1);
-                    }
-                    hets.push(i);
+        let words = self.n.div_ceil(64);
+        let mut planes = vec![0_u64; words.saturating_mul(3)];
+        let (mut without_ref, mut is_complete) = (0_usize, true);
+        for (i, &state) in states.iter().enumerate().filter(|(_, s)| **s != 0) {
+            let plane = if (state & (GT_ABSENT | GT_MISSING | GT_HAPLOID | GT_STAR)) != 0 {
+                is_complete = false;
+                2
+            } else {
+                match state & GT_DOSAGE_MASK {
+                    0 => continue,
+                    1 => 0,
+                    _ => 1,
                 }
-                _ => hom_alts.push(i),
+            };
+            without_ref = without_ref.saturating_add(1);
+            if let Some(word) = planes.get_mut(words.saturating_mul(plane).saturating_add(i / 64)) {
+                *word |= 1 << (i % 64);
             }
         }
-        for (idx_a, &a) in hets.iter().enumerate() {
-            for &b in hets.get(idx_a + 1..).unwrap_or_default() {
-                let p = self.pair_idx(a, b);
-                if let Some(slot) = self.het_both.get_mut(p) {
-                    *slot = slot.saturating_add(1);
-                }
-            }
+        if without_ref.saturating_mul(SUBJECTS_PER_LISTED) < self.n {
+            self.lists.push(list(&planes, words));
+        } else if is_complete {
+            planes.truncate(words.saturating_mul(2));
+            self.complete.push(planes, self.n);
+        } else {
+            self.incomplete.push(planes, self.n);
         }
-        for &a in &hom_refs {
-            for &b in &hom_alts {
-                let p = self.pair_idx(a, b);
-                if let Some(slot) = self.ibs0.get_mut(p) {
-                    *slot = slot.saturating_add(1);
-                }
-            }
-        }
-        for &h in &hets {
-            for &m in &uncalled {
-                if h < m {
-                    let p = self.pair_idx(h, m);
-                    if let Some(slot) = self.het_i_miss_j.get_mut(p) {
-                        *slot = slot.saturating_add(1);
-                    }
-                } else if m < h {
-                    let p = self.pair_idx(m, h);
-                    if let Some(slot) = self.het_j_miss_i.get_mut(p) {
-                        *slot = slot.saturating_add(1);
-                    }
-                }
-            }
+        self.waiting = self.waiting.saturating_add(1);
+        if self.waiting == SITES_AT_ONCE {
+            self.count_waiting();
         }
     }
 
-    pub(crate) fn summarize(&self, threshold: f64) -> (Vec<Option<f64>>, Vec<Option<u32>>, u64) {
+    pub(crate) fn count_waiting(&mut self) {
+        self.waiting = 0;
+        let lists = std::mem::take(&mut self.lists);
+        let mut complete = std::mem::take(&mut self.complete);
+        let mut incomplete = std::mem::take(&mut self.incomplete);
+        complete.finish(self.n);
+        incomplete.finish(self.n);
+        let lists: Vec<&[u32]> = lists.iter().map(Vec::as_slice).collect();
+        let mut blocks = Block::from_lists(&lists, self.n.div_ceil(SUBJECTS_PER_BLOCK));
+        blocks.par_iter_mut().enumerate().for_each(|(nth, block)| {
+            block.add_totals(nth, &complete);
+            block.add_totals(nth, &incomplete);
+        });
+        let count = |counts: &mut PairCounts, tile: &mut KinshipTile| {
+            let (a, b) = tile.blocks;
+            let (Some(first), Some(second)) = (blocks.get(a), blocks.get(b)) else {
+                return;
+            };
+            counts.reset();
+            counts.add_lists(first, second);
+            counts.add_dense(a, b, &complete);
+            counts.add_dense(a, b, &incomplete);
+            let mut sums = tile.sums.iter_mut();
+            counts.for_each(first, second, |_, shared| {
+                let [het_i, het_j] = shared.het;
+                let more = [het_i, het_j, shared.het_het, shared.ibs0];
+                for (sum, more) in sums.next().into_iter().flatten().zip(more) {
+                    // The unused pairs below the diagonal can wrap.
+                    *sum = sum.wrapping_add(more);
+                }
+            });
+        };
+        self.tiles
+            .par_iter_mut()
+            .for_each_init(PairCounts::default, count);
+    }
+
+    pub(crate) fn summarize(mut self, threshold: f64) -> (Vec<Option<f64>>, Vec<Option<u32>>, u64) {
+        self.count_waiting();
         let mut max_phi: Vec<Option<f64>> = vec![None; self.n];
         let mut rel_count: Vec<u32> = vec![0; self.n];
         let mut total_pairs = 0_u64;
-        for i in 0..self.n {
-            let het_a = u64::from(self.het_total.get(i).copied().unwrap_or(0));
-            for j in (i + 1)..self.n {
-                let het_b = u64::from(self.het_total.get(j).copied().unwrap_or(0));
-                let p = self.pair_idx(i, j);
-                let hi =
-                    het_a.saturating_sub(u64::from(self.het_i_miss_j.get(p).copied().unwrap_or(0)));
-                let hj =
-                    het_b.saturating_sub(u64::from(self.het_j_miss_i.get(p).copied().unwrap_or(0)));
-                let min_h = hi.min(hj);
-                if min_h == 0 {
-                    continue;
-                }
-                let n11 = u64::from(self.het_both.get(p).copied().unwrap_or(0));
-                let n02 = u64::from(self.ibs0.get(p).copied().unwrap_or(0));
-                let phi = 0.5
-                    - (f64_u64(hi.saturating_add(hj)) - 2.0 * f64_u64(n11) + 4.0 * f64_u64(n02))
-                        / (4.0 * f64_u64(min_h));
-                for idx in [i, j] {
-                    if let Some(slot) = max_phi.get_mut(idx) {
-                        *slot = Some(slot.map_or(phi, |prev| prev.max(phi)));
+        for tile in &self.tiles {
+            let (a, b) = tile.blocks;
+            let rows = tile.sums.chunks(SUBJECTS_PER_BLOCK);
+            for (i, row) in (a.saturating_mul(SUBJECTS_PER_BLOCK)..).zip(rows) {
+                for (j, sums) in (b.saturating_mul(SUBJECTS_PER_BLOCK)..self.n).zip(row) {
+                    let [hi, hj, n11, n02] = sums.map(u64::from);
+                    let min_h = hi.min(hj);
+                    if i >= j || min_h == 0 {
+                        continue;
                     }
-                }
-                if phi >= threshold {
-                    total_pairs = total_pairs.saturating_add(1);
+                    let phi = 0.5
+                        - (f64_u64(hi.saturating_add(hj)) - 2.0 * f64_u64(n11)
+                            + 4.0 * f64_u64(n02))
+                            / (4.0 * f64_u64(min_h));
                     for idx in [i, j] {
-                        if let Some(slot) = rel_count.get_mut(idx) {
-                            *slot = slot.saturating_add(1);
+                        if let Some(slot) = max_phi.get_mut(idx) {
+                            *slot = Some(slot.map_or(phi, |prev| prev.max(phi)));
+                        }
+                    }
+                    if phi >= threshold {
+                        total_pairs = total_pairs.saturating_add(1);
+                        for idx in [i, j] {
+                            if let Some(slot) = rel_count.get_mut(idx) {
+                                *slot = slot.saturating_add(1);
+                            }
                         }
                     }
                 }
