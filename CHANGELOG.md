@@ -167,6 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gone from the library. No store ever held their data.
 - **Smaller `warptile-catalog`**: `shard_staging`, the writers of window summary deltas and their types are gone from the
   library. No command called them. Stores that list such deltas are read as before.
+- **Benchmarks on equal terms**: the README compared a PCA on pruned alleles with `plink2` on all of them, and sizes of files
+  with and without `INFO`. With the same pruning both tools are equally fast. `plink2` was missing for region exports.
 
 ## [0.6.2] - 2026-12-30
 
