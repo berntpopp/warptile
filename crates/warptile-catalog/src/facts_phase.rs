@@ -91,12 +91,15 @@ pub fn settle_phase(window: WindowId, facts: &mut Vec<Fact>) {
 }
 
 /// Joins equal facts of a subject that overlap, as those of two callsets can. Readers expect that no
-/// two do.
+/// two do. Phased runs reach over positions that neither callset calls, so joining them would reach
+/// over the unphased calls behind the shorter one.
 pub(crate) fn without_overlaps(mut facts: Vec<PhaseFact>) -> Vec<PhaseFact> {
     let key = |p: &PhaseFact| (p.modality, p.subject, p.kind);
     facts.sort_unstable_by_key(|p| (key(p), p.start_0based));
     facts.dedup_by(|next, open| {
-        let overlap = key(next) == key(open) && next.start_0based < open.end_0based_excl;
+        let overlap = next.kind != PhaseKind::Phased
+            && key(next) == key(open)
+            && next.start_0based < open.end_0based_excl;
         if overlap {
             open.end_0based_excl = open.end_0based_excl.max(next.end_0based_excl);
         }

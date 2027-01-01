@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Phase of two callers of one person**: `0/.` of one file could be written `0|.` if the other one had phased calls
+  before it.
 - **Half calls after `--bulk-load`**: equal half calls or haploid calls of neighbouring lines (`0/.` at 100
   and at 300) also applied to what another file of the same person said between them: `1/0` at 200 read
   `1/.`, `1/1` read `./1`, and `AN` and `AC` were too low. They now count at the lines of their file only.

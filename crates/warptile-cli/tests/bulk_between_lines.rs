@@ -160,3 +160,57 @@ fn a_bulk_load_answers_like_an_import_beside_another_caller() {
         others,
     });
 }
+
+/// The genotype of the only sample at each position of the export.
+fn genotypes(store: &Store) -> Vec<(String, String)> {
+    let export = store.path("out.vcf");
+    store.run("export", &["--format", "vcf", "--output", &export]);
+    let text = fs::read_to_string(export).unwrap();
+    let lines = text.lines().filter(|l| !l.starts_with('#'));
+    let fields = lines.map(|l| l.split('\t').collect::<Vec<_>>());
+    let genotype = |f: &Vec<&str>| (f[1].to_owned(), f[9].split(':').next().unwrap().to_owned());
+    fields.map(|f| genotype(&f)).collect()
+}
+
+#[test]
+fn phased_runs_of_two_callers_end_at_their_own_unphased_call() {
+    let lines = |calls: &[(usize, &str)]| {
+        let calls = calls.iter().map(|&(pos, gt)| (pos, gt.to_owned()));
+        vcf("S1", &calls.collect::<Vec<_>>())
+    };
+    let exome = lines(&[(100, "0|."), (300, "0|."), (500, ".|1"), (700, "1|.")]);
+    let depth = lines(&[(200, "1|0"), (1_000, "0|."), (1_200, "0/.")]);
+    for profile in PROFILES {
+        for bulk in [false, true] {
+            for exome_first in [false, true] {
+                let store = Store::init(&["--plaintext"]);
+                let add_exome = || {
+                    let more = ["--modality", "srs-wes", "--bulk-load"];
+                    ingest(
+                        &store,
+                        profile,
+                        &exome,
+                        [1, 1],
+                        &more[..if bulk { 3 } else { 2 }],
+                    );
+                };
+                if exome_first {
+                    add_exome();
+                }
+                ingest(&store, profile, &depth, [1, 2], &["--modality", "sv-rd"]);
+                if !exome_first {
+                    add_exome();
+                }
+                let what = format!("{profile}, bulk {bulk}, exome first {exome_first}");
+                let expected = ("1200".to_owned(), "0/.".to_owned());
+                assert!(
+                    genotypes(&store).contains(&expected),
+                    "{what}: {:?}",
+                    genotypes(&store)
+                );
+                store.run("compact", &["--force"]);
+                assert!(genotypes(&store).contains(&expected), "{what}, compacted");
+            }
+        }
+    }
+}
