@@ -126,8 +126,9 @@ Compared with default single-sample ingest, `--bulk-load` omits:
 `warptile ingest --dosages` stores `FORMAT/DS` (or `FORMAT/GP`) in a `.wdos` sidecar
 ([spec](spec/wdos-layer-v1.md)). `gwas` and `prs` use dosages automatically (`--hard-calls` uses
 genotypes instead), and `gwas` emits `ALT_FREQ` and `R2`. Other commands, `--where`, and step 1 of
-`--loco` use hard calls. Missing genotypes stay missing; alleles with zero `GT` copies are not
-analyzed. A haploid male call on `chrX` has dosage `0..=1` (matching `plink2 --xchr-model 1`).
+`--loco` use hard calls. Missing genotypes stay missing; alleles of which nobody has a whole `GT`
+copy are analyzed, too. A haploid male call on `chrX` has dosage `0..=1` (matching
+`plink2 --xchr-model 1`).
 
 ## PGEN, BGEN, assemblies, and pangenomes
 

@@ -66,7 +66,8 @@ fn assert_close(found: &str, expected: &str, context: &str) {
 }
 
 /// `plink2 --glm` and `--score` with `--vcf genotypes.vcf dosage=DS` and `--xchr-model 1`. P-values of
-/// case-control tests come from a separate calculation, as `plink2` has Wald's there.
+/// case-control tests come from a separate calculation, as `plink2` has Wald's there; it has no alleles
+/// without a whole copy, which `tests/genetic_models.rs` compares. `NO_MEAN` had `no-mean-imputation`.
 #[test]
 fn results_are_those_of_plink2() {
     let covariates = fixture("covariates.tsv");
@@ -90,8 +91,13 @@ fn results_are_those_of_plink2() {
         ];
         let linear = rows(&table(&store, "gwas", &linear));
         let firth = rows(&table(&store, "gwas", &firth));
-        assert_eq!(linear.len(), expected.len());
-        assert_eq!(firth.len(), expected.len());
+        let has_copies = |row: &BTreeMap<_, _>| expected.iter().any(|e| e["POS"] == row["POS"]);
+        let [linear, firth] = [linear, firth].map(|mut table: Rows| {
+            assert_eq!(table.len(), 16);
+            table.retain(&has_copies);
+            assert_eq!(table.len(), expected.len());
+            table
+        });
         for ((want, linear), firth) in expected.iter().zip(&linear).zip(&firth) {
             assert_eq!(want["POS"], linear["POS"]);
             assert_eq!(want["POS"], firth["POS"]);
@@ -109,13 +115,19 @@ fn results_are_those_of_plink2() {
                 }
             }
         }
-        let scores = table(&store, "prs", &["--weights", &fixture("weights.tsv")]);
+        let weights = fixture("weights.tsv");
         let want = rows(&fs::read_to_string(fixture("plink2_scores.tsv")).unwrap());
-        let scores = rows(&scores);
-        assert_eq!(scores.len(), 70);
-        for (want, score) in want.iter().zip(&scores) {
-            assert_eq!(want["SAMPLE"], score["SAMPLE"]);
-            assert_close(&score["T"], &want["SCORE1_SUM"], &want["SAMPLE"]);
+        for (column, more) in [
+            ("SCORE1_SUM", &[][..]),
+            ("NO_MEAN", &["--no-mean-imputation"]),
+        ] {
+            let args = [&["--weights", &weights], more].concat();
+            let scores = rows(&table(&store, "prs", &args));
+            assert_eq!(scores.len(), 70);
+            for (want, score) in want.iter().zip(&scores) {
+                assert_eq!(want["SAMPLE"], score["SAMPLE"]);
+                assert_close(&score["T"], &want[column], &want["SAMPLE"]);
+            }
         }
     }
 }

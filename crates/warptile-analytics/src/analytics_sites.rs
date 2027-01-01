@@ -199,7 +199,7 @@ impl StripeMembers {
 pub(crate) struct SiteGenotypes {
     pub(crate) pos: u32,
     pub(crate) uid: Option<AlleleUid>,
-    /// Whether any stripe's data mentions the allele.
+    /// Whether any stripe's data mentions the allele, or a subject has a dosage of it.
     pub(crate) known: bool,
     /// Counts over the whole cohort, not only the indexed subjects.
     pub(crate) ac: u64,

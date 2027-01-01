@@ -1,6 +1,6 @@
 //! Result table of `warptile gwas`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -9,7 +9,7 @@ use warptile_analytics::AnalyticsEngine;
 use serde_json::json;
 use warptile_analytics::{CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite};
 use warptile_catalog::{WarptileEngine, allele_list_digest, map_in_order};
-use warptile_core::{ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
 use crate::gwas_summary::TestSummary;
@@ -171,9 +171,13 @@ pub fn test_region(
         map_in_order(
             windows,
             |&window| {
-                let alleles = selected.and_then(|s| s.in_window(window));
-                let sites = engine.gwas_window(plan, region, window, alleles)?;
                 let labels = labels.labels_of(window)?;
+                // A scan of all alleles finds none that have dosages but no whole copy.
+                let all: Option<BTreeSet<AlleleUid>> = (has_dosages && selected.is_none())
+                    .then(|| labels.alleles().map(BTreeSet::from_iter))
+                    .transpose()?;
+                let alleles = selected.map_or(all.as_ref(), |s| s.in_window(window));
+                let sites = engine.gwas_window(plan, region, window, alleles)?;
                 let chrom = contigs.name_or_fallback(window.contig);
                 Part::new(&chrom, &labels, &sites, traits, format)
             },

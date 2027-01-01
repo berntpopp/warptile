@@ -193,7 +193,9 @@ fn models_and_conditions_use_dosages_as_plink2_does() {
                 if trait_name == "C" && effect != "NA" {
                     effect = effect.parse::<f64>().unwrap().exp().to_string();
                 }
-                assert_equal(&effect, &expected["EFFECT"], 5.1e-6, &what);
+                // Both stop Firth's steps close to the maximum, at most 4e-7 standard errors apart.
+                let allowed = if trait_name == "C" { 1e-5 } else { 5.1e-6 };
+                assert_equal(&effect, &expected["EFFECT"], allowed, &what);
                 assert_equal(&row["SE"], &expected["SE"], 5.1e-6, &what);
                 if trait_name == "Y" {
                     assert_equal(&row["P"], &expected["P"], 5.1e-6, &what);
@@ -202,8 +204,8 @@ fn models_and_conditions_use_dosages_as_plink2_does() {
             }
         }
     }
-    // Alleles that somebody has a whole copy of: 7 on chr1 and 3 on chrX.
-    assert_eq!(compared, 2 * (3 * 7 + 10));
+    // 12 alleles on chr1 and 4 on chrX. Of 6 of them nobody has a whole copy.
+    assert_eq!(compared, 2 * (3 * 12 + 16));
 }
 
 /// Codes all genotypes of chr1 as the model does, as heterozygous or homozygous for the reference.
