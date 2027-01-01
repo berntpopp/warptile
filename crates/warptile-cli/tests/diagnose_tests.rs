@@ -580,3 +580,34 @@ chr1\t65000\t.\tT\tA\t.\t.\tgnomADe_AF=0.0001;gnomADg_AF=0.05;CSQ=A|missense_var
         "M4: max across gnomADe_AF & gnomADg_AF must filter MAXAF_GENE: {text}"
     );
 }
+
+#[test]
+fn a_heterozygous_variant_on_x_of_a_woman_is_not_autosomal() {
+    let store = Store::init(&["--plaintext"]);
+    // The first one is in the PAR, which is inherited like an autosome.
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chrX,length=156040895>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tGIRL\n\
+         chrX\t1000000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n\
+         chrX\t50000000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n";
+    let vcf = store.write("girl.vcf", vcf);
+    let sex = store.write("girl.sex", &sexes("GIRL:F"));
+    store.run("ingest", &["--input", &vcf, "--samples", &sex]);
+    let scores = store.write(
+        "girl.scores.tsv",
+        "CHROM\tPOS\tREF\tALT\tGENE\tCONSEQUENCE\n\
+         chrX\t1000000\tA\tG\tPAR_GENE\tlof\nchrX\t50000000\tA\tG\tDMD\tlof\n",
+    );
+    let out = store.path("girl.tsv");
+    let args = ["--proband", "GIRL", "--scores-tsv", &scores, "--no-roh"];
+    store.run("diagnose", &[&args[..], &["--out", &out]].concat());
+    let text = fs::read_to_string(&out).unwrap();
+    for (gene, label) in [
+        ("PAR_GENE", "autosomal_dominant"),
+        ("DMD", "heterozygous_xl"),
+    ] {
+        let mut rows = text.lines().map(|l| l.split('\t').collect::<Vec<_>>());
+        let row = rows.find(|r| r[1] == gene).unwrap();
+        assert_eq!(row[6], label, "{text}");
+    }
+}

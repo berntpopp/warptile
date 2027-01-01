@@ -416,7 +416,12 @@ pub(crate) fn diagnose_proband(
                 continue;
             }
             clinvar_rescued |= fail;
-            (InheritanceClass::AutosomalDominant, None)
+            let class = if hit.on_x_non_par {
+                InheritanceClass::HeterozygousXL
+            } else {
+                InheritanceClass::AutosomalDominant
+            };
+            (class, None)
         };
 
         let all_genes = ann

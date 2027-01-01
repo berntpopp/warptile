@@ -90,6 +90,9 @@ pub enum InheritanceClass {
     CompoundHetPossible,
     /// Heterozygous rare variant compatible with autosomal dominant / haploinsufficient disease.
     AutosomalDominant,
+    /// Heterozygous rare variant on non-PAR `chrX` of a person with two copies, judged like
+    /// [`Self::AutosomalDominant`].
+    HeterozygousXL,
     /// Two rare alleles in the same gene proven to lie on the same haplotype (in cis).
     CompoundHetCis,
 }
@@ -109,6 +112,7 @@ impl InheritanceClass {
             Self::YLinked => "y_linked",
             Self::CompoundHetPossible => "compound_het_possible",
             Self::AutosomalDominant => "autosomal_dominant",
+            Self::HeterozygousXL => "heterozygous_xl",
             Self::CompoundHetCis => "compound_het_cis",
         }
     }
@@ -329,7 +333,7 @@ pub fn score_candidate(
         | InheritanceClass::Mitochondrial
         | InheritanceClass::YLinked => 20.0,
         InheritanceClass::CompoundHetPossible => 14.0,
-        InheritanceClass::AutosomalDominant => 10.0,
+        InheritanceClass::AutosomalDominant | InheritanceClass::HeterozygousXL => 10.0,
         InheritanceClass::CompoundHetCis => -18.0,
     };
 

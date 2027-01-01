@@ -104,6 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gwas --no-allele-uid`** was ignored with `--interaction` and `--survival-time`.
 - **`sex` in `--where`, `--samples` and `--group`** now takes `M`, `F`, `male` and `female` besides `1` and `2`.
   `sex == F` found nobody.
+- **`diagnose`** called heterozygous variants on `chrX` outside of the PARs `autosomal_dominant`. Their `INHERITANCE`
+  is now `heterozygous_xl`; limits and score are the same.
 
 ### Changed
 
