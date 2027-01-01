@@ -116,11 +116,12 @@ pub(crate) fn lines_apart<'a>(
     facts: impl Iterator<Item = &'a Fact> + Clone,
     others: impl Iterator<Item = &'a Fact> + Clone,
 ) -> Vec<(Fact, Vec<Fact>)> {
-    let joined = slots_with_joined_lines(facts.clone());
+    let mut joined = slots_with_joined_lines(facts.clone());
     if joined.is_empty() {
         return Vec::new();
     }
     let mut holes = evidence(others, &joined);
+    joined.retain(|slot| holes.contains_key(slot));
     let own = evidence(facts.clone(), &joined);
     for (slot, positions) in &mut holes {
         if let Some(lines) = own.get(slot) {
