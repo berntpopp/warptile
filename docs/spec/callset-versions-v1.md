@@ -126,9 +126,14 @@ of another current callset names them.
 A file can have a line for an allele without a genotype of a person whose position is called by another
 line or a reference block. The tile then holds an own-record call (flag `0x20` of the ploidy entries, see
 [`.wtl`](wtl-supertile-v1.md), section 5), and `AN` of this allele leaves the person out. Erasing the only
-carrier must not change that: a store that never held the erased person says the same.
+carrier must not change that: a store made from the same file without the column of the erased person says the same.
 
-- In profiles with capsules the capsule of the other person has the line, so the call stays in the tile.
+This holds for `delete --shred-subject`, too: the calls of the others at a line that only the erased person
+carried stay in the tiles of every profile, so the position can still be seen. A store without it has to be made
+from a file without the line ([CLI guide](../cli-guide.md#files-with-several-people)).
+
+- In profiles with capsules the capsule of the other person has the line, so the call stays in the tile. In
+  `clinical-dual` without a bulk load it has the whole line, with the erased allele.
   For a bulk load the site list keeps the bare position of the line, without `REF`, `ALT`, `ID` and the other
   fields ([`.warp`](warp-capsule-v1.md), section 4.1). It shows that some person of the file had an allele
   there, not which one. It stays also if nobody else has a call at the position, because that would take

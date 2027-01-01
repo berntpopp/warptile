@@ -302,7 +302,8 @@ pub struct DeleteArgs {
     /// Retract the current callset `CallsetId`, or erase one that is stored but not current.
     #[arg(long)]
     pub callset_id: Option<u64>,
-    /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`.
+    /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`. Calls of other people
+    /// from the same file stay, see "Files with several people" in the CLI guide.
     #[arg(long)]
     pub shred_subject: Option<u64>,
 }

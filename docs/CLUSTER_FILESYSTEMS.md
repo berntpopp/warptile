@@ -16,7 +16,8 @@ lock:
    without global `flock`.
 4. **Lock-free Concurrent Readers**: Readers read immutable snapshots and catalog pages without
    acquiring the write lock. During GDPR `--shred-subject` erasure, concurrent readers fail closed
-   until erasure finishes so erased subject metadata cannot leak.
+   until erasure finishes, so that none of them reads what is being erased. What stays is listed in the
+   [CLI guide](cli-guide.md#files-with-several-people).
 
 ## Recommended Mount Options
 

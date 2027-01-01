@@ -302,17 +302,45 @@ Multi-sample `.gbz` graphs are rejected on `warptile ingest` (use `warptile gbz 
 ### Subject erasure (`warptile delete --shred-subject ID`)
 
 Removes a subject's key, capsules, genotypes, sample name, coverage/repeat/methylation tracks, all
-callset versions, and private-allele annotations and listings.
+callset versions, and private-allele annotations and listings. What other people of the same input file
+keep can still show where the subject had a variant, see [Files with several people](#files-with-several-people).
 
 - **If interrupted**: Reads refuse the store until a writing command (such as `warptile compact`)
   finishes the scrub. If an *older* Warptile release was interrupted during a shred, private alleles
   may remain in allele lists—re-ingest the store without the erased subject.
 - **Files outside the store**: Delete any previously exported `.wloc` files (from `--save-loco`),
   summary tables, or backups that may still reflect the erased subject.
-- **Multi-sample VCFs**: Without `--bulk-load`, lossless capsules of *other* people imported from
-  the same multi-sample VCF retain source record lines (`ALT` and `INFO`, never the erased subject's
-  genotype or name). With `--bulk-load`, non-carrier sites live in a shared site list from which
-  private alleles are scrubbed directly.
+
+#### Files with several people
+
+A file with several people has a line for each variant that only the erased person had, with calls of the
+others such as `0/0`. These are data of the others and stay. They never name the erased person or the
+genotype, but show that someone in the file had a variant there:
+
+| Import | What stays of such a line |
+| --- | --- |
+| All profiles, with and without `--bulk-load` | The position: `AN` there still counts the calls of the others. |
+| `clinical-dual` without `--bulk-load` | Also `REF`, `ALT`, `ID` and `INFO`, in the capsules of the others, for example `200 A G 0/0`. |
+| `clinical-dual` and `biobank-dual` | The position in the capsules of the others, as the start or end of blocks; with `--bulk-load` also in the site list of the file. |
+
+`delete` prints a note and sets `others_may_show_positions` in its JSON if other people of the file are still
+stored, or if the store cannot tell, for example because a callset of the person was deleted before.
+
+To remove this too, make the store again from a file without the person, here `ID`:
+
+```bash
+bcftools view --no-version -s ^ID -c 1 --trim-alt-alleles cohort.vcf.gz -Ob -o remaining.bcf
+warptile init --store "$NEW_STORE" --profile clinical-dual
+warptile ingest --store "$NEW_STORE" --input remaining.bcf --profile clinical-dual
+```
+
+- `-c 1` leaves out lines that none of the others carries, and `--trim-alt-alleles` the unused `ALT` alleles of
+  other lines. Without `--no-version`, `bcftools` writes its command with the `ID` into the header, which the
+  store keeps.
+- `bcftools` recomputes only `AC` and `AN`. Other `INFO` fields such as `AF` or consequences still describe the whole file;
+  remove them with `bcftools annotate --no-version -x INFO`. Also look for the `ID` in the header of the file.
+- Import all other files, annotations and tracks of the remaining people again. Then delete the old store, its
+  keyring, its backups and exports, and the old file.
 
 ### Compaction and cleanup
 

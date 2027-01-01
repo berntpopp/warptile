@@ -74,7 +74,8 @@ Output includes per-group counts and `P_MISSING` (Fisher's exact test for differ
   100000`, `--loco-memory GB`), persisted via `--save-loco` and `--load-loco`
   ([spec](spec/wloc-v1.md)). A `.wloc` file works only with the same traits, covariates, sample set,
   QC filters, and unchanged store; any store commit invalidates it, and saved `.wloc` files must be
-  deleted after a GDPR `--shred-subject` erasure.
+  deleted after a GDPR `--shred-subject` erasure, which does not reach files outside the store
+  ([what it removes](cli-guide.md#subject-erasure-warptile-delete---shred-subject-id)).
 
 ### gVCF hom-ref quality
 

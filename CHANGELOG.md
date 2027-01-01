@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other `./.` for the same allele, each with a reference block there, `compact`, further imports and
   `delete --shred-subject` failed with `invalid own-record calls`. The person now counts as not called for
   that allele after a compaction too, as queries answered before it.
+- **Erasing a person of a file with several people**: the CLI guide now says exactly what `delete --shred-subject`
+  leaves, namely calls of the others that show positions and in `clinical-dual` stores also alleles that only the
+  erased person had, and how to make a store without them. `delete` prints a note and sets
+  `others_may_show_positions` when this can be so.
 - **Reference calls lost after an erasure**: when a person of an `ingest --bulk-load` was erased, deleted or
   replaced, sites that only this person carried left the list shared by the file. The `0/0` calls of the others there
   were then lost, so that `AN` was too low, as soon as their callset became current again (`callsets --use`) or a CNV

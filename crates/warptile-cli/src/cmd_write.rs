@@ -35,6 +35,7 @@ use crate::store_open::{
     open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
+use crate::store_prune::is_set_aside;
 use crate::versions::{CapsuleSource, CarriedSites, plan_retire};
 
 /// Executes `warptile init`.
@@ -293,7 +294,15 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         ));
     }
     require_store(&args.access).await?;
-    changing(&args.access, Box::pin(delete(args))).await
+    let report = changing(&args.access, Box::pin(delete(args))).await?;
+    if report.get("others_may_show_positions") == Some(&json!(true)) {
+        eprintln!(
+            "note: the person may have been imported from a file with other people, whose calls still \
+             show positions, and in some stores alleles, that only the erased person had; to remove \
+             these too, see \"Files with several people\" in docs/cli-guide.md"
+        );
+    }
+    Ok(report)
 }
 
 async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
@@ -354,6 +363,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         }
     }
     drop(capsules);
+    let others_may_show = shred.map(|s| shares_file_with_others(&engine, &meta, s));
     erasure.sites = sites.into_sorted();
     let is_current = |id: &CallsetId| {
         engine
@@ -396,9 +406,30 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         "shredded_subject_id": args.shred_subject,
         "newly_shredded": newly_shredded,
         "pruned_alleles": pruned_alleles,
+        "others_may_show_positions": others_may_show,
         "gc_deleted_objects": gc_deleted_objects,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
+}
+
+/// Whether a callset of `subject` came from a file with other people whose callsets are still stored, or
+/// that cannot be told, for example because its record went with an earlier deletion.
+fn shares_file_with_others(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    subject: GlobalSubjectId,
+) -> bool {
+    let own = engine.callsets_for_subject(subject);
+    let is_other = |id| {
+        engine.callset(id).is_some_and(|c| {
+            c.subject != subject
+                && (c.status == CallsetStatus::Active
+                    || is_set_aside(c.status, c.location.is_some()))
+        })
+    };
+    // A store whose record of imports is damaged must still be able to erase a person.
+    let shared = meta.import_log().share_file(&own, is_other);
+    shared.unwrap_or(true)
 }
 
 async fn add_deleted_named(

@@ -307,6 +307,33 @@ impl ImportLog {
         Ok(out)
     }
 
+    /// Whether one of `callsets` was read from a file that also gave callsets which `is_other` accepts,
+    /// or may have been, because its import is not recorded.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn share_file(
+        &self,
+        callsets: &[CallsetId],
+        is_other: impl Fn(CallsetId) -> bool,
+    ) -> Result<bool, CoreError> {
+        let imports = self.read()?;
+        let has = |i: &Import, id: u64| i.callsets.iter().any(|&(a, b)| (a..=b).contains(&id));
+        Ok(callsets.iter().any(|id| {
+            let Some(own) = imports.iter().find(|i| has(i, id.0)) else {
+                return true;
+            };
+            let source = own.record.source();
+            let mut same_file = imports.iter().filter(|i| {
+                std::ptr::eq(*i, own) || (source.is_some() && i.record.source() == source)
+            });
+            same_file.any(|i| {
+                let mut ids = i.callsets.iter().flat_map(|&(first, last)| first..=last);
+                ids.any(|id| is_other(CallsetId(id)))
+            })
+        }))
+    }
+
     /// Records by callset. Those of callsets that the catalog does not know are of no meaning.
     ///
     /// # Errors
