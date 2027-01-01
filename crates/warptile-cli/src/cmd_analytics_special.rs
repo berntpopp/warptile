@@ -94,7 +94,16 @@ pub(super) fn maybe_run_special_gwas(
             Err(e) => return Some(Err(e)),
         };
         return Some(run_gwas_interaction(
-            out_path, env_name, engine, meta, traits, region, selected, modality, args.max_p,
+            out_path,
+            env_name,
+            engine,
+            meta,
+            traits,
+            region,
+            selected,
+            modality,
+            args.max_p,
+            args.no_allele_uid,
             started,
         ));
     }
@@ -117,6 +126,7 @@ pub(super) fn maybe_run_special_gwas(
             selected,
             modality,
             args.max_p,
+            args.no_allele_uid,
             started,
         ));
     }
@@ -134,6 +144,7 @@ fn run_gwas_interaction(
     selected: Option<&SelectedAlleles>,
     modality: Option<ModalitySlot>,
     max_p: Option<f64>,
+    no_allele_uid: bool,
     started: Instant,
 ) -> Result<serde_json::Value, CoreError> {
     let covs = traits.covariates.as_ref().ok_or_else(|| {
@@ -159,8 +170,10 @@ fn run_gwas_interaction(
     meta.region_sites()?;
     let labels = meta.window_alleles()?;
     let mut file = TableFile::create(out_path)?;
-    file.write_all(
-        b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tTRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE\n",
+    let uid_header = if no_allele_uid { "" } else { "ALLELE_UID\t" };
+    writeln!(
+        file,
+        "CHROM\tPOS\tREF\tALT\t{uid_header}TRAIT\tN\tAC\tBETA_G\tSE_G\tBETA_GXE\tSE_GXE\tZ_GXE\tP_GXE"
     )
     .map_err(|e| write_error(out_path, &e))?;
     let windows: Vec<_> = match selected {
@@ -193,7 +206,7 @@ fn run_gwas_interaction(
                     let (ref_a, alt_a) = by_uid
                         .get(&site.allele_uid)
                         .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-                    let uid = encode_uid_hex(&site.allele_uid);
+                    let uid = uid_cell(&site.allele_uid, no_allele_uid);
                     let pos = u64::from(site.pos_0based).saturating_add(1);
                     for (t_idx, (name, res)) in traits.names.iter().zip(&site.traits).enumerate() {
                         if let Some(limit) = max_p
@@ -208,7 +221,7 @@ fn run_gwas_interaction(
                             .unwrap_or((site.n, site.ac));
                         let _ = write!(
                             buf,
-                            "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{name}\t{t_n}\t{t_ac}"
+                            "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}{name}\t{t_n}\t{t_ac}"
                         );
                         match res {
                             Some(r) => {
@@ -246,6 +259,15 @@ fn run_gwas_interaction(
     Ok(finish(result, started, engine.range_fetch_stats()))
 }
 
+/// The cell of an allele with the tab behind it, or nothing with `--no-allele-uid`.
+fn uid_cell(uid: &AlleleUid, no_allele_uid: bool) -> String {
+    if no_allele_uid {
+        String::new()
+    } else {
+        encode_uid_hex(uid) + "\t"
+    }
+}
+
 fn window_ref_alt(
     labels: &crate::store_meta::WindowAlleles<'_>,
     window: warptile_core::WindowId,
@@ -277,6 +299,7 @@ fn run_gwas_survival(
     selected: Option<&SelectedAlleles>,
     modality: Option<ModalitySlot>,
     max_p: Option<f64>,
+    no_allele_uid: bool,
     started: Instant,
 ) -> Result<serde_json::Value, CoreError> {
     let find_trait = |name: &str| -> Result<&Vec<Option<f64>>, CoreError> {
@@ -309,8 +332,12 @@ fn run_gwas_survival(
     meta.region_sites()?;
     let labels = meta.window_alleles()?;
     let mut file = TableFile::create(out_path)?;
-    file.write_all(b"CHROM\tPOS\tREF\tALT\tALLELE_UID\tN\tAC\tSCORE\tVAR\tZ\tP\tTEST\n")
-        .map_err(|e| write_error(out_path, &e))?;
+    let uid_header = if no_allele_uid { "" } else { "ALLELE_UID\t" };
+    writeln!(
+        file,
+        "CHROM\tPOS\tREF\tALT\t{uid_header}N\tAC\tSCORE\tVAR\tZ\tP\tTEST"
+    )
+    .map_err(|e| write_error(out_path, &e))?;
     let windows: Vec<_> = match selected {
         Some(s) => engine
             .gwas_windows(region)
@@ -346,12 +373,12 @@ fn run_gwas_survival(
                     let (ref_a, alt_a) = by_uid
                         .get(&site.allele_uid)
                         .map_or((".", "."), |(r, a)| (r.as_str(), a.as_str()));
-                    let uid = encode_uid_hex(&site.allele_uid);
+                    let uid = uid_cell(&site.allele_uid, no_allele_uid);
                     let pos = u64::from(site.pos_0based).saturating_add(1);
                     let test_label = if site.used_spa { "SPACOX" } else { "SCORE" };
                     let _ = writeln!(
                         buf,
-                        "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}\t{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
+                        "{chrom}\t{pos}\t{ref_a}\t{alt_a}\t{uid}{}\t{}\t{:.6e}\t{:.6e}\t{:.6}\t{:.6e}\t{test_label}",
                         site.n, site.ac, site.score, site.variance, site.z, site.p_value
                     );
                     written = written.saturating_add(1);
