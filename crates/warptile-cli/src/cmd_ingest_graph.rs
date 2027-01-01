@@ -258,6 +258,7 @@ pub(crate) fn report_notes(
         eprintln!("warning: {}: {remark}", file.display());
     }
     let n = &options.notes;
+    crate::ingest_plan::warn_about_reversed_ends(file, n);
     let capped = if options.storage_profile.is_gt_only() {
         0
     } else {

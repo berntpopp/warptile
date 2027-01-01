@@ -58,6 +58,37 @@ fn text_that_is_not_vcf_is_told_from_an_empty_file() {
 }
 
 #[test]
+fn symbolic_alleles_that_end_before_they_start_are_reported() {
+    let line = |contig: &str, pos: u32, info: &str| {
+        format!("{contig} {pos} . N <DEL> . PASS SVTYPE=DEL;{info} GT 0/1")
+    };
+    // `END` is `POS` of an allele of one base.
+    let good = [line("chr1", 100, "END=100"), line("chr1", 200, "END=300")];
+    let bad = [
+        line("chrX", 900, "END=899;SVLEN=-9"),
+        line("chrX", 950, "END=1"),
+    ];
+    let first = HEADER.lines().count() + 2;
+    for flags in [&[][..], &["--bulk-load"], &["--profile", "locus-bcf"]] {
+        let store = Store::init(&["--plaintext"]);
+        let good = store.write("good.vcf", &vcf(1, &good));
+        let bad = store.write("bad.vcf", &vcf(1, &bad));
+        let expected = format!(
+            "{bad}: 2 symbolic alleles have END before POS, the first in VCF line {first};"
+        );
+        // Alone, and as one of two files of a person.
+        for inputs in [&["--input", &bad][..], &["--input", &good, "--input", &bad]] {
+            let store = Store::init(&["--plaintext"]);
+            let out = store.output("ingest", &[inputs, flags].concat());
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{stderr}");
+            assert!(stderr.contains(&expected), "{stderr}");
+            assert_eq!(stderr.matches("END before POS").count(), 1, "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn a_line_without_its_sample_column_is_refused() {
     let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
     for (samples, count) in [("\ta", 1), ("\ta\tb", 2)] {

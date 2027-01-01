@@ -480,6 +480,18 @@ pub(crate) fn with_callsets(
     report
 }
 
+/// Warns if symbolic alleles of `file` end before they start.
+pub(crate) fn warn_about_reversed_ends(file: &std::path::Path, notes: &warptile_io::IngestNotes) {
+    let lines = notes.take_reversed_ends();
+    if let Some((unit, first)) = lines.first() {
+        eprintln!(
+            "warning: {}: {} symbolic alleles have END before POS, the first in {unit} {first}; their length is taken from SVLEN or REF instead",
+            file.display(),
+            lines.len()
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

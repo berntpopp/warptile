@@ -269,6 +269,12 @@ pub(super) fn parse_batch<'a>(
         .collect::<Result<Vec<_>, _>>()?;
     for line in &mut parsed {
         state.note_call_positions(&mut line.site);
+        let site = &line.site;
+        if site.info_end.is_some_and(|end| end <= site.pos_0based)
+            && site.precomputed_alts.iter().any(|a| a.is_sym_sv)
+        {
+            ctx.options.notes.add_reversed_end(ctx.unit, line.number);
+        }
     }
     state
         .repeated

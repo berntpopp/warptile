@@ -91,6 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`AF` in cohort `vcf` and `bcf` exports** is `.` and no longer `0` if nobody is called (`AN=0`).
 - **Regions with thousands separators** (`chr1:5,000-6,000`): the message about an unknown contig now names the reason.
 - **`ingest` of text that is not VCF** says so, and no longer `empty input`.
+- **Symbolic alleles with `END` before `POS`**: `ingest` warns and names the first line. They are still stored, with the length
+  of `SVLEN` or `REF`.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

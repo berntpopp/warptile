@@ -279,6 +279,7 @@ fn spool_chrom_files(
         } else if cur_names != sample_order {
             same_order = false;
         }
+        crate::ingest_plan::warn_about_reversed_ends(path, &options.notes);
         let mut sv = options.notes.take_sv_metrics();
         renumber_sv_metrics(&mut sv, params.callset_id, &cur_names, &sample_order);
         sv_metrics.append(&mut sv);

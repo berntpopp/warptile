@@ -114,6 +114,7 @@ impl MultiWaveTotals {
             self.aligned = self.aligned.saturating_add(notes.aligned_lines());
             self.unaligned = self.unaligned.saturating_add(notes.unaligned_lines());
             self.from_cn = self.from_cn.saturating_add(notes.called_from_cn());
+            crate::ingest_plan::warn_about_reversed_ends(path, notes);
             self.sv_metrics.extend(notes.take_sv_metrics());
         }
         Ok(())

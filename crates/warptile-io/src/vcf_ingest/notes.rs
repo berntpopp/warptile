@@ -61,6 +61,8 @@ pub struct IngestNotes {
     gvcf_non_ref_lines: AtomicU64,
     uncalled_with_evidence: AtomicU64,
     sv_metrics: Mutex<Vec<SvCallMetric>>,
+    /// Unit and number of each line with a symbolic allele whose `END` is before `POS`.
+    reversed_ends: Mutex<Vec<(&'static str, u64)>>,
 }
 
 impl IngestNotes {
@@ -172,6 +174,20 @@ impl IngestNotes {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(entry);
+    }
+
+    pub(super) fn add_reversed_end(&self, unit: &'static str, line: u64) {
+        let lines = self.reversed_ends.lock();
+        let mut lines = lines.unwrap_or_else(std::sync::PoisonError::into_inner);
+        lines.push((unit, line));
+    }
+
+    /// Takes out what and which number each line is that has a symbolic allele with `END` before `POS`.
+    #[must_use]
+    pub fn take_reversed_ends(&self) -> Vec<(&'static str, u64)> {
+        let lines = self.reversed_ends.lock();
+        let mut lines = lines.unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *lines)
     }
 
     /// Drains and returns all collected carrier SV `FORMAT` metrics.
