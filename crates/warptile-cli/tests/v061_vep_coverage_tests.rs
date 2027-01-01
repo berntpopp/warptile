@@ -548,3 +548,18 @@ fn coverage_bigwig_failure_reports_sample_path_and_summary_stats() {
         "expected sample, path, and bigWig summary stats in error, got: {err2}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn the_warning_on_alleles_without_annotation_says_how_to_send_them_again() {
+    let store = Store::init(&["--plaintext"]);
+    let more = cohort1_vcf().replace("0/1\n", "0/1\nchr1\t300\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n");
+    let vcf = store.write("c1.vcf", &more);
+    store.run("ingest", &["--input", &vcf, "--subject-id", "1"]);
+    let vep = mock_vep_script(&store, "vep.sh", &store.path("vep.log"));
+    let out = store.output("annotate", &["--vep", &vep, "--fields", "SCORE"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 of 2 alleles"), "{text}");
+    assert!(text.contains("unless with --force-full-refresh"), "{text}");
+}
