@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ingest --reference`**: a failed import with the wrong FASTA locked out the right one.
 - **Beacon answers** say in `info` that `exists: false` can mean too few people (`--min-count`). Invalid
   bases and granularities get status 400, no longer an answer.
+- **`ingest`** refuses options that belong to another input format, such as `--rgfa` with a VCF. They were
+  ignored without notice.
 
 ### Changed
 

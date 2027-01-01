@@ -235,3 +235,27 @@ fn a_wrong_reference_does_not_lock_out_the_right_one() {
         assert!(error.contains("disagrees with store seqcol"), "{error}");
     }
 }
+
+/// Options of other formats are refused, also with several files, and nothing is imported.
+#[test]
+fn options_of_other_formats_are_refused() {
+    let store = Store::init(&["--plaintext"]);
+    let a = vcf(&store, "a.vcf", "A", &["chr1 2 . G T . . . GT 0/1"]);
+    let b = vcf(&store, "b.vcf", "B", &["chr1 2 . G T . . . GT 0/1"]);
+    let inputs = ["--input", &a, "--input", &b];
+    for option in [
+        "--sample-file",
+        "--rgfa",
+        "--reference-sample",
+        "--fasta",
+        "--ref-fasta",
+        "--haplotype",
+        "--flagger-bed",
+    ] {
+        for files in [1, 2] {
+            let args = [&inputs[..2 * files], &[option, "missing"]].concat();
+            let error = store.fail("ingest", &args);
+            assert!(error.contains(&format!("{option} applies to")), "{error}");
+        }
+    }
+}

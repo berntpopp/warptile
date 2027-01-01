@@ -23,10 +23,10 @@ use crate::sample_values::ImportValues;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
-/// Extra flags for `PAF + FASTA` (and linear-segment `GAF + FASTA`) *de novo* assembly ingest.
+/// Extra flags for `PAF + FASTA` *de novo* assembly ingest.
 #[derive(Debug, Args)]
 pub struct PafIngestArgs {
-    /// Assembly query contig `FASTA` (plain or `.gz`) when `--format paf` (or linear `--format gaf`).
+    /// Assembly query contig `FASTA` (plain or `.gz`) when `--format paf`.
     #[arg(long, visible_alias = "query-fasta", value_name = "FASTA")]
     pub fasta: Option<PathBuf>,
     /// Reference genome `FASTA` (plain or `.gz`) for `--format paf` (falls back to `--reference`).

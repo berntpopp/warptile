@@ -129,11 +129,56 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     changing(&args.access, Box::pin(ingest(args))).await
 }
 
+/// Refuses options that the import of `format` would silently ignore.
+fn check_format_options(args: &IngestArgs, format: IngestFormatArg) -> Result<(), CoreError> {
+    let options = [
+        (
+            "--sample-file",
+            args.sample_file.is_some(),
+            IngestFormatArg::Bgen,
+        ),
+        ("--rgfa", args.rgfa.is_some(), IngestFormatArg::Gaf),
+        (
+            "--reference-sample",
+            args.reference_sample.is_some(),
+            IngestFormatArg::Rgfa,
+        ),
+        ("--fasta", args.paf.fasta.is_some(), IngestFormatArg::Paf),
+        (
+            "--ref-fasta",
+            args.paf.ref_fasta.is_some(),
+            IngestFormatArg::Paf,
+        ),
+        (
+            "--haplotype",
+            args.paf.haplotype.is_some(),
+            IngestFormatArg::Paf,
+        ),
+        (
+            "--flagger-bed",
+            args.paf.flagger_bed.is_some(),
+            IngestFormatArg::Paf,
+        ),
+    ];
+    match options
+        .iter()
+        .find(|(_, given, of)| *given && *of != format)
+    {
+        Some((option, _, of)) => Err(CoreError::Codec(format!(
+            "{option} applies to {} input only",
+            format!("{of:?}").to_uppercase()
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
+    let first = args.input.first();
+    let format = first.map_or(args.format, |p| resolve_ingest_format(args.format, p));
+    check_format_options(args, format)?;
     if args.input_list.is_some() || args.input.len() > 1 {
         return Box::pin(crate::cmd_ingest_multi::ingest_vcf_list(args)).await;
     }
-    let input_path = args.input_path()?;
     let profile_override = args.profile.map(StorageProfile::from);
     let mode = WriteMode {
         bulk_load: args.bulk_load,
@@ -143,7 +188,6 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         open_store_for_write_mode(&args.access, mode, profile_override).await?;
     let storage_profile = settle_ingest_profile(&mut engine, &args.access.store, profile_override)?;
     meta.site_lists().remove_interrupted(&engine)?;
-    let format = resolve_ingest_format(args.format, input_path);
     if args.keep_current || args.make_current {
         if format == IngestFormatArg::Paf {
             return Err(CoreError::Codec(
