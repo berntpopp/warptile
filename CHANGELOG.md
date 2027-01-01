@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads or people, because equally likely tables were left out.
 - **Imprinting check of `diagnose`** counted reads twice if a person has haplotype tracks besides the
   combined one, which could flag a normal depth.
+- **`diagnose --max-gnomad-af`** ignored `AF_grpmax_joint`, `AF_joint`, `AF_exomes` and `AF_genomes`. It now uses them, and
+  warns if an annotation has no frequency that it knows.
 
 ### Changed
 
