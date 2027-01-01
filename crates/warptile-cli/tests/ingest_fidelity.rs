@@ -45,6 +45,19 @@ fn exported(store: &Store, args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn text_that_is_not_vcf_is_told_from_an_empty_file() {
+    let store = Store::init(&["--plaintext"]);
+    for (text, message) in [
+        ("some notes\n", "the input is not VCF"),
+        ("", "empty input"),
+    ] {
+        let input = store.write("in.txt", text);
+        let error = store.fail("ingest", &["--input", &input]);
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn a_line_without_its_sample_column_is_refused() {
     let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
     for (samples, count) in [("\ta", 1), ("\ta\tb", 2)] {

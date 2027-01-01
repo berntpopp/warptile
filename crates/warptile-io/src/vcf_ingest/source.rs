@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead as _, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
@@ -248,6 +248,12 @@ impl<'r> VariantSource<'r> {
             MAX_VCF_HEADER_BYTES,
             "VCF header",
         )?;
+        let rest = vcf_reader.get_mut().fill_buf();
+        if raw_header.is_empty() && rest.is_ok_and(|rest| !rest.is_empty()) {
+            return Err(CoreError::Codec(
+                "the input is not VCF: it does not start with ##fileformat".to_owned(),
+            ));
+        }
         let header = parse_header(&raw_header)?;
         let number = u64::try_from(raw_header.lines().count()).unwrap_or(u64::MAX);
         Ok(Self {
