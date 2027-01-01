@@ -102,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with six decimals, so that those on a trait in small units became `0.000000`. They now have at least six
   significant digits.
 - **`gwas --no-allele-uid`** was ignored with `--interaction` and `--survival-time`.
+- **`sex` in `--where`, `--samples` and `--group`** now takes `M`, `F`, `male` and `female` besides `1` and `2`.
+  `sex == F` found nobody.
 
 ### Changed
 

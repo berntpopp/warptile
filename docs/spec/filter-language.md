@@ -134,6 +134,8 @@ only the commands that use it stop.
 
 A number without quotes equals an attribute however it is written, so that `batch == 3` finds `3.0`, while
 `batch == "3"` finds only this text. A sample without a value is in neither `batch == 3` nor `batch != 3`.
+The attribute `sex` is `1` for XY and `2` for XX; `M`, `male`, `F` and `female` in any case mean the same
+(`sex == F`). It is missing for other karyotypes.
 
 | Genotype field | Meaning |
 |---|---|

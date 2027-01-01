@@ -296,6 +296,19 @@ fn keep_and_samples_work_together() {
     assert_eq!(pca["samples"], 24, "{pca}");
     assert_eq!(pca["projected"]["samples"], 12, "{pca}");
     assert_eq!(table.lines().count(), 1 + 36);
+    // The usual words for the sexes mean the same as the codes.
+    for (words, codes) in [
+        ("sex == F", "sex == 2"),
+        ("sex != male", "sex != 1"),
+        ("sex in (m, Female) and ukb", "sex in (1, 2) and ukb"),
+    ] {
+        let [words, codes] = [words, codes].map(|samples| {
+            let args = ["--phenotypes", "TRAITS", "--samples", samples];
+            result((&store, &everybody), "gwas", &args).0["people"]["tested"].clone()
+        });
+        assert_ne!(codes, 0);
+        assert_eq!(words, codes);
+    }
 }
 
 #[test]
