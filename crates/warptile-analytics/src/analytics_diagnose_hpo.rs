@@ -122,8 +122,6 @@ pub struct GeneHpoMatch {
     pub score: f64,
     /// Observed proband HPO terms matched directly or via shared DAG ancestors.
     pub matched_terms: Vec<String>,
-    /// Optional known inheritance hints for this gene (e.g. `"AD"`, `"AR"`, `"XL"`).
-    pub inheritance_hints: Vec<String>,
 }
 
 /// Information-Content HPO gene prioritizer loaded from a standard `genes_to_phenotype.txt`
@@ -134,8 +132,6 @@ pub struct GeneHpoMatch {
 pub struct HpoPrioritizer {
     /// Uppercase gene symbol -> associated HPO terms (augmented with DAG ancestors when loaded).
     gene_terms: BTreeMap<String, BTreeSet<String>>,
-    /// Uppercase gene symbol -> optional inheritance mode hints.
-    gene_inheritance: BTreeMap<String, BTreeSet<String>>,
     /// Optional HPO DAG parent edges (`child -> parents`) parsed from `hp.obo`.
     parents: BTreeMap<String, Vec<String>>,
     /// HPO term -> Information Content `-ln(gene_count(term) / (total_genes + 1))`.
@@ -151,7 +147,6 @@ impl HpoPrioritizer {
     /// Returns [`CoreError::Codec`] if no valid `gene -> HPO` pairs were found.
     pub fn from_tsv(text: &str) -> Result<Self, CoreError> {
         let mut gene_terms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut gene_inheritance: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -161,15 +156,13 @@ impl HpoPrioritizer {
             if cols.len() < 2 {
                 continue;
             }
-            let (gene_raw, hpo_raw, inh_raw) =
+            let (gene_raw, hpo_raw) =
                 if let Some(hpo) = cols.get(2).and_then(|c| normalize_hpo_id(c)) {
                     let gene = cols.get(1).copied().unwrap_or_default();
-                    let inh = cols.get(4).copied();
-                    (gene, hpo, inh)
+                    (gene, hpo)
                 } else if let Some(hpo) = cols.get(1).and_then(|c| normalize_hpo_id(c)) {
                     let gene = cols.first().copied().unwrap_or_default();
-                    let inh = cols.get(2).copied();
-                    (gene, hpo, inh)
+                    (gene, hpo)
                 } else {
                     continue;
                 };
@@ -177,16 +170,7 @@ impl HpoPrioritizer {
             if gene.is_empty() || gene == "GENE_SYMBOL" || gene == "GENE" {
                 continue;
             }
-            gene_terms.entry(gene.clone()).or_default().insert(hpo_raw);
-            if let Some(inh) = inh_raw
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "-")
-            {
-                gene_inheritance
-                    .entry(gene)
-                    .or_default()
-                    .insert(inh.to_ascii_uppercase());
-            }
+            gene_terms.entry(gene).or_default().insert(hpo_raw);
         }
         if gene_terms.is_empty() {
             return Err(CoreError::Codec(
@@ -195,7 +179,6 @@ impl HpoPrioritizer {
         }
         let mut out = Self {
             gene_terms,
-            gene_inheritance,
             parents: BTreeMap::new(),
             term_ic: BTreeMap::new(),
             max_ic: 1.0,
@@ -278,32 +261,15 @@ impl HpoPrioritizer {
     #[must_use]
     pub fn score_gene(&self, gene_symbol: &str, query: &PhenopacketQuery) -> GeneHpoMatch {
         let key = gene_symbol.trim().to_ascii_uppercase();
-        let inheritance_hints = self
-            .gene_inheritance
-            .get(&key)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default();
         if query.observed_hpo.is_empty() {
-            return GeneHpoMatch {
-                score: 0.0,
-                matched_terms: Vec::new(),
-                inheritance_hints,
-            };
+            return GeneHpoMatch::default();
         }
         let Some(terms) = self.gene_terms.get(&key) else {
-            return GeneHpoMatch {
-                score: 0.0,
-                matched_terms: Vec::new(),
-                inheritance_hints,
-            };
+            return GeneHpoMatch::default();
         };
         let total_query_ic: f64 = query.observed_hpo.iter().map(|t| self.ic_of(t)).sum();
         if total_query_ic <= 0.0 {
-            return GeneHpoMatch {
-                score: 0.0,
-                matched_terms: Vec::new(),
-                inheritance_hints,
-            };
+            return GeneHpoMatch::default();
         }
         let mut matched_ic = 0.0_f64;
         let mut matched_terms = Vec::new();
@@ -335,7 +301,6 @@ impl HpoPrioritizer {
         GeneHpoMatch {
             score: raw_score,
             matched_terms,
-            inheritance_hints,
         }
     }
 }
