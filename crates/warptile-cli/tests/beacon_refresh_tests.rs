@@ -1,4 +1,5 @@
-//! A running `warptile serve --beacon-v2` must not keep answering with erased people.
+//! A running `warptile serve --beacon-v2` must not keep answering with people who were erased or withdrew
+//! their consent, and knows contigs that were added.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -156,5 +157,79 @@ async fn absent_may_mean_few_and_invalid_requests_are_refused() {
         "individuals?requestedGranularity=bogus".to_owned(),
     ] {
         assert_eq!(get(&server, &bad).await["error"]["errorCode"], 400, "{bad}");
+    }
+}
+
+fn write_registry(path: &Path, people: std::ops::RangeInclusive<u64>) {
+    let mut registry = ConsentRegistry::new();
+    for id in people {
+        registry.set_consent(GlobalSubjectId(id), SubjectConsent::parse("GRU").unwrap());
+    }
+    // As an editor does, which replaces the file.
+    let new = path.with_extension("new");
+    fs::write(&new, registry.encode_wire().unwrap()).unwrap();
+    fs::rename(new, path).unwrap();
+}
+
+#[tokio::test]
+async fn a_running_beacon_applies_changed_consent_and_stops_without_valid_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_of_12(dir.path());
+    let (consent, tokens) = (dir.path().join("c.wcon"), dir.path().join("t.json"));
+    write_registry(&consent, 1..=12);
+    fs::write(&tokens, r#"{"token": "GRU"}"#).unwrap();
+    let paths = [consent.to_str().unwrap(), tokens.to_str().unwrap()];
+    let args = ["--duo-registry", paths[0], "--duo-tokens", paths[1]];
+    let server = serve(&store, &args).await;
+    assert_eq!(counts(&server).await, (12.into(), 7.into(), 24.into()));
+    write_registry(&consent, 2..=12);
+    assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
+
+    let good = fs::read(&consent).unwrap();
+    let variant = "g_variants?referenceName=chr1&start=1000&referenceBases=A&alternateBases=G";
+    for break_files in [
+        &|| fs::write(&consent, &good[..good.len() - 1]).unwrap(),
+        &|| fs::remove_file(&consent).unwrap(),
+        // A map without tokens would switch the check of tokens off.
+        &|| fs::write(&tokens, "{}").unwrap(),
+        &|| fs::remove_file(&tokens).unwrap(),
+    ] as [&dyn Fn(); 4]
+    {
+        break_files();
+        for path in ["individuals", variant] {
+            assert_eq!(get(&server, path).await["error"]["errorCode"], 503);
+        }
+        assert!(get(&server, "info").await["response"].is_object());
+        fs::write(&consent, &good).unwrap();
+        fs::write(&tokens, r#"{"token": "GRU"}"#).unwrap();
+        assert_eq!(counts(&server).await, (11.into(), 6.into(), 22.into()));
+    }
+    fs::write(&tokens, r#"{"another": "GRU"}"#).unwrap();
+    let refused = get(&server, "individuals").await;
+    assert_eq!(refused["error"]["errorCode"], 403);
+}
+
+#[tokio::test]
+async fn a_running_beacon_knows_a_contig_that_was_added() {
+    for v9 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_of_12(dir.path());
+        if v9 {
+            warptile(&store, "migrate", &["--to-v9"]);
+        }
+        let server = serve(&store, &[]).await;
+        let variant =
+            "g_variants?referenceName=chrNew&start=1000&referenceBases=A&alternateBases=G";
+        for _ in 0..2 {
+            let unknown = get(&server, variant).await;
+            assert_eq!(unknown["error"]["errorCode"], 400, "{unknown}");
+        }
+        let vcf = fs::read_to_string(dir.path().join("cohort.vcf")).unwrap();
+        let vcf = vcf.replace("chr1", "chrNew").replace("\tS", "\tN");
+        let input = dir.path().join("new.vcf");
+        fs::write(&input, vcf).unwrap();
+        warptile(&store, "ingest", &["--input", input.to_str().unwrap()]);
+        let known = get(&server, variant).await;
+        assert_eq!(known["responseSummary"]["exists"], true, "{v9}: {known}");
     }
 }

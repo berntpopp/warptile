@@ -49,7 +49,7 @@ pub struct BeaconService {
     config: BeaconConfig,
     coord_digest: CoordSystemDigest,
     readonly_keyring: Option<Arc<ReadOnlyStripeKeyring>>,
-    lazy_cache: LazyBeaconCache,
+    lazy_cache: Arc<LazyBeaconCache>,
 }
 
 impl std::fmt::Debug for BeaconService {
@@ -76,7 +76,7 @@ impl BeaconService {
             .unwrap_or(&config.assembly_id)
             .to_owned();
         let coord_digest = CoordSystemDigest::from_descriptor(&asm);
-        let lazy_cache = LazyBeaconCache::new(Arc::clone(&engine));
+        let lazy_cache = Arc::new(LazyBeaconCache::new(Arc::clone(&engine)));
         Self {
             engine,
             config,
@@ -84,6 +84,24 @@ impl BeaconService {
             readonly_keyring,
             lazy_cache,
         }
+    }
+
+    /// The same store with another configuration. Both share the cached windows.
+    #[must_use]
+    pub fn with_config(&self, config: BeaconConfig) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            config,
+            coord_digest: self.coord_digest,
+            readonly_keyring: self.readonly_keyring.clone(),
+            lazy_cache: Arc::clone(&self.lazy_cache),
+        }
+    }
+
+    /// The configuration, with the consent rules that are applied.
+    #[must_use]
+    pub const fn config(&self) -> &BeaconConfig {
+        &self.config
     }
 
     /// Number of lazily hydrated V9 single-window engines currently cached in RAM.

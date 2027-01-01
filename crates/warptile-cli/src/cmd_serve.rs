@@ -7,7 +7,7 @@
 //! cloud stores, and `< 50 ms` Axis-3 `AN` queries.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::sync::Arc;
@@ -18,21 +18,23 @@ use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use warptile_catalog::{
-    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, DiskCacheConfig,
-    EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
+    BeaconConfig, BeaconGranularity, BeaconHttpResponse, BeaconService, BeaconVariantQuery,
+    DiskCacheConfig, EngineConfig, StoreUri, StoreUriOptions, WarptileEngine,
 };
-use warptile_core::duo::{AccessRequest, ConsentRegistry};
 use warptile_core::vrs::{grch38_refget_accession, is_grch38_assembly, refget_accession};
 use warptile_core::{CoreError, ParIntervals, assembly_names};
 use warptile_io::canonical_human_contig_id;
 
 #[path = "cmd_serve_http.rs"]
 mod http;
+#[path = "cmd_serve_live.rs"]
+mod live;
 
 use self::http::{
     find_subslice, http_err, parse_granularity, parse_query_params, parse_variant_query_body,
     parse_variant_query_params, write_http_json,
 };
+use self::live::{LiveBeacon, load_consent};
 use crate::args_serve::{BeaconGranularityArg, ServeArgs};
 use crate::store_open::open_store_for_query;
 
@@ -64,7 +66,6 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
     let (engine, store_contigs) = open_beacon_engine(args, &uri).await?;
 
     let assembly = resolve_beacon_assembly(engine.coord_system(), args.assembly.as_deref())?;
-    let is_grch38 = is_grch38_assembly(&assembly);
     let mut cfg = BeaconConfig::default_human(&assembly);
     cfg.beacon_id.clone_from(&args.beacon_id);
     cfg.name.clone_from(&args.name);
@@ -75,39 +76,15 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
         BeaconGranularityArg::Aggregated => BeaconGranularity::Aggregated,
     };
 
-    for (id, name) in store_contigs {
-        let acc = is_grch38
-            .then(|| grch38_refget_accession(&name).map(str::to_owned))
-            .flatten();
-        cfg.contigs.insert(name, (id, acc));
-    }
+    add_contigs(&mut cfg, store_contigs);
     if let Some(ref fasta_path) = args.reference {
         load_reference_fasta_into_config(fasta_path, &mut cfg)?;
         let state_root = args.access.local_state_root()?;
         crate::cmd_ingest::verify_reference_seqcol_file(&state_root, fasta_path)?;
     }
-    if let Some(ref duo_path) = args.duo_registry {
-        let raw = fs::read(duo_path).map_err(|e| {
-            CoreError::Storage(format!("read DUO registry {}: {e}", duo_path.display()))
-        })?;
-        let reg = if raw.starts_with(&warptile_core::duo::MAGIC_CONSENT_V1) {
-            ConsentRegistry::decode_wire(&raw)?
-        } else {
-            ConsentRegistry::from_json_slice(&raw)?
-        };
-        cfg.consent_registry = Some(reg);
-    }
-    if let Some(ref tokens_path) = args.duo_tokens {
-        let tokens = load_duo_tokens(tokens_path)?;
-        if tokens.is_empty() && cfg.consent_registry.is_some() {
-            return Err(CoreError::Codec(
-                "--duo-tokens map cannot be empty when --duo-registry is enabled".to_owned(),
-            ));
-        }
-        cfg.bearer_tokens = tokens;
-    }
-
-    let service = Arc::new(BeaconService::new(Arc::new(engine), cfg, None));
+    // Fails here if a file is broken. Later such a file stops the answers, see `LiveBeacon`.
+    load_consent(args, &mut cfg)?;
+    let beacon = Arc::new(LiveBeacon::new(args.clone(), uri, Arc::new(engine), cfg));
     let listener = TcpListener::bind(&args.bind)
         .await
         .map_err(|e| CoreError::Storage(format!("bind {}: {e}", args.bind)))?;
@@ -116,7 +93,7 @@ pub async fn run_serve(args: &ServeArgs) -> Result<Value, CoreError> {
         .map_err(|e| CoreError::Storage(format!("local_addr: {e}")))?;
     tracing::info!(addr = %local_addr, assembly = %assembly, "warptile Beacon v2 server listening");
 
-    serve_listener(listener, service).await?;
+    serve_listener(listener, beacon).await?;
     Ok(json!({ "status": "stopped", "bind": local_addr.to_string() }))
 }
 
@@ -146,35 +123,6 @@ pub fn resolve_beacon_assembly(
         (None, Some(req)) => Ok(req.to_owned()),
         (None, None) => Ok("GRCh38".to_owned()),
     }
-}
-
-/// Loads bearer token -> DUO [`AccessRequest`] mappings from a JSON object file.
-///
-/// Accepts either full `AccessRequest` JSON objects or compact DUO code strings (`"HMB,IRB"`).
-///
-/// # Errors
-/// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on read or parse failure.
-pub fn load_duo_tokens(path: &Path) -> Result<BTreeMap<String, AccessRequest>, CoreError> {
-    let raw = fs::read(path)
-        .map_err(|e| CoreError::Storage(format!("read DUO tokens {}: {e}", path.display())))?;
-    let obj: BTreeMap<String, Value> = serde_json::from_slice(&raw)
-        .map_err(|e| CoreError::Codec(format!("parse DUO tokens JSON: {e}")))?;
-    let mut out = BTreeMap::new();
-    for (token, val) in obj {
-        if token.trim().is_empty() {
-            return Err(CoreError::Codec(
-                "DUO bearer token key cannot be empty".to_owned(),
-            ));
-        }
-        let req = match val {
-            Value::String(s) => AccessRequest::from_duo_codes(&s)?,
-            other => serde_json::from_value::<AccessRequest>(other).map_err(|e| {
-                CoreError::Codec(format!("invalid AccessRequest in DUO tokens: {e}"))
-            })?,
-        };
-        out.insert(token, req);
-    }
-    Ok(out)
 }
 
 /// Loads reference FASTA sequences to compute authentic Refget `SQ.*` digests and enable exact
@@ -286,7 +234,7 @@ fn is_structural_variant_type(vt: &str) -> bool {
 /// Never returns under normal operation unless the runtime shuts down.
 pub async fn serve_listener(
     listener: TcpListener,
-    service: Arc<BeaconService>,
+    beacon: Arc<LiveBeacon>,
 ) -> Result<(), CoreError> {
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
@@ -302,10 +250,10 @@ pub async fn serve_listener(
                 continue;
             }
         };
-        let svc = Arc::clone(&service);
+        let beacon = Arc::clone(&beacon);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, svc).await {
+            if let Err(e) = handle_connection(stream, beacon).await {
                 tracing::debug!(error = %e, "Beacon connection closed with error");
             }
         });
@@ -322,7 +270,7 @@ pub async fn serve_listener(
 )]
 pub async fn handle_connection(
     mut stream: TcpStream,
-    service: Arc<BeaconService>,
+    beacon: Arc<LiveBeacon>,
 ) -> Result<(), CoreError> {
     let deadline = tokio::time::Instant::now() + CONNECTION_IO_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
@@ -342,7 +290,7 @@ pub async fn handle_connection(
                 deadline,
                 413,
                 &json!({
-                    "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
+                    "meta": {"beaconId": beacon.current().0.beacon_id(), "apiVersion": "v2.0.0"},
                     "error": {"errorCode": 413, "errorMessage": "request body too large"}
                 }),
                 0,
@@ -383,7 +331,7 @@ pub async fn handle_connection(
             deadline,
             413,
             &json!({
-                "meta": {"beaconId": service.beacon_id(), "apiVersion": "v2.0.0"},
+                "meta": {"beaconId": beacon.current().0.beacon_id(), "apiVersion": "v2.0.0"},
                 "error": {"errorCode": 413, "errorMessage": "request body too large"}
             }),
             0,
@@ -420,7 +368,7 @@ pub async fn handle_connection(
     let params = parse_query_params(query_str);
 
     let resp = dispatch_http(
-        &service, method, path, &params, body_bytes, bearer, header_duo,
+        &beacon, method, path, &params, body_bytes, bearer, header_duo,
     )
     .await;
     write_http_json(
@@ -431,6 +379,20 @@ pub async fn handle_connection(
         resp.latency_us,
     )
     .await
+}
+
+/// Adds the `contigs` of a store, except those that `cfg` has with the same number.
+fn add_contigs(cfg: &mut BeaconConfig, contigs: Vec<(warptile_core::ContigId, String)>) {
+    let is_grch38 = is_grch38_assembly(&cfg.assembly_id);
+    for (id, name) in contigs {
+        if cfg.contigs.get(&name).is_some_and(|known| known.0 == id) {
+            continue;
+        }
+        let acc = is_grch38
+            .then(|| grch38_refget_accession(&name).map(str::to_owned))
+            .flatten();
+        cfg.contigs.insert(name, (id, acc));
+    }
 }
 
 /// Opens the Beacon v2 engine using V9 `lazy_directory: true` (0 L1 shard GETs on startup, `< 10 ms`
@@ -502,8 +464,29 @@ async fn beacon_contigs(
         .collect())
 }
 
-async fn dispatch_http(
+/// Answers `query`, also on a contig that was added to the store since the start.
+async fn query_variant(
+    beacon: &LiveBeacon,
     service: &BeaconService,
+    query: &BeaconVariantQuery,
+    bearer: Option<&str>,
+) -> BeaconHttpResponse {
+    let answer = service.handle_g_variants_async(query, bearer).await;
+    // The service checks the token first, so nobody without one gets further.
+    if answer.status != 400 || service.config().contigs.contains_key(&query.reference_name) {
+        return answer;
+    }
+    match Box::pin(beacon.with_contig(&query.reference_name)).await {
+        Ok(service) => service.handle_g_variants_async(query, bearer).await,
+        Err(e) => {
+            tracing::error!(error = %e, "Beacon could not read the contigs of the store again");
+            http_err(service.beacon_id(), 500, "internal query error")
+        }
+    }
+}
+
+async fn dispatch_http(
+    beacon: &LiveBeacon,
     method: &str,
     path: &str,
     params: &BTreeMap<String, String>,
@@ -511,6 +494,14 @@ async fn dispatch_http(
     bearer: Option<&str>,
     header_duo: Option<&str>,
 ) -> BeaconHttpResponse {
+    let (service, has_consent) = beacon.current();
+    if !has_consent && matches!(path, "/api/individuals" | "/api/g_variants") {
+        return http_err(
+            service.beacon_id(),
+            503,
+            "the consent files of this Beacon cannot be read",
+        );
+    }
     match (method, path) {
         ("GET", "/healthz") => BeaconHttpResponse {
             status: 200,
@@ -558,7 +549,7 @@ async fn dispatch_http(
                 );
             }
             match parse_variant_query_params(params, header_duo) {
-                Ok(q) => service.handle_g_variants_async(&q, bearer).await,
+                Ok(q) => query_variant(beacon, &service, &q, bearer).await,
                 Err(msg) => http_err(service.beacon_id(), 400, &msg),
             }
         }
@@ -582,7 +573,7 @@ async fn dispatch_http(
                 }
             }
             match parse_variant_query_body(body, header_duo) {
-                Ok(q) => service.handle_g_variants_async(&q, bearer).await,
+                Ok(q) => query_variant(beacon, &service, &q, bearer).await,
                 Err(msg) => http_err(service.beacon_id(), 400, &msg),
             }
         }
