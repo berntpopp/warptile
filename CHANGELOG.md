@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Smaller stores from per-chromosome files of one cohort**: they become tiles at once instead of a
   log, with less memory. For an older store,
   `warptile compact --stripe 0 --force` and `warptile cleanup` do the same.
+- **Faster import of cohorts from stdin and URLs**: more than 16 samples are imported all at once, as from a
+  file.
 - **CI builds once per profile**: `lint`, `test-libs`, `test-cli` and `release` replace eleven jobs that
   mostly compiled the same crates again. `release` (release-mode tests, `gs://` fault injection, Python
   wheel) runs on pushes to `main` and on demand, no longer on pull requests; `make release-check` runs

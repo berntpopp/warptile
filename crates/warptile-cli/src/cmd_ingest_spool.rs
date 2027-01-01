@@ -11,9 +11,7 @@ use warptile_catalog::{
 use warptile_core::{
     CoreError, EnvelopeCryptor, SexKaryotype, StorageProfile, SubjectStripeId, WindowId,
 };
-use warptile_io::{
-    IngestedCallset, SpooledCallsets, StreamingBulkConfig, into_callset_submission, is_stdin_path,
-};
+use warptile_io::{IngestedCallset, SpooledCallsets, StreamingBulkConfig, into_callset_submission};
 
 use super::{
     MAX_WAITING_BYTES, MAX_WAVE_RECORDS, ResolvedIngestParams, callset_batch, callset_receipt,
@@ -186,15 +184,12 @@ pub(super) fn build_bulk_stream_cfg(
     storage_profile: StorageProfile,
     list_id: Option<u64>,
 ) -> Result<(usize, StreamingBulkConfig), CoreError> {
-    let sample_count = if is_stdin_path(input_path) {
-        1
-    } else {
-        usize::try_from(warptile_io::sample_count(input_path)?).unwrap_or(usize::MAX)
-    };
+    let sample_count =
+        usize::try_from(warptile_io::sample_count(input_path)?).unwrap_or(usize::MAX);
     let cfg = StreamingBulkConfig {
         chunk_windows: (64_000_usize / sample_count.max(1)).clamp(1, 256),
         storage_profile,
-        columnar: sample_count > 1 && !is_stdin_path(input_path),
+        columnar: sample_count > 1,
         site_list: list_id,
         max_waiting_bytes: MAX_WAITING_BYTES,
         ..StreamingBulkConfig::default()
