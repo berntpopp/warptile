@@ -581,3 +581,38 @@ fn unusable_input_is_refused_without_output() {
         assert!(error.contains(message), "{args:?}: {error}");
     }
 }
+
+#[test]
+fn a_trait_without_variance_left_has_no_result() {
+    let store = Store::new();
+    let age = |i: usize| f64::from(u32::try_from(i * 37 % 61).unwrap());
+    let (mut constant, mut explained) = ("S\ty\n".to_owned(), "S\ty\n".to_owned());
+    let mut covariates = "S\tage\n".to_owned();
+    for i in 0..PEOPLE {
+        let _ = writeln!(constant, "P{i}\t0.3");
+        let _ = writeln!(explained, "P{i}\t{}", 0.7f64.mul_add(age(i), 1.1));
+        let _ = writeln!(covariates, "P{i}\t{}", age(i));
+    }
+    store.write("constant.tsv", &constant);
+    store.write("explained.tsv", &explained);
+    let covariates = store.write("age.tsv", &covariates);
+    let kin = "#IID1\tIID2\tNSNP\tHETHET\tIBS0\tKINSHIP\nP0\tP1\t9\t0.1\t0\t0.25\n";
+    let kin = store.write("kin.tsv", kin);
+    let covariates = ["--covariates", covariates.as_str()];
+    for traits in ["constant.tsv", "explained.tsv"] {
+        for more in [&[][..], &["--related", &kin]] {
+            let args = [&covariates[..], more].concat();
+            for (command, column) in [("gene-test", "BETA"), ("gene-test", "P"), ("gwas", "P")] {
+                let rows = store.table(command, traits, &args);
+                assert_ne!(rows.len(), 0);
+                for row in rows {
+                    assert_eq!(row[column], "NA", "{command} {traits} {more:?}");
+                }
+            }
+        }
+        let args = [&covariates[..], &["--interaction", "age"]].concat();
+        for row in store.table("gwas", traits, &args) {
+            assert_eq!(row["P_GXE"], "NA", "{traits}");
+        }
+    }
+}

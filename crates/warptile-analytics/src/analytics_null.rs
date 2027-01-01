@@ -13,7 +13,8 @@ use fearless_simd::Simd;
 use crate::analytics_blocks::{self, Block, LANES, lanes, with_vectors};
 use crate::analytics_firth::{logistic, softplus};
 use crate::analytics_linalg::{
-    cholesky, dot, inverse_from_factor, quadratic_form, solve_lower, solve_lower_transposed,
+    cholesky, dot, inverse_from_factor, is_explained, quadratic_form, solve_lower,
+    solve_lower_transposed,
 };
 use crate::analytics_orders::Faster;
 use crate::analytics_planes::{Coded, commonest};
@@ -336,7 +337,8 @@ impl Null {
         }
     }
 
-    /// Least squares, with a weight of 1 for everyone. `None` without subjects.
+    /// Least squares, with a weight of 1 for everyone. `None` without subjects. All residuals are 0 if
+    /// the trait [is explained](is_explained).
     pub(crate) fn linear(
         y: &[f64],
         rows: &[f64],
@@ -362,10 +364,16 @@ impl Null {
         let lower = cholesky(&information, (1e-8 * n).max(f64::MIN_POSITIVE))?;
         let coefficients = solve_lower_transposed(&lower, &solve_lower(&lower, &products));
         let mut out = Self::at(coefficients, y, rows, None, taking_part);
-        let subjects = y.iter().zip(&out.eta);
-        let values = subjects.zip(out.residual.iter_mut().zip(&mut out.weight));
+        let fitted = y.iter().zip(&out.eta);
+        let values = fitted.zip(out.residual.iter_mut().zip(&mut out.weight));
         for ((y, eta), (residual, weight)) in values.filter(|((_, eta), _)| !eta.is_nan()) {
             (*residual, *weight) = (y - eta, 1.0);
+        }
+        if is_explained(
+            dot(&out.residual, &out.residual),
+            subjects().map(|(_, y)| *y),
+        ) {
+            out.residual.fill(0.0);
         }
         (out.information, out.lower, out.fitted) = (information, lower, true);
         Some(out)

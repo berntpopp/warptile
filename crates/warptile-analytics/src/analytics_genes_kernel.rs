@@ -266,7 +266,8 @@ impl Fitted<'_> {
         };
         match self.of.kind {
             TraitKind::Quantitative => {
-                let left = null.squares();
+                // Covariates can explain the trait, so that there is nothing to test.
+                let left = Some(null.squares()).filter(|left| *left > 0.0)?;
                 let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }

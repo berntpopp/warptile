@@ -366,7 +366,7 @@ impl Trait {
         self.kind == TraitKind::Quantitative || y > 0.5
     }
 
-    /// Effect of a dosage on a quantitative trait.
+    /// Effect of a dosage on a quantitative trait. `None` if covariates explain the trait.
     pub(crate) fn slope(
         &self,
         null: &Null,
@@ -377,8 +377,8 @@ impl Trait {
         let variance = found.variance()?;
         let subjects = null.precisions().iter().filter(|p| **p > 0.0).count();
         let freedom = usize_to_f64(subjects) - usize_to_f64(self.width) - 1.0;
-        let residuals = StudentT::new(freedom);
-        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), &residuals))
+        let (left, residuals) = (null.squares(), StudentT::new(freedom));
+        (freedom > 0.0 && left > 0.0).then(|| slope_of(variance, found.score, left, &residuals))
     }
 
     /// Whether the traits have the same subjects and covariates.
