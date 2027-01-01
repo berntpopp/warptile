@@ -82,6 +82,8 @@ pub(super) struct Record<'a> {
     pub(super) ref_bases: &'a [u8],
     pub(super) alts: Vec<&'a [u8]>,
     pub(super) end: Option<u32>,
+    /// Length of the symbolic allele.
+    pub(super) svlen: Option<u32>,
     pub(super) counts: Counts,
     pub(super) calls: Option<Calls>,
 }
@@ -485,6 +487,7 @@ impl Layout {
             ref_bases: &first.ref_bases,
             alts,
             end: symbolic_end(first),
+            svlen: symbolic_length(first),
             counts,
             calls,
         })
@@ -493,6 +496,6 @@ impl Layout {
 
 #[path = "cohort_layout.rs"]
 mod layout;
-pub(super) use layout::write_err;
 pub use layout::{call_width, site_batches};
 use layout::{group_sites, joint_phase, pad_calls, site_end, symbolic_end};
+pub(super) use layout::{symbolic_length, write_err};

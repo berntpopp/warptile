@@ -24,6 +24,7 @@ enum Key {
     HomAlt,
     Af,
     End,
+    SvLen,
     Gt,
     Gq,
 }
@@ -36,6 +37,7 @@ const INFO_LINES: &str = "\
 ##INFO=<ID=HOM_ALT,Number=A,Type=Integer,Description=\"Subjects with two copies of the allele\">
 ##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency (AC / AN)\">
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of a symbolic allele\">
+##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length of a symbolic allele\">
 ";
 
 pub(super) fn header_text<'a>(
@@ -135,6 +137,11 @@ pub(super) fn encode_text(record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
     );
     if let Some(end) = record.end {
         let _ = write!(line, ";END={end}");
+    }
+    if let Some(svlen) = record.svlen {
+        // The symbolic allele is the first one, and only a `*` can follow.
+        let others = ",.".repeat(record.alts.len().saturating_sub(1));
+        let _ = write!(line, ";SVLEN={svlen}{others}");
     }
     let mut out = line.into_bytes();
     if let Some(calls) = &record.calls {
@@ -273,7 +280,9 @@ fn write_bcf_shared(
     out.extend_from_slice(&pos.to_le_bytes());
     out.extend_from_slice(&rlen.to_le_bytes());
     out.extend_from_slice(&QUAL_MISSING.to_le_bytes());
-    let n_info = 6_u32.saturating_add(u32::from(record.end.is_some()));
+    let n_info = 6_u32
+        .saturating_add(u32::from(record.end.is_some()))
+        .saturating_add(u32::from(record.svlen.is_some()));
     let n_allele = u16::try_from(record.alts.len().saturating_add(1))
         .map_err(|_| overflow("BCF allele count (u16)"))?;
     out.extend_from_slice(&((u32::from(n_allele) << 16) | n_info).to_le_bytes());
@@ -310,6 +319,14 @@ fn write_bcf_shared(
     out.extend(freqs.iter().flat_map(|f| f.to_le_bytes()));
     if let Some(end) = record.end {
         put_info(out, Key::End, &[u64::from(end)])?;
+    }
+    if let Some(svlen) = record.svlen {
+        put_ints(out, &[Key::SvLen as i32])?;
+        put_descriptor(out, record.alts.len(), BCF_INT32)?;
+        out.extend_from_slice(&count(svlen.into())?.to_le_bytes());
+        for _ in record.alts.iter().skip(1) {
+            out.extend_from_slice(&i32::MIN.to_le_bytes());
+        }
     }
     Ok(())
 }

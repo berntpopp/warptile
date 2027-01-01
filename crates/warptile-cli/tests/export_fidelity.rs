@@ -388,3 +388,51 @@ fn compressed_exports_get_an_index() {
     );
     assert!(status.get("index").is_none());
 }
+
+#[test]
+fn insertions_of_different_lengths_stay_apart_after_an_export() {
+    let store = Store::init(&["--plaintext"]);
+    let text = format!(
+        "{HEADER}##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n\
+         chr1\t500\t.\tT\t<INS>\t.\tPASS\tSVLEN=120\tGT\t0/1\t0/0\n\
+         chr1\t500\t.\tT\t<INS>\t.\tPASS\tSVLEN=900\tGT\t0/0\t1/1\n\
+         chr1\t700\t.\tG\t<DEL>\t.\tPASS\tEND=5000;SVLEN=-4300\tGT\t0/1\t0/0\n"
+    );
+    let vcf = store.write("in.vcf", &text);
+    store.run("ingest", &["--input", &vcf]);
+    let counts = |store: &Store, format: &str| {
+        let out = store.path(&format!("out.{format}"));
+        store.run("export", &["--format", format, "--output", &out]);
+        out
+    };
+    let lengths = |path: &str| {
+        let text = fs::read_to_string(path).unwrap();
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        let info = lines.map(|l| l.split('\t').nth(7).unwrap().to_owned());
+        let value = |info: &str, key: &str| {
+            let mut pairs = info.split(';');
+            let value = pairs.find_map(|kv| kv.strip_prefix(key));
+            value.unwrap_or("none").to_owned()
+        };
+        let mut out: Vec<[String; 2]> = info
+            .map(|i| [value(&i, "SVLEN="), value(&i, "AC=")])
+            .collect();
+        out.sort();
+        out
+    };
+    let expected = [["120", "1"], ["4300", "1"], ["900", "2"]];
+    assert_eq!(lengths(&counts(&store, "vcf")), expected);
+    for format in ["vcf", "bcf"] {
+        let again = Store::init(&["--plaintext"]);
+        again.run("ingest", &["--input", &counts(&store, format)]);
+        assert_eq!(lengths(&counts(&again, "vcf")), expected, "{format}");
+    }
+    // The sites of a region are read from the catalog of a `V9` store, which has no lengths.
+    store.run("migrate", &["--to-v9"]);
+    let out = store.path("region.vcf");
+    let region = ["--format", "vcf", "--regions", "chr1:400-800"];
+    store.run("export", &[&region[..], &["--output", &out]].concat());
+    assert_eq!(lengths(&out), expected);
+}

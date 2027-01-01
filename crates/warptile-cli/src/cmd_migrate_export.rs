@@ -179,26 +179,25 @@ pub(crate) async fn try_run_v9_lazy_region_export(
                 let last = end.saturating_sub(1).max(start);
                 let first_w = WindowId::from_linear_pos(contig, start).0;
                 let last_w = WindowId::from_linear_pos(contig, last).0;
-                for w_idx in first_w.window_idx..=last_w.window_idx {
-                    needed_windows.insert(WindowId {
-                        contig,
-                        window_idx: w_idx,
-                    });
+                for window_idx in first_w.window_idx..=last_w.window_idx {
+                    needed_windows.insert(WindowId { contig, window_idx });
                 }
             }
 
+            let window =
+                |s: &CohortVariantSite| WindowId::from_linear_pos(s.contig, s.pos_0based).0;
             let selected_sites: Option<Vec<CohortVariantSite>> = if is_arrow {
                 root_meta.ensure_alleles_loaded()?;
                 let sites = select_sites(&root_meta, &args.regions, None)?;
-                for s in sites.iter() {
-                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
-                }
+                needed_windows.extend(sites.iter().map(window));
                 None
             } else {
                 let sites = collect_overlapping_walp_sites(&root_engine, &parsed_regions).await?;
-                for s in &sites {
-                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
+                // Only the site index has the lengths of insertions.
+                if sites.iter().any(|s| s.alt_bases.starts_with(b"<INS")) {
+                    return Ok(None);
                 }
+                needed_windows.extend(sites.iter().map(window));
                 Some(sites)
             };
             drop(root_engine);
