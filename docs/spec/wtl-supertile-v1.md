@@ -334,6 +334,10 @@ that carry a record. `WBS4` is `WBS3` in which every sub-block body starts with 
 - `1`: a tagged set of ascending in-block offsets (`0..4096`) follows. At any other offset every subject is
   uncallable (`Band0`), whatever the timeline says.
 
+Ploidy entries and phase runs of such a bulk load also join equal calls of neighbouring lines, across positions
+that are not covered. They say nothing about these, so a writer that adds another callset of the same subject
+cuts them at every position where that callset has evidence and theirs has none.
+
 Writers use `WBS4` only when at least one sub-block is partly covered. Older readers reject the tag.
 
 ### 6.2 `SpanningDeletionPlane` (`WSDP`, `callability_bsi/spanning.rs`)

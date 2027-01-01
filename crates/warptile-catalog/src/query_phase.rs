@@ -12,7 +12,8 @@ use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_core::{CoreError, ModalitySlot, OneCopy, WindowId};
 use warptile_stripe::ModalitySection;
 
-use crate::facts::{CallFact, Fact, PhaseKind, is_explicit_star};
+use crate::facts::{CallFact, Fact, PhaseFact, PhaseKind, is_explicit_star};
+use crate::facts_phase::without_overlaps;
 use crate::query_bits::Bits;
 use crate::query_eval::{AlleleDose, LocusState, ModEvidence};
 
@@ -195,19 +196,22 @@ impl EntryPhase {
             }
         }
         let facts = hot.map_or(&[][..], |(_, facts)| facts);
+        let mut seen: Vec<PhaseFact> = Vec::new();
         for fact in facts.iter().filter(|f| f.modality() == modality) {
             let local = u32::from(fact.subject().local_id().0);
             match fact {
-                Fact::Phase(p) => {
-                    let sets = runs.entry(p.kind).or_default();
-                    let span = (p.start_0based, p.end_0based_excl);
-                    sets.entry(span).or_default().add(local);
-                }
+                Fact::Phase(p) => seen.push(*p),
                 Fact::Star(s) if s.written_first && is_explicit_star(s) => {
                     star_first.entry(s.start_0based).or_default().add(local);
                 }
                 _ => {}
             }
+        }
+        for p in without_overlaps(seen) {
+            let sets = runs.entry(p.kind).or_default();
+            let span = (p.start_0based, p.end_0based_excl);
+            let local = u32::from(p.subject.local_id().0);
+            sets.entry(span).or_default().add(local);
         }
         let mut sweep = |kind| SetSweep::new(words, runs.remove(&kind).unwrap_or_default());
         Ok(Self {

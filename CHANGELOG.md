@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Half calls after `--bulk-load`**: equal half calls or haploid calls of neighbouring lines (`0/.` at 100
+  and at 300) also applied to what another file of the same person said between them: `1/0` at 200 read
+  `1/.`, `1/1` read `./1`, and `AN` and `AC` were too low. They now count at the lines of their file only.
+  Files of two callers with single copies at the same place could also be exported with `1` for `./1`, or
+  `0` for `0/.`, until the next compaction.
 - **CNV callsets (`sv-rd`, `sv-sr`) beside an exome (`srs-wes`) of the same person**: each of them can now be replaced,
   deleted, set aside and exchanged alone in `clinical-dual` and `biobank-dual` stores, also in existing ones. In
   `locus-bcf` and `locus-gt` stores this is still refused, and the message names the way out.

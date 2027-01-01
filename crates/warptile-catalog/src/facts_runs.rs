@@ -18,6 +18,7 @@ use warptile_core::{
 };
 
 use crate::facts::{BandFact, Fact, SlotKind, WindowFact};
+use crate::facts_joined::{exact_lines, lines_apart, replace_counts, replace_list};
 
 /// Positions `[start, end)` at which every run of `modality` in the same stripe and window counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,6 +72,10 @@ impl CoverIndex {
         self.0.get(&modality).is_some_and(|c| c.contains(pos))
     }
 
+    pub(crate) fn covered(&self, modality: ModalitySlot) -> Option<&Bitmap> {
+        self.0.get(&modality)
+    }
+
     /// First positions of all covered and uncovered stretches.
     pub(crate) fn changes(&self) -> impl Iterator<Item = u32> {
         self.0.values().flat_map(borders)
@@ -98,7 +103,7 @@ pub(crate) fn borders(set: &Bitmap) -> impl Iterator<Item = u32> {
 }
 
 /// Splits `run` into its maximal intervals inside `positions`.
-fn pieces(run: &BandFact, positions: &Bitmap) -> Vec<BandFact> {
+pub(crate) fn pieces(run: &BandFact, positions: &Bitmap) -> Vec<BandFact> {
     let mut out: Vec<BandFact> = Vec::new();
     let mut cursor = positions.cursor();
     cursor.reset_at_or_after(run.start_0based);
@@ -119,7 +124,7 @@ fn pieces(run: &BandFact, positions: &Bitmap) -> Vec<BandFact> {
 }
 
 /// Removes `holes` from `run`.
-fn cut(run: &BandFact, holes: &Bitmap) -> Vec<BandFact> {
+pub(crate) fn cut(run: &BandFact, holes: &Bitmap) -> Vec<BandFact> {
     let mut out = Vec::new();
     let mut start = run.start_0based;
     for hole in pieces(run, holes) {
@@ -150,6 +155,8 @@ pub(crate) fn expand_runs(
     if edited.is_empty() {
         return;
     }
+    let lines = exact_lines(counts.keys(), edited);
+    replace_counts(counts, lines);
     let index = CoverIndex::new(counts.keys());
     let runs: Vec<BandFact> = counts
         .keys()
@@ -174,6 +181,7 @@ pub(crate) fn expand_run_list(
     if edited.is_empty() {
         return;
     }
+    let lines = exact_lines(facts.iter(), edited);
     let index = CoverIndex::new(facts.iter());
     let mut exact = Vec::new();
     facts.retain(|fact| match fact {
@@ -184,6 +192,7 @@ pub(crate) fn expand_run_list(
         _ => true,
     });
     if !exact.is_empty() {
+        replace_list(facts, lines);
         facts.append(&mut exact);
         facts.sort_unstable();
         facts.dedup();
@@ -198,6 +207,7 @@ pub(crate) fn exact_slot_facts(
     slot: SlotKind,
 ) -> Vec<Fact> {
     let index = CoverIndex::new(counts.keys());
+    let lines = exact_lines(counts.keys(), &BTreeSet::from([(subject, modality)]));
     let mut out = Vec::new();
     for (fact, _) in counts.iter().filter(|(f, count)| {
         **count > 0 && f.subject() == subject && f.modality() == modality && f.slot() == slot
@@ -208,12 +218,17 @@ pub(crate) fn exact_slot_facts(
             _ => out.push(*fact),
         }
     }
+    replace_list(&mut out, lines);
     out
 }
 
 /// Prepares `added` for merging into `base`: runs of either side must not gain the positions that
-/// only the other side covers.
+/// only the other side covers, nor may joined lines of a subject apply to lines of the other side.
 pub(crate) fn separate_covers(base: &mut BTreeMap<Fact, i64>, added: &mut Vec<Fact>) {
+    let of_base = lines_apart(base.keys(), added.iter());
+    let of_added = lines_apart(added.iter(), base.keys());
+    replace_counts(base, of_base);
+    replace_list(added, of_added);
     let base_cover = CoverIndex::new(base.keys());
     let added_cover = CoverIndex::new(added.iter());
     for modality in ModalitySlot::ALL {

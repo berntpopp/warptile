@@ -6,6 +6,7 @@ use warptile_core::{GlobalSubjectId, ModalitySlot, WindowId};
 
 use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, SlotKind};
+use crate::facts_joined::{lines_apart, replace_counts, replace_list};
 use crate::facts_runs::{expand_run_list, expand_runs};
 use crate::memwal::WalEntry;
 
@@ -45,6 +46,8 @@ pub(crate) fn fold_facts<'a>(
         deltas.retain_mut(|(fact, _)| fact.drop_order());
     }
     expand_run_list(&mut base, &edited_slots(&deltas));
+    let apart = lines_apart(base.iter(), deltas.iter().map(|(fact, _)| fact));
+    replace_list(&mut base, apart);
     let mut signed: Vec<(Fact, i64)> = base.into_iter().map(|f| (f, 1)).collect();
     signed.extend(deltas);
     signed.sort_unstable_by_key(|&(fact, _)| fact);
@@ -63,6 +66,8 @@ pub(crate) fn apply_wal<'a>(
 ) {
     let deltas = window_deltas(window, wal);
     expand_runs(counts, &edited_slots(&deltas));
+    let apart = lines_apart(counts.keys(), deltas.iter().map(|(fact, _)| fact));
+    replace_counts(counts, apart);
     for (fact, sign) in deltas {
         apply_fact_delta(counts, fact, sign);
     }

@@ -28,6 +28,7 @@ use crate::facts::{
     CallFact, Fact, SlotKind, allele_graph_snarl_node, allele_linear_locus, copies_to_exception,
     graph_snarl_window_pos, is_explicit_star,
 };
+use crate::facts_phase::without_overlaps;
 use crate::facts_star::{StarFact, star_ploidy_entries};
 use crate::model::{AllelePlane, PlaneEntry};
 use crate::tile_assembled::AssembledTile;
@@ -285,6 +286,7 @@ pub(crate) fn assemble_tile(
     // Single pass over `live`: register alleles/surrogates, route germline facts directly into
     // per-modality buckets, and collect somatic calls.
     let mut last_call: Option<(AlleleUid, u32)> = None;
+    let mut phases = Vec::new();
     for fact in live {
         match *fact {
             Fact::Call(ref c) => {
@@ -396,16 +398,7 @@ pub(crate) fn assemble_tile(
                     bucket.covered.add_range(c.start_0based..c.end_0based_excl);
                 }
             }
-            Fact::Phase(p) => {
-                if let Some(kind) = p.kind.stored()
-                    && let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8()))
-                {
-                    let local = p.subject.local_id().0;
-                    bucket.active.add(local);
-                    let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
-                    bucket.phase.runs.entry(run).or_default().0.push(local);
-                }
-            }
+            Fact::Phase(p) => phases.push(p),
             Fact::Own(own) => {
                 let pos = allele_window_pos(window, &own.allele_uid)?;
                 let a_idx = builder.add_allele(own.allele_uid, pos)?;
@@ -428,6 +421,17 @@ pub(crate) fn assemble_tile(
                     });
                 }
             }
+        }
+    }
+
+    for p in without_overlaps(phases) {
+        if let Some(kind) = p.kind.stored()
+            && let Some(bucket) = buckets.get_mut(usize::from(p.modality.as_u8()))
+        {
+            let local = p.subject.local_id().0;
+            bucket.active.add(local);
+            let run = (kind, offset(p.start_0based), offset(p.end_0based_excl));
+            bucket.phase.runs.entry(run).or_default().0.push(local);
         }
     }
 
