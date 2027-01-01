@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   significant p-values for a quantitative trait that is constant or fully explained by the covariates. These are now `NA`.
 - **`meth assoc`** tested sites at which all people have the same methylation, which gave false p-values and a
   too high `lambda_gc`. It skips them.
+- **Fisher's exact test** of `meth query` and `qc --group-by`: p-values could be too low with thousands of
+  reads or people, because equally likely tables were left out.
 
 ### Changed
 

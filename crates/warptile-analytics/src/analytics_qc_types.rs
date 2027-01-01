@@ -11,6 +11,7 @@ use warptile_core::{AlleleUid, ContigId, GlobalSubjectId, ModalitySlot, WindowId
 use crate::analytics_depth::DepthFilter;
 use crate::analytics_kinship::list;
 use crate::analytics_kinship_tile::{Block, Dense, PairCounts, SUBJECTS_PER_BLOCK};
+use crate::analytics_stats::fisher_exact_two_sided;
 use crate::analytics_stats_count::types::{
     GT_ABSENT, GT_DOSAGE_MASK, GT_HAPLOID, GT_MISSING, GT_STAR,
 };
@@ -245,57 +246,7 @@ pub struct QcReport {
 /// Exact two-sided Fisher's exact test p-value for a 2×2 contingency table `[[a, b], [c, d]]`.
 #[must_use]
 pub fn fisher_exact_2x2(a: u64, b: u64, c: u64, d: u64) -> f64 {
-    let r1 = a.saturating_add(b);
-    let r2 = c.saturating_add(d);
-    let c1 = a.saturating_add(c);
-    let c2 = b.saturating_add(d);
-    let total = r1.saturating_add(r2);
-    if r1 == 0 || r2 == 0 || c1 == 0 || c2 == 0 {
-        return 1.0;
-    }
-    let ln_denom = ln_choose(total, c1);
-    let ln_p_obs = ln_choose(r1, a) + ln_choose(r2, c1.saturating_sub(a)) - ln_denom;
-    let lo = c1.saturating_sub(r2);
-    let hi = r1.min(c1);
-    let mut sum = 0.0_f64;
-    for x in lo..=hi {
-        let lp = ln_choose(r1, x) + ln_choose(r2, c1.saturating_sub(x)) - ln_denom;
-        if lp <= ln_p_obs + 1e-12 {
-            sum += lp.exp();
-        }
-    }
-    sum.min(1.0)
-}
-
-fn ln_choose(n: u64, k: u64) -> f64 {
-    if k == 0 || k >= n {
-        return 0.0;
-    }
-    ln_gamma_u64(n.saturating_add(1))
-        - ln_gamma_u64(k.saturating_add(1))
-        - ln_gamma_u64(n.saturating_sub(k).saturating_add(1))
-}
-
-fn ln_gamma_u64(n: u64) -> f64 {
-    // Lanczos approximation (g = 7, 9 coefficients), accurate to ~1e-15 for all positive integers.
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let z = f64_u64(n) - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        x += c / (z + f64::from(u32::try_from(i).unwrap_or(u32::MAX)));
-    }
-    let t = z + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+    fisher_exact_two_sided([a, b], [c, d])
 }
 
 /// Classifies a single-base substitution into transition (`Some(true)`), transversion
