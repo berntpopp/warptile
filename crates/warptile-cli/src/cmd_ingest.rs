@@ -211,7 +211,7 @@ pub(crate) fn verify_seqcol(
     }
 }
 
-/// Call it after the commit: a failed import with the wrong FASTA must not lock out the right one.
+/// Call it after the commit, so that a failed import records nothing. After a kill the next one does.
 pub(crate) fn record_seqcol(
     meta: &StoreMeta,
     seqcol: Option<SeqColMetadata>,
