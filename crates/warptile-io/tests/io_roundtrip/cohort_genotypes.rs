@@ -81,6 +81,7 @@ fn text_rows_match_the_cells() {
     let options = CohortVcfOptions {
         format: CohortVcfFormat::Vcf,
         genotypes: true,
+        split_alleles: false,
         quality: true,
     };
     let mut writer = CohortVcfWriter::create(
@@ -151,6 +152,7 @@ fn bcf_marks_the_first_allele_as_phased_like_htslib() {
     let options = CohortVcfOptions {
         format: CohortVcfFormat::Bcf,
         genotypes: true,
+        split_alleles: false,
         quality: false,
     };
     let par = ParIntervals::grch38();

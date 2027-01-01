@@ -235,7 +235,8 @@ using the loaded FASTA and stored symbolic span (assumes exact breakpoints; filt
 `.vcf.gz` automatically writes `.tbi` (`.csi` beyond `512 Mb`) and `.bcf` writes `.csi`; control
 this with `--write-index auto|tbi|csi|none` or `--no-index`. Output files are replaced atomically
 only on success. Cohort `vcf`/`bcf` exports write `GT` (and carrier `GQ`, no `DP`) over selected
-`--samples`.
+`--samples`. Alleles that share `POS` and `REF` become one record where the genotypes of these samples
+allow it, so the records can differ between two selections; `--split-alleles` writes one per allele.
 
 | Detail | `vcf`, `bcf`, `vcz` | `pgen` |
 | --- | --- | --- |

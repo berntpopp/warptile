@@ -5,6 +5,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `warptile export --split-alleles` writes one `vcf`/`bcf` record per allele. Without it, which alleles
+  share a record depends on the chosen samples.
+
 ### Fixed
 
 - **Large deletions in regions (#86)**: `in_bed(...)`, `--regions` and `--bed`

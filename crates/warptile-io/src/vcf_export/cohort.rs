@@ -47,6 +47,8 @@ pub struct CohortVcfOptions {
     pub format: CohortVcfFormat,
     /// Write `FORMAT` columns; otherwise one summary row per allele without samples.
     pub genotypes: bool,
+    /// Write every allele as a record of its own, instead of joining those that share `POS` and `REF`.
+    pub split_alleles: bool,
     /// Write `FORMAT/GQ` for carriers (`false` when the store has no genotype qualities).
     pub quality: bool,
 }
@@ -194,7 +196,8 @@ impl<W: Write> CohortVcfWriter<W> {
 
     /// Writes consecutive sites with their genotype rows (`rows[i][column]` for `sites[i]`).
     ///
-    /// With genotypes enabled, sites sharing `(contig, POS, REF)` become one multi-allelic record,
+    /// With genotypes enabled and alleles not split, sites sharing `(contig, POS, REF)` become one
+    /// multi-allelic record,
     /// so a caller must not split such a run over two calls.
     ///
     /// # Errors
@@ -302,7 +305,7 @@ impl Layout {
         sites: &[CohortVariantSite],
         rows: &[Vec<GenotypeCell>],
     ) -> Result<Vec<(usize, EncodedRecords)>, CoreError> {
-        let groups = if self.options.genotypes {
+        let groups = if self.options.genotypes && !self.options.split_alleles {
             group_sites(sites)
         } else {
             (0..sites.len()).map(|i| vec![i]).collect()

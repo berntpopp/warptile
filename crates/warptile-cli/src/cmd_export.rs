@@ -133,6 +133,7 @@ fn check_options(args: &ExportArgs) -> Result<(), CoreError> {
     let ignored = [
         ("--callset-id", args.callset_id.is_some(), vcf || arrow),
         ("--sites-only", args.sites_only, vcf),
+        ("--split-alleles", args.split_alleles, vcf),
         ("--no-index", args.no_index, vcf),
         ("--write-index", args.write_index.is_some(), vcf),
         ("--samples", !args.samples.is_empty(), !arrow && !vrs),
@@ -378,6 +379,7 @@ fn write_cohort(
     let options = CohortVcfOptions {
         format: vcf_format(args),
         genotypes: !args.sites_only,
+        split_alleles: args.split_alleles,
         // GT-only stores hold a constant placeholder instead of a genotype quality.
         quality: !engine.storage_profile().is_gt_only(),
     };

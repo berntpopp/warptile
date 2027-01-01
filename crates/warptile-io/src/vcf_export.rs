@@ -452,6 +452,7 @@ fn export_cohort_summary<W: Write>(
     let options = CohortVcfOptions {
         format,
         genotypes: false,
+        split_alleles: false,
         quality: false,
     };
     let par = engine.par_intervals().clone();

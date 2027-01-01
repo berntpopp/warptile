@@ -219,6 +219,40 @@ fn sites_only_samples_and_regions_filters() {
 }
 
 #[test]
+fn split_alleles_have_the_same_records_for_any_samples() {
+    let store = store_with_records(&[]);
+    let out = store.path("split.vcf");
+    let records = |more: &[&str]| {
+        let mut args = vec!["--format", "vcf", "--output", &out];
+        args.extend_from_slice(more);
+        store.run("export", &args);
+        rows(&fs::read_to_string(&out).unwrap())
+    };
+    let all = records(&["--split-alleles"]);
+    assert_eq!(all.len(), 5);
+    // The source has T,G here: A is 1/2, B 0/2 and C 0/1. `bcftools norm -m -any` splits them alike.
+    for (alt, gts) in [("T", ["1/0", "0/0", "0/1"]), ("G", ["0/1", "0/1", "0/0"])] {
+        let row = all.iter().find(|r| r.1 == "200" && r.3 == alt).unwrap();
+        assert_eq!(row.5, gts, "{alt}");
+    }
+    let alleles = |more: &[&str]| -> Vec<_> {
+        let rows = records(more).into_iter();
+        rows.map(|r| (r.1, r.2, r.3)).collect()
+    };
+    let expected = alleles(&["--split-alleles"]);
+    for samples in ["A", "B,C", "C"] {
+        let some = alleles(&["--split-alleles", "--samples", samples]);
+        assert_eq!(some, expected, "{samples}");
+    }
+    assert_eq!(records(&[]).len(), 4);
+    let err = store.fail(
+        "export",
+        &["--format", "pgen", "--output", &out, "--split-alleles"],
+    );
+    assert!(err.contains("--split-alleles"), "{err}");
+}
+
+#[test]
 fn deleted_callsets_leave_the_cohort() {
     let store = store_with_records(&[]);
     store.run("delete", &["--callset-id", "1"]);
