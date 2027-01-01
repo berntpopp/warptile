@@ -30,7 +30,7 @@ use crate::sample_lookup::SampleLookup;
 use crate::selection::{SelectedAlleles, Tested, chosen_samples};
 use crate::store_meta::StoreMeta;
 use crate::subject_table::is_missing;
-use crate::summary_tsv::frequency_text;
+use crate::summary_tsv::decimal_text;
 
 /// Executes single-pass `warptile qc`.
 ///
@@ -419,7 +419,7 @@ fn format_site_qc_tsv(
             u64::from(site.pos_0based) + 1,
             site.ac,
             site.an,
-            frequency_text(site.af),
+            decimal_text(site.af),
             site.n_called,
             site.n_missing,
             site.call_rate,

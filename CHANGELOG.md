@@ -98,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Symbolic alleles with `END` before `POS`**: `ingest` warns and names the first line. They are still stored, with the length
   of `SVLEN` or `REF`.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
+- **Small effects**: `gene-test`, `meta-gene`, `gwas --interaction` and `meth assoc` wrote effects and standard errors
+  with six decimals, so that those on a trait in small units became `0.000000`. They now have at least six
+  significant digits.
 
 ### Changed
 

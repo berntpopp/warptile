@@ -616,3 +616,34 @@ fn a_trait_without_variance_left_has_no_result() {
         }
     }
 }
+
+#[test]
+fn effects_on_traits_in_small_units_keep_their_digits() {
+    let store = Store::new();
+    let mut covariates = "S\tage\n".to_owned();
+    for i in 0..PEOPLE {
+        let _ = writeln!(covariates, "P{i}\t{}", i * 37 % 61);
+    }
+    let covariates = store.write("age.tsv", &covariates);
+    let values = fs::read_to_string(store.path("value.tsv")).unwrap();
+    let (header, values) = values.split_once('\n').unwrap();
+    let small = values.trim_end().replace('\n', "e-9\n");
+    store.write("small.tsv", &format!("{header}\n{small}e-9\n"));
+    let gxe = ["--covariates", covariates.as_str(), "--interaction", "age"];
+    for (command, args, columns) in [
+        ("gene-test", &[][..], &["BETA", "SE"][..]),
+        ("gwas", &gxe, &["BETA_G", "SE_G", "BETA_GXE", "SE_GXE"]),
+    ] {
+        let [large, small] = ["value.tsv", "small.tsv"].map(|t| store.table(command, t, args));
+        let rows = large.iter().zip(&small);
+        for (large, small) in rows.filter(|(l, _)| l[columns[0]] != "NA") {
+            for column in columns {
+                let ratio = number(small, column) / number(large, column);
+                assert!(
+                    (ratio * 1e9 - 1.0).abs() < 2e-5,
+                    "{command} {column} {ratio}"
+                );
+            }
+        }
+    }
+}

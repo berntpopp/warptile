@@ -43,7 +43,7 @@ use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write};
-use crate::summary_tsv::frequency_text;
+use crate::summary_tsv::decimal_text;
 use warptile_analytics::HaplotypeTrack;
 use warptile_io::meth_v2::{
     MethFileKind, MethV2Haplotype, MethV2ModKind, MethV2Reader, decode_legacy_v1_payload,
@@ -629,7 +629,7 @@ fn format_candidates_tsv(
             fmt_u8(c.mother_copies),
             c.internal_ac,
             c.internal_an,
-            frequency_text(c.internal_af),
+            decimal_text(c.internal_af),
             if c.clinvar_rescued { "yes" } else { "no" },
             fmt_f32(c.scores.alpha_missense),
             fmt_f32(c.scores.spliceai_ds_max),

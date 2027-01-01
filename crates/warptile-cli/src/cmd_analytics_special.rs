@@ -21,6 +21,7 @@ use crate::args_analytics::{GeneticModelArg, GwasArgs, GwasFormatArg};
 use crate::output::TableFile;
 use crate::selection::SelectedAlleles;
 use crate::store_meta::StoreMeta;
+use crate::summary_tsv::push_value;
 use crate::traits::{Traits, code_event_column};
 
 fn validate_special_gwas_flags<'a>(
@@ -211,11 +212,10 @@ fn run_gwas_interaction(
                         );
                         match res {
                             Some(r) => {
-                                let _ = writeln!(
-                                    buf,
-                                    "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6e}",
-                                    r.beta_g, r.se_g, r.beta_gxe, r.se_gxe, r.z_gxe, r.p_gxe
-                                );
+                                for value in [r.beta_g, r.se_g, r.beta_gxe, r.se_gxe] {
+                                    push_value(&mut buf, Some(value), false);
+                                }
+                                let _ = writeln!(buf, "\t{:.6}\t{:.6e}", r.z_gxe, r.p_gxe);
                             }
                             None => buf.push_str("\tNA\tNA\tNA\tNA\tNA\tNA\n"),
                         }

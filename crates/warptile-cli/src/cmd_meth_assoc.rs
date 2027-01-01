@@ -26,6 +26,7 @@ use crate::cmd_tr::parse_region_1based;
 use crate::sample_lookup::SampleLookup;
 use crate::store_open::{open_store_for_read, read_open_text};
 use crate::subject_table::{SubjectTable, TableKind};
+use crate::summary_tsv::decimal_text;
 
 /// Outcome scale for `warptile meth assoc`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -350,7 +351,7 @@ pub(super) async fn run_assoc(args: &MethAssocArgs) -> Result<Value, CoreError> 
     for r in &report.rows {
         let _ = writeln!(
             tsv,
-            "{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.4}\t{:.6}\t{:.6}\t{:.4}\t{:.4e}",
+            "{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.4}\t{}\t{}\t{:.4}\t{:.4e}",
             r.name,
             r.contig,
             r.start_0based,
@@ -358,8 +359,8 @@ pub(super) async fn run_assoc(args: &MethAssocArgs) -> Result<Value, CoreError> 
             r.n_subjects,
             r.mean_cpg,
             r.mean_beta,
-            r.effect,
-            r.se_hc3,
+            decimal_text(r.effect),
+            decimal_text(r.se_hc3),
             r.t_stat,
             r.p_value,
         );
