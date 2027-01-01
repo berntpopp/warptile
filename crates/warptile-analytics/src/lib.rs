@@ -112,7 +112,7 @@ pub use analytics_cosmic::{
     decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, parse_cosmic_sbs96_tsv,
     parse_sbs96_label, sbs96_channel_index, sbs96_channel_label, tally_sbs96_spectrum,
 };
-pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
+pub use analytics_covariates::{AdjustedGwas, GwasCovariates, untestable_traits};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_diagnose::{

@@ -2,7 +2,9 @@
 
 use serde_json::json;
 use tracing::warn;
-use warptile_analytics::{DepthFilter, GwasCovariates, RelatedPair, RelativesReport, TraitKind};
+use warptile_analytics::{
+    DepthFilter, GwasCovariates, RelatedPair, RelativesReport, TraitKind, untestable_traits,
+};
 use warptile_catalog::WarptileEngine;
 use warptile_core::{CoreError, GlobalSubjectId, ModalitySlot};
 
@@ -206,6 +208,15 @@ impl Traits {
             }
             None => None,
         };
+        if !args.case_control && survival_event_col.is_none() {
+            // The models report errors.
+            for nth in untestable_traits(&columns, covariates.as_ref()).unwrap_or_default() {
+                let name = names.get(nth).map_or("?", String::as_str);
+                warn!(
+                    "no test of trait {name:?} has a result: it is constant, or covariates explain it"
+                );
+            }
+        }
         let has_trait = |nth: usize| columns.iter().any(|c| matches!(c.get(nth), Some(Some(_))));
         let has_trait: Vec<bool> = (0..live_subjects.len()).map(has_trait).collect();
         report.extend(chosen_people.describe(&has_all, &has_trait));

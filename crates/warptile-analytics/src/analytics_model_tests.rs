@@ -374,3 +374,24 @@ fn an_allele_that_all_cases_and_hardly_any_control_have_gets_a_result() {
         }
     }
 }
+
+#[test]
+fn constant_and_explained_traits_are_untestable() {
+    let values =
+        |f: &dyn Fn(u32) -> f64| -> Vec<Option<f64>> { (0..50).map(|s| Some(f(s))).collect() };
+    let noise = |s: u32| f64::from(s * 37 % 61);
+    // Only an extreme value of one person is left of the last trait, whom the covariate marks.
+    let traits = [
+        values(&noise),
+        values(&|_| 3.0),
+        values(&|s| if s == 7 { -1e9 } else { noise(s) }),
+    ];
+    let covariates = crate::GwasCovariates {
+        names: vec!["c".to_owned()],
+        columns: vec![values(&|s| f64::from(u8::from(s == 7)))],
+    };
+    assert_eq!(crate::untestable_traits(&traits, None).unwrap(), [1]);
+    let mut found = crate::untestable_traits(&traits, Some(&covariates)).unwrap();
+    found.sort_unstable();
+    assert_eq!(found, [1, 2]);
+}

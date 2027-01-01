@@ -34,7 +34,7 @@ const MIN_REMAINING: f64 = 1e-6;
 #[path = "analytics_covariates_model.rs"]
 mod model;
 pub(crate) use model::AdjustedModel;
-pub use model::{AdjustedGwas, GwasCovariates};
+pub use model::{AdjustedGwas, GwasCovariates, untestable_traits};
 
 /// The analysed subjects of some traits, with an orthonormal basis of `[1, covariates]`.
 pub(crate) struct Design {

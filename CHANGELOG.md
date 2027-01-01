@@ -114,6 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gwas --case-control`** and **`gene-test`** count the tests for which Firth's test found no maximum
   (`failed_firth_fits`) and warn. `TEST` of `gwas` is then `NA_FIRTH`. SKAT, SKAT-O, ACAT-V and STAAR-O left such alleles
   out without notice.
+- **`gwas`** and **`gene-test`** warn if a quantitative trait is constant or explained by covariates, so that all its
+  results are `NA`.
 
 ### Changed
 
