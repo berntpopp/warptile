@@ -21,7 +21,7 @@ use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings,
-    maybe_prune_superseded, open_genome, planned_from_stream, upload_bulk_capsules,
+    maybe_prune_superseded, open_genome, planned_from_stream, report_notes, upload_bulk_capsules,
 };
 use crate::cmd_ingest_chrom::{ingest_per_chrom_files, is_same_subject_chrom_split};
 use crate::cmd_write::{
@@ -208,6 +208,9 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
             values.as_ref(),
         )
         .await?;
+        if let Some(first) = paths.first() {
+            report_notes(first, &options, &mut out)?;
+        }
         if let Some(sv) = sample_values::settle(&engine, &mut meta)? {
             set(&mut out, "sample_values", sv);
         }

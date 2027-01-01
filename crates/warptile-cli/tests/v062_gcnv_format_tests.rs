@@ -532,3 +532,25 @@ fn only_gcnv_no_calls_of_del_and_dup_are_called_from_cn() {
         }
     }
 }
+
+#[test]
+fn per_chromosome_files_report_the_calls_from_cn() {
+    let store = Store::new("locus-bcf");
+    let files = ["chr2", "chr3"].map(|chrom| {
+        let text = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID={chrom}>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n\
+             ##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n\
+             ##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+             {chrom}\t60000\t.\tN\t<DEL>\t.\tPASS\tEND=90000\tGT:CN:NP:QS\t./.:1:5:300\t0/0:2:5:300\n"
+        );
+        store.write(&format!("{chrom}.vcf"), &text)
+    });
+    let (report, stderr) = store.run("ingest", &["--input", &files[0], "--input", &files[1]]);
+    assert_eq!(report["per_chromosome"], true);
+    assert_eq!(report["genotypes_called_from_cn"], 2);
+    assert!(stderr.contains("FORMAT/CN"), "{stderr}");
+}
