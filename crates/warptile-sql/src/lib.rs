@@ -222,12 +222,24 @@ pub fn format_tsv_header(schema: &SchemaRef) -> String {
         if idx > 0 {
             out.push('\t');
         }
-        out.push_str(field.name());
+        push_tsv_cell(field.name(), &mut out);
     }
     if !schema.fields().is_empty() {
         out.push('\n');
     }
     out
+}
+
+/// Writes tabs and line breaks as `\t`, `\n` and `\r`, so that a cell stays one cell.
+fn push_tsv_cell(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
 }
 
 /// Appends TSV data rows for a single [`RecordBatch`] into `out` (`M-8` streaming TSV writer).
@@ -248,7 +260,7 @@ pub fn append_batch_tsv_rows(batch: &RecordBatch, out: &mut String) -> Result<()
                 let text =
                     datafusion::arrow::util::display::array_value_to_string(arr.as_ref(), row)
                         .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
-                out.push_str(&text);
+                push_tsv_cell(&text, out);
             }
         }
         out.push('\n');
@@ -334,4 +346,19 @@ fn cell_to_json(arr: &dyn arrow_array::Array, row: usize) -> Result<serde_json::
     let text = datafusion::arrow::util::display::array_value_to_string(arr, row)
         .map_err(|e| CoreError::Codec(format!("format Arrow cell: {e}")))?;
     Ok(serde_json::Value::String(text))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_and_line_breaks_stay_in_their_cell() {
+        let values: arrow_array::ArrayRef =
+            Arc::new(arrow_array::StringArray::from(vec!["a\tb\r\nc", "d"]));
+        let batch = RecordBatch::try_from_iter([("x\ty", values.clone()), ("z", values)]).unwrap();
+        let text = format_batches_tsv(&batch.schema(), &[batch]).unwrap();
+        assert_eq!(text, "x\\ty\tz\na\\tb\\r\\nc\ta\\tb\\r\\nc\nd\td\n");
+    }
 }

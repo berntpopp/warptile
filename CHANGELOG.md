@@ -122,6 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A running Beacon** answered status 400 for contigs that were added since its start.
 - **Beacon**: a connection that sends no request is closed after 3 s, no longer 10 s, and `serve` warns if a public
   `--bind` address is open without `--duo-tokens`.
+- **`sql --format tsv`**: a tab or line break in a value broke its row. They are now written as `\t`, `\n` and `\r`.
 
 ### Changed
 

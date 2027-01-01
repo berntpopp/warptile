@@ -149,7 +149,8 @@ Table columns:
 - `genotypes`: `contig`, `pos_0based`, `pos_1based`, `allele_uid`, `subject_id`, `stripe_id`,
   `dosage`, `hom_alt`, `modality`.
 
-Supported `--format` values: `tsv` (default), `json`, `parquet`, `arrow-ipc`.
+Supported `--format` values: `tsv` (default), `json`, `parquet`, `arrow-ipc`. In `tsv`, tabs and line breaks
+inside a value are written as `\t`, `\n` and `\r`.
 
 ## Annotation (`warptile annotate`)
 
