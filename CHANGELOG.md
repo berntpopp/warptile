@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`callsets --use`** refused a CNV callset (`sv-rd`, `sv-sr`) that was set aside, in stores with capsules.
 - **Damaged or crafted store files** can no longer take all memory when they are unpacked.
 - **`s3://` stores**: an ingest no longer fails when S3 answers `409 Conflict` to a write once.
+- **Keyrings on filesystems without `flock`**: if a killed command left its lease, the error names the file to remove.
 - **Traits without variance left**: `gwas`, also with `--related` or `--interaction`, and `gene-test` gave genome-wide
   significant p-values for a quantitative trait that is constant or fully explained by the covariates. These are now `NA`.
 - **`meth assoc`** tested sites at which all people have the same methylation, which gave false p-values and a
