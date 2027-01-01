@@ -179,6 +179,8 @@ warptile delete --store "$STORE" --callset-id 1                 # permanently er
 
 ### Rules
 
+- `replace` reads the new file with the `--max-spanning-del-bp` of the callset that it replaces. Imports of
+  older versions did not record this limit: if it was not the default, import the file into a new store.
 - `--keep-current` leaves existing callsets active; `--make-current` promotes the new callsets and
   keeps the former ones. Both match multi-sample inputs by sample name (unless `--samples` or
   `--subject-id` is set), save each person separately so an interrupted run can be repeated, and

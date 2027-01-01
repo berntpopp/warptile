@@ -248,8 +248,7 @@ fn spool_chrom_files(
                 ..options.clone()
             }
         };
-        let import =
-            ImportedFile::new(path, args.label.as_deref()).aligned_to(options.reference.as_deref());
+        let import = ImportedFile::new(path, args.label.as_deref()).read_with(options);
         // Preserve INFO tags in lossless capsules (never call without_info_in_rows here).
         let mut spooled = spool_vcf_or_bcf_path(
             path,

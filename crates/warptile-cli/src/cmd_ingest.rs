@@ -141,9 +141,9 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     let values = ImportValues::read(&args.values, meta)?;
     let genome = open_genome(args.reference.as_deref())?;
     let seqcol = verify_seqcol(meta, args.reference.as_deref())?;
-    let input = ImportedFile::new(input_path, args.label.as_deref()).aligned_to(genome.as_deref());
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let mut options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome)?;
+    let input = ImportedFile::new(input_path, args.label.as_deref()).read_with(&options);
     if let Some(ro) = args.sv_cluster_ro {
         let map = warptile_io::build_sv_cluster_map(
             &[input_path],

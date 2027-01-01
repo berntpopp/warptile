@@ -12,8 +12,8 @@ use warptile_core::{
     StorageProfile,
 };
 use warptile_io::{
-    CohortVariantSite, PlannedFile, ReferenceGenome, StreamedCallsetMeta, StreamingBulkConfig,
-    SvCallMetric, VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
+    CohortVariantSite, PlannedFile, StreamedCallsetMeta, StreamingBulkConfig, SvCallMetric,
+    VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
 };
 
 use crate::args::{CapsuleModeArg, IngestArgs, IngestFormatArg};
@@ -30,7 +30,7 @@ use crate::cmd_write::{
     refresh_summaries_for_stripes, settle_ingest_profile, stripes_of, sync_contig_ploidy_kinds,
 };
 use crate::count_basis::warn_before_ingest;
-use crate::import_log::ImportRecord;
+use crate::import_log::{ImportRecord, unusual_limit};
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
     check_new_callsets_in_domain, register_samples,
@@ -123,15 +123,17 @@ impl MultiWaveTotals {
         &mut self,
         wave: &[PlannedFile],
         file_sha256: Vec<Option<String>>,
-        reference: Option<&str>,
+        options: &VcfIngestOptions,
         label: Option<&str>,
     ) {
+        let genome = options.reference.as_ref();
         let imported_at = timestamp(SystemTime::now());
         for (pf, sha256) in wave.iter().zip(file_sha256) {
             let rec = ImportRecord {
                 file: name_of(&pf.path),
                 sha256,
-                reference: reference.map(str::to_owned),
+                reference: genome.map(|g| g.index_digest().to_owned()),
+                max_spanning_del_bp: unusual_limit(options),
                 imported: imported_at.clone(),
                 label: label.map(str::to_owned),
             };
@@ -267,7 +269,6 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         params,
         (&mut session, &mut engine, &mut meta),
         cap_cryptor,
-        genome.as_deref(),
     )
     .await?;
     let parse_ms = (t_stream.elapsed().as_secs_f64() * 1_000.0 - totals.stream_compact_ms).max(0.0);
@@ -378,7 +379,6 @@ async fn run_waves(
         &mut StoreMeta,
     ),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
-    genome: Option<&ReferenceGenome>,
 ) -> Result<MultiWaveTotals, CoreError> {
     let spool_dir = held_capsules_spool_dir(&args.access);
     let handle = tokio::runtime::Handle::current();
@@ -442,13 +442,7 @@ async fn run_waves(
             upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await?;
         }
         drop(held);
-        let reference = genome.map(|g| g.index_digest().to_owned());
-        totals.record_wave_imports(
-            wave,
-            wave_out.file_sha256,
-            reference.as_deref(),
-            args.label.as_deref(),
-        );
+        totals.record_wave_imports(wave, wave_out.file_sha256, options, args.label.as_deref());
         totals.extend_sites(wave_out.unique_sites);
         let elapsed_s = t_wave.elapsed().as_secs_f64();
         info!(

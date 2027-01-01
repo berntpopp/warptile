@@ -68,9 +68,11 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     };
 
     let genome = open_genome(args.reference.as_deref())?;
-    let options = options_for(args, &engine, &old_desc, genome.clone());
+    let imports = meta.import_log().of(&[old_id])?;
+    let limit = imports.get(&old_id).and_then(|i| i.max_spanning_del_bp);
+    let options = options_for(args, &engine, &old_desc, genome, limit);
     dosage_import::check(&args.input, args.dosages)?;
-    let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
+    let input = ImportedFile::new(&args.input, args.label.as_deref()).read_with(&options);
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let (ingested, sites) = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
@@ -249,6 +251,7 @@ fn options_for(
     engine: &WarptileEngine,
     old_desc: &CallsetDescriptor,
     genome: Option<Arc<ReferenceGenome>>,
+    max_spanning_del_bp: Option<u32>,
 ) -> VcfIngestOptions {
     let storage_profile = engine.storage_profile();
     VcfIngestOptions {
@@ -268,7 +271,8 @@ fn options_for(
         reference: genome,
         regions: Vec::new(),
         min_witness_ad: args.min_witness_ad,
-        max_spanning_del_bp: warptile_io::DEFAULT_MAX_SPANNING_DEL_BP,
+        max_spanning_del_bp: max_spanning_del_bp
+            .unwrap_or(warptile_io::DEFAULT_MAX_SPANNING_DEL_BP),
         sv_cluster_map: None,
     }
 }

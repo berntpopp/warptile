@@ -264,7 +264,8 @@ pub struct IngestArgs {
     pub prune_superseded: bool,
     /// Maximum symbolic `<DEL>` span in base pairs that emits inferred `Fact::Star` spanning-deletion
     /// intervals across covered windows (`0` disables `Fact::Star` expansion for symbolic `<DEL>`s
-    /// while preserving the `<DEL>` allele and its true `END`/`symbolic_span`; `#86.2`).
+    /// while preserving the `<DEL>` allele and its true `END`/`symbolic_span`; `#86.2`). `replace` uses the
+    /// limit with which the replaced callset was imported.
     #[arg(long, default_value_t = warptile_io::DEFAULT_MAX_SPANNING_DEL_BP)]
     pub max_spanning_del_bp: u32,
     /// Opt-in deterministic ingest-time reciprocal-overlap cohort SV clustering threshold in

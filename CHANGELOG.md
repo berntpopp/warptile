@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ingest` of BGEN files** warns that the first allele is taken as `REF`, as in UK Biobank files. `plink2` writes `REF`
   last by default; `REF` and `ALT` of such files were exchanged without notice. Import them again with
   `--bgen-alleles ref-last`.
+- **`replace`** ignored the `--max-spanning-del-bp` with which the callset was imported, so that the same file
+  changed `*` alleles, `AN` and `AF` of other people. Imports now record the limit.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

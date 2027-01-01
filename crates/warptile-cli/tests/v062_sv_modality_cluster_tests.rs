@@ -571,3 +571,50 @@ chr1\t25000000\t.\tN\t<DEL>\t99\tPASS\tSVTYPE=DEL;END=25050000;SVLEN=-50000\tGT:
         "--max-spanning-del-bp 0 must suppress symbolic <DEL> spanning deletions: {rec_zero}"
     );
 }
+
+/// `AC` and `AN` of an SNV of one person do not change if another person's deletion over it is
+/// replaced by the same file, however it was imported.
+#[test]
+fn replace_keeps_the_limit_of_spanning_deletions() {
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+    for profile in ["clinical-dual", "locus-bcf"] {
+        for both_at_once in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name).display().to_string();
+            let (store, del, snv) = (path("store"), path("del.vcf"), path("snv.vcf"));
+            let line = "chr1\t10000\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=12000\tGT\t0/1";
+            fs::write(&del, format!("{header}\tS1\n{line}\n")).unwrap();
+            let line = "chr1\t11000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1";
+            fs::write(&snv, format!("{header}\tS2\n{line}\n")).unwrap();
+            let at = ["--store", &store, "--plaintext"];
+            run_json(&[&["init"], &at[..], &["--profile", profile]].concat());
+            let limit = ["--max-spanning-del-bp", "0"];
+            let inputs = [["--input", &del], ["--input", &snv]];
+            if both_at_once {
+                run_json(&[&["ingest"], &at[..], &limit, &inputs.concat()].concat());
+            } else {
+                for input in &inputs {
+                    run_json(&[&["ingest"], &at[..], &limit, input].concat());
+                }
+            }
+            let summary = || {
+                let out = path("summary.tsv");
+                let args = [
+                    "query", "--mode", "summary", "--start", "10999", "--contig", "chr1",
+                ];
+                run_json(&[&args, &at[..], &["--out", &out]].concat());
+                fs::read_to_string(&out).unwrap()
+            };
+            let before = summary();
+            assert!(before.contains("\t11000\tA\tG\t1\t2\t"), "{before}");
+            // The second time shows that the new callset has the limit, too.
+            for (old, new) in [("1", "3"), ("3", "4")] {
+                let ids = ["--old-callset-id", old, "--new-callset-id", new];
+                run_json(&[&["replace"], &at[..], &ids, &inputs[0]].concat());
+                assert_eq!(summary(), before, "{profile} {both_at_once}");
+            }
+        }
+    }
+}
