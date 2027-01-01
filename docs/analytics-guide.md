@@ -157,7 +157,9 @@ of the forward strand.
 
 Other rows that match no stored allele do not count, and a warning says how many there are. Insertions and deletions
 are not turned round: where the store has `AT>A`, a row `A AT` may be the same variant or an insertion that the store
-does not have. The warning says how many rows this concerns.
+does not have. The warning says how many rows this concerns. If you know
+that they are the same variant, write the row as the store has it and change the sign of its weight: all scores then
+differ by the same constant, if no genotype is missing.
 
 ## Kinship, LD, PCA, and ancestry (`relatedness`, `ld`, `pca`, `ancestry`)
 

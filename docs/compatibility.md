@@ -6,10 +6,10 @@ Warptile has no command-line emulation of `bcftools` or `plink2`. Pipe an export
 
 ```bash
 # One callset of a lossless store
-warptile export --store "$STORE" --callset-id 1 --output - | bcftools view -i 'QUAL>30' -Oz -o s1.vcf.gz
+warptile export --store "$STORE" --callset-id 1 --format vcf --output - | bcftools view -i 'QUAL>30' -Oz -o s1.vcf.gz
 
 # A cohort, with one record per allele
-warptile export --store "$STORE" --split-alleles --output - | bcftools view -i 'AC>10' -Ob -o common.bcf
+warptile export --store "$STORE" --split-alleles --format vcf --output - | bcftools view -i 'AC>10' -Ob -o common.bcf
 
 # PLINK 2
 warptile export --store "$STORE" --format pgen --output-prefix cohort
@@ -27,7 +27,9 @@ statistics, on simulated traits.
 | Different | The order of the `FORMAT` keys; a key without any value is left out. So the output of `view` with samples differs in its bytes. |
 | Lost | gVCF reference blocks: `REF` becomes `N`, `DP` and `PL` are missing. Joint genotyping needs the source gVCF. |
 
-`biobank-dual` keeps rounded (quantized) values, and `locus-*` stores cannot export one callset.
+`biobank-dual` keeps rounded (quantized) values, and `locus-*` stores keep no single callsets: there,
+`--callset-id` exports the genotypes of its person from the cohort data, one record per allele, merged with other
+callsets of the same person.
 
 ## Cohort exports
 
@@ -42,7 +44,7 @@ statistics, on simulated traits.
   has several records and a person is haploid or half-called in only some of them, the called alleles stay
   the same, but missing copies and their order can differ.
 - `INFO` has only the tags that Warptile computes. `FILTER` becomes `PASS` where the source had `.`, and contigs have
-  no length. `GQ` is `.` where the source had none.
+  a length only if the genome build is known. `GQ` is `.` where the source had none.
 - `plink2 --indep-pairwise` can keep other variants, because it depends on the order of variants at one
   position. Run `plink2 --sort-vars` on both sides.
 - `plink2` writes BGEN files with `REF` last by default, and Warptile reads the first allele as `REF`. Export with
@@ -55,11 +57,11 @@ statistics, on simulated traits.
 | `gwas`, quantitative | `plink2 --glm` | `BETA`, `SE` and `T_STAT` equal at 6 digits in 25,403 of 25,403 alleles, `P` in 25,255 (others differ in the last digit) |
 | `gwas --case-control` | `plink2 --glm firth` | `BETA` and `SE` match where `TEST` is `FIRTH`. `SCORE` rows hold one-step estimates: use their `P`, not their `BETA` |
 | `gwas --case-control --model genotypic` | `plink2 --glm genotypic` | Different tests: Warptile uses Firth's likelihood ratio at small p-values |
-| `qc --site-out` | `plink2 --freq`, `--hardy` | `AC` and `AN` equal; mid-P of HWE within 2.2e-6 in log10 |
+| `qc --site-out` | `plink2 --freq`, `--hardy` | `AC` and `AN` equal; mid-P of HWE within 2.2e-6 in log10, `NA` at positions with more than one `ALT` allele |
 | `ld --indep-pairwise` | `plink2 --indep-pairwise` | The same alleles where every position occurs once; can differ elsewhere |
 | `relatedness` | `plink2 --make-king-table` | 162,615 pairs within 1e-6 where every position occurs once; up to 0.0017 apart with many positions that occur twice |
-| `prs` | `plink2 --score` | The same sums at 6 digits for 3,202 of 3,202 people. Weights with `REF` and `ALT` exchanged are left out with a warning |
+| `prs` | `plink2 --score` | The same sums at 6 digits for 3,202 of 3,202 people. Weights of the `REF` allele count for single bases; insertions and deletions with `REF` and `ALT` exchanged are left out with a warning |
 | `pca` | `plink2 --pca` | `\|r\|` 1.000000 for PC 1 to 10 with complete genotypes, 0.9999 with missing ones |
 | `stats --by-sample` | `bcftools stats` (`PSC`) | Transitions, transversions and missing calls equal. Heterozygous and homozygous calls differ, because `PSC` counts only SNVs; singletons and indels are defined differently |
 
-Alleles without carriers have no row in `gwas`.
+Alleles with neither carriers nor dosages have no row in `gwas`.

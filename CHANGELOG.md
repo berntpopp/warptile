@@ -132,7 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A running Beacon** answered status 400 for contigs that were added since its start.
 - **Beacon**: a connection that sends no request is closed after 3 s, no longer 10 s, and `serve` warns if a public
   `--bind` address is open without `--duo-tokens`.
-- **`sql --format tsv`**: a tab or line break in a value broke its row. They are now written as `\t`, `\n` and `\r`.
+- **`sql --format tsv`**: a tab or line break in a value broke its row. They are now written as `\t`, `\n` and `\r`, and
+  a backslash as `\\`.
 - **`annotate --vep`** says that alleles without annotation are sent to VEP again only with `--force-full-refresh`.
 - **A killed `annotate --vep`** left VEP running and its list of sites in the temporary folder.
 - **Repeat catalogs**: an unreadable entry of their folder is an error, no longer a missing contig.

@@ -299,10 +299,11 @@ pub fn format_tsv_header(schema: &SchemaRef) -> String {
     out
 }
 
-/// Writes tabs and line breaks as `\t`, `\n` and `\r`, so that a cell stays one cell.
+/// Writes tabs, line breaks and backslashes as `\t`, `\n`, `\r` and `\\`, so that a cell stays one cell.
 fn push_tsv_cell(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
+            '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
@@ -425,9 +426,12 @@ mod tests {
     #[test]
     fn tabs_and_line_breaks_stay_in_their_cell() {
         let values: arrow_array::ArrayRef =
-            Arc::new(arrow_array::StringArray::from(vec!["a\tb\r\nc", "d"]));
+            Arc::new(arrow_array::StringArray::from(vec!["a\tb\r\nc", "d\\t"]));
         let batch = RecordBatch::try_from_iter([("x\ty", values.clone()), ("z", values)]).unwrap();
         let text = format_batches_tsv(&batch.schema(), &[batch]).unwrap();
-        assert_eq!(text, "x\\ty\tz\na\\tb\\r\\nc\ta\\tb\\r\\nc\nd\td\n");
+        assert_eq!(
+            text,
+            "x\\ty\tz\na\\tb\\r\\nc\ta\\tb\\r\\nc\nd\\\\t\td\\\\t\n"
+        );
     }
 }
