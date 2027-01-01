@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 use warptile_catalog::{CallsetDescriptor, CallsetStatus, ChangeReceipt, SlotKind, WarptileEngine};
-use warptile_core::{CallsetId, CoreError, GlobalSubjectId, ModalitySlot};
+use warptile_core::{CallsetDomain, CallsetId, CoreError, GlobalSubjectId, ModalitySlot};
 use warptile_io::CohortVariantSite;
 
 use crate::args::technology_name;
@@ -25,7 +25,7 @@ use crate::shared_state::changing;
 use crate::slot_capsule::{Lists, SlotCapsule};
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_write, require_store};
-use crate::versions::{CarriedSites, ChangeBatch, read_targets, use_callsets};
+use crate::versions::{CarriedSites, ChangeBatch, plan_retire, read_targets, use_callsets};
 
 /// Executes the options of `warptile callsets` that change which callset is current. Every person is
 /// changed atomically. After an interruption the command can be repeated.
@@ -56,6 +56,7 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     let mut subjects = BTreeSet::new();
     for id in &changed {
         subjects.insert(stored(&engine, *id)?.subject);
+        engine.callsets_beside(*id)?;
     }
 
     if engine.storage_profile().is_locus_only() {
@@ -76,6 +77,10 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     })
     .await?;
     add_site_lists(&engine, &meta, &lists, &mut sites)?;
+    let retired = match set_aside {
+        Some(id) => plan_retire(&engine, &meta, id, true).await?,
+        None => None,
+    };
     if !rounded.is_empty() {
         warn!(
             "{} callsets were stored with rounded values: GQ is that of its step and DP at most 255, \
@@ -116,7 +121,9 @@ async fn switch(args: &CallsetsArgs) -> Result<Value, CoreError> {
     prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
 
     let switched = use_callsets(&mut engine, &meta, &targets, planned).await?;
-    if let Some(id) = set_aside {
+    if let Some(change) = retired {
+        engine.change_callsets(vec![change]).await?;
+    } else if let Some(id) = set_aside {
         engine.set_aside_callset(id).await?;
     }
     engine.flush().await?;
@@ -273,9 +280,10 @@ fn stored(engine: &WarptileEngine, id: CallsetId) -> Result<CallsetDescriptor, C
 fn slot(
     engine: &WarptileEngine,
     id: CallsetId,
-) -> Option<(GlobalSubjectId, ModalitySlot, SlotKind)> {
+) -> Option<(GlobalSubjectId, ModalitySlot, SlotKind, CallsetDomain)> {
     let desc = engine.callset(id)?;
-    Some((desc.subject, desc.modality, SlotKind::of(desc.partition)))
+    let slot = SlotKind::of(desc.partition);
+    Some((desc.subject, desc.modality, slot, desc.domain))
 }
 
 /// Person, technology and callset, for a report.

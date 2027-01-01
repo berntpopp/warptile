@@ -14,6 +14,7 @@ use crate::deletion_vectors::StripeMvccVector;
 use crate::engine::WarptileEngine;
 use crate::engine_bulk::seal_capsules_parallel;
 use crate::engine_commit::BulkRegistration;
+use crate::engine_ops::ensure_active_callset;
 use crate::engine_slot_capsules::ensure_facts_of;
 use crate::facts::{SlotKind, WindowFact, derive_callset_facts};
 use crate::frame::len_u64;
@@ -35,6 +36,8 @@ pub struct PlannedChange {
     facts: CallsetFacts,
     /// Capsule for the current callset, if it has none.
     aside: Option<Vec<u8>>,
+    /// Callsets that stay current in the same slot. Their facts are among `facts`.
+    beside: BTreeSet<CallsetId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +46,14 @@ enum ChangeKind {
     Use,
     /// It is new and replaces this one.
     Replace(CallsetId),
+    /// It is the current one, and ends with this status. Others in the slot stay.
+    Retire(CallsetStatus),
 }
 
 /// What a [`PlannedChange`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeReceipt {
-    /// Callset that is current now.
+    /// Callset that is current now, or that was retired.
     pub callset_id: CallsetId,
     /// Callset that was the current one before.
     pub former: Option<CallsetId>,
@@ -64,6 +69,15 @@ impl PlannedChange {
     pub fn bytes(&self) -> usize {
         let aside = self.aside.as_ref().map_or(0, Vec::len);
         self.facts.bytes().saturating_add(aside)
+    }
+
+    /// The stored callset whose slot changes: the one that is replaced, retired or to be used.
+    #[must_use]
+    pub const fn stored_callset(&self) -> CallsetId {
+        match self.kind {
+            ChangeKind::Replace(old) => old,
+            ChangeKind::Use | ChangeKind::Retire(_) => self.header.callset_id,
+        }
     }
 
     const fn slot(&self) -> SlotKey {
@@ -82,6 +96,22 @@ struct Exchange {
     receipts: BTreeMap<SlotKey, ChangeReceipt>,
     /// Slots in the order of the changes.
     order: Vec<SlotKey>,
+}
+
+/// A submission that says only which callset it is.
+fn header_of(desc: &CallsetDescriptor) -> CallsetSubmission {
+    let (subject, partition) = (desc.subject, desc.partition);
+    let mut header = CallsetSubmission::new(desc.callset_id, subject, desc.modality, partition);
+    header.header_template_sha256 = desc.header_template_sha256;
+    header.domain = desc.domain;
+    header
+}
+
+fn retired_alone(callset: CallsetId) -> CoreError {
+    CoreError::Storage(format!(
+        "no other callset is current in the slot of callset {}",
+        callset.0
+    ))
 }
 
 impl WarptileEngine {
@@ -111,27 +141,61 @@ impl WarptileEngine {
         if let Some(old) = self.current_beside(&desc) {
             Self::check_aside(&old, aside.as_deref())?;
         }
-        let header = CallsetSubmission {
-            callset_id: callset,
-            subject: desc.subject,
-            modality: desc.modality,
-            partition: desc.partition,
-            header_template_sha256: desc.header_template_sha256,
-            capsule_bytes: Vec::new(),
-            records: Vec::new(),
-            ref_blocks: Vec::new(),
-            spanning_deletions: Vec::new(),
-            witnesses: Vec::new(),
-            ploidy_exceptions: Vec::new(),
-            min_witness_ad: 1,
-            domain: desc.domain,
-        };
         Ok(PlannedChange {
-            header,
+            header: header_of(&desc),
             kind: ChangeKind::Use,
             facts: CallsetFacts::new(facts)?,
             aside,
+            beside: BTreeSet::new(),
         })
+    }
+
+    /// Prepares to delete the current callset `callset`, or to set it aside if `keep`, while others
+    /// in its slot stay current; see [`Self::with_beside`]. Without others use
+    /// [`Self::delete_callset`] or [`Self::set_aside_callset`].
+    ///
+    /// # Errors
+    /// Returns the errors of these functions for a callset that they refuse.
+    pub fn plan_retire(&self, callset: CallsetId, keep: bool) -> Result<PlannedChange, CoreError> {
+        let desc = self.stored_callset(callset)?;
+        ensure_active_callset(&desc)?;
+        let status = if keep {
+            Self::check_aside(&desc, None)?;
+            CallsetStatus::Kept
+        } else {
+            CallsetStatus::Deleted
+        };
+        Ok(PlannedChange {
+            header: header_of(&desc),
+            kind: ChangeKind::Retire(status),
+            facts: CallsetFacts::default(),
+            aside: None,
+            beside: BTreeSet::new(),
+        })
+    }
+
+    /// Adds to `change` the content of the current callsets that share the slot,
+    /// [`Self::callsets_beside`], as [`Self::use_callset`] takes it. All facts of the slot are then
+    /// exchanged for those of the callsets that are current afterwards, so none has to be told apart.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] for another callset than these, and the errors of an ingest.
+    pub fn with_beside(
+        &self,
+        mut change: PlannedChange,
+        contents: &[CallsetSubmission],
+    ) -> Result<PlannedChange, CoreError> {
+        let desc = self.stored_callset(change.stored_callset())?;
+        let mut facts = change.facts.unpack();
+        for content in contents {
+            let own = derive_callset_facts(content, self.staged.policy.min_dp)?;
+            ensure_facts_of(&desc, &own)?;
+            facts.extend(own);
+            change.beside.insert(content.callset_id);
+        }
+        self.ensure_beside(&desc, &change.beside)?;
+        change.facts = CallsetFacts::new(facts)?;
+        Ok(change)
     }
 
     /// Prepares to replace the callset `old` by `new`, as [`Self::replace_with_capsule`] does.
@@ -165,6 +229,7 @@ impl WarptileEngine {
             kind,
             facts: CallsetFacts::new(facts)?,
             aside: None,
+            beside: BTreeSet::new(),
         })
     }
 
@@ -182,7 +247,15 @@ impl WarptileEngine {
         changes: Vec<PlannedChange>,
     ) -> Result<Vec<ChangeReceipt>, CoreError> {
         self.ensure_no_bulk_session()?;
-        if self.exceeds_log(&changes)? {
+        let mut shared = false;
+        for change in &changes {
+            let desc = self.stored_callset(change.stored_callset())?;
+            self.ensure_beside(&desc, &change.beside)?;
+            shared |= !change.beside.is_empty();
+        }
+        // The log counts a fact that two callsets share twice or once, so only an exchange of all
+        // facts of the slot is exact.
+        if shared || self.exceeds_log(&changes)? {
             return self.exchange(changes).await;
         }
         let mut receipts = Vec::with_capacity(changes.len());
@@ -214,6 +287,7 @@ impl WarptileEngine {
                         retracted_events: done.retracted_events,
                     }
                 }
+                ChangeKind::Retire(_) => return Err(retired_alone(callset_id)),
             });
         }
         Ok(receipts)
@@ -308,6 +382,14 @@ impl WarptileEngine {
                     let old = self.check_replacement(old, &header)?;
                     Some((old, CallsetStatus::Replaced { by: id }))
                 }
+                ChangeKind::Retire(status) => {
+                    let desc = self.stored_callset(id)?;
+                    ensure_active_callset(&desc)?;
+                    if self.beside(&desc).is_empty() {
+                        return Err(retired_alone(id));
+                    }
+                    Some((desc, status))
+                }
             };
             let receipt = ChangeReceipt {
                 callset_id: id,
@@ -337,7 +419,7 @@ impl WarptileEngine {
                     vector.register_subject(local);
                 }
             }
-            if kind != ChangeKind::Use {
+            if matches!(kind, ChangeKind::Replace(_)) {
                 new.push(header);
             }
         }

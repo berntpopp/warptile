@@ -165,7 +165,6 @@ impl WarptileEngine {
                 new_submission.callset_id.0, old_callset.0
             )));
         }
-        self.ensure_no_active_sibling_domain(&old, "replace")?;
         Ok(old)
     }
 
@@ -391,7 +390,8 @@ impl WarptileEngine {
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if unknown, [`CoreError::CryptoShredded`] if shredded, or
-    /// [`CoreError::Storage`] if already inactive.
+    /// [`CoreError::Storage`] if already inactive, or if another current callset shares the slot; see
+    /// [`Self::plan_retire`].
     pub fn delete_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
         self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
@@ -410,7 +410,7 @@ impl WarptileEngine {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
-        self.ensure_no_active_sibling_domain(desc, "retire")?;
+        self.ensure_alone(desc)?;
         let retract_records = match slot {
             SlotKind::Germline => Vec::new(),
             SlotKind::Somatic => encode_fact_deltas(

@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CNV callsets (`sv-rd`, `sv-sr`) beside an exome (`srs-wes`) of the same person**: each of them can now be replaced,
+  deleted, set aside and exchanged alone in `clinical-dual` and `biobank-dual` stores, also in existing ones. In
+  `locus-bcf` and `locus-gt` stores this is still refused, and the message names the way out.
+  Deleting or replacing one of two such callsets with `--partition somatic` removed the calls of both.
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
   Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
   change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome

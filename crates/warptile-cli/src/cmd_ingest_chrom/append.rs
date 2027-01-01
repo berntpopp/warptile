@@ -26,6 +26,7 @@ use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, register_samples};
 use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
+use crate::versions::with_beside;
 
 /// Attempts sequential per-chromosome append when an incoming single file targets subjects that
 /// already have active callsets for `(modality, partition)` on strictly disjoint chromosomes (#40).
@@ -252,7 +253,8 @@ async fn build_appended_changes(
         sub.ref_blocks = merged.ref_blocks;
         sub.spanning_deletions = merged.spanning_deletions;
         sub.witnesses = merged.witnesses;
-        changes.push(engine.plan_replacement(*old_cid, sub, None)?);
+        let change = engine.plan_replacement(*old_cid, sub, None)?;
+        changes.push(with_beside(engine, meta, change).await?);
         new_planned.push(PlannedCallset {
             sample: sample_name.clone(),
             callset: new_cid,

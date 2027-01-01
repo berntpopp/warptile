@@ -1,10 +1,11 @@
 //! Reading stored callsets from their capsules, whether they are current or not.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use rayon::prelude::*;
+use tracing::warn;
 use warptile_capsule::{CapsuleOpenOptions, SiteCalls, WarpCapsuleReader};
 use warptile_catalog::{ChangeReceipt, PlannedChange, WarptileEngine};
 use warptile_core::{
@@ -154,6 +155,7 @@ pub async fn read_targets(
         for (kind, named, change) in capsules.with_each(ids, read).await? {
             each(&kind);
             sites.merge(named);
+            let change = with_beside(engine, meta, change).await?;
             bytes = bytes.saturating_add(change.bytes());
             fits &= bytes <= MAX_WAITING_BYTES;
             if fits {
@@ -162,6 +164,58 @@ pub async fn read_targets(
         }
     }
     Ok(planned)
+}
+
+/// `change` with the content of the current callsets that share the slot, such as the SNV callset
+/// beside one of `--modality sv-rd`.
+///
+/// # Errors
+/// Returns the errors of [`WarptileEngine::callsets_beside`], and read and decoding errors.
+pub async fn with_beside(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    change: PlannedChange,
+) -> Result<PlannedChange, CoreError> {
+    static ROUNDED: Once = Once::new();
+    let ids = engine.callsets_beside(change.stored_callset())?;
+    if ids.is_empty() {
+        return Ok(change);
+    }
+    let ids: Vec<CallsetId> = ids.into_iter().collect();
+    let kinds = meta.contigs.ploidy_kind_map();
+    let mut capsules = CapsuleSource::new(engine, meta).genotypes_only();
+    let read = |stored: &StoredCallset<'_>| {
+        if stored.is_quantized() {
+            ROUNDED.call_once(|| {
+                warn!(
+                    "callsets of other --modality values of the same person were stored with \
+                     rounded values, which now apply to them: GQ is that of its step and DP at \
+                     most 255; genotypes and counts do not change"
+                );
+            });
+        }
+        stored.submission(&kinds)
+    };
+    let contents = capsules.with_each(&ids, read).await?;
+    engine.with_beside(change, &contents)
+}
+
+/// The change that deletes the current callset `id`, or sets it aside if `keep`, while others in its
+/// slot stay current; `None` if there are no others.
+///
+/// # Errors
+/// Returns the errors of [`with_beside`] and [`WarptileEngine::plan_retire`].
+pub async fn plan_retire(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    id: CallsetId,
+    keep: bool,
+) -> Result<Option<PlannedChange>, CoreError> {
+    if engine.callsets_beside(id)?.is_empty() {
+        return Ok(None);
+    }
+    let change = engine.plan_retire(id, keep)?;
+    with_beside(engine, meta, change).await.map(Some)
 }
 
 /// What [`read_targets`] tells about a callset besides its genotypes.
@@ -198,6 +252,7 @@ pub async fn use_callsets(
             .with_each(ids, |stored| engine.plan_use(stored.submission(&kinds)?))
             .await?;
         for change in planned {
+            let change = with_beside(engine, meta, change).await?;
             batch.push(engine, change).await?;
         }
     }

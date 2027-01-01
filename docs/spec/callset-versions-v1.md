@@ -1,8 +1,8 @@
 # Kept Callsets v1
 
 A slot is a subject, a modality and a partition (germline or somatic). It has at most one callset
-that is current (`Active`). Others can be stored beside it. Only current callsets have facts in tiles,
-WAL deltas, MVCC vectors and window summaries.
+that is current (`Active`) per domain, see section 7. Others can be stored beside it. Only current callsets
+have facts in tiles, WAL deltas, MVCC vectors and window summaries.
 
 In the profiles `clinical-dual` and `biobank-dual` every callset has a `.warp` capsule. The locus-only
 profiles `locus-bcf` and `locus-gt` keep the tiles of current callsets and nothing else, until a person
@@ -134,3 +134,18 @@ carrier must not change that: a store that never held the erased person says the
   Therefore the calls on the records of an allele that no current callset of any stripe carries are removed
   from tiles and WAL together with the `ALT`. From then on the allele is answered like one that no file
   names, by the call at its position. A callset with a capsule brings its own calls back when it is used.
+
+## 7. Several domains in one slot
+
+`--modality sv-rd` and `sv-sr` store a callset in the slot of `srs-wes`, with the domain `SvReadDepth` or
+`SvSplitRead` in its descriptor. Each domain can have a current callset. Facts do not record a domain,
+and a fact that two callsets share is stored once, so those of one callset cannot be taken out alone.
+
+When one of several current callsets in a slot is replaced, deleted, set aside or exchanged for another:
+
+- In profiles with capsules, all facts of the slot are exchanged for those of the callsets that are current
+  afterwards. They are derived from the capsules by the rules of the running release, as in section 1. This
+  is always one compaction and one manifest without WAL records. If the capsule of a callset that stays is
+  quantized, its `GQ` and `DP` are the rounded ones from then on.
+- Locus-only profiles refuse, because there is nothing to derive the facts of the others from. Erasing the
+  person is possible, as it removes all of them.

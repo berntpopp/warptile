@@ -37,6 +37,7 @@ use crate::store_meta::StoreMeta;
 use crate::store_open::{
     coord_system_of, open_store_for_write, require_store, settle_coord_system,
 };
+use crate::versions::with_beside;
 
 /// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
 /// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
@@ -58,6 +59,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.site_lists().remove_interrupted(&engine)?;
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine.partitions().callsets.known(old_id)?;
+    engine.callsets_beside(old_id)?;
     let storage_profile = engine.storage_profile();
     let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
         Some(engine.read_callset_capsule(old_id).await?)
@@ -126,6 +128,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         sub.capsule_bytes = Vec::new();
     }
     let change = engine.plan_replacement(old_id, sub, None)?;
+    let change = with_beside(&engine, &meta, change).await?;
     let receipts = engine.change_callsets(vec![change]).await?;
     let events = receipts
         .first()

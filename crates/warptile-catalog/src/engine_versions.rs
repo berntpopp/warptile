@@ -102,6 +102,7 @@ impl WarptileEngine {
     ) -> Result<UseReceipt, CoreError> {
         self.prepare_mutation().await?;
         let desc = self.check_use(content)?;
+        self.ensure_alone(&desc)?;
         let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
         self.use_facts(desc, &facts, None).await
     }
@@ -138,7 +139,6 @@ impl WarptileEngine {
                 }
             )));
         }
-        self.ensure_no_active_sibling_domain(&desc, "switch")?;
         Ok(desc)
     }
 

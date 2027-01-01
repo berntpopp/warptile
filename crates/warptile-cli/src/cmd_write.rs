@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::json;
 use tracing::info;
 use warptile_capsule::{CapsuleMode, FileEnvelopeKeyring};
-use warptile_catalog::{CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine};
+use warptile_catalog::{
+    CallsetStatus, CompactionOptions, EngineConfig, PlannedChange, WarptileEngine,
+};
 use warptile_core::{
     CallsetId, CatalogEpochId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
     PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
@@ -33,7 +35,7 @@ use crate::store_open::{
     open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
-use crate::versions::{CapsuleSource, CarriedSites};
+use crate::versions::{CapsuleSource, CarriedSites, plan_retire};
 
 /// Executes `warptile init`.
 ///
@@ -348,6 +350,15 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
     }
     drop(capsules);
     erasure.sites = sites.into_sorted();
+    let is_current = |id: &CallsetId| {
+        engine
+            .callset(*id)
+            .is_some_and(|c| c.status == CallsetStatus::Active)
+    };
+    let retired = match args.callset_id.map(CallsetId).filter(is_current) {
+        Some(id) => plan_retire(&engine, &meta, id, false).await?,
+        None => None,
+    };
     engine.partitions().callsets.ensure_read()?;
     erasure.save(&state_root)?;
 
@@ -360,7 +371,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         )
     };
     let before = removal_state(&engine);
-    let removed = remove_from_engine(&mut engine, &mut meta, args, &erasure).await;
+    let removed = remove_from_engine(&mut engine, &mut meta, args, retired, &erasure).await;
     if removed.is_err() && removal_state(&engine) == before {
         // The engine refused before it removed anything. After any later error the removal may be in
         // the log or in a manifest, so the record stays.
@@ -423,11 +434,14 @@ async fn remove_from_engine(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     args: &DeleteArgs,
+    retired: Option<PlannedChange>,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
     let mut purged_objects = 0;
     if let Some(callset) = erasure.purge {
         purged_objects = engine.purge_callset(callset).await?;
+    } else if let Some(change) = retired {
+        engine.change_callsets(vec![change]).await?;
     } else if let Some(cid) = args.callset_id {
         engine.delete_callset(CallsetId(cid))?;
     }
