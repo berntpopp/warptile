@@ -11,7 +11,7 @@ use warptile_core::{ConsequenceClass, ContigId, GlobalSubjectId, SexKaryotype};
 use warptile_stripe::annotation::ClinVarSignificance;
 
 use crate::analytics::u64_to_f64;
-use crate::analytics_meth::{MethCatalog, MethModKind};
+use crate::analytics_meth::{HaplotypeTrack, MethCatalog, MethModKind};
 use crate::analytics_tr::{RepeatInheritance, TrCatalog, TrClinicalClass};
 use crate::analytics_upd::{UpdKind, UpdSegment};
 
@@ -390,10 +390,8 @@ fn evaluate_icr_methylation(
     icr: &GermlineIcr,
 ) -> (Option<f64>, Option<f64>, u64) {
     let icr_alias = human_contig_alias(icr.contig);
-    let mut proband_num = 0.0_f64;
-    let mut proband_cov = 0_u64;
-    let mut other_by_subject: std::collections::BTreeMap<GlobalSubjectId, (f64, u64)> =
-        std::collections::BTreeMap::new();
+    // Modified reads and all reads. The combined track has the reads of the others again.
+    let mut by_track = std::collections::BTreeMap::new();
 
     for track in meth.tracks.values() {
         if track.mod_kind != MethModKind::M5mC {
@@ -415,24 +413,27 @@ fn evaluate_icr_methylation(
                     continue;
                 }
                 let beta = f64::from(site.mod_bps) / 10_000.0;
-                if track.subject_id == proband {
-                    proband_num += beta * u64_to_f64(cov);
-                    proband_cov = proband_cov.saturating_add(cov);
-                } else {
-                    let entry = other_by_subject.entry(track.subject_id).or_insert((0.0, 0));
-                    entry.0 += beta * u64_to_f64(cov);
-                    entry.1 = entry.1.saturating_add(cov);
-                }
+                let is_combined = track.haplotype == HaplotypeTrack::Unphased;
+                let entry = by_track
+                    .entry((track.subject_id, is_combined))
+                    .or_insert((0.0, 0_u64));
+                entry.0 += beta * u64_to_f64(cov);
+                entry.1 = entry.1.saturating_add(cov);
             }
         }
     }
 
-    if proband_cov == 0 {
+    // Ascending, so that a combined track replaces the others.
+    let mut by_subject: std::collections::BTreeMap<GlobalSubjectId, (f64, u64)> = by_track
+        .into_iter()
+        .map(|((subject, _), reads)| (subject, reads))
+        .collect();
+    let Some((proband_num, proband_cov)) = by_subject.remove(&proband) else {
         return (None, None, 0);
-    }
+    };
     let proband_beta = proband_num / u64_to_f64(proband_cov);
 
-    let mut cohort_betas: Vec<f64> = other_by_subject
+    let mut cohort_betas: Vec<f64> = by_subject
         .values()
         .filter(|(_, cov)| *cov > 0)
         .map(|(num, cov)| *num / u64_to_f64(*cov))

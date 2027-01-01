@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too high `lambda_gc`. It skips them.
 - **Fisher's exact test** of `meth query` and `qc --group-by`: p-values could be too low with thousands of
   reads or people, because equally likely tables were left out.
+- **Imprinting check of `diagnose`** counted reads twice if a person has haplotype tracks besides the
+  combined one, which could flag a normal depth.
 
 ### Changed
 
