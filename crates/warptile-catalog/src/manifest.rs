@@ -140,7 +140,10 @@ pub struct CallsetDescriptor {
 ///   not called, a deletion of one base left no inferred `*`, and the ploidy of the genotype behind
 ///   an inferred `*` was not recorded.
 /// - `1`: every called genotype is stored as called, for each allele as on its own record.
-pub const INGEST_RULES_VERSION: u16 = 1;
+///   A no-call with `FORMAT/CN` became a carrier of any caller's allele, and a missing genotype of a
+///   `PGEN` or `BGEN` file `0/0` or `*` where another variant or a deletion covered it.
+/// - `2`: both are not called; only `<DEL>` and `<DUP>` of GATK gCNV files are called from `CN`.
+pub const INGEST_RULES_VERSION: u16 = 2;
 
 /// Header template hash index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

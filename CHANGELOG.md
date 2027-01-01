@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
   Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
   change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome
-  stored none; ingest or `replace` these files again. Values of a version that was matched by sample
+  stored none. `ingest --make-current` or `replace` with one file of a person adds them; for files per
+  chromosome, which would replace the whole genome of the person, use a new store. Values of a version that was matched by sample
   name were filed under the next free person id and stayed after `delete --shred-subject`; the next ingest or
   delete removes them, unless that id was given to another person since. Older releases cannot read the
   new `sv_format.wsv`: after a change with this version, `cn` and the like need this version or a newer one.
@@ -41,12 +42,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unbalanced. Firth's likelihood ratio test now replaces the score test where its p-value is below
   `0.05` or there are few cases.
 - **Missing genotypes of PGEN and BGEN files** became `0/0` if another variant at the position had a
-  call, and `*` under a deletion of the same person. Import such files again to correct a store.
+  call, and `*` under a deletion of the same person. To correct them, import the file
+  into a new store: a second import into the same one adds everybody again.
 - **`prs` warns of weights that match no stored allele**, and says how many would match with `REF` and
   `ALT` exchanged (`swapped_weight_rows`). They were left out without notice.
 - **No-calls with `FORMAT/CN`** became carriers in the callsets of every tool. This now happens only for
   `<DEL>` and `<DUP>` of GATK gCNV files (`CN`, `NP` and `QS`), and ingest reports how often
-  (`genotypes_called_from_cn`). Import other files with `CN` again to correct a store.
+  (`genotypes_called_from_cn`). To correct a store, import each other file with
+  `CN` again with `ingest --make-current`, which replaces the genotypes of version 0.6.2 and older. Files per
+  chromosome need a new store. Commands on an older store warn of this.
 - **`export --regions`** left out symbolic alleles that start before the region and reach into it.
 - **`SVLEN` in cohort `vcf` and `bcf` exports**: insertions of different lengths at one position could
   not be told apart, and became one allele when the file was imported.
@@ -79,8 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`diagnose --max-gnomad-af`** ignored `AF_grpmax_joint`, `AF_joint`, `AF_exomes` and `AF_genomes`. It now uses them, and
   warns if an annotation has no frequency that it knows.
 - **`ingest` of BGEN files** warns that the first allele is taken as `REF`, as in UK Biobank files. `plink2` writes `REF`
-  last by default; `REF` and `ALT` of such files were exchanged without notice. Import them again with
-  `--bgen-alleles ref-last`.
+  last by default; `REF` and `ALT` of such files were exchanged without notice. Import such a file into a
+  new store with `--bgen-alleles ref-last`.
 - **`replace`** ignored the `--max-spanning-del-bp` with which the callset was imported, so that the same file
   changed `*` alleles, `AN` and `AF` of other people. Imports now record the limit.
 - **Cut-off VCF lines**: in files with one sample, a line without its sample column was stored as `./.`. Ingest now

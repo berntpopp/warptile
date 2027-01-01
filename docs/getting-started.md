@@ -243,3 +243,13 @@ status), with four caveats:
    record.
 4. Legacy saved policy excludes hom-ref calls with `GQ < 20` from `AN` and treats `DP=0` as
    uncalled (`query` and `an` override via `--min-gq 0`; `prs` and `gwas` follow the saved policy).
+
+Stores of version 0.6.2 and before (`ingest_rules_version: 1`) can hold these errors:
+
+1. No-calls with `FORMAT/CN` are carriers. Ingest each such file again with `--make-current`:
+   `warptile ingest --store "$STORE" --input sample.vcf.gz --make-current`, with the other options of the first
+   import. Files per chromosome need a new store, as each would replace the whole genome of the person.
+2. Some missing genotypes of PGEN and BGEN files are `0/0` or `*`. Import these files into a new store; a
+   second import into the same one adds everybody again.
+
+Version 0.6.2 does not repair anything in this way: it reads the file by its own rules.

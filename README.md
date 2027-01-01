@@ -100,7 +100,8 @@ encrypted, so restrict access to the whole store. See
 
 Older stores remain readable, but some homozygous-reference calls without `GQ` or `DP` were saved as
 uncalled. Re-import the source files into a new store if you need exact `AN`, `prs`, or `gwas`
-results; see [Stores of older releases](docs/getting-started.md#stores-of-older-releases).
+results. Stores of version 0.6.2 and before can also hold wrong genotypes from files with `FORMAT/CN` and from
+PGEN and BGEN files; see [Stores of older releases](docs/getting-started.md#stores-of-older-releases).
 
 ## Disclaimer
 

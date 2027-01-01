@@ -309,7 +309,8 @@ fn covers(intervals: &[Interval], (contig, pos): (ContigId, u32)) -> bool {
 
 /// Plans the site index for when the current callsets `former` are set aside. All that the capsules
 /// need beyond the genotypes is part of the plan. `in_file` is a file that is being read, of which an
-/// interrupted command may have stored some callsets; none of `former` is from it.
+/// interrupted command may have stored some callsets. If some of `former` are from it, older
+/// [rules](warptile_catalog::INGEST_RULES_VERSION) read them.
 ///
 /// # Errors
 /// Returns read and decoding errors.
@@ -339,7 +340,10 @@ async fn plan_with_every_call(
     let mut known = Known::new(engine, meta).await?;
     let current = current_callsets(engine);
     if let Some((sha256, sites)) = in_file {
-        let of_file = |id: &CallsetId| known.files.get(id).is_some_and(|f| f == sha256);
+        // Those of `former` were read by older rules and need a list that is stored.
+        let of_file = |id: &CallsetId| {
+            !former.contains(id) && known.files.get(id).is_some_and(|f| f == sha256)
+        };
         known.lists.push(FileList {
             id: 0,
             sha256: sha256.to_owned(),
