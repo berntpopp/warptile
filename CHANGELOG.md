@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encrypted stores nothing is written there, and a query above the limit fails and names it. `tsv` and
   `json` without `--out`, and `json` with it, are written while the rows arrive instead of at the end. In
   `json`, `rows` now comes first, with one row per line.
+- **Two callers of one person, a half call and no call**: if one file had `0/.` or a single copy and the
+  other `./.` for the same allele, each with a reference block there, `compact`, further imports and
+  `delete --shred-subject` failed with `invalid own-record calls`. The person now counts as not called for
+  that allele after a compaction too, as queries answered before it.
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`**: they now come from the current callsets only.
   Before, a file stored with `--keep-current`, a `replace` of another technology or a `delete` could
   change or keep the values of a person. Several `--input` files, `--input-list` and files per chromosome

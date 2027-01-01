@@ -538,10 +538,16 @@ pub(crate) fn assemble_tile(
         section.heteroplasmy = bucket.het;
         let own = bucket.own.into_iter();
         section.own_calls = own
-            .map(|(allele_idx, [missing, single])| OwnCalls {
-                allele_idx,
-                missing: bitmap_from_u16s(&missing),
-                single: bitmap_from_u16s(&single),
+            .map(|(allele_idx, [missing, single])| {
+                let missing = bitmap_from_u16s(&missing);
+                // Callsets may differ. As in queries, a missing call wins.
+                let mut single = bitmap_from_u16s(&single);
+                single.andnot_inplace(&missing);
+                OwnCalls {
+                    allele_idx,
+                    missing,
+                    single,
+                }
             })
             .collect();
         let section = section.with_phase(bucket.phase.build());
