@@ -123,6 +123,7 @@ fn h5_chrx_run_encoded_ploidy_is_o1_per_window_and_splits_par_boundary() {
     stream_bgen_file(
         &bgen_path,
         None,
+        false,
         &opts,
         &mut header_store,
         &mut contigs,
@@ -222,6 +223,7 @@ fn h5_autosome_haploid_does_not_bleed_across_uncalled_gap() {
     stream_bgen_file(
         &bgen_path,
         None,
+        false,
         &opts,
         &mut header_store,
         &mut contigs,

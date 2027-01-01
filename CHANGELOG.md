@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `warptile export --split-alleles` writes one `vcf`/`bcf` record per allele. Without it, which alleles
   share a record depends on the chosen samples.
+- `warptile ingest --bgen-alleles ref-first|ref-last` says which allele of a `BGEN` file is `REF`.
 - SQL table `variants` has `end_1based`, the last base, also of symbolic alleles such as `<DEL>`.
 
 ### Fixed
@@ -78,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`diagnose --max-gnomad-af`** ignored `AF_grpmax_joint`, `AF_joint`, `AF_exomes` and `AF_genomes`. It now uses them, and
   warns if an annotation has no frequency that it knows.
 - **`ingest` of BGEN files** warns that the first allele is taken as `REF`, as in UK Biobank files. `plink2` writes `REF`
-  last unless the file is made with `--export bgen-1.2 ref-first`; `REF` and `ALT` were exchanged without notice.
+  last by default; `REF` and `ALT` of such files were exchanged without notice. Import them again with
+  `--bgen-alleles ref-last`.
 - **`mean_af` of `stats`** could differ in its last digits from run to run.
 
 ### Changed

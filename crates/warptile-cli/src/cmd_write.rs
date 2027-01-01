@@ -139,6 +139,11 @@ fn check_format_options(args: &IngestArgs, format: IngestFormatArg) -> Result<()
             args.sample_file.is_some(),
             IngestFormatArg::Bgen,
         ),
+        (
+            "--bgen-alleles",
+            args.bgen_alleles.is_some(),
+            IngestFormatArg::Bgen,
+        ),
         ("--rgfa", args.rgfa.is_some(), IngestFormatArg::Gaf),
         (
             "--reference-sample",

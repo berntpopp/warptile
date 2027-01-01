@@ -137,8 +137,9 @@ analyzed. A haploid male call on `chrX` has dosage `0..=1` (matching `plink2 --x
   warptile ingest --store "$STORE" --format bgen --input ukb_chr22.bgen --sample-file ukb.sample --dosages
   ```
   `BGEN` does not say which allele is `REF`. Warptile takes the first, as in UK Biobank files, and warns.
-  `plink2` writes `REF` last by default, which would exchange `REF` and `ALT`; export with
-  `--export bgen-1.2 ref-first`.
+  `plink2 --export bgen-1.2` writes `REF` last unless `ref-first` is given: import such a file with
+  `--bgen-alleles ref-last`, or `REF` and `ALT` are exchanged. `--bgen-alleles ref-first` states the
+  default order, without the warning.
 - **`PAF + FASTA` *de novo* assemblies**: Stream phased assembly alignments with optional Flagger
   or Merqury callability BEDs:
   ```bash

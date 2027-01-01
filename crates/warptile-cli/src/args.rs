@@ -165,6 +165,10 @@ pub struct IngestArgs {
     /// Optional companion Oxford `.sample` file when `--format bgen`.
     #[arg(long)]
     pub sample_file: Option<PathBuf>,
+    /// Which allele of a `BGEN` file is `REF`, as the file does not say it. Without this option the
+    /// first one is, with a warning.
+    #[arg(long, value_enum)]
+    pub bgen_alleles: Option<BgenAllelesArg>,
     /// Restrict ingest to variants/reference blocks overlapping these comma-separated 1-based
     /// inclusive regions (`chr`, `chr:pos`, or `chr:start-end`), clipping `<NON_REF>` blocks to
     /// region bounds and using `.tbi`/`.csi` indexes when present.

@@ -14,7 +14,7 @@ use warptile_io::{
     StreamedImputedOutput, stream_bgen_file, stream_pgen_fileset,
 };
 
-use crate::args::{IngestArgs, IngestFormatArg};
+use crate::args::{BgenAllelesArg, IngestArgs, IngestFormatArg};
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, planned_from_stream,
     upload_bulk_capsules,
@@ -88,11 +88,14 @@ pub(crate) async fn ingest_imputed_file(
 
     let (format_label, dosage_field) = match format {
         IngestFormatArg::Bgen => {
-            tracing::warn!(
-                "BGEN files do not say which allele is REF: the first one is taken, as in UK Biobank \
-                 files. plink2 writes REF last unless the file is made with `--export bgen-1.2 \
-                 ref-first`; without it, REF and ALT are exchanged"
-            );
+            if args.bgen_alleles.is_none() {
+                tracing::warn!(
+                    "BGEN files do not say which allele is REF: the first one is taken, as in UK \
+                     Biobank files. plink2 writes REF last by default; import such a file with \
+                     `--bgen-alleles ref-last`, or else REF and ALT are exchanged. \
+                     `--bgen-alleles ref-first` confirms the order"
+                );
+            }
             ("bgen", DosageField::Gp)
         }
         IngestFormatArg::Pgen => ("pgen", DosageField::Ds),
@@ -107,6 +110,7 @@ pub(crate) async fn ingest_imputed_file(
         IngestFormatArg::Bgen => stream_bgen_file(
             input_path,
             args.sample_file.as_deref(),
+            args.bgen_alleles == Some(BgenAllelesArg::RefLast),
             &options,
             &mut meta.headers,
             &mut meta.contigs,

@@ -15,8 +15,8 @@ pub enum IngestFormatArg {
     Vcf,
     /// `BCFv2.2`.
     Bcf,
-    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`. The first
-    /// allele is taken as `REF`; `plink2` writes it first with `--export bgen-1.2 ref-first` only.
+    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`; see
+    /// `--bgen-alleles`.
     Bgen,
     /// PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen`/`.pvar`/`.psam`).
     Pgen,
@@ -26,6 +26,15 @@ pub enum IngestFormatArg {
     Gaf,
     /// `PAF` *de novo* assembly alignment with `--fasta` and `--ref-fasta`.
     Paf,
+}
+
+/// Order of the alleles in a `BGEN` file, in the words of `plink2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BgenAllelesArg {
+    /// `REF` is the first allele, as in UK Biobank files and with `plink2 --export bgen-1.2 ref-first`.
+    RefFirst,
+    /// `REF` is the last allele, as `plink2 --export bgen-1.2` writes it by default.
+    RefLast,
 }
 
 /// Sequencing/assay modality CLI enum.
