@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   share a record depends on the chosen samples.
 - `warptile ingest --bgen-alleles ref-first|ref-last` says which allele of a `BGEN` file is `REF`.
 - SQL table `variants` has `end_1based`, the last base, also of symbolic alleles such as `<DEL>`.
+- [docs/compatibility.md](docs/compatibility.md): what equals `bcftools` and `plink2`, what does not and why.
 
 ### Fixed
 

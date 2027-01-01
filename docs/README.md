@@ -9,6 +9,7 @@ User guides, operations notes, architecture reference, and file format specifica
 | [Getting started](getting-started.md) | Build Warptile, choose a storage profile, import data, manage callset versions, configure encryption or cloud storage, and migrate to V9. |
 | [CLI guide](cli-guide.md) | Subcommands, `--where` filtering, `stats`, `qc`, read-only SQL, annotation, metadata tracks, export, erasure, maintenance, and Beacon v2. |
 | [Analytics guide](analytics-guide.md) | Association tests, polygenic scores, kinship, LD, PCA, ancestry, sex check, ROH, family analyses, somatic variants, repeats, and methylation. |
+| [Compatibility](compatibility.md) | What equals `bcftools` and PLINK 2, what does not and why, and how to pipe an export into them. |
 | [Gene tests and standard formats](gene-tests-and-standards.md) | Gene-test masks and calibration, GWAS-SSF, VRS 2.0, and RO-Crate run records. |
 
 ## Architecture and operations
