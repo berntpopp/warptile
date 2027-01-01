@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Smaller stores without `GQ`**: tiles no longer list the calls of alleles with 512 carriers or more
   that have no `GQ`. Older versions read the new tiles.
 - **Less memory to ingest many files**: the first step of a wave is sized for genomes.
+- **Faster `biobank-dual` import** of whole cohorts, with less memory: 108 instead of 120 s for 3,202 people on chr22.
 - **Faster `somatic filter`** for deep sequencing, and **faster `somatic cna`** for long contigs: their time no longer
   grows with the square of the reads and bins.
 - **`cn`, `qs`, `np`, `pe` and `sr` in `--where`** are those of one carrier in the whole expression. Before, a nested `or`,

@@ -23,8 +23,9 @@ pub struct StreamingBulkConfig {
     /// Memory for finished parts of the capsules, after which they move to a temporary file if
     /// there may be one. Defaults to 256 MB.
     pub max_held_bytes: usize,
-    /// Records of all samples in unfinished windows after which they are packed, which takes time
-    /// but bounds the memory for dense regions and large cohorts. Defaults to 600,000.
+    /// Records of all samples after which finished windows are passed on. Above four times as many,
+    /// records of unfinished windows are packed, which takes time but bounds the memory for dense
+    /// regions and large cohorts. Defaults to 600,000.
     pub max_open_records: usize,
     /// Memory for facts of parsed windows that wait while the consumer is busy. Windows that wait
     /// are then passed on together. The parser stops at this limit, but with one window more, so
