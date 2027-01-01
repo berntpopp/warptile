@@ -1,7 +1,6 @@
 # `.warp` Capsule, `.blob` Pack & `.wal` Segment Binary Format Specification (v1)
 
-All multi-byte wire integers are **little-endian** (except `warptile-codec`'s
-standalone big-endian `AlleleSnvCodec` sort key noted in Section 5 and
+All multi-byte wire integers are **little-endian** (except
 `LocusAnchor::sort_key` inside `AlleleUid`). No wire field uses pointer-sized
 (`usize`) or signed `i32` offsets/counts; wire layouts use explicit fixed-width
 types (`ByteOffset(u64)`, `ByteLen(u32)`, `CallsetId(u64)`,
@@ -299,14 +298,11 @@ Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
    - `blocks`: ZigZag LEB128 delta `1-Mbp` block indices (`pos >> 20`,
      `SNV_OFFSET_BITS = 20`).
    - `tags`: `n_records × 3` bytes, packed `((offset & 0xFFFFF) << 4) | code`
-     (little-endian inside `.warp` groups; standalone `warptile-codec`
-     `AlleleSnvCodec` packs the same 24 bits big-endian for lexicographic sort
-     and decodes via a division-free 24-byte `DEC_LUT`). Codes `0..12` encode
-     the 12 canonical `(REF, ALT)` SNVs; escape codes inside `.warp` are
+     (little-endian). Codes `0..12` encode
+     the 12 canonical `(REF, ALT)` SNVs; escape codes are
      `12 = LinearIndel`, `13 = LinearOther`, `14 = RegionRepeat`,
-     `15 = GraphSnarl` (standalone `warptile-codec` `EscapeTag` maps
-     `12 = MultiBaseIndel` paired with `WIDX` FSST `IndelDictionaryCodec`,
-     `13 = StructuralVariant`, `14 = GraphWalk`, `15 = NovelAssemblySeq`).
+     `15 = GraphSnarl`. The tag `WIDX` is reserved: a dictionary of indels that
+     no file has.
    - `body`: per-record `coord_idx` (varint), escape anchor fields (`ref_len`
      varint for `12|13`; ZigZag `end - start` + `8 B` `motif_digest` for `14`;
      `start_node_id` varint + `end_node_id` varint + `2-bit` orientation byte

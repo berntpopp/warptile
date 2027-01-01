@@ -1,5 +1,5 @@
-//! Compact per-record field codecs: allele payload dictionary entries, `AlleleSnvCodec`
-//! 3-byte tags, and lossless clinical `FORMAT` fields.
+//! Compact per-record field codecs: allele payload dictionary entries, 3-byte
+//! allele tags, and lossless clinical `FORMAT` fields.
 
 use warptile_core::wire::{WireCursor, WireWriter};
 use warptile_core::{
@@ -14,7 +14,7 @@ use crate::wire_ext::{
     put_u16_list, put_u32_list,
 };
 
-/// Width of the `AlleleSnvCodec` block-local offset field in bits (`1 Mbp` blocks).
+/// Width of the block-local offset field in bits (`1 Mbp` blocks).
 pub const SNV_OFFSET_BITS: u32 = 20;
 /// Escape tag: linear anchor with a non-SNV `LinearAlt` payload (indel/MNV/symbolic).
 pub const TAG_LINEAR_INDEL: u8 = 12;
@@ -76,7 +76,7 @@ pub fn payload_snv_code(payload: &AllelePayload) -> Option<u8> {
     }
 }
 
-/// Packs a 3-byte `AlleleSnvCodec` tag (`20-bit offset | 4-bit code`).
+/// Packs a 3-byte allele tag (`20-bit offset | 4-bit code`).
 #[must_use]
 pub fn pack_tag(offset: u32, code: u8) -> [u8; 3] {
     let packed = ((offset & 0x000F_FFFF) << 4) | u32::from(code & 0x0F);

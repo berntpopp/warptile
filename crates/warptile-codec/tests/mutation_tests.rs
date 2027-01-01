@@ -13,10 +13,9 @@ mod mutate;
 use mutate::{check_never_panics, no_repair};
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
-    CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow, IndelAllele,
-    IndelDictionaryCodec, LocusPloidyMasks, RareCarrierCall, RarePlaneCodec, RareSiteEntry,
-    SpanningDeletionBuilder, SpanningDeletionPlane, WitnessEntry, WitnessPlane,
-    locus_an_summary_masked,
+    CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow,
+    LocusPloidyMasks, RareCarrierCall, RarePlaneCodec, RareSiteEntry, SpanningDeletionBuilder,
+    SpanningDeletionPlane, WitnessEntry, WitnessPlane, locus_an_summary_masked,
 };
 use warptile_core::{AssayScope, CallabilityBand, ContigId, LocalSubjectId, WindowId};
 
@@ -119,21 +118,5 @@ fn genotype_planes_survive_mutation() {
         .unwrap();
     check_never_panics("witness plane", &bytes, no_repair, |b| {
         WitnessPlane::decode_wire(b).is_ok()
-    });
-
-    let alleles: Vec<_> = (0..60_usize)
-        .map(|i| {
-            IndelAllele::new(
-                &b"ACGTACGTTTGACCA"[..=i % 14],
-                &b"GGGACATTACAGATT"[i % 7..8 + i % 7],
-            )
-        })
-        .collect();
-    let bytes = IndelDictionaryCodec::build(&alleles)
-        .unwrap()
-        .encode_wire()
-        .unwrap();
-    check_never_panics("indel dictionary", &bytes, no_repair, |b| {
-        IndelDictionaryCodec::decode_wire(b).is_ok()
     });
 }

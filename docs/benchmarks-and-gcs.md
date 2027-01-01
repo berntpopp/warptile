@@ -11,8 +11,7 @@ cargo bench --locked -p warptile-stripe --bench billion_subject_cascade -- --qui
 ```
 
 - `sfs_postings`: SFS compression ratios (`bytes/carrier`) and throughput across
-  `RareMiniBlock` v2 and `CommonPlaneBlock`, `AlleleSnvCodec`, `EpochDeltaStream`, `FsstSymbolTable`, and
-  vectorized `ComplementBsiWindow`.
+  `RareMiniBlock` v2, `CommonPlaneBlock`, and vectorized `ComplementBsiWindow`.
 - `capsule_differ`: $O(|E_{v1}| + |E_{v2}|)$ `CapsuleDiffer::diff_replace`,
   `diff_delete`, and streaming `diff_readers` at `1,000` and `10,000` records
   (`1%` mutated) plus `.warp` v1 `LosslessClinical` vs. `QuantizedBiobank` I/O.

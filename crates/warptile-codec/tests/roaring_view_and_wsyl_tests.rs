@@ -1,14 +1,13 @@
 //! Parity and property tests for zero-copy [`RoaringStripeView`], [`InlineRareList`],
-//! Harley-Seal 15:4 CSA SIMD kernels, [`NibbleLut`], [`BitSlicedProjection`], and [`WsylBlock`].
+//! Harley-Seal 15:4 CSA SIMD kernels, and [`WsylBlock`].
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use proptest::prelude::*;
 use warptile_codec::{
-    BitSlicedProjection, EMPTY_PORTABLE_ROARING, InlineRareList, NibbleLut, RoaringStripeView,
-    STRIPE_WORD_COUNT, WsylBlock, WsylSiteInput, harley_seal_and_popcnt,
-    harley_seal_diploid_counts, harley_seal_diploid_dot, harley_seal_diploid_gram,
-    harley_seal_popcnt,
+    EMPTY_PORTABLE_ROARING, InlineRareList, RoaringStripeView, STRIPE_WORD_COUNT, WsylBlock,
+    WsylSiteInput, harley_seal_and_popcnt, harley_seal_diploid_counts, harley_seal_diploid_dot,
+    harley_seal_diploid_gram, harley_seal_popcnt,
 };
 use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 
@@ -214,111 +213,6 @@ fn harley_seal_matches_scalar_across_all_lengths() {
             "len={len}"
         );
     }
-}
-
-#[test]
-fn nibble_lut_and_bitsliced_match_exact_dot_products() {
-    let n = 3_202_usize;
-    let words = n.div_ceil(64);
-    let ys: Vec<[f64; 4]> = (0..n)
-        .map(|i| {
-            let f = f64::from(u32::try_from(i).unwrap());
-            [
-                (f * 0.13).sin(),
-                (f * 0.27).cos() * 2.5,
-                (f % 17.0) - 8.0,
-                1.0,
-            ]
-        })
-        .collect();
-    let raw_het = rand_words(42, words);
-    let raw_hom = rand_words(99, words);
-    let mut called = rand_words(777, words);
-    let rem = n % 64;
-    if rem != 0 {
-        *called.last_mut().unwrap() &= (1_u64 << rem) - 1;
-    }
-    let het: Vec<u64> = raw_het
-        .iter()
-        .zip(&raw_hom)
-        .map(|(&h, &d)| h & !d)
-        .collect();
-    let hom = raw_hom;
-
-    let lut = NibbleLut::new(&ys);
-    let (stats, got) = lut.fused_qc_and_dot(&het, &hom, &called);
-    let mut exp_dot = [0.0_f64; 4];
-    let (mut exp_called, mut exp_het, mut exp_hom) = (0_u64, 0_u64, 0_u64);
-    for (s, y) in ys.iter().enumerate() {
-        let w = s >> 6;
-        let bit = 1_u64 << (s & 63);
-        if called[w] & bit == 0 {
-            continue;
-        }
-        exp_called += 1;
-        let d = if hom[w] & bit != 0 {
-            exp_hom += 1;
-            2.0
-        } else if het[w] & bit != 0 {
-            exp_het += 1;
-            1.0
-        } else {
-            0.0
-        };
-        for t in 0..4 {
-            exp_dot[t] += d * y[t];
-        }
-    }
-    assert_eq!(stats.n_called, exp_called);
-    assert_eq!(stats.n_het, exp_het);
-    assert_eq!(stats.n_hom_alt, exp_hom);
-    assert_eq!(stats.n_hom_ref, exp_called - exp_het - exp_hom);
-    for t in 0..4 {
-        assert!((got[t] - exp_dot[t]).abs() < 1e-10);
-    }
-
-    let col0: Vec<f64> = ys.iter().map(|r| r[0]).collect();
-    let proj = BitSlicedProjection::from_column(&col0);
-    let masked_het: Vec<u64> = het.iter().zip(&called).map(|(&h, &m)| h & m).collect();
-    let masked_hom: Vec<u64> = hom.iter().zip(&called).map(|(&d, &m)| d & m).collect();
-    let approx = proj.dot_diploid(&masked_het, &masked_hom);
-    assert!((approx - exp_dot[0]).abs() < 0.05);
-
-    // M3: Tail-word masking past n_subjects + mixed diploid/haploid AN & haploid 1/1 folding.
-    let ys_tail: Vec<[f64; 1]> = vec![[1.0]; 100];
-    let lut_tail = NibbleLut::new(&ys_tail);
-    let all_ones = [u64::MAX; 2];
-    let hap_mask = [0x0000_0000_0000_00FF_u64, 0]; // 8 haploid subjects (ids 0..8)
-    // Mark all 8 haploid subjects as hom_alt (`1/1`) to verify they fold to 1 copy (not 2).
-    let hom_hap = [0x0000_0000_0000_00FF_u64, 0];
-    let het_dip = [0xFFFF_FFFF_FFFF_FF00_u64, u64::MAX];
-    let (tail_stats, tail_dot) =
-        lut_tail.fused_qc_and_dot_with_haploid(&het_dip, &hom_hap, &all_ones, &hap_mask);
-    assert_eq!(tail_stats.n_called, 100);
-    assert_eq!(tail_stats.n_haploid, 8);
-    assert_eq!(tail_stats.n_het, 100);
-    assert_eq!(tail_stats.n_hom_alt, 0);
-    assert_eq!(tail_stats.an(), 192); // 2 * (100 - 8) + 8
-    assert_eq!(tail_stats.ac(), 100); // 92 diploid het + 8 folded haploid 1/1 -> 1
-    assert!((tail_dot[0] - 100.0).abs() < 1e-12);
-    // Single haploid 1/1 subject: AC = 1, AN = 1, AF = 1.0, MAC = 0, dot = 1.0 * y[0].
-    let (single_hap, single_dot) =
-        lut_tail.fused_qc_and_dot_with_haploid(&[0, 0], &[1, 0], &[1, 0], &[1, 0]);
-    assert_eq!(single_hap.n_called, 1);
-    assert_eq!(single_hap.n_haploid, 1);
-    assert_eq!(single_hap.ac(), 1);
-    assert_eq!(single_hap.an(), 1);
-    assert_eq!(single_hap.mac(), 0);
-    assert!((single_hap.af() - 1.0).abs() < 1e-12);
-    assert!((single_dot[0] - 1.0).abs() < 1e-12);
-
-    // M5: BitSlicedProjection handles NaN, Inf, and subnormal values cleanly.
-    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.0, -1.0];
-    let nf_proj = BitSlicedProjection::from_column(&non_finite);
-    assert!(nf_proj.scale().is_finite());
-    assert!((nf_proj.dot_words(&[0b11111]) - 2.0).abs() < 1e-3);
-    let tiny_proj = BitSlicedProjection::from_column(&[f64::MIN_POSITIVE, 0.0]);
-    assert_eq!(tiny_proj.dot_words(&[0b11]), 0.0);
 }
 
 type SyntheticSite = (u32, Vec<u64>, Vec<u64>, Vec<u16>);

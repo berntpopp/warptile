@@ -1,5 +1,5 @@
-//! Criterion benchmarks for `warptile-codec` SFS postings, 3-byte SNV keys,
-//! `EpochDeltaStream`, pure-Rust FSST indels, and Complement-BSI `AN` queries.
+//! Criterion benchmarks for `warptile-codec` SFS postings and Complement-BSI
+//! `AN` queries.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,14 +15,12 @@ use std::sync::Once;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
-    AlleleSnvCodec, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow,
-    EpochDeltaStreamDecoder, EpochDeltaStreamEncoder, FsstSymbolTable, PostingEncoding,
-    RareCarrierCall, RarePlaneCodec, RareSiteEntry, bitround_f32_slice, byte_shuffle,
-    byte_unshuffle,
+    CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, ComplementBsiWindow,
+    PostingEncoding, RareCarrierCall, RarePlaneCodec, RareSiteEntry, bitround_f32_slice,
+    byte_shuffle, byte_unshuffle,
 };
 use warptile_core::{
-    AssayScope, CallabilityBand, CatalogEpochId, ContigId, LocalSubjectId, STRIPE_WIDTH,
-    WINDOW_SIZE_BP, WindowId,
+    AssayScope, CallabilityBand, ContigId, LocalSubjectId, STRIPE_WIDTH, WINDOW_SIZE_BP, WindowId,
 };
 
 /// Deterministic `SplitMix64` PRNG for reproducible synthetic genomics fixtures.
@@ -343,172 +341,6 @@ fn bench_sfs_postings(c: &mut Criterion) {
     common_group.finish();
 }
 
-fn bench_snv_and_epoch_delta(c: &mut Criterion) {
-    static SUMMARY_ONCE: Once = Once::new();
-    const COUNT: usize = 10_000;
-    let bases = *b"ACGT";
-    let mut rng = SplitMix64(0x2001);
-    let snv_inputs: Vec<(u32, u8, u8)> = (0..COUNT)
-        .map(|i| {
-            let offset = ((i * 97) % 1_000_000) as u32;
-            let r_idx = (rng.next_u32(4)) as usize;
-            let a_idx = (r_idx + 1 + (rng.next_u32(3)) as usize) % 4;
-            (offset, bases[r_idx], bases[a_idx])
-        })
-        .collect();
-    let encoded_snvs: Vec<AlleleSnvCodec> = snv_inputs
-        .iter()
-        .map(|&(off, r, a)| AlleleSnvCodec::encode_snv(off, r, a).unwrap())
-        .collect();
-
-    let mut coords_by_epoch: Vec<(CatalogEpochId, Vec<u64>)> = Vec::with_capacity(4);
-    for epoch in 0_u16..4 {
-        let mut pos = 10_000_u64;
-        let mut coords = Vec::with_capacity(COUNT / 4);
-        for _ in 0..(COUNT / 4) {
-            pos += 1 + u64::from(rng.next_u32(250));
-            coords.push(pos);
-        }
-        coords_by_epoch.push((CatalogEpochId(epoch), coords));
-    }
-    let delta_wire = encode_epochs(&coords_by_epoch);
-    assert_eq!(
-        EpochDeltaStreamDecoder::new(&delta_wire)
-            .decode_all()
-            .unwrap(),
-        coords_by_epoch
-    );
-
-    SUMMARY_ONCE.call_once(|| {
-        eprintln!(
-            "=== SNV & EpochDelta Summary: AlleleSnvCodec = 3.000 B/site; \
-             EpochDeltaStream = {} B for {} coords ({:.3} B/coord) ===",
-            delta_wire.len(),
-            COUNT,
-            ratio_bytes_per_item(delta_wire.len(), COUNT),
-        );
-    });
-
-    let mut group = c.benchmark_group("snv_and_epoch_delta");
-    group.throughput(Throughput::Elements(COUNT as u64));
-    group.bench_function("allele_snv_encode_10k", |b| {
-        b.iter(|| {
-            let mut acc = 0_u32;
-            for &(off, r, a) in black_box(&snv_inputs) {
-                let code = AlleleSnvCodec::encode_snv(off, r, a).unwrap();
-                acc = acc.wrapping_add(u32::from(code.0[2]));
-            }
-            acc
-        });
-    });
-    group.bench_function("allele_snv_decode_10k", |b| {
-        b.iter(|| {
-            let mut acc = 0_u32;
-            for &key in black_box(&encoded_snvs) {
-                let (off, r, a) = key.decode_snv().unwrap();
-                acc = acc.wrapping_add(off ^ u32::from(r) ^ u32::from(a));
-            }
-            acc
-        });
-    });
-    group.bench_function("epoch_delta_encode_10k", |b| {
-        b.iter(|| encode_epochs(black_box(&coords_by_epoch)));
-    });
-    group.bench_function("epoch_delta_decode_10k", |b| {
-        b.iter(|| {
-            EpochDeltaStreamDecoder::new(black_box(&delta_wire))
-                .decode_all()
-                .unwrap()
-        });
-    });
-    group.finish();
-}
-
-fn encode_epochs(segments: &[(CatalogEpochId, Vec<u64>)]) -> Vec<u8> {
-    let mut enc = EpochDeltaStreamEncoder::new();
-    for (epoch, coords) in segments {
-        enc.begin_epoch(*epoch).unwrap();
-        for &c in coords {
-            enc.push(c).unwrap();
-        }
-    }
-    enc.finish().unwrap()
-}
-
-fn build_dna_indels(seed: u64, count: usize) -> Vec<Vec<u8>> {
-    const MOTIFS: &[&[u8]] = &[
-        b"CA", b"TG", b"GATA", b"TTAGGG", b"CGG", b"A", b"T", b"ACAG", b"CTCT", b"GGA",
-    ];
-    let bases = *b"ACGT";
-    let mut rng = SplitMix64(seed);
-    let mut strings = Vec::with_capacity(count);
-    for _ in 0..count {
-        let motif = MOTIFS[(rng.next_u32(MOTIFS.len() as u32)) as usize];
-        let copies = 4 + (rng.next_u32(16) as usize);
-        let mut seq = Vec::with_capacity(motif.len() * copies + 12);
-        seq.extend((0..4).map(|_| bases[(rng.next_u32(4)) as usize]));
-        for _ in 0..copies {
-            seq.extend_from_slice(motif);
-        }
-        seq.extend((0..4).map(|_| bases[(rng.next_u32(4)) as usize]));
-        strings.push(seq);
-    }
-    strings
-}
-
-fn bench_fsst_indels(c: &mut Criterion) {
-    static SUMMARY_ONCE: Once = Once::new();
-    let indels = build_dna_indels(0x3001, 2_000);
-    let sample_refs: Vec<&[u8]> = indels.iter().map(Vec::as_slice).collect();
-    let table = FsstSymbolTable::train(&sample_refs);
-    let compressed: Vec<Vec<u8>> = indels.iter().map(|s| table.compress(s)).collect();
-    let raw_bytes: usize = indels.iter().map(Vec::len).sum();
-    let comp_bytes: usize = compressed.iter().map(Vec::len).sum();
-    for (orig, comp) in indels.iter().zip(&compressed) {
-        assert_eq!(table.decompress(comp).unwrap(), *orig);
-    }
-
-    SUMMARY_ONCE.call_once(|| {
-        let ratio = ratio_bytes_per_item(raw_bytes, comp_bytes);
-        eprintln!(
-            "=== Pure-Rust FSST DNA Indels ({} strings, {} symbols): \
-             {} B -> {} B ({ratio:.2}x compression) ===",
-            indels.len(),
-            table.len(),
-            raw_bytes,
-            comp_bytes,
-        );
-    });
-
-    let mut group = c.benchmark_group("fsst_dna_indels");
-    group.throughput(Throughput::Bytes(raw_bytes as u64));
-    group.bench_function("compress_2k_indels", |b| {
-        let mut scratch = Vec::with_capacity(256);
-        b.iter(|| {
-            let mut total = 0_usize;
-            for s in black_box(&indels) {
-                scratch.clear();
-                table.compress_into(s, &mut scratch);
-                total += scratch.len();
-            }
-            total
-        });
-    });
-    group.bench_function("decompress_2k_indels", |b| {
-        let mut scratch = Vec::with_capacity(256);
-        b.iter(|| {
-            let mut total = 0_usize;
-            for c_bytes in black_box(&compressed) {
-                scratch.clear();
-                table.decompress_into(c_bytes, &mut scratch).unwrap();
-                total += scratch.len();
-            }
-            total
-        });
-    });
-    group.finish();
-}
-
 fn build_bsi_window() -> (ComplementBsiWindow, Bitmap) {
     let window = WindowId {
         contig: ContigId(1),
@@ -631,8 +463,6 @@ fn bench_precompression_filters(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_sfs_postings,
-    bench_snv_and_epoch_delta,
-    bench_fsst_indels,
     bench_complement_bsi,
     bench_precompression_filters,
 );

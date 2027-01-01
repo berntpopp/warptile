@@ -153,6 +153,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `mod` line; `make quality` reports a missing one. Dev and test builds of the library crates use
   `opt-level = 1`. Select a file with
   `cargo nextest run -p warptile-catalog cleanup::`.
+- **Smaller `warptile-codec`**: the unused modules `fsst` (`FsstSymbolTable`, `WIDX`), `snv` and `roaring_view_lut` are
+  gone from the library. No store ever held their data.
 
 ## [0.6.2] - 2026-12-30
 

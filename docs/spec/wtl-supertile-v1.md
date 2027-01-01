@@ -1,8 +1,8 @@
 # `.wtl` Super-Tile, Sidecar & Partitioned Catalog Binary Format Specification (v1)
 
 All multi-byte wire integers are **little-endian** (except `LocusAnchor::sort_key`
-inside 64-byte `AlleleUid`s and standalone `warptile-codec` `AlleleSnvCodec`
-keys). Wire layouts use explicit fixed-width types (`u16`/`u32`/`u64`) — never
+inside 64-byte `AlleleUid`s).
+Wire layouts use explicit fixed-width types (`u16`/`u32`/`u64`) — never
 `usize` or signed `i32`. Every `warptile_codec::RoaringBitmap` is serialized in the
 cross-platform **portable Roaring** format:
 
@@ -41,7 +41,8 @@ consecutive horizontal subject stripes (`SubjectStripeId = GlobalSubjectId >> 16
 | CLI Site Table (`alleles.wmeta`) | `WMTA\x04\x00\x00\x00`, a list of files `alleles/*.wmeta` with `WMTA\x03\x00\x00\x00` (`\x01` to `\x03` read only in its place) | `8 B` | `warptile-cli/src/store_sites.rs`, `store_sites/parts.rs` |
 | Object-Store KV Value Frame | `WKV1` (`MAGIC_KV_VALUE_V1`) | `4 B` | `warptile-catalog/src/kv.rs` |
 | Puffin / Inline MVCC Vector | `PFA1` (`MAGIC_PUFFIN_V1`) / `'I'` (`0x49`) | `4 B` / `1 B` | `warptile-catalog/src/deletion_vectors.rs` |
-| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` / `WBS5` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) / `WIDX` | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi,fsst}` |
+| Codec Plane Blocks | `WCMP` / `WRAR` / `WWIT` / `WBS3` / `WBS4` / `WBS5` (`WBS2`, `WBSI` read only) / `WSD2` (`WSDP` read only) | `4 B` | `warptile-codec/src/{common_plane,rare_plane,callability_bsi}` |
+| Reserved | `WIDX`: a dictionary of indels that was specified, but is in no file. Do not use the tag for anything else. | `4 B` | - |
 
 ## 2. `.wtl` Layout, `WTOC` Directory & Zero-Copy `SuperTileView<B>`
 

@@ -123,7 +123,7 @@ flowchart TB
 
 - **Portable Roaring bitmaps**: `warptile-codec` implements the portable Roaring format in Rust
   (no C/C++ `croaring` dependency; wire-compatible with `CRoaring`), with inline rare lists for
-  `<= 8` carriers, `FSST` string compression, and portable 15:4 Harley-Seal CSA SIMD popcount
+  `<= 8` carriers, and portable 15:4 Harley-Seal CSA SIMD popcount
   kernels for AVX-512, AVX2, and NEON.
 - **`WSYL` haplotype syllables**: Groups up to 64 consecutive phased sites in a window/stripe
   section (adaptively splitting to 32 when unique patterns exceed 4,096) and stores each distinct
@@ -146,7 +146,7 @@ flowchart TB
 | Crate | Responsibility |
 | --- | --- |
 | `warptile-core` | Shared wire types, internal allele IDs (not GA4GH VRS IDs; use `export --format vrs` for VRS 2.0), 9-class consequences, and binary read/write helpers. |
-| `warptile-codec` | Pure-Rust Portable Roaring bitmaps, SIMD popcount kernels, `WSYL` haplotype syllables, `FSST`, rare/common variant blocks, and callability bitplanes. |
+| `warptile-codec` | Pure-Rust Portable Roaring bitmaps, SIMD popcount kernels, `WSYL` haplotype syllables, rare/common variant blocks, and callability bitplanes. |
 | `warptile-capsule` | `.warp` capsule I/O, VCF header templates, `WARPENC1` AEAD encryption, Crypt4GH and KMS hooks, assembly capsules, and `CapsuleDiffer`. |
 | `warptile-stripe` | `.wtl` super-tiles, `WHMD\x01` hoisted envelopes, `coitrees` boundary index, `.wtl.col`/`.wtl.ann` layers, somatic plane, and allele-counting kernels. |
 | `warptile-catalog` | MVCC manifests, V9 `WMDR`/`WALP`/`WCSP` catalog, `.blob` packs, sharded WAL, compaction, Beacon v2 engine, and GDPR erasure/GC. |
