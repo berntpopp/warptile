@@ -326,7 +326,11 @@ genotype, but show that someone in the file had a variant there:
 `delete` prints a note and sets `others_may_show_positions` in its JSON if other people of the file are still
 stored, or if the store cannot tell, for example because a callset of the person was deleted before.
 
-To remove this too, make the store again from a file without the person, here `ID`:
+In `locus-bcf` and `locus-gt` stores the allele goes together with the `./.` that others have on its line. If it is
+imported again later, from another person, those with a reference block over the position count as `0/0` for it and
+`AN` is too high by them. Stores with capsules keep the `./.`.
+
+To avoid this and remove what stays, make the store again from a file without the person, here `ID`:
 
 ```bash
 bcftools view --no-version -s ^ID -c 1 --trim-alt-alleles cohort.vcf.gz -Ob -o remaining.bcf

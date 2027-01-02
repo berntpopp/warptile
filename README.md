@@ -48,7 +48,7 @@ warptile sql --store "$STORE" \
 ## Benchmarks
 
 Measured on the public 1000 Genomes 30× GRCh38 `chr22` phased panel (`N = 3,202` samples,
-`1,066,557` records, `425.1 MiB` `.vcf.gz`) using a **Warptile build after v0.6.2** (2027-01-01), `bcftools 1.21`, and
+`1,066,557` records, `425.1 MiB` `.vcf.gz`) using a **Warptile build just before v0.7.0** (2027-01-01), `bcftools 1.21`, and
 `PLINK v2.0.0-a.7.13` with 16 threads on an x86-64 Linux compute node (Intel Xeon E5-2667 v4). Each time is the median
 of three runs; the tools of a row ran on the same node in turn. Full tables, dataset SHA-256, and runnable commands are in the [benchmark report](docs/benchmarks/current-release.md).
 

@@ -1,11 +1,13 @@
-# Benchmark report (2027-01-01, after v0.6.2)
+# Benchmark report (2027-01-01, v0.7.0)
 
 [← Documentation index](../README.md)
 
-This report compares a **Warptile** build after v0.6.2 with `bcftools` and `PLINK 2` on public 1000 Genomes
+This report compares the last **Warptile** build before v0.7.0 with `bcftools` and `PLINK 2` on public 1000 Genomes
 Project 30× GRCh38 `chr22` genotypes (`N = 3,202` samples, `1,066,557` variant records). All runs used 16
 threads on local storage. Each value is the median of three runs; the tools of one table ran in turn on the same node,
 with nothing else running there.
+
+A repeat with v0.7.0 itself on 2027-01-02 gave the same output in every task, and times within 7% of these.
 
 **Main results**
 
@@ -24,7 +26,7 @@ with nothing else running there.
 | | |
 | --- | --- |
 | **Hardware** | Dual-socket Intel Xeon E5-2667 v4 (3.20 GHz), x86-64 Linux compute node, 16 threads, 188 GiB RAM, local `/tmp` storage |
-| **Warptile** | After `v0.6.2`, 2027-01-01 (built with `rustc 1.100.1`, `--no-default-features --features mimalloc`, `RAYON_NUM_THREADS=16`) |
+| **Warptile** | Last build before `v0.7.0`, 2027-01-01 (built with `rustc 1.100.1`, `--no-default-features --features mimalloc`, `RAYON_NUM_THREADS=16`) |
 | **Comparators** | `bcftools 1.21` (`htslib 1.21`, `--threads 16`), `PLINK v2.0.0-a.7.13` (`--threads 16`) |
 | **Dataset** | 1000 Genomes Project 30× GRCh38 phased SNV/indel/SV panel, `chr22` (`N = 3,202` samples, `1,066,557` records: 925,730 SNVs, 137,296 indels, 3,531 SVs; 37,292 multiallelic; Ts/Tv = 2.243) |
 | **Public URL** | `https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr22.filtered.SNV_INDEL_SV_phased_panel.vcf.gz` |
