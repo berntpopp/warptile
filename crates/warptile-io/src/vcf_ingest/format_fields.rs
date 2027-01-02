@@ -13,6 +13,18 @@ use crate::vcf_tags::FORMAT_EXT_PREFIX;
 
 const SV_HAS_CN: u8 = 1 << 0;
 const SV_HAS_METRICS: u8 = 1 << 1;
+const SV_HAS_NP: u8 = 1 << 2;
+const SV_HAS_QS: u8 = 1 << 3;
+
+/// Flag of a metric that decides how genotypes are read, `0` for others.
+const fn sv_flag(kind: SvMetricKind) -> u8 {
+    match kind {
+        SvMetricKind::Cn => SV_HAS_CN,
+        SvMetricKind::Np => SV_HAS_NP,
+        SvMetricKind::Qs => SV_HAS_QS,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct FormatLayout {
@@ -93,6 +105,12 @@ impl FormatLayout {
         self.sv_flags & SV_HAS_CN != 0
     }
 
+    /// The line has the fields of a GATK gCNV segment.
+    pub(super) const fn is_gcnv(&self) -> bool {
+        let fields = SV_HAS_CN | SV_HAS_NP | SV_HAS_QS;
+        self.sv_flags & fields == fields
+    }
+
     /// One or more SV `FORMAT` metrics (`CN`, `QS`, `NP`, `PE`, `PR`, `SR`) are present.
     pub(super) const fn has_sv_metrics(&self) -> bool {
         self.sv_flags & SV_HAS_METRICS != 0
@@ -169,10 +187,7 @@ impl FormatLayout {
                         "PR" => SvMetricKind::Pr,
                         _ => SvMetricKind::Sr,
                     };
-                    if sv_kind == SvMetricKind::Cn {
-                        out.sv_flags |= SV_HAS_CN;
-                    }
-                    out.sv_flags |= SV_HAS_METRICS;
+                    out.sv_flags |= SV_HAS_METRICS | sv_flag(sv_kind);
                     let extra = (!strip_vendor_format).then(|| {
                         (
                             format!("{FORMAT_EXT_PREFIX}{key}"),

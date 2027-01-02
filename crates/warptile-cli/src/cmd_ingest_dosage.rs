@@ -14,7 +14,7 @@ use warptile_io::{
     StreamedImputedOutput, stream_bgen_file, stream_pgen_fileset,
 };
 
-use crate::args::{IngestArgs, IngestFormatArg};
+use crate::args::{BgenAllelesArg, IngestArgs, IngestFormatArg};
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, planned_from_stream,
     upload_bulk_capsules,
@@ -28,6 +28,7 @@ use crate::dosage_layer::{Dosages, Person, Writer as DosageWriter};
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, SampleMap, check_new_callsets, register_samples};
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 
 /// Executes `warptile ingest` for UK Biobank `BGEN v1.2` (`zlib`/`zstd`/uncompressed) or PLINK 2
@@ -86,7 +87,17 @@ pub(crate) async fn ingest_imputed_file(
     let handle = tokio::runtime::Handle::current();
 
     let (format_label, dosage_field) = match format {
-        IngestFormatArg::Bgen => ("bgen", DosageField::Gp),
+        IngestFormatArg::Bgen => {
+            if args.bgen_alleles.is_none() {
+                tracing::warn!(
+                    "BGEN files do not say which allele is REF: the first one is taken, as in UK \
+                     Biobank files. plink2 writes REF last by default; import such a file with \
+                     `--bgen-alleles ref-last`, or else REF and ALT are exchanged. \
+                     `--bgen-alleles ref-first` confirms the order"
+                );
+            }
+            ("bgen", DosageField::Gp)
+        }
         IngestFormatArg::Pgen => ("pgen", DosageField::Ds),
         other => {
             return Err(CoreError::Codec(format!(
@@ -99,6 +110,7 @@ pub(crate) async fn ingest_imputed_file(
         IngestFormatArg::Bgen => stream_bgen_file(
             input_path,
             args.sample_file.as_deref(),
+            args.bgen_alleles == Some(BgenAllelesArg::RefLast),
             &options,
             &mut meta.headers,
             &mut meta.contigs,
@@ -214,6 +226,7 @@ pub(crate) async fn ingest_imputed_file(
     meta.import_log()
         .add(engine, input.finish()?, planned.iter().map(|p| p.callset))?;
     meta.save_without_sites()?;
+    persist_sv_metrics(engine, meta, Vec::new(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(active_session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;

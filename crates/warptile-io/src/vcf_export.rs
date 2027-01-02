@@ -22,7 +22,7 @@ use noodles::vcf::variant::record_buf::samples::sample::Value as SampleValue;
 use noodles::{bcf, vcf};
 use serde::{Deserialize, Serialize};
 use warptile_capsule::{VcfHeaderTemplate, WarpCapsuleData, reconstruct_header};
-use warptile_catalog::{LocusQuery, WarptileEngine};
+use warptile_catalog::{LocusQuery, WarptileEngine, allele_linear_locus};
 use warptile_core::{AlleleUid, ContigId, CoreError, VariantClass};
 
 pub use self::cohort::{
@@ -79,6 +79,17 @@ pub struct CohortVariantSite {
     /// such as `<INS>` whose reference span is 1 bp (`#86.3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svlen: Option<i32>,
+}
+
+impl CohortVariantSite {
+    /// Position after the last reference base that the allele spans. `REF` of `<DEL>` and the like is
+    /// one base; the identifier knows the whole span.
+    #[must_use]
+    pub fn end_0based_excl(&self) -> u32 {
+        let span = allele_linear_locus(&self.allele_uid).map_or(1, |(_, _, span)| span.max(1));
+        let ref_len = u32::try_from(self.ref_bases.len()).unwrap_or(u32::MAX);
+        self.pos_0based.saturating_add(ref_len.max(span))
+    }
 }
 
 /// Source and layout of a single-callset export.
@@ -441,7 +452,9 @@ fn export_cohort_summary<W: Write>(
     let options = CohortVcfOptions {
         format,
         genotypes: false,
+        split_alleles: false,
         quality: false,
+        contig_lengths: false,
     };
     let par = engine.par_intervals().clone();
     let mut out = CohortVcfWriter::create(writer, contigs, sites, Vec::new(), options, par)?;

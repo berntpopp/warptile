@@ -9,6 +9,7 @@ User guides, operations notes, architecture reference, and file format specifica
 | [Getting started](getting-started.md) | Build Warptile, choose a storage profile, import data, manage callset versions, configure encryption or cloud storage, and migrate to V9. |
 | [CLI guide](cli-guide.md) | Subcommands, `--where` filtering, `stats`, `qc`, read-only SQL, annotation, metadata tracks, export, erasure, maintenance, and Beacon v2. |
 | [Analytics guide](analytics-guide.md) | Association tests, polygenic scores, kinship, LD, PCA, ancestry, sex check, ROH, family analyses, somatic variants, repeats, and methylation. |
+| [Compatibility](compatibility.md) | What equals `bcftools` and PLINK 2, what does not and why, and how to pipe an export into them. |
 | [Gene tests and standard formats](gene-tests-and-standards.md) | Gene-test masks and calibration, GWAS-SSF, VRS 2.0, and RO-Crate run records. |
 
 ## Architecture and operations
@@ -17,7 +18,7 @@ User guides, operations notes, architecture reference, and file format specifica
 | --- | --- |
 | [Architecture](architecture.md) | Storage layout, crate map, bitmap and haplotype compression, V9 catalog, and verification checks. |
 | [Cluster filesystems and SLURM](CLUSTER_FILESYSTEMS.md) | Mount checks, file locking, and SLURM jobs on shared filesystems. |
-| [Benchmark report (v0.6.2)](benchmarks/current-release.md) | 1000 Genomes `chr22` (`N = 3,202`) benchmarks against `bcftools` and `PLINK 2`, with dataset provenance and reproducible commands. |
+| [Benchmark report](benchmarks/current-release.md) | 1000 Genomes `chr22` (`N = 3,202`) benchmarks against `bcftools` and `PLINK 2`, with dataset provenance and reproducible commands. |
 | [Benchmarks and cloud tests](benchmarks-and-gcs.md) | Criterion benchmarks, GCE Spot VM scripts, and Google Cloud Storage parity tests. |
 
 ## Open specifications
@@ -54,6 +55,7 @@ Every binary file format, filter grammar, and statistical method used by Warptil
 | [VEP Seen-Allele Sidecar (`.vep_seen`)](spec/wvep-seen-v1.md) | Record of alleles already annotated by VEP for incremental runs. |
 | [Coverage Layer (`.wcov` v1)](spec/wcov-layer-v1.md) | Banded sequencing-depth and capture-kit target tracks for `--min-depth`. |
 | [Dosage Layer (`.wdos` v1)](spec/wdos-layer-v1.md) | Imputed dosage (`FORMAT/DS` or `GP`) storage for `gwas` and `prs`. |
+| [Structural Variant `FORMAT` Values (`sv_format.wsv` v2)](spec/sv-format-v2.md) | `CN`, `QS`, `NP`, `PE`, and `SR` of carriers for `--where`. |
 | [Region Set (`.wreg` v1)](spec/wreg-regions-v1.md) | Named merged BED interval sets referenced by `in_bed(NAME)`. |
 | [`WLOC` v1 (REGENIE Step-1 LOCO)](spec/wloc-v1.md) | Saved REGENIE step-1 ridge predictions for `--save-loco` and `--load-loco`. |
 | [`WHPG` v1 (`PhasedHaplotypeGraph`)](spec/whpg-v1.md) | Persistent haplotype graph for one genomic window. |

@@ -16,7 +16,8 @@
 //! - Text of a line: `REF`, each `ALT`, `ID` (if `0x04`), and `FILTER` (if `0x10`), each ended by a
 //!   line feed. An erased `ALT` is empty.
 //! - What a line says about the reads of its genotypes (`0x80`) ends its numbers, see [`SiteReads`].
-//! - An erased line has only the flag `0x01`. It keeps its number, so other lines keep theirs.
+//! - An erased line has only the flag `0x01`, or its position with an empty `REF` and nothing else, see
+//!   [`SiteList::without_alleles`]. It keeps its number, so other lines keep theirs.
 
 #[path = "site_reads.rs"]
 mod reads;
@@ -58,7 +59,7 @@ pub struct ListedSite {
     pub pos_0based: u32,
     /// `ID` column, `None` when missing.
     pub record_id: Option<String>,
-    /// `REF` in upper case.
+    /// `REF` in upper case. Empty for an erased line that keeps its position.
     pub ref_bases: String,
     /// Every `ALT`, with `<NON_REF>`/`<*>` last; `None` for an erased one. Empty for `ALT=.`.
     pub alts: Vec<Option<String>>,
@@ -72,6 +73,29 @@ pub struct ListedSite {
     pub phased_ref: bool,
     /// Of which samples the line gives the reads, `None` if this is not recorded.
     pub reads: Option<SiteReads>,
+}
+
+impl ListedSite {
+    /// An erased line that keeps its position.
+    const fn position_only(contig: ContigId, pos_0based: u32) -> Self {
+        Self {
+            contig,
+            pos_0based,
+            record_id: None,
+            ref_bases: String::new(),
+            alts: Vec::new(),
+            qual: None,
+            filter: None,
+            end: None,
+            phased_ref: false,
+            reads: None,
+        }
+    }
+
+    /// Whether the line was erased and only its position is left.
+    pub(crate) const fn is_position_only(&self) -> bool {
+        self.ref_bases.is_empty()
+    }
 }
 
 /// Allele as compared when erasing: trimmed position, `REF`, and `ALT`.
@@ -445,7 +469,8 @@ impl<'a> SiteList<'a> {
     /// Stored form without the alleles `gone`; `None` if the list has none of them.
     ///
     /// A line left without any `ALT` of its own is erased: a remaining `*` or `<NON_REF>` names no
-    /// variant, and the line would show where the erased allele was.
+    /// variant. With `keep_positions` its position stays. Capsules need it, because their hom-ref runs
+    /// stand for the lines inside them: without it the others would lose their own call there.
     ///
     /// # Errors
     /// Returns decoding and compression errors.
@@ -453,6 +478,7 @@ impl<'a> SiteList<'a> {
         &self,
         gone: &[CohortVariantSite],
         gone_stars: &BTreeSet<(ContigId, u32)>,
+        keep_positions: bool,
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let gone: BTreeSet<AlleleKey> = gone
             .iter()
@@ -489,7 +515,8 @@ impl<'a> SiteList<'a> {
                         // `ID` and `END` described the erased allele.
                         (site.record_id, site.end) = (None, None);
                         if left.next().is_none() {
-                            slot = None;
+                            let (contig, pos) = (site.contig, site.pos_0based);
+                            slot = keep_positions.then(|| ListedSite::position_only(contig, pos));
                         }
                     }
                 }

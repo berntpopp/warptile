@@ -2,6 +2,7 @@
 //! subject/stripe pushdown (`#31`).
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Between, BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
@@ -72,6 +73,12 @@ impl ExtractedPredicates {
             return false;
         }
         true
+    }
+
+    /// Extracted bounds of the 0-based position.
+    #[must_use]
+    pub fn pos_range(&self) -> RangeInclusive<u32> {
+        self.pos_0based_min.unwrap_or(0)..=self.pos_0based_max.unwrap_or(u32::MAX)
     }
 
     /// Returns `true` if `(contig, pos_0based)` satisfies the extracted region bounds.

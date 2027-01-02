@@ -170,7 +170,7 @@ pub(crate) struct WindowDosages<'a> {
 }
 
 impl WindowDosages<'_> {
-    /// Fills [`SiteGenotypes::differences`]. Subjects without a genotype get none.
+    /// Fills [`SiteGenotypes::differences`], which make an allele known. Subjects without a genotype get none.
     ///
     /// # Errors
     /// Returns read and decoding errors, and [`CoreError::Codec`] for dosages that are impossible
@@ -239,6 +239,8 @@ impl WindowDosages<'_> {
         if !site.differences.is_sorted_by_key(|d| d.subject) {
             site.differences.sort_unstable_by_key(|d| d.subject);
         }
+        // The tiles do not mention an allele of which nobody has a whole copy.
+        site.known |= !site.differences.is_empty();
         Ok(())
     }
 }

@@ -342,7 +342,7 @@ fn erased_alleles_disappear_from_every_export() {
     assert_eq!(private.len(), 2);
     let list = SiteList::open(loaded.list()).unwrap();
     let erased = list
-        .without_alleles(&private, &BTreeSet::new())
+        .without_alleles(&private, &BTreeSet::new(), true)
         .unwrap()
         .unwrap();
     let got: Vec<String> = loaded

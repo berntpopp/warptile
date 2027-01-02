@@ -15,7 +15,7 @@ mod bulk_stream;
 mod bulk_stream_types;
 mod cells;
 mod collapse;
-mod columns;
+pub(crate) mod columns;
 mod columns_calls;
 mod columns_coverage;
 mod columns_phase;
@@ -70,7 +70,7 @@ pub use self::normalize::{
 pub use self::notes::{IngestNotes, SvCallMetric, SvFormatMetrics};
 pub(crate) use self::record::ploidy_exception;
 pub use self::reference::ReferenceGenome;
-pub use self::region::{IngestRegion, validate_regions_against_header};
+pub use self::region::{IngestRegion, separator_hint, validate_regions_against_header};
 pub use self::source_open::{
     header_contigs, is_stdin_path, open_text, sample_count, sample_names, unusual_source,
 };

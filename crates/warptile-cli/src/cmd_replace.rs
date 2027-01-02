@@ -31,11 +31,13 @@ use crate::import_log::ImportedFile;
 use crate::ingest_plan::PlannedCallset;
 use crate::named_sites::plan_aside;
 use crate::sample_values::{self, ImportValues, PendingValues};
+use crate::selection::persist_sv_metrics;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{
     coord_system_of, open_store_for_write, require_store, settle_coord_system,
 };
+use crate::versions::with_beside;
 
 /// Executes `warptile replace` (`v1 -> v2`) using streaming [`CapsuleDiffer::diff_readers`] when
 /// Axis 1 capsules are retained, or direct locus-major replacement in locus-only stores.
@@ -57,6 +59,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.site_lists().remove_interrupted(&engine)?;
     let old_id = CallsetId(args.old_callset_id);
     let old_desc = engine.partitions().callsets.known(old_id)?;
+    engine.callsets_beside(old_id)?;
     let storage_profile = engine.storage_profile();
     let old_capsule_bytes = if old_desc.location.is_some() && !storage_profile.is_locus_only() {
         Some(engine.read_callset_capsule(old_id).await?)
@@ -65,9 +68,11 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     };
 
     let genome = open_genome(args.reference.as_deref())?;
-    let options = options_for(args, &engine, &old_desc, genome.clone());
+    let imports = meta.import_log().of(&[old_id])?;
+    let limit = imports.get(&old_id).and_then(|i| i.max_spanning_del_bp);
+    let options = options_for(args, &engine, &old_desc, genome, limit);
     dosage_import::check(&args.input, args.dosages)?;
-    let input = ImportedFile::new(&args.input, args.label.as_deref()).aligned_to(genome.as_deref());
+    let input = ImportedFile::new(&args.input, args.label.as_deref()).read_with(&options);
     let cap_cryptor = cryptor_ref.filter(|_| !storage_profile.is_locus_only());
     let (ingested, sites) = read_one_callset(&args.input, &options, &mut meta, cap_cryptor)?;
     if engine.callset(ingested.data.callset_id).is_some() {
@@ -116,6 +121,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
     meta.import_log()
         .add(&engine, input.finish()?, [ingested.data.callset_id])?;
     meta.save_without_sites()?;
+    persist_sv_metrics(&engine, &meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, &mut engine, &mut meta)?;
     let mut sub = into_callset_submission(ingested);
     sub.min_witness_ad = options.effective_min_witness_ad();
@@ -124,6 +130,7 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         sub.capsule_bytes = Vec::new();
     }
     let change = engine.plan_replacement(old_id, sub, None)?;
+    let change = with_beside(&engine, &meta, change).await?;
     let receipts = engine.change_callsets(vec![change]).await?;
     let events = receipts
         .first()
@@ -145,13 +152,6 @@ async fn replace(args: &ReplaceArgs) -> Result<serde_json::Value, CoreError> {
         dosages,
         values,
         &options,
-    )?;
-    let sv_cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
-    crate::selection::replace_subject_sv_metrics(
-        &meta,
-        old_desc.subject,
-        options.notes.take_sv_metrics(),
-        sv_cryptor,
     )?;
     Ok(report)
 }
@@ -251,6 +251,7 @@ fn options_for(
     engine: &WarptileEngine,
     old_desc: &CallsetDescriptor,
     genome: Option<Arc<ReferenceGenome>>,
+    max_spanning_del_bp: Option<u32>,
 ) -> VcfIngestOptions {
     let storage_profile = engine.storage_profile();
     VcfIngestOptions {
@@ -270,7 +271,8 @@ fn options_for(
         reference: genome,
         regions: Vec::new(),
         min_witness_ad: args.min_witness_ad,
-        max_spanning_del_bp: warptile_io::DEFAULT_MAX_SPANNING_DEL_BP,
+        max_spanning_del_bp: max_spanning_del_bp
+            .unwrap_or(warptile_io::DEFAULT_MAX_SPANNING_DEL_BP),
         sv_cluster_map: None,
     }
 }

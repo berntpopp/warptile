@@ -19,6 +19,7 @@ use crate::cmd_write::{
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::PlannedCallset;
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
@@ -77,6 +78,7 @@ async fn ingest_graph_records(
         (input, None, values.as_ref()),
     )?;
     commit_scope_first(engine, args).await?;
+    persist_sv_metrics(engine, meta, Vec::new(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let receipt = engine.ingest_callset(sub).await?;
     let snapshot = engine.flush().await?;
@@ -219,7 +221,7 @@ pub(crate) fn resolve_ingest_format(
 /// Emits standard ingest quality/conflict/alignment warnings to stderr.
 pub(crate) fn emit_note_warnings(
     profile: warptile_core::StorageProfile,
-    (capped, conflicting, unaligned): (u64, u64, u64),
+    (capped, conflicting, unaligned, from_cn): (u64, u64, u64, u64),
 ) {
     if capped > 0 {
         let kept = if profile == warptile_core::StorageProfile::ClinicalDual {
@@ -232,6 +234,11 @@ pub(crate) fn emit_note_warnings(
     if conflicting > 0 {
         eprintln!(
             "warning: {conflicting} calls differ from the call of the same sample and allele on an earlier line; their copies were added up"
+        );
+    }
+    if from_cn > 0 {
+        eprintln!(
+            "warning: {from_cn} genotypes of <DEL> and <DUP> without a call were called from FORMAT/CN"
         );
     }
     if unaligned > 0 {
@@ -251,16 +258,20 @@ pub(crate) fn report_notes(
         eprintln!("warning: {}: {remark}", file.display());
     }
     let n = &options.notes;
+    crate::ingest_plan::warn_about_reversed_ends(file, n);
     let capped = if options.storage_profile.is_gt_only() {
         0
     } else {
         n.capped_gq()
     };
     let (conflicting, unaligned) = (n.conflicting_calls(), n.unaligned_lines());
-    emit_note_warnings(options.storage_profile, (capped, conflicting, unaligned));
+    let from_cn = n.called_from_cn();
+    let counts = (capped, conflicting, unaligned, from_cn);
+    emit_note_warnings(options.storage_profile, counts);
     if let Some(obj) = report.as_object_mut() {
         obj.insert("capped_gq_calls".to_owned(), capped.into());
         obj.insert("conflicting_duplicate_calls".to_owned(), conflicting.into());
+        obj.insert("genotypes_called_from_cn".to_owned(), from_cn.into());
         if options.reference.is_some() {
             obj.insert("left_aligned_records".to_owned(), n.aligned_lines().into());
             obj.insert("records_not_left_aligned".to_owned(), unaligned.into());

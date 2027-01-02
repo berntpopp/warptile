@@ -382,7 +382,7 @@ fn count_columns(counts: &SiteCounts) -> String {
     push_uint(&mut out, counts.ac);
     push_uint(&mut out, counts.an());
     // Formatting into a `String` cannot fail.
-    let _ = write!(out, "\t{:.6}", frequency(counts));
+    let _ = write!(out, "\t{}", decimal_text(frequency(counts)));
     push_uint(&mut out, counts.carrier_subjects);
     push_uint(&mut out, counts.hom_alt_subjects);
     if counts.hwe == [0; 3] {
@@ -406,6 +406,27 @@ fn frequency(counts: &SiteCounts) -> f64 {
         return 0.0;
     }
     count_to_f64(counts.ac) / count_to_f64(counts.an())
+}
+
+/// A number with six decimals, or as many more as six significant digits take, so that one copy in a
+/// large cohort, or the effect on a trait in small units, is not written as zero.
+pub fn decimal_text(value: f64) -> String {
+    let mut decimals = 6_usize;
+    let mut limit = 0.1;
+    while value != 0.0 && value.abs() < limit {
+        decimals += 1;
+        limit /= 10.0;
+    }
+    format!("{value:.decimals$}")
+}
+
+/// Appends a tab and a result of a test, in scientific notation if it is a p-value.
+pub fn push_value(line: &mut String, value: Option<f64>, is_p: bool) {
+    let _ = match value {
+        Some(p) if is_p => write!(line, "\t{p:.6e}"),
+        Some(value) => write!(line, "\t{}", decimal_text(value)),
+        None => write!(line, "\tNA"),
+    };
 }
 
 /// Exact for every count below 2^53.

@@ -8,6 +8,7 @@ use super::prune::whole;
 use super::reads::{ReadField, ReadTest, StoredReads, is_exact_when_rounded};
 use super::schema::{AttributeKind, AttributeTest, AttributeValue, DepthLevels, Group, GroupFacts};
 use super::syntax::{Expr, GroupName, GroupNumber, Name, Node, Op, Operand, Samples, Value};
+use crate::subject_table::SEX;
 
 /// The attribute that makes cases and controls.
 const STATUS: &str = "status";
@@ -215,9 +216,13 @@ impl Checker<'_> {
         self.fail(Problem::new(name.at, message).nearest(&name.text, known))
     }
 
-    fn attribute_values(&self, values: &[Value]) -> Vec<AttributeValue> {
+    fn attribute_values(&self, attribute: &str, values: &[Value]) -> Vec<AttributeValue> {
         let values = values.iter().map(|value| AttributeValue {
-            text: value.text.clone(),
+            text: match value.text.to_ascii_lowercase().as_str() {
+                "m" | "male" if attribute == SEX => "1".to_owned(),
+                "f" | "female" if attribute == SEX => "2".to_owned(),
+                _ => value.text.clone(),
+            },
             number: self.number(value).ok(),
         });
         values.collect()
@@ -229,7 +234,7 @@ impl Checker<'_> {
                 let attribute = self.attribute(name)?;
                 let kind = if matches!(op, Op::Equal | Op::NotEqual) {
                     AttributeKind::Among {
-                        values: self.attribute_values(std::slice::from_ref(value)),
+                        values: self.attribute_values(&attribute, std::slice::from_ref(value)),
                         negated: *op == Op::NotEqual,
                     }
                 } else {
@@ -251,7 +256,7 @@ impl Checker<'_> {
                 let attribute = self.attribute(field)?;
                 let values = self.list(list)?;
                 let kind = AttributeKind::Among {
-                    values: self.attribute_values(&values),
+                    values: self.attribute_values(&attribute, &values),
                     negated: *negated,
                 };
                 (attribute, kind)

@@ -287,3 +287,111 @@ fn genotypic_case_control_and_related_match_between_carriers_and_planes_with_dos
         assert!(p_plane < 1e-10, "{kind:?}: p={p_plane:e}");
     }
 }
+
+#[test]
+fn genotypic_case_control_is_not_significant_for_one_homozygous_case() {
+    // 20 cases among 1,000: one of them is the only homozygote, and no case is among 10
+    // heterozygotes. The score test gives 2e-11.
+    let y = (0..1_000).map(|s| Some(f64::from(u8::from(s < 20))));
+    let model =
+        CaseControlModel::new(TraitKind::CaseControl, &[y.collect()], None, &[], 1_000).unwrap();
+    let site = SiteGenotypes {
+        carriers: std::iter::once((0, 2))
+            .chain((500..510).map(|s| (s, 1)))
+            .collect(),
+        ..SiteGenotypes::default()
+    };
+    let (het, sum) = (
+        GeneticModel::HetOnly.code(&site),
+        GeneticModel::code_sum_add_het(&site),
+    );
+    let (found, groups) =
+        test_genotypic_model(&model, &site, &het, &sum, true, &mut NullCache::new());
+    // From an independent fit with `scipy`.
+    let expected = 0.007_919_647;
+    let p = found[0].p_value.unwrap();
+    assert!((p - expected).abs() < 1e-5, "{p}");
+    assert_eq!(groups[0].test, crate::CaseControlTest::Firth);
+}
+
+#[test]
+fn an_allele_that_all_cases_and_hardly_any_control_have_gets_a_result() {
+    let mut state = 1_u32;
+    let mut uniform = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from(state >> 8) / f64::from(1 << 24)
+    };
+    let y: Vec<Option<f64>> = (0..2_000)
+        .map(|s| Some(f64::from(u8::from(s < 8))))
+        .collect();
+    for n_covariates in [4, 10] {
+        let covariates = crate::GwasCovariates {
+            names: (0..n_covariates).map(|i| format!("c{i}")).collect(),
+            columns: (0..n_covariates)
+                .map(|_| {
+                    let normal = |_| Some((0..12).map(|_| uniform()).sum::<f64>() - 6.0);
+                    (0..2_000).map(normal).collect()
+                })
+                .collect(),
+        };
+        let kind = TraitKind::CaseControl;
+        let y = std::slice::from_ref(&y);
+        let model = CaseControlModel::new(kind, y, Some(&covariates), &[], 2_000).unwrap();
+        for nth in 0..12 {
+            let frequency = 0.005 + 0.004 * f64::from(nth);
+            let site = SiteGenotypes {
+                carriers: (0..2_000)
+                    .map(|s| {
+                        let copies =
+                            u8::from(uniform() < frequency) + u8::from(uniform() < frequency);
+                        (
+                            s,
+                            match s {
+                                0..8 => 2,
+                                8 => 1,
+                                _ => copies,
+                            },
+                        )
+                    })
+                    .filter(|(_, copies)| *copies > 0)
+                    .collect(),
+                ..SiteGenotypes::default()
+            };
+            let (het, sum) = (
+                GeneticModel::HetOnly.code(&site),
+                GeneticModel::code_sum_add_het(&site),
+            );
+            let cache = &mut NullCache::new();
+            let recessive = GeneticModel::Recessive.code(&site);
+            for (found, groups) in [
+                test_genotypic_model(&model, &site, &het, &sum, true, cache),
+                model.regress(&site, |_| 2, cache),
+                model.regress(&recessive, |_| 2, cache),
+            ] {
+                assert_eq!(groups[0].test, crate::CaseControlTest::Firth);
+                assert!(found[0].p_value.unwrap() < 1e-6, "{:?}", found[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_and_explained_traits_are_untestable() {
+    let values =
+        |f: &dyn Fn(u32) -> f64| -> Vec<Option<f64>> { (0..50).map(|s| Some(f(s))).collect() };
+    let noise = |s: u32| f64::from(s * 37 % 61);
+    // Only an extreme value of one person is left of the last trait, whom the covariate marks.
+    let traits = [
+        values(&noise),
+        values(&|_| 3.0),
+        values(&|s| if s == 7 { -1e9 } else { noise(s) }),
+    ];
+    let covariates = crate::GwasCovariates {
+        names: vec!["c".to_owned()],
+        columns: vec![values(&|s| f64::from(u8::from(s == 7)))],
+    };
+    assert_eq!(crate::untestable_traits(&traits, None).unwrap(), [1]);
+    let mut found = crate::untestable_traits(&traits, Some(&covariates)).unwrap();
+    found.sort_unstable();
+    assert_eq!(found, [1, 2]);
+}

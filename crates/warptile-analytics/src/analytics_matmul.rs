@@ -10,7 +10,8 @@ use std::ops::Range;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use warptile_core::{
-    AlleleUid, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass, WindowId,
+    AlleleUid, ContigId, CoreError, GlobalSubjectId, ModalitySlot, PrecedenceOrder, VariantClass,
+    WindowId,
 };
 
 use crate::analytics::u64_to_f64;
@@ -32,6 +33,17 @@ pub struct BatchPrsTraitSpec {
     pub name: String,
     /// `(allele_uid, weight)` pairs accumulated in `f64`.
     pub weights: Vec<(AlleleUid, f64)>,
+}
+
+/// A weight of the allele that the reference genome has at a position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceWeight {
+    /// Index of the trait.
+    pub trait_idx: usize,
+    /// All alleles of the position that replace the allele. Whoever has none of them and no `*` has it.
+    pub others: Vec<AlleleUid>,
+    /// Effect size per copy.
+    pub weight: f64,
 }
 
 /// How [`crate::AnalyticsEngine::score_prs_batch_with`] treats missing genotypes.
@@ -234,13 +246,14 @@ pub(crate) fn score_prs_batch_with(
     modality: Option<ModalitySlot>,
     options: PrsOptions,
 ) -> Result<BatchPrsOutput, CoreError> {
-    engine.score_prs_batch_dosages(traits, modality, options, None)
+    engine.score_prs_batch_dosages(traits, &[], modality, options, None)
 }
 
 /// Implementation of [`crate::AnalyticsEngine::score_prs_batch_dosages`].
 pub(crate) fn score_prs_batch_dosages(
     engine: &WarptileEngine,
     traits: &[BatchPrsTraitSpec],
+    references: &[ReferenceWeight],
     modality: Option<ModalitySlot>,
     options: PrsOptions,
     dosages: Option<DosageSource>,
@@ -268,6 +281,30 @@ pub(crate) fn score_prs_batch_dosages(
                 modality,
                 options,
                 call_filter_none,
+            )
+        },
+        |part| {
+            total.merge(&part);
+            Ok(())
+        },
+    )?;
+    let references = ReferenceWeights::new(traits, references)?;
+    let windows = references
+        .others
+        .alleles
+        .chunk_by(|a, b| a.window == b.window);
+    let windows: Vec<&[WeightedAllele]> = windows.collect();
+    map_in_order(
+        &windows,
+        |others| {
+            score_references(
+                ctx,
+                &index,
+                others,
+                &references,
+                n_traits,
+                modality,
+                options,
             )
         },
         |part| {
@@ -357,5 +394,136 @@ fn score_window(
         }
         Ok(())
     })?;
+    Ok(out)
+}
+
+/// Weights of reference alleles, whose copies are those that are neither of another allele nor `*`.
+struct ReferenceWeights {
+    /// The other alleles, with the weights that their copies take away.
+    others: AlleleWeights,
+    /// Number of the trait and weight by position, sorted by trait.
+    at: BTreeMap<(ContigId, u32), Vec<(usize, f64)>>,
+}
+
+impl ReferenceWeights {
+    fn new(traits: &[BatchPrsTraitSpec], given: &[ReferenceWeight]) -> Result<Self, CoreError> {
+        let name = |spec: &BatchPrsTraitSpec| BatchPrsTraitSpec {
+            name: spec.name.clone(),
+            weights: Vec::new(),
+        };
+        let mut others: Vec<BatchPrsTraitSpec> = traits.iter().map(name).collect();
+        let mut at: BTreeMap<_, BTreeMap<usize, f64>> = BTreeMap::new();
+        for reference in given {
+            let first = reference.others.first().and_then(allele_scan_locus);
+            let (Some(spec), Some(locus)) = (others.get_mut(reference.trait_idx), first) else {
+                continue;
+            };
+            let taken = reference.others.iter().map(|uid| (*uid, -reference.weight));
+            spec.weights.extend(taken);
+            let weights = at.entry(locus).or_default();
+            *weights.entry(reference.trait_idx).or_insert(0.0) += reference.weight;
+        }
+        let sorted = at.into_iter().map(|(k, w)| (k, w.into_iter().collect()));
+        Ok(Self {
+            others: AlleleWeights::new(&others)?,
+            at: sorted.collect(),
+        })
+    }
+}
+
+/// Scores the reference alleles of a window, where `others` are the alleles that replace them.
+fn score_references(
+    ctx: QueryContext<'_>,
+    index: &SubjectIndex,
+    others: &[WeightedAllele],
+    weights: &ReferenceWeights,
+    n_traits: usize,
+    modality: Option<ModalitySlot>,
+    options: PrsOptions,
+) -> Result<WindowScores, CoreError> {
+    let mut out = WindowScores::new(index.subjects.len(), n_traits);
+    let Some(window) = others.first().map(|allele| allele.window) else {
+        return Ok(out);
+    };
+    let wanted: BTreeSet<AlleleUid> = others.iter().map(|allele| allele.uid).collect();
+    let request = RegionRequest {
+        contig: window.contig,
+        range: 0..u32::MAX,
+        order: PrecedenceOrder::default_for_class(VariantClass::Snv),
+        only: modality,
+        alleles: Some(&wanted),
+    };
+    // What two reference alleles at every position so far are worth.
+    let mut two_everywhere = vec![0.0; n_traits];
+    let mut last = None;
+    for_each_site(ctx, index, window, &request, |site| {
+        // If nobody has another allele, the tiles may not mention it, but the calls are there.
+        let Some(other) = site.uid.and_then(|uid| weights.others.of(others, &uid)) else {
+            return Ok(());
+        };
+        // The copies of the locus count once, with the first of its alleles.
+        let locus = (window.contig, site.pos);
+        let whole = weights.at.get(&locus).filter(|_| last != Some(locus));
+        last = Some(locus);
+        for &(subject, dosage) in &site.carriers {
+            out.add(n_traits, subject, f64::from(dosage), other);
+        }
+        for d in &site.differences {
+            out.add(n_traits, d.subject, d.more, other);
+        }
+        if let Some(whole) = whole {
+            for &(trait_idx, weight) in whole {
+                if let Some(n) = out.matched.get_mut(trait_idx) {
+                    *n = n.saturating_add(1);
+                }
+                if let Some(sum) = two_everywhere.get_mut(trait_idx) {
+                    *sum += 2.0 * weight;
+                }
+            }
+            for (subjects, copies) in [
+                (&site.haploid, -1.0),
+                (&site.star, -1.0),
+                (&site.two_stars, -1.0),
+                (&site.absent, -2.0),
+                (&site.missing, -2.0),
+            ] {
+                for &subject in subjects {
+                    out.add(n_traits, subject, copies, whole);
+                }
+            }
+        }
+        let frequency = allele_frequency(site);
+        let not_star = 1.0 - u64_to_f64(site.star_ac) / u64_to_f64(site.an.max(1));
+        for &idx in &site.missing {
+            let slot = usize::try_from(idx).unwrap_or(usize::MAX);
+            let Some(&subject) = index.subjects.get(slot) else {
+                continue;
+            };
+            let copies = f64::from(expected_copies(ctx, window, site.pos, subject));
+            if copies == 0.0 {
+                continue;
+            }
+            if options.mean_imputation && site.an > 0 {
+                out.add(n_traits, idx, copies * frequency, other);
+            }
+            let Some(whole) = whole else {
+                continue;
+            };
+            if let Some(n) = out.missing.get_mut(slot) {
+                *n = n.saturating_add(1);
+            }
+            if options.mean_imputation && site.an > 0 {
+                out.add(n_traits, idx, copies * not_star, whole);
+            }
+        }
+        Ok(())
+    })?;
+    if n_traits > 0 {
+        for row in out.scores.chunks_mut(n_traits) {
+            for (score, two) in row.iter_mut().zip(&two_everywhere) {
+                *score += two;
+            }
+        }
+    }
     Ok(out)
 }

@@ -52,8 +52,9 @@ fn cgroup_free_bytes(
     Some(max.saturating_sub(used))
 }
 
-/// Half of the memory that is free.
-pub(crate) fn half_of_free_memory() -> u64 {
+/// Half of the memory that is free, on the machine or under the limit of its container.
+#[must_use]
+pub fn half_of_free_memory() -> u64 {
     let number = |text: &str| text.trim().parse::<u64>().ok();
     let system = read_to_string("/proc/meminfo").ok().and_then(|text| {
         let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"));

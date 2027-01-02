@@ -92,6 +92,15 @@ impl ParsedLine<'_> {
         Some(copies.or_else(of_long).unwrap_or(0).min(COMPLETE))
     }
 
+    /// As [`Self::called_copies`], for the genotype that is stored, which `FORMAT/CN` can complete.
+    fn copies_by_cn(&self, sample: usize) -> Option<u8> {
+        let notes = IngestNotes::default();
+        let fields = self.samples.fields(sample, &self.format, &notes);
+        let mut fields = fields.ok()?;
+        fields.normalize_gcnv_gt(&self.site, self.format.is_gcnv());
+        Some(fields.gt.called_ploidy().min(COMPLETE))
+    }
+
     pub(super) fn is_germline(&self) -> bool {
         self.partition == PartitionKind::GermlineDiploid
     }
@@ -99,7 +108,11 @@ impl ParsedLine<'_> {
     /// Ascending samples whose genotype has fewer than two called copies, and their number.
     pub(super) fn incomplete_calls(&self, samples: usize) -> Vec<(u32, u8)> {
         let incomplete = |sample: u32| {
-            let copies = self.called_copies(usize::try_from(sample).ok()?)?;
+            let index = usize::try_from(sample).ok()?;
+            let mut copies = self.called_copies(index)?;
+            if copies < COMPLETE && self.format.has_cn() {
+                copies = self.copies_by_cn(index).unwrap_or(copies);
+            }
             (copies < COMPLETE).then_some((sample, copies))
         };
         if let Some(cells) = self.samples.listed_cells() {
@@ -255,7 +268,20 @@ pub(super) fn parse_batch<'a>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for line in &mut parsed {
-        state.note_call_positions(&mut line.site);
+        let of_samples = if line.format.len.is_some() {
+            ctx.header.sample_count
+        } else {
+            1
+        };
+        let ends = (0..of_samples).map(|sample| line.block_end(sample));
+        let end = ends.max().filter(|_| line.site.real_alts.is_empty());
+        state.note_call_positions(&mut line.site, end.unwrap_or(0));
+        let site = &line.site;
+        if site.info_end.is_some_and(|end| end <= site.pos_0based)
+            && site.precomputed_alts.iter().any(|a| a.is_sym_sv)
+        {
+            ctx.options.notes.add_reversed_end(ctx.unit, line.number);
+        }
     }
     state
         .repeated
@@ -399,7 +425,7 @@ fn finish_line<'a>(
         if (is_columnar || has_one_field)
             && let Some(list) = match (columns, sample_tail) {
                 (Some(columns), _) => columns.list_genotypes(expected, site.alts.len()),
-                (None, tail) => list_genotypes(tail.unwrap_or(""), expected, site.alts.len()),
+                (None, tail) => tail.and_then(|t| list_genotypes(t, expected, site.alts.len())),
             }
             .filter(is_listable)
         {

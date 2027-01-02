@@ -12,7 +12,7 @@ mod types;
 
 use std::collections::HashMap;
 
-use scan::{BufferedAllele, QcScanState, SampleAcc};
+use scan::{BufferedAllele, QcScanState, SampleAcc, not_hom_ref, u64_usize};
 use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::facts::allele_linear_locus;
 use warptile_catalog::query_window::RegionRequest;
@@ -34,7 +34,8 @@ pub use types::{
     QcTrioMetrics, classify_ts_tv, exact_hwe_mid_p, fisher_exact_2x2,
 };
 
-/// Maximum sample count for the inline dense upper-triangle KING kinship accumulator (~134 MiB).
+/// Maximum sample count for the inline KING kinship accumulator (~140 MiB, and ~100 MiB for the
+/// genotypes that wait to be counted).
 pub const MAX_INLINE_KINSHIP_SAMPLES: usize = 4_096;
 
 /// Returns `true` if `(child, father, mother)` diploid genotypes (`0`, `1`, `2`) violate
@@ -107,6 +108,9 @@ pub(crate) fn run_single_pass_qc(
         trio_errors: vec![0_u64; options.trios.len()],
         total_sites: 0,
         autosomal_sites: 0,
+        poly_sites: 0,
+        poly_exp_hom: 0.0,
+        auto_positions: Vec::new(),
         autosomal_covered_bp: 0,
         auto_last_contig: None,
         auto_last_pos: 0,
@@ -199,14 +203,16 @@ pub(crate) fn run_single_pass_qc(
                     }
                     scan.total_sites = scan.total_sites.saturating_add(1);
                     fill_site_gt_states(site, &mut gt_buf);
-                    star_two_cache.resolve(
-                        regular_ctx,
-                        &index.subjects,
-                        window,
-                        &request,
-                        uid,
-                        &mut gt_buf,
-                    )?;
+                    if !site.star.is_empty() {
+                        star_two_cache.resolve(
+                            regular_ctx,
+                            &index.subjects,
+                            window,
+                            &request,
+                            uid,
+                            &mut gt_buf,
+                        )?;
+                    }
                     if kind == ContigPloidyKind::ChrY && !par.is_y_par(site.pos) {
                         for (slot, &no_y) in gt_buf.iter_mut().zip(&no_y_mask) {
                             if no_y && (*slot & GT_MISSING) != 0 {
@@ -214,8 +220,9 @@ pub(crate) fn run_single_pass_qc(
                             }
                         }
                     }
-                    let (mut ac, mut an) = (0_u64, 0_u64);
-                    for &s in &gt_buf {
+                    let others = not_hom_ref(&gt_buf);
+                    let (mut ac, mut an) = (0_u64, 2 * u64_usize(n.saturating_sub(others.len())));
+                    for &(_, s) in &others {
                         let (alt_c, called_n) = subject_ac_an(s);
                         ac = ac.saturating_add(alt_c);
                         an = an.saturating_add(called_n);
@@ -229,6 +236,7 @@ pub(crate) fn run_single_pass_qc(
                         pos: site.pos,
                         uid,
                         gt: gt_buf.clone(),
+                        others,
                         ts_tv: win_ts_tv.get(&uid).copied().flatten(),
                         ac,
                         an,
@@ -355,9 +363,7 @@ pub(crate) fn run_single_pass_qc(
         })?;
     }
 
-    for acc in &mut scan.samples {
-        acc.roh.close(options.roh_min_bp, options.roh_min_sites);
-    }
+    scan.finish();
 
     let (max_phis, rel_counts, kinship_pairs) = match scan.kinship {
         Some(k) => {
@@ -551,3 +557,7 @@ fn infer_sex_label(x_f: Option<f64>, x_called: u32, y_called: u32, y_sites: u32)
     }
     "unclear".to_owned()
 }
+
+#[cfg(test)]
+#[path = "analytics_qc_tests.rs"]
+mod tests;

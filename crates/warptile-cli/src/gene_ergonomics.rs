@@ -261,6 +261,8 @@ pub struct CollapseDiagnostics {
     pub multi_allele_rows: u64,
     /// Tested gene-mask rows with `ALLELES >= 2 && ALLELES == COLLAPSED`.
     pub fully_collapsed_rows: u64,
+    /// Tests of an allele or a set without a result because Firth's test found no maximum.
+    pub failed_fits: u64,
     saw_header: bool,
 }
 
@@ -309,6 +311,15 @@ impl CollapseDiagnostics {
             "fully_collapsed_rows",
             json!(self.fully_collapsed_rows),
         );
+        set(status, "failed_firth_fits", json!(self.failed_fits));
+        if self.failed_fits > 0 {
+            tracing::warn!(
+                "Firth's test found no maximum in {} tests of an allele or a set. SKAT, SKAT-O, ACAT-V \
+                 and STAAR-O leave out such alleles, although ALLELES counts them. Covariates with \
+                 extreme values can cause this",
+                self.failed_fits
+            );
+        }
         if !excluded.is_empty() {
             let names: Vec<&str> = excluded.iter().map(String::as_str).collect();
             set(status, "excluded_from_gene_p", json!(names));

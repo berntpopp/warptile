@@ -12,7 +12,7 @@ use warptile_core::{
     StorageProfile,
 };
 use warptile_io::{
-    CohortVariantSite, PlannedFile, ReferenceGenome, StreamedCallsetMeta, StreamingBulkConfig,
+    CohortVariantSite, PlannedFile, StreamedCallsetMeta, StreamingBulkConfig, SvCallMetric,
     VcfIngestOptions, inspect_vcf_headers, stream_vcf_wave_bulk, wave_file_limit,
 };
 
@@ -21,7 +21,8 @@ use crate::cleanup;
 use crate::cmd_analytics::set;
 use crate::cmd_ingest::{
     ResolvedIngestParams, build_vcf_options, commit_bulk_session, emit_note_warnings,
-    maybe_prune_superseded, open_genome, planned_from_stream, upload_bulk_capsules,
+    maybe_prune_superseded, open_genome, planned_from_stream, record_seqcol, report_notes,
+    upload_bulk_capsules, verify_seqcol,
 };
 use crate::cmd_ingest_chrom::{ingest_per_chrom_files, is_same_subject_chrom_split};
 use crate::cmd_write::{
@@ -29,13 +30,14 @@ use crate::cmd_write::{
     refresh_summaries_for_stripes, settle_ingest_profile, stripes_of, sync_contig_ploidy_kinds,
 };
 use crate::count_basis::warn_before_ingest;
-use crate::import_log::ImportRecord;
+use crate::import_log::{ImportRecord, unusual_limit};
 use crate::ingest_plan::{
     PlannedCallset, SampleMap, check_duplicate_active_sample_names, check_empty_genotypes,
     check_new_callsets_in_domain, register_samples,
 };
 use crate::run_record::{name_of, timestamp};
 use crate::sample_values::{self, ImportValues};
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{WriteMode, open_store_for_write_mode, settle_coord_system};
 
@@ -52,10 +54,12 @@ struct MultiWaveTotals {
     conflicting: u64,
     aligned: u64,
     unaligned: u64,
+    from_cn: u64,
     stream_compact_ms: f64,
     sites: Vec<CohortVariantSite>,
     site_dedup_at: usize,
     imports: WaveImports,
+    sv_metrics: Vec<SvCallMetric>,
 }
 
 impl Default for MultiWaveTotals {
@@ -68,10 +72,12 @@ impl Default for MultiWaveTotals {
             conflicting: 0,
             aligned: 0,
             unaligned: 0,
+            from_cn: 0,
             stream_compact_ms: 0.0,
             sites: Vec::new(),
             site_dedup_at: INITIAL_SITE_DEDUP_THRESHOLD,
             imports: Vec::new(),
+            sv_metrics: Vec::new(),
         }
     }
 }
@@ -107,6 +113,9 @@ impl MultiWaveTotals {
             self.conflicting = self.conflicting.saturating_add(notes.conflicting_calls());
             self.aligned = self.aligned.saturating_add(notes.aligned_lines());
             self.unaligned = self.unaligned.saturating_add(notes.unaligned_lines());
+            self.from_cn = self.from_cn.saturating_add(notes.called_from_cn());
+            crate::ingest_plan::warn_about_reversed_ends(path, notes);
+            self.sv_metrics.extend(notes.take_sv_metrics());
         }
         Ok(())
     }
@@ -115,15 +124,17 @@ impl MultiWaveTotals {
         &mut self,
         wave: &[PlannedFile],
         file_sha256: Vec<Option<String>>,
-        reference: Option<&str>,
+        options: &VcfIngestOptions,
         label: Option<&str>,
     ) {
+        let genome = options.reference.as_ref();
         let imported_at = timestamp(SystemTime::now());
         for (pf, sha256) in wave.iter().zip(file_sha256) {
             let rec = ImportRecord {
                 file: name_of(&pf.path),
                 sha256,
-                reference: reference.map(str::to_owned),
+                reference: genome.map(|g| g.index_digest().to_owned()),
+                max_spanning_del_bp: unusual_limit(options),
                 imported: imported_at.clone(),
                 label: label.map(str::to_owned),
             };
@@ -179,9 +190,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         .filter(|_| !storage_profile.is_locus_only());
     let values = ImportValues::read(&args.values, &mut meta)?;
     let genome = open_genome(args.reference.as_deref())?;
-    if let Some(ref_path) = args.reference.as_deref() {
-        crate::cmd_ingest::record_and_verify_seqcol(&meta, ref_path)?;
-    }
+    let seqcol = verify_seqcol(&meta, args.reference.as_deref())?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let mut options =
         build_vcf_options(&engine, args, params, sample_map.as_ref(), genome.clone())?;
@@ -205,6 +214,10 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
             values.as_ref(),
         )
         .await?;
+        record_seqcol(&meta, seqcol)?;
+        if let Some(first) = paths.first() {
+            report_notes(first, &options, &mut out)?;
+        }
         if let Some(sv) = sample_values::settle(&engine, &mut meta)? {
             set(&mut out, "sample_values", sv);
         }
@@ -257,7 +270,6 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         params,
         (&mut session, &mut engine, &mut meta),
         cap_cryptor,
-        genome.as_deref(),
     )
     .await?;
     let parse_ms = (t_stream.elapsed().as_secs_f64() * 1_000.0 - totals.stream_compact_ms).max(0.0);
@@ -270,10 +282,7 @@ async fn ingest_vcf_paths(args: &IngestArgs, paths: Vec<PathBuf>) -> Result<Valu
         (cap_cryptor.is_some(), genome.is_some()),
     )
     .await?;
-    if options.notes.has_sv_metrics() {
-        let cryptor = engine.cryptor().map(std::sync::Arc::as_ref);
-        crate::selection::persist_sv_metrics(&meta, options.notes.take_sv_metrics(), cryptor)?;
-    }
+    record_seqcol(&meta, seqcol)?;
     Ok(report)
 }
 
@@ -299,6 +308,7 @@ async fn commit_multi_waves(
     register_samples(engine, meta, sample_map, params.karyotype, planned)?;
     meta.import_log().add_many(engine, totals.imports)?;
     meta.save_without_sites()?;
+    persist_sv_metrics(engine, meta, totals.sv_metrics, &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;
@@ -312,7 +322,7 @@ async fn commit_multi_waves(
     };
     emit_note_warnings(
         params.storage_profile,
-        (capped, totals.conflicting, totals.unaligned),
+        (capped, totals.conflicting, totals.unaligned, totals.from_cn),
     );
     let mut out = json!({
         "status": "ingested",
@@ -337,6 +347,7 @@ async fn commit_multi_waves(
         "meta_save_ms": meta_save_ms,
         "capped_gq_calls": capped,
         "conflicting_duplicate_calls": totals.conflicting,
+        "genotypes_called_from_cn": totals.from_cn,
     });
     if let Some(obj) = out.as_object_mut() {
         if totals.all_missing {
@@ -369,7 +380,6 @@ async fn run_waves(
         &mut StoreMeta,
     ),
     cap_cryptor: Option<&dyn EnvelopeCryptor>,
-    genome: Option<&ReferenceGenome>,
 ) -> Result<MultiWaveTotals, CoreError> {
     let spool_dir = held_capsules_spool_dir(&args.access);
     let handle = tokio::runtime::Handle::current();
@@ -433,13 +443,7 @@ async fn run_waves(
             upload_bulk_capsules(session, engine, &mut held, cap_cryptor).await?;
         }
         drop(held);
-        let reference = genome.map(|g| g.index_digest().to_owned());
-        totals.record_wave_imports(
-            wave,
-            wave_out.file_sha256,
-            reference.as_deref(),
-            args.label.as_deref(),
-        );
+        totals.record_wave_imports(wave, wave_out.file_sha256, options, args.label.as_deref());
         totals.extend_sites(wave_out.unique_sites);
         let elapsed_s = t_wave.elapsed().as_secs_f64();
         info!(

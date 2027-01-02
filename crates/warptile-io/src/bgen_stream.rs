@@ -45,12 +45,15 @@ const MAX_BATCH_VARIANTS: usize = 64;
 /// directly into 64-kb [`warptile_catalog::ColumnarWindow`] chunks + sparse-residual
 /// [`crate::AlleleDosages`] without loading the file into RAM or enforcing a `64M` call cap.
 ///
+/// The format does not say which allele is `REF`: it is the first one, or the last with `ref_last`.
+///
 /// # Errors
 /// Returns [`CoreError::Storage`] or [`CoreError::Codec`] on I/O, header, or format errors.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>(
     bgen_path: &Path,
     sample_path: Option<&Path>,
+    ref_last: bool,
     options: &VcfIngestOptions,
     header_store: &mut HeaderTemplateStore,
     contigs: &mut ContigRegistry,
@@ -110,8 +113,15 @@ pub fn stream_bgen_file<F: FnMut(StreamedImputedChunk) -> Result<(), CoreError>>
                 } else {
                     raw.payload_bytes.clone()
                 };
-                let calls = decode_prob_payload(&payload, header.n_samples, raw.k_alleles)?;
-                Ok((raw.meta.clone(), calls))
+                let mut meta = raw.meta.clone();
+                let mut calls = decode_prob_payload(&payload, header.n_samples, raw.k_alleles)?;
+                if ref_last {
+                    meta.alleles.reverse();
+                    for call in &mut calls {
+                        *call = call.with_alleles_exchanged();
+                    }
+                }
+                Ok((meta, calls))
             })
             .collect::<Result<_, CoreError>>()?;
 

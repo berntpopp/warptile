@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::{AlleleUid, ContigId, GlobalSubjectId};
 
 use crate::analytics_pon::PanelOfNormals;
+use crate::analytics_stats::regularized_beta;
 
 /// Clinical specimen role for matched tumor-normal and longitudinal ctDNA linkage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +246,7 @@ impl SomaticCallEvidence {
     }
 }
 
-/// Exact one-sided `P(Binomial(n, 0.5) >= k)` via log-gamma binomial coefficients.
+/// Exact one-sided `P(Binomial(n, 0.5) >= k)`, which is an incomplete beta function.
 fn binomial_upper_tail_half(n: u32, k: u32) -> f64 {
     if k == 0 {
         return 1.0;
@@ -253,26 +254,7 @@ fn binomial_upper_tail_half(n: u32, k: u32) -> f64 {
     if k > n {
         return 0.0;
     }
-    let n_f = f64::from(n);
-    let ln_n_fact = ln_factorial(n);
-    let ln_half_n = -n_f * std::f64::consts::LN_2;
-    let mut sum = 0.0_f64;
-    for i in k..=n {
-        let log_pmf = ln_n_fact - ln_factorial(i) - ln_factorial(n - i) + ln_half_n;
-        sum += log_pmf.exp();
-    }
-    sum.clamp(0.0, 1.0)
-}
-
-fn ln_factorial(n: u32) -> f64 {
-    if n <= 1 {
-        return 0.0;
-    }
-    let mut acc = 0.0_f64;
-    for i in 2..=n {
-        acc += f64::from(i).ln();
-    }
-    acc
+    regularized_beta(f64::from(k), f64::from(n - k) + 1.0, 0.5, 0.5)
 }
 
 /// Reason a somatic candidate was filtered out.
@@ -551,6 +533,23 @@ mod tests {
             subject: GlobalSubjectId(subject),
             normal_vaf: vaf,
             alt_reads,
+        }
+    }
+
+    #[test]
+    fn binomial_tails_are_exact_and_fast() {
+        // Counted by hand: 11 of 1,024, and everything but the one way without any.
+        assert!((binomial_upper_tail_half(10, 9) - 11.0 / 1_024.0).abs() < 1e-12);
+        assert!((binomial_upper_tail_half(10, 1) - 1_023.0 / 1_024.0).abs() < 1e-12);
+        assert!((binomial_upper_tail_half(7, 0) - 1.0).abs() < 1e-12);
+        // scipy.stats.binom.sf(k - 1, n, 0.5)
+        for (n, k, expected) in [
+            (10_000, 5_300, 1.038_016_847_960_306e-9),
+            (40_000, 19_000, 1.0),
+            (2_000_000, 1_003_000, 1.107_996_570_822_274_6e-5),
+        ] {
+            let p = binomial_upper_tail_half(n, k);
+            assert!((p / expected - 1.0).abs() < 1e-8, "{n} {k}: {p:e}");
         }
     }
 

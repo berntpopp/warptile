@@ -271,6 +271,18 @@ pub(crate) fn orthogonalise(values: &mut [f64], basis: &[Vec<f64>]) {
     }
 }
 
+/// Whether the squares `left` of the residuals of `y` are only rounding errors: `y` is constant, or its
+/// predictors explain it fully, so that there is nothing to test.
+pub(crate) fn is_explained(left: f64, y: impl Iterator<Item = f64> + Clone) -> bool {
+    let (n, sum, raw) = y.clone().fold((0.0, 0.0, 0.0), |(n, sum, raw), y| {
+        (n + 1.0, sum + y, y.mul_add(y, raw))
+    });
+    let mean = sum / n;
+    let total: f64 = y.map(|y| (y - mean) * (y - mean)).sum();
+    // The second limit is for a constant, whose own variance is a rounding error.
+    left <= 1e-12 * total || left <= 1e-24 * raw
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

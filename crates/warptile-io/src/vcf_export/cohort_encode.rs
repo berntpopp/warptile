@@ -24,6 +24,7 @@ enum Key {
     HomAlt,
     Af,
     End,
+    SvLen,
     Gt,
     Gq,
 }
@@ -36,10 +37,11 @@ const INFO_LINES: &str = "\
 ##INFO=<ID=HOM_ALT,Number=A,Type=Integer,Description=\"Subjects with two copies of the allele\">
 ##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency (AC / AN)\">
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position of a symbolic allele\">
+##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length of a symbolic allele\">
 ";
 
 pub(super) fn header_text<'a>(
-    contigs: impl Iterator<Item = &'a str>,
+    contigs: impl Iterator<Item = (&'a str, Option<u32>)>,
     samples: &[CohortSample],
     options: CohortVcfOptions,
 ) -> String {
@@ -51,8 +53,9 @@ pub(super) fn header_text<'a>(
         "##FILTER=<ID={NONPASS},Description=\"At least one carrier call did not pass its source \
          filters\">\n##source=warptile"
     );
-    for name in contigs {
-        let _ = writeln!(out, "##contig=<ID={name}>");
+    for (name, length) in contigs {
+        let length = length.map_or(String::new(), |length| format!(",length={length}"));
+        let _ = writeln!(out, "##contig=<ID={name}{length}>");
     }
     out.push_str(INFO_LINES);
     if options.genotypes {
@@ -82,18 +85,13 @@ fn to_f64(v: u64) -> f64 {
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
-fn frequencies(counts: &Counts) -> Vec<f32> {
+/// `None` without called alleles.
+fn frequencies(counts: &Counts) -> Vec<Option<f32>> {
     let an = to_f64(counts.an);
     counts
         .alts
         .iter()
-        .map(|&(ac, _)| {
-            if counts.an == 0 {
-                0.0
-            } else {
-                crate::vcf_tags::f64_to_f32(to_f64(ac) / an)
-            }
-        })
+        .map(|&(ac, _)| (counts.an > 0).then(|| crate::vcf_tags::f64_to_f32(to_f64(ac) / an)))
         .collect()
 }
 
@@ -131,10 +129,19 @@ pub(super) fn encode_text(record: &Record<'_>) -> Result<Vec<u8>, CoreError> {
         counts.an.saturating_sub(counts.star),
         counts.star,
         join(counts.alts.iter().map(|(_, hom)| hom.to_string())),
-        join(frequencies(counts).iter().map(ToString::to_string)),
+        join(
+            frequencies(counts)
+                .iter()
+                .map(|f| f.map_or(".".to_owned(), |f| f.to_string()))
+        ),
     );
     if let Some(end) = record.end {
         let _ = write!(line, ";END={end}");
+    }
+    if let Some(svlen) = record.svlen {
+        // The symbolic allele is the first one, and only a `*` can follow.
+        let others = ",.".repeat(record.alts.len().saturating_sub(1));
+        let _ = write!(line, ";SVLEN={svlen}{others}");
     }
     let mut out = line.into_bytes();
     if let Some(calls) = &record.calls {
@@ -185,7 +192,7 @@ const BCF_INT16: u8 = 2;
 const BCF_INT32: u8 = 3;
 const BCF_FLOAT: u8 = 5;
 const BCF_CHAR: u8 = 7;
-const QUAL_MISSING: u32 = 0x7F80_0001;
+const FLOAT_MISSING: u32 = 0x7F80_0001;
 
 fn overflow(context: &'static str) -> CoreError {
     CoreError::IntegerOverflow { context }
@@ -272,8 +279,10 @@ fn write_bcf_shared(
     out.extend_from_slice(&contig.to_le_bytes());
     out.extend_from_slice(&pos.to_le_bytes());
     out.extend_from_slice(&rlen.to_le_bytes());
-    out.extend_from_slice(&QUAL_MISSING.to_le_bytes());
-    let n_info = 6_u32.saturating_add(u32::from(record.end.is_some()));
+    out.extend_from_slice(&FLOAT_MISSING.to_le_bytes());
+    let n_info = 6_u32
+        .saturating_add(u32::from(record.end.is_some()))
+        .saturating_add(u32::from(record.svlen.is_some()));
     let n_allele = u16::try_from(record.alts.len().saturating_add(1))
         .map_err(|_| overflow("BCF allele count (u16)"))?;
     out.extend_from_slice(&((u32::from(n_allele) << 16) | n_info).to_le_bytes());
@@ -307,9 +316,18 @@ fn write_bcf_shared(
     put_ints(out, &[Key::Af as i32])?;
     let freqs = frequencies(counts);
     put_descriptor(out, freqs.len(), BCF_FLOAT)?;
-    out.extend(freqs.iter().flat_map(|f| f.to_le_bytes()));
+    let bits = freqs.iter().map(|f| f.map_or(FLOAT_MISSING, f32::to_bits));
+    out.extend(bits.flat_map(u32::to_le_bytes));
     if let Some(end) = record.end {
         put_info(out, Key::End, &[u64::from(end)])?;
+    }
+    if let Some(svlen) = record.svlen {
+        put_ints(out, &[Key::SvLen as i32])?;
+        put_descriptor(out, record.alts.len(), BCF_INT32)?;
+        out.extend_from_slice(&count(svlen.into())?.to_le_bytes());
+        for _ in record.alts.iter().skip(1) {
+            out.extend_from_slice(&i32::MIN.to_le_bytes());
+        }
     }
     Ok(())
 }

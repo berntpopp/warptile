@@ -80,6 +80,12 @@ pub(super) fn merge_wann_annotations(
     }
     let loaded = layer.load_where(|w| wanted.contains(&w))?;
     let header = &layer.header;
+    if find_gnomad_af_indices(header.variant_fields()).is_empty() {
+        tracing::warn!(
+            "warptile diagnose: the annotation has no known gnomAD frequency (such as gnomADe_AF or \
+             AF_grpmax_joint), so --max-gnomad-af does not apply to it"
+        );
+    }
     for (_, win) in &loaded {
         merge_wann_window(header, win, out)?;
     }
@@ -259,7 +265,8 @@ fn find_cadd_idx(fields: &[String]) -> Option<usize> {
     })
 }
 
-/// Matches ALL global `gnomAD*_AF` / `AF_grpmax` columns (excluding `_AC`/`_AN`/`nhomalt`/`_hom`).
+/// Matches ALL global `gnomAD*_AF` / `AF_grpmax` columns (excluding `_AC`/`_AN`/`nhomalt`/`_hom`),
+/// also by their names in the `INFO` of the joint `gnomAD` 4.1 files, such as `AF_grpmax_joint`.
 fn find_gnomad_af_indices(fields: &[String]) -> Vec<usize> {
     fields
         .iter()
@@ -270,7 +277,8 @@ fn find_gnomad_af_indices(fields: &[String]) -> Vec<usize> {
                 && !low.contains("_an")
                 && !low.contains("nhomalt")
                 && !low.contains("_hom")
-                && (low == "af_grpmax"
+                && (low.starts_with("af_grpmax")
+                    || matches!(low.as_str(), "af_exomes" | "af_genomes" | "af_joint")
                     || low.ends_with("_af_grpmax")
                     || (low.contains("gnomad")
                         && (low.ends_with("_af")
@@ -509,3 +517,33 @@ pub(super) fn resolve_proband_phase_sets(
 mod scores;
 pub(super) use scores::load_scores_tsv;
 use scores::parse_consequence_list;
+
+#[cfg(test)]
+mod tests {
+    use super::find_gnomad_af_indices;
+
+    #[test]
+    fn frequencies_of_gnomad_files_and_vep_are_found() {
+        let found = |name: &str| !find_gnomad_af_indices(&[name.to_owned()]).is_empty();
+        for name in [
+            "AF_grpmax",
+            "AF_grpmax_joint",
+            "AF_grpmax_exomes",
+            "AF_joint",
+            "AF_genomes",
+            "gnomADe_AF",
+            "gnomADj_AF_grpmax_joint",
+        ] {
+            assert!(found(name), "{name}");
+        }
+        for name in [
+            "AF",
+            "AC_grpmax_joint",
+            "AN_joint",
+            "nhomalt_grpmax_joint",
+            "CADD_PHRED",
+        ] {
+            assert!(!found(name), "{name}");
+        }
+    }
+}

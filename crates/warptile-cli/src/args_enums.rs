@@ -2,6 +2,7 @@
 
 use clap::ValueEnum;
 use warptile_capsule::CapsuleMode;
+use warptile_catalog::CallsetDescriptor;
 use warptile_core::modality::CallsetDomain;
 use warptile_core::{ModalitySlot, PartitionKind, SexKaryotype, StorageProfile, VariantClass};
 
@@ -14,7 +15,8 @@ pub enum IngestFormatArg {
     Vcf,
     /// `BCFv2.2`.
     Bcf,
-    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`.
+    /// UK Biobank `BGEN v1.2` (`zlib` / `zstd` / uncompressed) with optional `.sample`; see
+    /// `--bgen-alleles`.
     Bgen,
     /// PLINK 2 `.pgen` (`0x02`/`0x03`/`0x10`) fileset (`.pgen`/`.pvar`/`.psam`).
     Pgen,
@@ -24,6 +26,15 @@ pub enum IngestFormatArg {
     Gaf,
     /// `PAF` *de novo* assembly alignment with `--fasta` and `--ref-fasta`.
     Paf,
+}
+
+/// Order of the alleles in a `BGEN` file, in the words of `plink2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BgenAllelesArg {
+    /// `REF` is the first allele, as in UK Biobank files and with `plink2 --export bgen-1.2 ref-first`.
+    RefFirst,
+    /// `REF` is the last allele, as `plink2 --export bgen-1.2` writes it by default.
+    RefLast,
 }
 
 /// Sequencing/assay modality CLI enum.
@@ -81,8 +92,18 @@ impl From<ModalityArg> for ModalitySlot {
 /// Name of a technology as `--modality` takes it.
 #[must_use]
 pub fn technology_name(slot: ModalitySlot) -> String {
+    name_of(slot, CallsetDomain::All)
+}
+
+/// The `--modality` with which a callset was stored.
+#[must_use]
+pub fn callset_technology(callset: &CallsetDescriptor) -> String {
+    name_of(callset.modality, callset.domain)
+}
+
+fn name_of(slot: ModalitySlot, domain: CallsetDomain) -> String {
     let mut all = ModalityArg::value_variants().iter();
-    let known = all.find(|m| ModalitySlot::from(**m) == slot);
+    let known = all.find(|m| ModalitySlot::from(**m) == slot && m.domain() == domain);
     let value = known.and_then(ValueEnum::to_possible_value);
     value.map_or_else(|| format!("{slot:?}"), |v| v.get_name().to_owned())
 }

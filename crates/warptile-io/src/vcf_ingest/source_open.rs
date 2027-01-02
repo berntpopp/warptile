@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use flate2::bufread::MultiGzDecoder;
 use noodles::bgzf;
@@ -187,6 +188,9 @@ pub(super) fn open_path_header_only(path: &Path) -> Result<VariantSource<'static
             VariantSource::vcf_of(reader)
         };
     }
+    if is_stdin_path(path) {
+        return open_stream(Peek(0));
+    }
     open_path_with_regions(path, &[])
 }
 
@@ -249,9 +253,38 @@ impl<R: Read> Read for BgzfEofCheckedReader<R> {
     }
 }
 
+/// What [`Peek`] has read of stdin, which [`open_stdin`] reads again.
+static PEEKED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Reads stdin from its start, as often as wanted, until [`open_stdin`] takes what was read. The
+/// number is the position.
+struct Peek(usize);
+
+impl Read for Peek {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut peeked = PEEKED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut known = peeked.get(self.0..).unwrap_or_default();
+        let count = if known.is_empty() {
+            let count = io::stdin().read(buf)?;
+            peeked.extend(buf.iter().take(count));
+            count
+        } else {
+            known.read(buf)?
+        };
+        self.0 += count;
+        Ok(count)
+    }
+}
+
 fn open_stdin() -> Result<VariantSource<'static>, CoreError> {
+    let mut peeked = PEEKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = Cursor::new(std::mem::take(&mut *peeked));
+    drop(peeked);
+    open_stream(start.chain(io::stdin()))
+}
+
+fn open_stream(mut stdin: impl Read + Send + 'static) -> Result<VariantSource<'static>, CoreError> {
     let io_err = |e: io::Error| CoreError::Storage(format!("read stdin: {e}"));
-    let mut stdin = io::stdin();
     let mut probe = Vec::with_capacity(18);
     stdin
         .by_ref()

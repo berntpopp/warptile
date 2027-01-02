@@ -219,6 +219,40 @@ fn sites_only_samples_and_regions_filters() {
 }
 
 #[test]
+fn split_alleles_have_the_same_records_for_any_samples() {
+    let store = store_with_records(&[]);
+    let out = store.path("split.vcf");
+    let records = |more: &[&str]| {
+        let mut args = vec!["--format", "vcf", "--output", &out];
+        args.extend_from_slice(more);
+        store.run("export", &args);
+        rows(&fs::read_to_string(&out).unwrap())
+    };
+    let all = records(&["--split-alleles"]);
+    assert_eq!(all.len(), 5);
+    // The source has T,G here: A is 1/2, B 0/2 and C 0/1. `bcftools norm -m -any` splits them alike.
+    for (alt, gts) in [("T", ["1/0", "0/0", "0/1"]), ("G", ["0/1", "0/1", "0/0"])] {
+        let row = all.iter().find(|r| r.1 == "200" && r.3 == alt).unwrap();
+        assert_eq!(row.5, gts, "{alt}");
+    }
+    let alleles = |more: &[&str]| -> Vec<_> {
+        let rows = records(more).into_iter();
+        rows.map(|r| (r.1, r.2, r.3)).collect()
+    };
+    let expected = alleles(&["--split-alleles"]);
+    for samples in ["A", "B,C", "C"] {
+        let some = alleles(&["--split-alleles", "--samples", samples]);
+        assert_eq!(some, expected, "{samples}");
+    }
+    assert_eq!(records(&[]).len(), 4);
+    let err = store.fail(
+        "export",
+        &["--format", "pgen", "--output", &out, "--split-alleles"],
+    );
+    assert!(err.contains("--split-alleles"), "{err}");
+}
+
+#[test]
 fn deleted_callsets_leave_the_cohort() {
     let store = store_with_records(&[]);
     store.run("delete", &["--callset-id", "1"]);
@@ -387,4 +421,130 @@ fn compressed_exports_get_an_index() {
         &["--format", "vcf", "--output", &store.path("o.vcf")],
     );
     assert!(status.get("index").is_none());
+}
+
+#[test]
+fn insertions_of_different_lengths_stay_apart_after_an_export() {
+    let store = Store::init(&["--plaintext"]);
+    let text = format!(
+        "{HEADER}##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n\
+         chr1\t500\t.\tT\t<INS>\t.\tPASS\tSVLEN=120\tGT\t0/1\t0/0\n\
+         chr1\t500\t.\tT\t<INS>\t.\tPASS\tSVLEN=900\tGT\t0/0\t1/1\n\
+         chr1\t700\t.\tG\t<DEL>\t.\tPASS\tEND=5000;SVLEN=-4300\tGT\t0/1\t0/0\n"
+    );
+    let vcf = store.write("in.vcf", &text);
+    store.run("ingest", &["--input", &vcf]);
+    let counts = |store: &Store, format: &str| {
+        let out = store.path(&format!("out.{format}"));
+        store.run("export", &["--format", format, "--output", &out]);
+        out
+    };
+    let lengths = |path: &str| {
+        let text = fs::read_to_string(path).unwrap();
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        let info = lines.map(|l| l.split('\t').nth(7).unwrap().to_owned());
+        let value = |info: &str, key: &str| {
+            let mut pairs = info.split(';');
+            let value = pairs.find_map(|kv| kv.strip_prefix(key));
+            value.unwrap_or("none").to_owned()
+        };
+        let mut out: Vec<[String; 2]> = info
+            .map(|i| [value(&i, "SVLEN="), value(&i, "AC=")])
+            .collect();
+        out.sort();
+        out
+    };
+    let expected = [["120", "1"], ["4300", "1"], ["900", "2"]];
+    assert_eq!(lengths(&counts(&store, "vcf")), expected);
+    for format in ["vcf", "bcf"] {
+        let again = Store::init(&["--plaintext"]);
+        again.run("ingest", &["--input", &counts(&store, format)]);
+        assert_eq!(lengths(&counts(&again, "vcf")), expected, "{format}");
+    }
+    // The sites of a region are read from the catalog of a `V9` store, which has no lengths.
+    store.run("migrate", &["--to-v9"]);
+    let out = store.path("region.vcf");
+    let region = ["--format", "vcf", "--regions", "chr1:400-800"];
+    store.run("export", &[&region[..], &["--output", &out]].concat());
+    assert_eq!(lengths(&out), expected);
+}
+
+#[test]
+fn rare_allele_frequencies_keep_six_significant_digits() {
+    const SAMPLES: usize = 1_500;
+    let names: Vec<_> = (0..SAMPLES).map(|i| format!("s{i}")).collect();
+    let names = names.join("\t");
+    let calls = "\t0/0".repeat(SAMPLES - 1);
+    let store = Store::init(&["--plaintext"]);
+    let vcf = store.write(
+        "in.vcf",
+        &format!(
+            "{HEADER}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{names}\n\
+             chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1{calls}\n"
+        ),
+    );
+    store.run("ingest", &["--input", &vcf, "--bulk-load"]);
+    let [summary, prefix, sites, stats] =
+        ["summary.tsv", "qc", "sites.tsv", "stats.tsv"].map(|name| store.path(name));
+    store.run("query", &["--mode", "summary", "--out", &summary]);
+    store.run("qc", &["--out", &prefix, "--site-out", &sites]);
+    store.run("stats", &["--format", "tsv", "--out", &stats]);
+    // 1 / 3,000 had only three digits left with six decimals: 0.000333.
+    for path in [summary, sites, stats] {
+        let text = fs::read_to_string(&path).unwrap();
+        let fields = text.split(['\t', '\n']);
+        assert!(fields.clone().any(|c| c == "0.000333333"), "{path}: {text}");
+    }
+}
+
+/// Lengths are written for a declared assembly and for one that the input confirms, never for the
+/// default alone.
+#[test]
+fn cohort_headers_have_lengths_of_a_known_assembly_only() {
+    let contig = |name: &str, length: &str| format!("##contig=<ID={name}{length}>\n");
+    let (b37, b38) = (",length=249250621", ",length=248956422");
+    let chr_m = contig("chrM", ",length=16569");
+    for (lines, declared, expected) in [
+        (contig("chr1", b38), None, b38),
+        (contig("chr1", b38), Some("GRCh38"), b38),
+        // GRCh37 without --coord-system, with and without lengths.
+        (contig("1", b37), None, ""),
+        (contig("1", ""), None, ""),
+        (contig("1", ""), Some("GRCh37"), b37),
+        (contig("1", b37), Some("GRCh37"), b37),
+        (contig("1", b38), Some("GRCh37"), ""),
+        // `chrM` has this length in b37, too.
+        (format!("{}{chr_m}", contig("chr1", "")), None, ""),
+        (String::new(), None, ""),
+    ] {
+        for flags in [&[][..], &["--bulk-load"], &["--profile", "locus-bcf"]] {
+            let store = Store::init(&["--plaintext"]);
+            let name = if lines.contains("ID=1") { "1" } else { "chr1" };
+            let vcf = format!(
+                "##fileformat=VCFv4.2\n{lines}\
+                 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+                 {name}\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+            );
+            let vcf = store.write("in.vcf", &vcf);
+            let mut args = vec!["--input", &vcf];
+            args.extend_from_slice(flags);
+            args.extend(declared.iter().flat_map(|name| ["--coord-system", name]));
+            store.run("ingest", &args);
+            for region in [&[][..], &["--regions", "chr1:1-200"]] {
+                let out = store.path("out.vcf");
+                let args = [&["--format", "vcf", "--output", &out], region].concat();
+                store.run("export", &args);
+                let header = fs::read_to_string(&out).unwrap();
+                let line = header.lines().find(|l| l.starts_with("##contig=")).unwrap();
+                assert!(
+                    line.ends_with(&format!("chr1{expected}>"))
+                        || line.ends_with(&format!("=1{expected}>")),
+                    "{lines} {declared:?} {flags:?}: {line}"
+                );
+            }
+        }
+    }
 }

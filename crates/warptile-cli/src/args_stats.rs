@@ -153,7 +153,7 @@ pub struct StatsArgs {
     /// Emit per-contig summary breakdown.
     #[arg(long, default_value_t = false)]
     pub by_contig: bool,
-    /// Emit per-sample summary breakdown (`bcftools stats` PSC parity).
+    /// Emit per-sample summary breakdown.
     #[arg(long, default_value_t = false)]
     pub by_sample: bool,
     /// Emit per-consequence summary breakdown.

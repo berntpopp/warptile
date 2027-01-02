@@ -9,7 +9,7 @@ readme.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Coordinate, SNV, pure-Rust FSST, PBWT/LD-difflist, Rare mini-block, and Complement-BSI AN codecs for Warptile."
+description = "PBWT/LD-difflist, Rare mini-block, and Complement-BSI AN codecs for Warptile."
 
 [lints]
 workspace = true

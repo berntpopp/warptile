@@ -594,3 +594,42 @@ fn sequential_chrom_append_refuses_to_orphan_stored_dosages() {
     assert_close(&prs_rows[1]["PGS1"], "0.12", 1e-3, "BOB chr1 dosage");
     assert_close(&prs_rows[2]["PGS1"], "1.91", 1e-3, "CAROL chr1 dosage");
 }
+
+#[test]
+fn a_missing_genotype_of_a_pgen_stays_missing() {
+    let vcf = Store::init(&["--plaintext"]);
+    let text = "##fileformat=VCFv4.2\n##contig=<ID=chr20>\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n\
+        chr20\t100\t.\tGTTTACC\tG\t.\t.\t.\tGT\t0/1\t1/1\t0/0\t0/1\n\
+        chr20\t103\t.\tT\tC\t.\t.\t.\tGT\t./.\t./.\t./.\t0/1\n\
+        chr20\t200\t.\tT\tC\t.\t.\t.\tGT\t./.\t0/0\t0/1\t0/0\n\
+        chr20\t200\t.\tT\tTAA\t.\t.\t.\tGT\t0/1\t./.\t./.\t0/0\n";
+    let input = vcf.write("in.vcf", text);
+    vcf.run("ingest", &["--input", &input]);
+    let prefix = vcf.path("out");
+    vcf.run("export", &["--format", "pgen", "--output", &prefix]);
+    let pgen = Store::init(&["--plaintext"]);
+    let input = format!("{prefix}.pgen");
+    pgen.run("ingest", &["--format", "pgen", "--input", &input]);
+    let at = ["--contig", "chr20", "--pos", "102"];
+    for more in [&[][..], &["--assume-hom-ref"]] {
+        let args = [&at[..], more].concat();
+        for store in [&vcf, &pgen] {
+            let found = store.run("an", &args);
+            assert_eq!(found["callable_subjects"], 1, "{args:?}");
+            assert_eq!(found["star_ac"], 0, "{args:?}");
+        }
+    }
+    // Two variants at one position, and each is missing in other samples.
+    for store in [&vcf, &pgen] {
+        let found = store.run("an", &["--contig", "chr20", "--pos", "199"]);
+        let alleles = found["alleles"].as_array().unwrap();
+        let mut counts: Vec<_> = alleles
+            .iter()
+            .map(|a| (a["ac"].as_u64(), a["an_total_with_star"].as_u64()))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [(Some(1), Some(4)), (Some(1), Some(6))]);
+    }
+}

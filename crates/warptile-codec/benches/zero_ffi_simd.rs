@@ -1,5 +1,5 @@
-//! Criterion benchmarks for Issue #21 (zero-copy `RoaringStripeView`, Harley-Seal 15:4 CSA,
-//! Four-Russians `NibbleLut` + fused QC/dot) and Issue #22 (`WSYL` 64-site haplotype syllables).
+//! Criterion benchmarks for Issue #21 (zero-copy `RoaringStripeView`, Harley-Seal 15:4 CSA)
+//! and Issue #22 (`WSYL` 64-site haplotype syllables).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,9 +15,9 @@ use std::sync::Once;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use warptile_codec::{
-    BitSlicedProjection, CommonPlaneBlock, CommonSiteRef, NibbleLut, RoaringStripeView,
-    STRIPE_WORD_COUNT, WsylBlock, WsylSiteInput, bitmap_from_words, harley_seal_and_popcnt,
-    harley_seal_diploid_dot, harley_seal_diploid_gram, harley_seal_popcnt,
+    CommonPlaneBlock, CommonSiteRef, RoaringStripeView, STRIPE_WORD_COUNT, WsylBlock,
+    WsylSiteInput, bitmap_from_words, harley_seal_and_popcnt, harley_seal_diploid_dot,
+    harley_seal_diploid_gram, harley_seal_popcnt,
 };
 use warptile_codec::{Portable, RoaringBitmap as Bitmap};
 
@@ -180,77 +180,6 @@ fn bench_harley_seal_csa(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_nibble_lut_vs_tzcnt(c: &mut Criterion) {
-    let mut group = c.benchmark_group("nibble_lut_vs_tzcnt_65536");
-    let n = 65_536_usize;
-    let ys1: Vec<[f64; 1]> = (0..n).map(|i| [(i as f64 * 0.017).sin()]).collect();
-    let ys4: Vec<[f64; 4]> = (0..n)
-        .map(|i| {
-            let f = i as f64;
-            [(f * 0.017).sin(), (f * 0.031).cos(), (f % 11.0) - 5.0, 1.0]
-        })
-        .collect();
-    let lut1 = NibbleLut::new(&ys1);
-    let lut4 = NibbleLut::new(&ys4);
-    let col0: Vec<f64> = ys1.iter().map(|r| r[0]).collect();
-    let bitsliced = BitSlicedProjection::from_column(&col0);
-
-    let mut rng = SplitMix64(9_001);
-    let mut het = vec![0_u64; STRIPE_WORD_COUNT];
-    let mut hom = vec![0_u64; STRIPE_WORD_COUNT];
-    let called = vec![u64::MAX; STRIPE_WORD_COUNT];
-    // MAF = 0.35 -> ~45.5% het, ~12.25% hom_alt
-    for s in 0..n {
-        let r = rng.next_u64() % 1000;
-        let (w, bit) = (s >> 6, 1_u64 << (s & 63));
-        if r < 122 {
-            hom[w] |= bit;
-        } else if r < 577 {
-            het[w] |= bit;
-        }
-    }
-
-    group.throughput(Throughput::Elements(n as u64));
-    group.bench_function("scalar_tzcnt_1trait_maf35", |bench| {
-        bench.iter(|| {
-            let mut sum = 0.0_f64;
-            for (w_idx, (&hw, &dw)) in black_box(&het).iter().zip(black_box(&hom)).enumerate() {
-                let base = w_idx * 64;
-                let mut m = hw;
-                while m != 0 {
-                    let b = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    sum += ys1[base + b][0];
-                }
-                let mut m = dw;
-                while m != 0 {
-                    let b = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    sum += 2.0 * ys1[base + b][0];
-                }
-            }
-            black_box(sum)
-        });
-    });
-    group.bench_function("nibble_lut_1trait_maf35", |bench| {
-        bench.iter(|| black_box(lut1.dot_diploid(black_box(&het), black_box(&hom))));
-    });
-    group.bench_function("nibble_lut_1trait_fused_qc_dot", |bench| {
-        bench.iter(|| {
-            black_box(lut1.fused_qc_and_dot(black_box(&het), black_box(&hom), black_box(&called)))
-        });
-    });
-    group.bench_function("nibble_lut_4trait_fused_qc_dot", |bench| {
-        bench.iter(|| {
-            black_box(lut4.fused_qc_and_dot(black_box(&het), black_box(&hom), black_box(&called)))
-        });
-    });
-    group.bench_function("bitsliced_16bit_csa_screen", |bench| {
-        bench.iter(|| black_box(bitsliced.dot_diploid(black_box(&het), black_box(&hom))));
-    });
-    group.finish();
-}
-
 fn build_wsyl_fixture(universe: u32, n_sites: usize) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let words = (universe as usize).div_ceil(64);
     let n_founders = 128_usize;
@@ -391,7 +320,6 @@ criterion_group!(
     benches,
     bench_roaring_view_vs_croaring,
     bench_harley_seal_csa,
-    bench_nibble_lut_vs_tzcnt,
     bench_wsyl_vs_wcmp
 );
 criterion_main!(benches);

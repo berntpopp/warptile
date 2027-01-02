@@ -1,6 +1,6 @@
 //! Adversarial Round-2 regression tests for #29 (V9 directory, pack GC safety, lazy-directory
 //! read-only enforcement & zero-L1-GET proof, legacy shred preservation, multi-stripe WALP
-//! retention, plaintext-to-encrypted WCSP migration, and LSM base-digest validation).
+//! retention, and plaintext-to-encrypted WCSP migration).
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 
@@ -9,14 +9,13 @@ use warptile_analytics::AnalyticsEngine;
 
 use warptile_capsule::ChaCha20EnvelopeCryptor;
 use warptile_catalog::{
-    AlleleCountDelta, CallsetSubmission, CatalogAlleleRecord, CatalogSampleRecord, CleanupScope,
-    CompactionOptions, EngineConfig, MAGIC_MANIFEST_V9, MAGIC_SAMPLE_PAGE_V1, ManifestSnapshot,
-    StripeWatermark, WarptileEngine, WindowSummaryDelta,
+    CallsetSubmission, CatalogAlleleRecord, CatalogSampleRecord, CleanupScope, CompactionOptions,
+    EngineConfig, MAGIC_MANIFEST_V9, MAGIC_SAMPLE_PAGE_V1, ManifestSnapshot, WarptileEngine,
 };
 use warptile_core::{
-    AllelePayload, AlleleUid, CallsetId, ContigId, ContigPloidyKind, CoordSystemDigest, CoreError,
+    AllelePayload, AlleleUid, CallsetId, ContigId, ContigPloidyKind, CoordSystemDigest,
     EnvelopeCryptor, GlobalSubjectId, LocalSubjectId, LocusAnchor, ModalitySlot, PartitionKind,
-    SexKaryotype, SnapshotSeq, SubjectStripeId, VariantClass, WindowId,
+    SexKaryotype, SubjectStripeId, VariantClass, WindowId,
 };
 
 fn make_uid(contig: ContigId, pos: u32, ref_b: &[u8], alt_b: &[u8]) -> AlleleUid {
@@ -318,7 +317,7 @@ async fn legacy_shred_stays_legacy_and_plaintext_wcsp_migrates_to_encrypted() {
 }
 
 #[tokio::test]
-async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_digest() {
+async fn multi_stripe_shred_retains_shared_walp_allele() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = WarptileEngine::open_local(dir.path(), EngineConfig::default())
         .await
@@ -389,94 +388,6 @@ async fn multi_stripe_shred_retains_shared_walp_allele_and_lsm_checks_base_diges
     let remaining = engine.query_catalog_alleles_in_window(win).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].allele_uid, shared_uid);
-
-    // Build base `.wsum` for window 0, then verify A-H5 / A-H6 / A-M6 protections!
-    engine
-        .refresh_window_summaries(&|w| {
-            if w == win {
-                vec![shared_uid]
-            } else {
-                Vec::new()
-            }
-        })
-        .await
-        .unwrap();
-    // Base `.wsum` exists -> calling load_lsm_window_summary without alleles MUST fail (A-H5)!
-    assert!(engine.load_lsm_window_summary(win).await.is_err());
-    // Wrong allele list digest MUST fail (A-H6)!
-    let wrong_uid = make_uid(ContigId(1), 999, b"C", b"T");
-    assert!(
-        engine
-            .load_lsm_window_summary_with_alleles(win, &[wrong_uid])
-            .await
-            .is_err()
-    );
-    // Exact allele list loads base `.wsum` cleanly, and duplicate snapshot_seq on append errors (A-M6)!
-    let base = engine
-        .load_lsm_window_summary_with_alleles(win, &[shared_uid])
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(base.counts[&shared_uid].ac, 1);
-
-    let mut d = WindowSummaryDelta::new(win, SnapshotSeq(10));
-    d.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(1),
-        generation: 1,
-        folded_lsn: 99,
-    });
-    d.allele_deltas.push(AlleleCountDelta {
-        allele_uid: shared_uid,
-        delta: [1, 1, 2, 0, 2, 0, 0, 0, 1, 0],
-    });
-    engine.append_window_summary_delta(&d).await.unwrap();
-    assert!(
-        matches!(
-            engine.append_window_summary_delta(&d).await,
-            Err(CoreError::Codec(_))
-        ),
-        "duplicate snapshot_seq delta must be rejected on append"
-    );
-    // Out-of-order (lower than existing max) snapshot_seq must ALSO be rejected (A-M6)!
-    let mut d_lower = WindowSummaryDelta::new(win, SnapshotSeq(5));
-    d_lower.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(1),
-        generation: 1,
-        folded_lsn: 50,
-    });
-    assert!(
-        matches!(
-            engine.append_window_summary_delta(&d_lower).await,
-            Err(CoreError::Codec(_))
-        ),
-        "out-of-order snapshot_seq delta (5 after 10) must be rejected on append"
-    );
-    // Compacting deltas whose snapshot_seq exceeds `committed.seq + 1` must preserve the higher
-    // sequence watermark on the checkpoint so retried deltas cannot double-count (M4)!
-    let mut d2 = WindowSummaryDelta::new(win, SnapshotSeq(12));
-    d2.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(1),
-        generation: 1,
-        folded_lsn: 100,
-    });
-    d2.allele_deltas.push(AlleleCountDelta {
-        allele_uid: shared_uid,
-        delta: [1, 1, 2, 0, 2, 0, 0, 0, 1, 0],
-    });
-    engine.append_window_summary_delta(&d2).await.unwrap();
-    assert!(
-        engine
-            .compact_window_summary_deltas_with_alleles(win, &[shared_uid], 2)
-            .await
-            .unwrap()
-    );
-    assert!(
-        matches!(
-            engine.append_window_summary_delta(&d2).await,
-            Err(CoreError::Codec(_))
-        ),
-        "retrying folded delta snapshot_seq 12 after compaction must be rejected"
-    );
 
     // WAL-only sole-carrier allele in an uncompacted window MUST be pruned from WALP atomically
     // by `shred_and_scrub_subject`, while an unrelated `0/0` allele in the SAME window belonging

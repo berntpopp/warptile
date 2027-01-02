@@ -40,7 +40,9 @@ fn export(sites: &[CohortVariantSite], format: CohortVcfFormat) -> (Vec<u8>, Opt
     let options = CohortVcfOptions {
         format,
         genotypes: true,
+        split_alleles: false,
         quality: false,
+        contig_lengths: true,
     };
     let contigs = ContigRegistry::grch38_default();
     let par = ParIntervals::grch38();

@@ -433,3 +433,199 @@ fn cleaning_up_keeps_what_the_other_versions_need() {
         }
     }
 }
+
+#[test]
+fn a_replacement_keeps_symbolic_sites_that_others_are_called_for() {
+    let text = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Length\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tann\tbob\tcas\n\
+        chr1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t200\t.\tA\t<DEL>\t.\tPASS\tEND=900\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t300\t.\tA\t<INS>\t.\tPASS\tEND=300;SVLEN=70\tGT\t0/0\t0/0\t0/0\n\
+        chr1\t400\t.\tA\tT\t.\tPASS\t.\tGT\t0/1\t0/0\t0/1\n";
+    let store = fresh(&["--plaintext"], "locus-bcf", &[text]);
+    let without = |line: &&str| {
+        !["chr1\t100", "chr1\t200", "chr1\t300"]
+            .iter()
+            .any(|p| line.starts_with(p))
+    };
+    let lines: Vec<&str> = text.lines().filter(without).collect();
+    let input = store.write("new.vcf", &one_sample(&lines.join("\n"), 0));
+    let ids = ["--old-callset-id", "1", "--new-callset-id", "9"];
+    store.run("replace", &[&ids[..], &["--input", &input]].concat());
+    let out = store.path("after.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let text = fs::read_to_string(out).unwrap();
+    let rows = text.lines().filter(|l| !l.starts_with('#'));
+    let positions: Vec<&str> = rows.map(|l| l.split('\t').nth(1).unwrap()).collect();
+    assert_eq!(positions, ["100", "200", "300", "400"]);
+}
+
+/// A file of `sample` with one `<DEL>` on `contig` with the copy number `cn`.
+fn deletion(store: &Store, name: &str, sample: &str, contig: &str, cn: u8) -> String {
+    let text = format!(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+         ##contig=<ID=chr2,length=242193529>\n##ALT=<ID=DEL,Description=\"d\">\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+         ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"c\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n\
+         {contig}\t700\t.\tA\t<DEL>\t.\tPASS\tEND=9000\tGT:CN\t0/1:{cn}\n"
+    );
+    store.write(name, &text)
+}
+
+/// Numbers of alleles with `cn == 0` and `cn == 1`.
+fn copy_numbers(store: &Store) -> [usize; 2] {
+    ["cn == 0", "cn == 1"].map(|filter| {
+        let path = store.path("cn.tsv");
+        store.run(
+            "query",
+            &["--mode", "summary", "--where", filter, "--out", &path],
+        );
+        fs::read_to_string(path).unwrap().lines().count() - 1
+    })
+}
+
+const RGFA: &str = "S\ts1\tACGT\tSN:Z:chr1\tSO:i:0\tSR:i:0\nS\ts2\tG\tSN:Z:chr1\tSO:i:4\tSR:i:0\n\
+    S\ts3\tT\tSN:Z:alt\tSO:i:0\tSR:i:1\nS\ts4\tACGT\tSN:Z:chr1\tSO:i:5\tSR:i:0\n\
+    L\ts1\t+\ts2\t+\t0M\nL\ts2\t+\ts4\t+\t0M\nL\ts1\t+\ts3\t+\t0M\nL\ts3\t+\ts4\t+\t0M\n";
+const SV: [&str; 2] = ["--modality", "sv-rd"];
+
+#[test]
+fn copy_numbers_are_those_of_the_current_callsets() {
+    for profile in ["locus-bcf", "clinical-dual"] {
+        let store = Store::init(&["--plaintext"]);
+        let ingest = |args: &[&str]| {
+            let args = [&["--profile", profile], args].concat();
+            store.run("ingest", &args);
+        };
+        let one = deletion(&store, "one.vcf", "ann", "chr1", 1);
+        let zero = deletion(&store, "zero.vcf", "ann", "chr1", 0);
+        let snv = store.write("snv.vcf", &common::one_site_vcf("ann", 99));
+        let snv_2 = store.write("snv_2.vcf", &common::one_site_vcf("ann", 98));
+        ingest(&["--input", &snv, "--modality", "hifi-wgs"]);
+        ingest(&[&["--input", &one, "--subject-id", "1"], &SV[..]].concat());
+        assert_eq!(copy_numbers(&store), [0, 1], "{profile}");
+        ingest(&[&["--input", &zero, "--keep-current"], &SV[..]].concat());
+        assert_eq!(copy_numbers(&store), [0, 1], "{profile} kept");
+        let ids = ["--old-callset-id", "1", "--new-callset-id", "4"];
+        store.run("replace", &[&ids[..], &["--input", &snv_2]].concat());
+        assert_eq!(copy_numbers(&store), [0, 1], "{profile} other technology");
+        ingest(
+            &[
+                &["--input", &one, "--make-current", "--label", "x"],
+                &SV[..],
+            ]
+            .concat(),
+        );
+        store.run("delete", &["--callset-id", "2"]);
+        assert_eq!(copy_numbers(&store), [0, 0], "{profile} deleted");
+    }
+}
+
+#[test]
+fn copy_numbers_of_several_files_are_stored() {
+    for profile in ["locus-bcf", "clinical-dual"] {
+        for (samples, contigs) in [
+            (["ann", "bob"], ["chr1"; 2]),
+            (["ann"; 2], ["chr1", "chr2"]),
+        ] {
+            let store = Store::init(&["--plaintext"]);
+            let first = deletion(&store, "1.vcf", samples[0], contigs[0], 1);
+            let second = deletion(&store, "2.vcf", samples[1], contigs[1], 0);
+            let files = ["--input", &first, "--input", &second, "--profile", profile];
+            store.run("ingest", &[&files, &SV[..]].concat());
+            assert_eq!(copy_numbers(&store), [1, 1], "{profile} {samples:?}");
+        }
+    }
+}
+
+/// The metrics of a version are kept with its callset, so an erased person leaves none.
+#[test]
+fn copy_numbers_go_with_the_person() {
+    let store = Store::init(&["--plaintext"]);
+    let one = deletion(&store, "one.vcf", "ann", "chr1", 1);
+    let zero = deletion(&store, "zero.vcf", "ann", "chr1", 0);
+    store.run("ingest", &[&["--input", &one], &SV[..]].concat());
+    store.run(
+        "ingest",
+        &[&["--input", &zero, "--keep-current"], &SV[..]].concat(),
+    );
+    store.run("delete", &["--shred-subject", "1"]);
+    assert!(!Path::new(&store.path("store/warptile_meta/sv_format.wsv")).exists());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "requires debug crash hooks (#42)")]
+fn copy_numbers_survive_every_crash() {
+    let empty = Store::init(&["--plaintext"]);
+    let file = deletion(&empty, "one.vcf", "ann", "chr1", 1);
+    let args = [&["--input", &file, "--profile", "locus-bcf"], &SV[..]].concat();
+    for point in 1.. {
+        let store = empty.duplicate();
+        let finished = !store.crash("ingest", &args, point);
+        if store.run("inspect", &[])["active_callsets"] == 0 {
+            // Callset 1 is then of another person, who must not get these values.
+            let other = store.duplicate();
+            let graph = other.write("g.rgfa", RGFA);
+            other.run("ingest", &["--input", &graph, "--subject-id", "9"]);
+            assert!(!Path::new(&other.path("store/warptile_meta/sv_format.wsv")).exists());
+            store.run("ingest", &args);
+        }
+        assert_eq!(copy_numbers(&store), [0, 1], "point {point}");
+        if finished {
+            break;
+        }
+    }
+}
+
+/// A changed byte is an error, and files of v0.6.2, which name persons, are read.
+#[test]
+fn copy_number_files_are_checked() {
+    let store = Store::init(&["--plaintext"]);
+    let file = deletion(&store, "one.vcf", "ann", "chr1", 1);
+    store.run("ingest", &[&["--input", &file], &SV[..]].concat());
+    let path = store.path("store/warptile_meta/sv_format.wsv");
+    let bytes = fs::read(&path).unwrap();
+    for place in (0..bytes.len()).step_by(9) {
+        let mut damaged = bytes.clone();
+        damaged[place] ^= 2;
+        fs::write(&path, damaged).unwrap();
+        store.fail("query", &["--mode", "summary", "--where", "cn == 1"]);
+    }
+    // Person 1 has callset 1, and the old file has neither a checksum nor a list of callsets.
+    fs::write(&path, [b"WTSV\x01", &bytes[21..]].concat()).unwrap();
+    assert_eq!(copy_numbers(&store), [0, 1]);
+}
+
+/// An import without copy numbers reads only the list of callsets, unless one of them is left over from
+/// a crash. Its number can also be below that of a stored one.
+#[test]
+fn imports_do_not_unpack_the_copy_numbers_of_others() {
+    for flags in [&["--plaintext"][..], &[]] {
+        let store = Store::init(flags);
+        let file = deletion(&store, "one.vcf", "ann", "chr1", 1);
+        store.run(
+            "ingest",
+            &[&["--input", &file, "--callset-id", "5"], &SV[..]].concat(),
+        );
+        let path = store.path("store/warptile_meta/sv_format.wsv");
+        let bytes = fs::read(&path).unwrap();
+        let at = if flags.is_empty() { 9 } else { 13 };
+        assert_eq!(bytes[at..at + 8], 5_u64.to_le_bytes());
+        let graph = store.write("g.rgfa", RGFA);
+        let other = ["--input", &graph, "--subject-id", "9", "--callset-id", "3"];
+
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        store.duplicate().run("ingest", &other);
+        // Callset 3 is not stored, so its entries must go before the number is given again.
+        damaged[at] = 3;
+        fs::write(&path, &damaged).unwrap();
+        store.fail("ingest", &other);
+    }
+}

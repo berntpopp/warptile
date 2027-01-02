@@ -391,7 +391,7 @@ pub(super) fn rebuild_from_spooled_parts(
     vector: &StripeMvccVector,
     opts: TileBuildOptions,
 ) -> Result<WindowCompactionOutput, CoreError> {
-    let mut counts = base.unwrap_or_default();
+    let mut counts = BTreeMap::new();
     for raw in parts {
         let view = TileView::from(SuperTileView::open(raw.wtl)?);
         let aux = raw
@@ -416,8 +416,8 @@ pub(super) fn rebuild_from_spooled_parts(
         stripe,
         window,
         generation,
-        Some(counts),
-        Vec::new(),
+        Some(base.unwrap_or_default()),
+        counts.into_keys().collect(),
         vector,
         opts,
     )

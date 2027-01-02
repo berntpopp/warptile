@@ -571,3 +571,65 @@ async fn wsyl_m5_fallback_parity_wal_star_ploidy_chrx_site_qc_and_region() {
             .unwrap(),
     );
 }
+
+/// The callability of a window that changes between its sites decides whether they have syllables to
+/// count with, as they have from 512 carriers on, whose `GQ` tiles do not hold. Person 7 is not
+/// callable from site 3 to before site 5, person 9 between two sites.
+#[tokio::test]
+async fn wsyl_gwas_sees_people_who_are_not_callable_at_some_sites() {
+    let sites: Vec<u32> = (0..10_u32).map(|i| 1_000 + i * 200).collect();
+    for gap_has_sites in [true, false] {
+        let mut engines = Vec::new();
+        for is_compacted in [true, false] {
+            let config = EngineConfig::default();
+            let mut eng = WarptileEngine::init_in_memory(config).await.unwrap();
+            for s in 0..600_u16 {
+                let global =
+                    GlobalSubjectId::from_stripe_and_local(SubjectStripeId(0), LocalSubjectId(s));
+                let (id, slot) = (CallsetId(u64::from(s) + 1), ModalitySlot::SrsWgs);
+                let mut sub =
+                    CallsetSubmission::new(id, global, slot, PartitionKind::GermlineDiploid);
+                let gap = match s {
+                    7 if gap_has_sites => sites[3]..sites[5],
+                    9 => sites[3] + 1..sites[4],
+                    _ => 65_536..65_536,
+                };
+                let carried = sites.iter().filter(|p| !gap.contains(p));
+                let carried = carried.filter(|p| (u32::from(s) + **p / 200) % 8 != 0);
+                sub.records = carried.map(|p| make_rec(CHR1, *p, b"T", 0, 1)).collect();
+                let blocks = [0..gap.start, gap.end..65_536].into_iter();
+                let blocks = blocks.filter(|b| !b.is_empty());
+                let block = |b: std::ops::Range<u32>| ReferenceBlockInterval {
+                    contig: CHR1,
+                    start_0based: b.start,
+                    end_0based_excl: b.end,
+                    band: CallabilityBand::Band3HighPass,
+                    min_dp: 20,
+                    min_gq: 30,
+                    attrs: warptile_core::RefBlockAttrs::default(),
+                };
+                sub.ref_blocks = blocks.map(block).collect();
+                eng.ingest_callset(sub).await.unwrap();
+            }
+            if is_compacted {
+                let options = CompactionOptions { force: true };
+                let done = eng.compact_stripe(SubjectStripeId(0), options);
+                done.await.unwrap();
+            }
+            engines.push(eng);
+        }
+        let pheno = (0..600_u32).map(|i| Some((f64::from(i) * 0.19).cos()));
+        let pheno: Vec<Option<f64>> = pheno.collect();
+        let gwas = |eng: &WarptileEngine| {
+            let traits = std::slice::from_ref(&pheno);
+            eng.gwas_linear(traits, GwasRegion::default(), None)
+                .unwrap()
+        };
+        let (tiles, single) = (gwas(&engines[0]), gwas(&engines[1]));
+        assert_gwas_parity(&tiles, &single);
+        let an: Vec<u64> = tiles.iter().map(|s| s.traits[0].an).collect();
+        let missing = |i| gap_has_sites && (3..5).contains(&i);
+        let expected = (0..10).map(|i| if missing(i) { 1_198 } else { 1_200 });
+        assert_eq!(an, expected.collect::<Vec<u64>>());
+    }
+}

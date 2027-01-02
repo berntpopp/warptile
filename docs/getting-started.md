@@ -42,6 +42,12 @@ warptile inspect --store /data/cohort.wt
 | `locus-bcf` | Cohort tiles (`.wtl`) and call details (`.wtl.col`) | — | Cohort analyses needing `GQ` without per-sample export. Keeps `0/0` calls with at least 2 alternate reads. |
 | `locus-gt` | Cohort tiles (`.wtl`) only | — | GWAS, PRS, and PCA from genotypes alone. `GQ` is not stored, so `--min-gq` is unavailable. |
 
+An export of one callset (`--callset-id`) from a `lossless` capsule imported without `--bulk-load` has the
+header, `QUAL`, `FILTER`, `INFO` and sample values of the source. The `FORMAT` fields can be in another
+order, and one without any value is left out. Reference blocks of gVCF files keep `GQ` and `MIN_DP`, but not the `REF` base (`N`), `DP` and
+`PL`, so keep the source gVCF if you will call genotypes jointly. `--bulk-load` also joins blocks, which changes their `GQ`
+and `END`.
+
 ### Coordinate systems (`--coord-system`)
 
 A store holds a single coordinate system, fixed by `init --coord-system` or the first ingest
@@ -120,8 +126,9 @@ Compared with default single-sample ingest, `--bulk-load` omits:
 `warptile ingest --dosages` stores `FORMAT/DS` (or `FORMAT/GP`) in a `.wdos` sidecar
 ([spec](spec/wdos-layer-v1.md)). `gwas` and `prs` use dosages automatically (`--hard-calls` uses
 genotypes instead), and `gwas` emits `ALT_FREQ` and `R2`. Other commands, `--where`, and step 1 of
-`--loco` use hard calls. Missing genotypes stay missing; alleles with zero `GT` copies are not
-analyzed. A haploid male call on `chrX` has dosage `0..=1` (matching `plink2 --xchr-model 1`).
+`--loco` use hard calls. Missing genotypes stay missing; alleles of which nobody has a whole `GT`
+copy are analyzed, too. A haploid male call on `chrX` has dosage `0..=1` (matching
+`plink2 --xchr-model 1`).
 
 ## PGEN, BGEN, assemblies, and pangenomes
 
@@ -131,6 +138,10 @@ analyzed. A haploid male call on `chrX` has dosage `0..=1` (matching `plink2 --x
   warptile ingest --store "$STORE" --format pgen --input ukb_chr22.pgen --profile locus-gt
   warptile ingest --store "$STORE" --format bgen --input ukb_chr22.bgen --sample-file ukb.sample --dosages
   ```
+  `BGEN` does not say which allele is `REF`. Warptile takes the first, as in UK Biobank files, and warns.
+  `plink2 --export bgen-1.2` writes `REF` last unless `ref-first` is given: import such a file with
+  `--bgen-alleles ref-last`, or `REF` and `ALT` are exchanged. `--bgen-alleles ref-first` states the
+  default order, without the warning.
 - **`PAF + FASTA` *de novo* assemblies**: Stream phased assembly alignments with optional Flagger
   or Merqury callability BEDs:
   ```bash
@@ -170,6 +181,8 @@ warptile delete --store "$STORE" --callset-id 1                 # permanently er
 
 ### Rules
 
+- `replace` reads the new file with the `--max-spanning-del-bp` of the callset that it replaces. Imports of
+  older versions did not record this limit: if it was not the default, import the file into a new store.
 - `--keep-current` leaves existing callsets active; `--make-current` promotes the new callsets and
   keeps the former ones. Both match multi-sample inputs by sample name (unless `--samples` or
   `--subject-id` is set), save each person separately so an interrupted run can be repeated, and
@@ -231,3 +244,17 @@ status), with four caveats:
    record.
 4. Legacy saved policy excludes hom-ref calls with `GQ < 20` from `AN` and treats `DP=0` as
    uncalled (`query` and `an` override via `--min-gq 0`; `prs` and `gwas` follow the saved policy).
+
+Stores of version 0.6.2 and before (`ingest_rules_version: 1`) can hold these errors:
+
+1. No-calls with `FORMAT/CN` are carriers. Ingest each such file again with `--make-current`:
+   `warptile ingest --store "$STORE" --input sample.vcf.gz --make-current`, with the other options of the first
+   import. Files per chromosome need a new store, as each would replace the whole genome of the person.
+2. Some missing genotypes of PGEN and BGEN files are `0/0` or `*`. Import these files into a new store; a
+   second import into the same one adds everybody again.
+
+Version 0.6.2 does not repair anything in this way: it reads the file by its own rules.
+
+In stores with `ingest_rules_version: 2` and before, a missing or half call of one caller (`srs-wes`, `sv-rd`, `sv-sr`)
+can hide the complete call of another one of the same person, see
+[compatibility](compatibility.md#several-callers-of-one-person). Import the files into a new store to correct it.

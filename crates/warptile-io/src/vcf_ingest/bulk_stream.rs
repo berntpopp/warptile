@@ -42,6 +42,9 @@ use super::source::VariantSource;
 use crate::contig::ContigRegistry;
 use crate::site_list::SiteListBuilder;
 
+/// Multiple of `max_open_records` up to which records of unfinished windows stay unpacked.
+const PACK_FACTOR: usize = 4;
+
 const fn resolve_storage_profile(
     options_profile: StorageProfile,
     config_profile: StorageProfile,
@@ -357,7 +360,8 @@ impl StreamChunkState {
         on_chunk(parsed)
     }
 
-    /// Packs or drains open records of unfinished windows if they exceed `max_open_records`.
+    /// Packs open records of unfinished windows if they exceed `max_open_records` several times, or
+    /// drains them if they exceed it once. Packing encodes and decodes every record once more.
     ///
     /// On locus-only profiles (`skip_sealing == true`), never packs discarded `CapsuleVariantRecord`s
     /// into Zstd buffers, and bounds rare exotic fallback records directly into facts (#69).
@@ -366,7 +370,7 @@ impl StreamChunkState {
             return direct.bound_fallback(self.max_open_records, self.min_dp, self.min_witness_ad);
         }
         let open: usize = self.capsules.iter().map(|(_, c)| c.records.len()).sum();
-        if open <= self.max_open_records {
+        if open <= self.max_open_records.saturating_mul(PACK_FACTOR) {
             return Ok(());
         }
         self.capsules

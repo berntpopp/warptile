@@ -49,8 +49,10 @@ mod engine_summary;
 mod engine_versions;
 mod engine_writer;
 pub mod facts;
+mod facts_clear;
 mod facts_differ;
 mod facts_fold;
+mod facts_joined;
 mod facts_own;
 mod facts_phase;
 mod facts_ploidy;
@@ -69,7 +71,6 @@ mod kept_facts;
 pub mod kv;
 mod kv_object_store;
 mod local_files;
-pub mod lsm_summary;
 pub mod manifest;
 pub mod manifest_directory;
 mod manifest_manager;
@@ -107,12 +108,12 @@ pub mod query_stripe;
 mod query_stripe_witnesses;
 #[doc(hidden)]
 pub mod query_window;
-pub mod shard_staging;
 mod shared_objects;
 mod slot_swaps;
 mod store_lease;
 pub mod store_uri;
 pub mod store_uri_s3;
+mod store_uri_s3_idle;
 mod store_uri_s3_wire;
 mod stored_facts;
 #[doc(hidden)]
@@ -202,15 +203,11 @@ pub use kept_facts::facts_kept_by;
 pub use kv::{
     CasStrategy, CatalogKvStore, InMemoryCatalogKv, KvValue, KvVersion, ObjectStoreCatalogKv,
 };
-pub use lsm_summary::{
-    AlleleCountDelta, DEFAULT_MAX_SUMMARY_DELTAS, LsmWindowSummary, MAGIC_WSUM_DELTA_V1,
-    StripeWatermark, SummaryDeltaRef, WindowSummaryDelta,
-};
 pub use manifest::{
     AnnotationTableRef, CallsetDescriptor, ColumnVersionRef, DetachedColumnDescriptor,
     HeaderTemplateEntry, INGEST_RULES_VERSION, MAGIC_MANIFEST_V9, ManifestCounts, ManifestManager,
     ManifestSnapshot, ModalityQcState, PartitionPointers, QueryPolicy, StripeStateRef,
-    StripeVectorRecord, SuperTileDescriptor, VectorRef, WindowSummaryRef,
+    StripeVectorRecord, SummaryDeltaRef, SuperTileDescriptor, VectorRef, WindowSummaryRef,
 };
 pub use manifest_directory::{
     DirectoryIoStats, DirectoryNamespace, MAGIC_MANIFEST_DIR_V1, ManifestDirectoryRoot,
@@ -250,10 +247,6 @@ pub use query_lazy::LazyOpenStats;
 pub use query_people::PersonCall;
 pub use query_phase::CellPhase;
 pub use query_region::{RegionSiteSummary, SiteCounts};
-pub use shard_staging::{
-    BatchCommitReceipt, StagedShardReceipt, commit_batch, commit_batch_with_manifest,
-    random_blob_pack_id, stage_shard,
-};
 pub use shared_objects::{MAX_PART_BYTES, ObjectVersion, SharedObjects};
 pub use store_lease::{LeaseTimes, StoreLease};
 pub use store_uri::{StoreUri, StoreUriOptions};

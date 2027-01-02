@@ -3,7 +3,6 @@
 //! matrices (`BRaVa` / `MetaSTAARlite` / `SAIGE` compatible).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,6 +19,7 @@ use warptile_core::CoreError;
 use crate::args_analytics::{MetaGeneArgs, MetaGeneModeArg};
 use crate::cmd_analytics::finish;
 use crate::output::OutputFile;
+use crate::summary_tsv::push_value;
 
 #[path = "cmd_meta_cov.rs"]
 mod cov;
@@ -323,8 +323,8 @@ fn write_meta_batch(
                     first.trait_name,
                     first.cohorts,
                 );
-                push_opt(&mut line, skato_all, true);
-                push_opt(&mut line, p_all, true);
+                push_value(&mut line, skato_all, true);
+                push_value(&mut line, p_all, true);
                 if staar_o {
                     let staar_all = cauchy_combination(
                         group
@@ -332,7 +332,7 @@ fn write_meta_batch(
                             .filter_map(|r| r.staar.and_then(|s| s.p_staar_o))
                             .map(|p| (p, 1.0)),
                     );
-                    push_opt(&mut line, staar_all, true);
+                    push_value(&mut line, staar_all, true);
                 }
                 line.push('\n');
                 write(&line)?;
@@ -359,26 +359,18 @@ fn format_meta_row(r: &MetaGeneResult, staar_o: bool) -> String {
         r.alleles,
         r.collapsed,
     );
-    push_opt(&mut line, r.beta, false);
-    push_opt(&mut line, r.se, false);
-    push_opt(&mut line, r.p_burden, true);
-    push_opt(&mut line, r.p_skat, true);
-    push_opt(&mut line, r.p_acatv, true);
-    push_opt(&mut line, r.p_skato, true);
-    push_opt(&mut line, r.p, true);
+    push_value(&mut line, r.beta, false);
+    push_value(&mut line, r.se, false);
+    push_value(&mut line, r.p_burden, true);
+    push_value(&mut line, r.p_skat, true);
+    push_value(&mut line, r.p_acatv, true);
+    push_value(&mut line, r.p_skato, true);
+    push_value(&mut line, r.p, true);
     if staar_o {
-        push_opt(&mut line, r.staar.and_then(|s| s.p_staar_o), true);
+        push_value(&mut line, r.staar.and_then(|s| s.p_staar_o), true);
     }
     line.push('\n');
     line
-}
-
-fn push_opt(out: &mut String, val: Option<f64>, scientific: bool) {
-    let _ = match val {
-        Some(v) if scientific => write!(out, "\t{v:.6e}"),
-        Some(v) => write!(out, "\t{v:.6}"),
-        None => write!(out, "\tNA"),
-    };
 }
 
 fn parse_meta_options(args: &MetaGeneArgs) -> Result<MetaGeneOptions, CoreError> {

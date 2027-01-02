@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use warptile_catalog::{CallsetDescriptor, CallsetStatus};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId, PartitionKind};
 
-use crate::args::technology_name;
+use crate::args::callset_technology;
 use crate::args_catalog::CallsetsArgs;
 use crate::cmd_compare::run_compare;
 use crate::cmd_coverage::subjects_named;
@@ -132,7 +132,7 @@ fn rows(
             Some(callset.subject.0.to_string()),
             sample.map(|s| s.name().to_owned()),
             Some(id.0.to_string()),
-            Some(technology_name(callset.modality)),
+            Some(callset_technology(&callset)),
             Some(partition.to_owned()),
             Some(status.to_owned()),
             replaces.get(&id).map(|old| old.0.to_string()),

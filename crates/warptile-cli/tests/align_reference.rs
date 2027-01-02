@@ -210,3 +210,52 @@ fn a_replacement_can_be_aligned_too() {
     assert_eq!(report["left_aligned_records"], 1, "{report}");
     assert_eq!(summary(&store), ["2 GCA G 1 2"]);
 }
+
+/// A failed import leaves nothing behind that would refuse the right reference.
+#[test]
+fn a_wrong_reference_does_not_lock_out_the_right_one() {
+    for files in [1, 2] {
+        let store = Store::init(&["--plaintext"]);
+        let wrong = store.write("w.fa", &format!(">chr1\n{}\n", GENOME.replace('G', "N")));
+        store.write("w.fa.fai", "chr1\t40\t6\t40\t41\n");
+        let right = genome(&store);
+        let a = vcf(&store, "a.vcf", "A", &["chr1 2 . G T . . . GT 0/1"]);
+        let b = vcf(&store, "b.vcf", "B", &["chr1 2 . G T . . . GT 0/1"]);
+        let inputs = ["--input", &a, "--input", &b];
+        let args = |reference| [&inputs[..2 * files], &["--reference", reference]].concat();
+        let error = store.fail("ingest", &args(&wrong));
+        assert!(
+            error.contains("differs from the reference genome"),
+            "{error}"
+        );
+        store.run("ingest", &args(&right));
+        assert_eq!(summary(&store).len(), 1);
+        // From now on the store knows its reference.
+        let error = store.fail("ingest", &args(&wrong));
+        assert!(error.contains("disagrees with store seqcol"), "{error}");
+    }
+}
+
+/// Options of other formats are refused, also with several files, and nothing is imported.
+#[test]
+fn options_of_other_formats_are_refused() {
+    let store = Store::init(&["--plaintext"]);
+    let a = vcf(&store, "a.vcf", "A", &["chr1 2 . G T . . . GT 0/1"]);
+    let b = vcf(&store, "b.vcf", "B", &["chr1 2 . G T . . . GT 0/1"]);
+    let inputs = ["--input", &a, "--input", &b];
+    for option in [
+        "--sample-file",
+        "--rgfa",
+        "--reference-sample",
+        "--fasta",
+        "--ref-fasta",
+        "--haplotype",
+        "--flagger-bed",
+    ] {
+        for files in [1, 2] {
+            let args = [&inputs[..2 * files], &[option, "missing"]].concat();
+            let error = store.fail("ingest", &args);
+            assert!(error.contains(&format!("{option} applies to")), "{error}");
+        }
+    }
+}

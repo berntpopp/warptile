@@ -24,7 +24,7 @@ use warptile_catalog::engine::WarptileEngine;
 use warptile_catalog::ordered::map_in_order;
 use warptile_catalog::query_window::RegionRequest;
 
-pub use findings::{DiagnoseFindings, evaluate_diagnose_findings};
+pub use findings::{CURATED_GERMLINE_ICRS, DiagnoseFindings, evaluate_diagnose_findings};
 use scan::{
     FamilySlots, MendelianTally, RawHit, resolve_compound_hets, scan_diagnose_window, subject_call,
     verify_de_novo_whole_parents,
@@ -416,7 +416,12 @@ pub(crate) fn diagnose_proband(
                 continue;
             }
             clinvar_rescued |= fail;
-            (InheritanceClass::AutosomalDominant, None)
+            let class = if hit.on_x_non_par {
+                InheritanceClass::HeterozygousXL
+            } else {
+                InheritanceClass::AutosomalDominant
+            };
+            (class, None)
         };
 
         let all_genes = ann

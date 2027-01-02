@@ -373,6 +373,9 @@ pub struct StatsSummary {
     pub total_an: u64,
     /// Mean allele frequency across passing alleles.
     pub mean_af: f64,
+    /// Sum of `AC / AN` in units of `2^-64`: exact, so the order of merging does not matter.
+    #[serde(skip)]
+    pub(crate) af_sum: u128,
 }
 
 impl StatsSummary {
@@ -407,7 +410,8 @@ impl StatsSummary {
         self.total_ac = self.total_ac.saturating_add(ac);
         self.total_an = self.total_an.saturating_add(an);
         if an > 0 {
-            self.mean_af += f64_u64(ac) / f64_u64(an);
+            let af = (u128::from(ac) << 64) / u128::from(an);
+            self.af_sum = self.af_sum.saturating_add(af);
         }
     }
 
@@ -429,20 +433,23 @@ impl StatsSummary {
         self.doubletons = self.doubletons.saturating_add(other.doubletons);
         self.total_ac = self.total_ac.saturating_add(other.total_ac);
         self.total_an = self.total_an.saturating_add(other.total_an);
-        self.mean_af += other.mean_af;
+        self.af_sum = self.af_sum.saturating_add(other.af_sum);
     }
 
     pub(crate) fn finalize(&mut self) {
         self.ts_tv = (self.tv > 0).then(|| f64_u64(self.ts) / f64_u64(self.tv));
         self.mean_af = if self.records > 0 {
-            self.mean_af / f64_u64(self.records)
+            let whole = u64::try_from(self.af_sum >> 64).unwrap_or(u64::MAX);
+            let part = u64::try_from(self.af_sum & u128::from(u64::MAX)).unwrap_or(u64::MAX);
+            (f64_u64(whole) + f64_u64(part) / f64_u64(1 << 32).powi(2)) / f64_u64(self.records)
         } else {
             0.0
         };
     }
 }
 
-/// Per-sample statistics row (`warptile stats --by-sample`, `bcftools stats` PSC parity).
+/// Per-sample statistics row (`warptile stats --by-sample`). Missing calls, `Ts` and `Tv` match `PSC`
+/// of `bcftools stats`; the other counts are per `ALT` allele of any class.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsSampleRow {
     /// Subject identifier.

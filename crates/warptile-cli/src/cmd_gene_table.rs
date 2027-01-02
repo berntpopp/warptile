@@ -15,6 +15,7 @@ use super::Gathered;
 use crate::cmd_gene_extra::{ExtraGeneData, SummaryExporter};
 use crate::gene_priors::{BufferedGeneRow, GeneRowSpool};
 use crate::gene_sets::{Pick, Sets, batch_size};
+use crate::summary_tsv::push_value;
 
 pub(super) struct Table<'a> {
     pub(super) sets: Sets<'a>,
@@ -319,20 +320,20 @@ impl Table<'_> {
                     let mut line = format!("{place}\tALL\tNA\t{trait_name}");
                     let blank = if self.case_control { 12 } else { 10 };
                     line.push_str(&"\tNA".repeat(blank));
-                    push_number(&mut line, p, true);
+                    push_value(&mut line, p, true);
                     let skat_o = together(|r| r.p_skato);
                     if self.options.skat_o {
-                        push_number(&mut line, skat_o, true);
+                        push_value(&mut line, skat_o, true);
                     }
                     if self.options.sbat {
                         let burden = together(|r| r.p_burden);
                         let tests = [burden, together(|r| r.p_acatv), skat_o, sbat];
                         let tests = tests.into_iter().flatten().map(|p| (p, 1.0));
-                        push_number(&mut line, sbat, true);
-                        push_number(&mut line, cauchy_combination(tests), true);
+                        push_value(&mut line, sbat, true);
+                        push_value(&mut line, cauchy_combination(tests), true);
                     }
                     if self.options.staar_o {
-                        push_number(&mut line, together(|r| r.p_staar_o), true);
+                        push_value(&mut line, together(|r| r.p_staar_o), true);
                     }
                     rows.push(BufferedGeneRow {
                         line,
@@ -367,27 +368,19 @@ impl Table<'_> {
         for count in counts {
             let _ = write!(text, "\t{count}");
         }
-        push_number(text, result.beta, false);
-        push_number(text, result.se, false);
+        push_value(text, result.beta, false);
+        push_value(text, result.se, false);
         for p in [result.p_burden, result.p_skat, result.p_acatv, result.p] {
-            push_number(text, p, true);
+            push_value(text, p, true);
         }
         if self.options.skat_o {
-            push_number(text, result.p_skato, true);
+            push_value(text, result.p_skato, true);
         }
         if self.options.sbat {
             text.push_str("\tNA\tNA");
         }
         if self.options.staar_o {
-            push_number(text, result.p_staar_o, true);
+            push_value(text, result.p_staar_o, true);
         }
     }
-}
-
-fn push_number(text: &mut String, value: Option<f64>, scientific: bool) {
-    let _ = match value {
-        Some(value) if scientific => write!(text, "\t{value:.6e}"),
-        Some(value) => write!(text, "\t{value:.6}"),
-        None => write!(text, "\tNA"),
-    };
 }

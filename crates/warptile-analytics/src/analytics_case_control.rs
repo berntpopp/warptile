@@ -7,6 +7,7 @@
 //! enter by the second-order expansion of their likelihood in the covariate effects, which a rare
 //! allele hardly moves.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
 use warptile_core::CoreError;
@@ -25,7 +26,7 @@ use crate::analytics_spa::DEFAULT_FIRTH_P_THRESHOLD;
 use crate::analytics_stats::{Slope, StudentT, chi_square_1_tail, slope_of};
 
 /// Score p-value below which Firth's test replaces the score test.
-const FIRTH_BELOW: f64 = 0.05;
+pub(crate) const FIRTH_BELOW: f64 = 0.05;
 /// With more than one carrier among this many subjects, Firth's likelihood visits every subject.
 const SUBJECTS_PER_CARRIER: u64 = 10;
 /// With fewer cases or controls per predictor, any allele can move the covariate effects, so that
@@ -90,6 +91,8 @@ pub(crate) struct Trait {
     /// Whether this trait belongs to a multi-trait GWAS batch that permits skipping separated
     /// traits (`H1` / `M8`: strictly `false` for single-trait runs and `gene-test`).
     allow_skip: bool,
+    /// See [`GenePlan::take_failed_fits`](crate::GenePlan::take_failed_fits).
+    pub(crate) failed_fits: AtomicU64,
 }
 
 impl CaseControlModel {
@@ -196,7 +199,7 @@ fn fit_traits_with_skip(
         })
         .collect::<Result<_, _>>()?;
     let mut traits: Vec<Trait> = traits;
-    share_rows(&mut traits);
+    sep::share_rows(&mut traits);
     Ok((traits, constant_covariates))
 }
 
@@ -206,18 +209,6 @@ pub(crate) fn score_test(effort: Effort, score: f64, variance: f64) -> Option<Es
     let is_enough = !effort.always_firth && chi_square_1_tail(z * z) >= FIRTH_BELOW;
     let (beta, se) = (score / variance, variance.sqrt().recip());
     is_enough.then_some(Estimate { beta, se, z })
-}
-
-/// Traits with the same subjects and covariates need the predictors only once.
-fn share_rows(traits: &mut [Trait]) {
-    for nth in 1..traits.len() {
-        let (before, rest) = traits.split_at_mut(nth);
-        if let Some(t) = rest.first_mut()
-            && let Some(same) = before.iter().find(|other| other.rows == t.rows)
-        {
-            (t.rows, t.views) = (Arc::clone(&same.rows), Arc::clone(&same.views));
-        }
-    }
 }
 
 impl Trait {
@@ -347,6 +338,7 @@ impl Trait {
             orders: OnceLock::new(),
             skip_reason,
             allow_skip,
+            failed_fits: AtomicU64::new(0),
         })
     }
 
@@ -366,7 +358,7 @@ impl Trait {
         self.kind == TraitKind::Quantitative || y > 0.5
     }
 
-    /// Effect of a dosage on a quantitative trait.
+    /// Effect of a dosage on a quantitative trait. `None` if covariates explain the trait.
     pub(crate) fn slope(
         &self,
         null: &Null,
@@ -377,8 +369,8 @@ impl Trait {
         let variance = found.variance()?;
         let subjects = null.precisions().iter().filter(|p| **p > 0.0).count();
         let freedom = usize_to_f64(subjects) - usize_to_f64(self.width) - 1.0;
-        let residuals = StudentT::new(freedom);
-        (freedom > 0.0).then(|| slope_of(variance, found.score, null.squares(), &residuals))
+        let (left, residuals) = (null.squares(), StudentT::new(freedom));
+        (freedom > 0.0 && left > 0.0).then(|| slope_of(variance, found.score, left, &residuals))
     }
 
     /// Whether the traits have the same subjects and covariates.

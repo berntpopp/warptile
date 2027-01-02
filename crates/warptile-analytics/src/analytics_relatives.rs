@@ -361,6 +361,9 @@ impl Relatives {
         share: Option<f64>,
     ) -> Option<Null> {
         let plain = Null::linear(y, rows, width, taking_part)?;
+        if plain.squares() <= 0.0 {
+            return Some(plain);
+        }
         let count = taking_part.iter().filter(|part| **part).count();
         let freedom = usize_to_f64(count) - usize_to_f64(width);
         let at = |share: f64| {

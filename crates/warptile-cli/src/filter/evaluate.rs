@@ -211,7 +211,7 @@ impl NumericExpr {
     /// Evaluates to `None` when genotype counts are not yet available or still open.
     fn eval<S: SiteValues + ?Sized>(&self, row: &Row<'_, S>) -> Option<f64> {
         match self {
-            Self::Field(field) => Some(field.value(row.site)),
+            Self::Field(field) => Some(field.value(row.site, row.carrier)),
             Self::Column(field) => Some(f64::from(row.site.number(*field))),
             Self::Count(test) => {
                 let c = row.counts?.get(*test)?;
@@ -313,6 +313,7 @@ struct Row<'a, S: ?Sized> {
     site: &'a S,
     gene_effect: Option<(u32, u32)>,
     counts: Option<&'a [SampleCount]>,
+    carrier: SvFormatMetrics,
 }
 
 impl Filter {
@@ -406,7 +407,8 @@ impl Filter {
     }
 
     /// Truth for an allele and the indices of one of its genes and the effect on it. An allele
-    /// without genes is evaluated once, with `None`.
+    /// without genes is evaluated once, with `None`. Metrics of SV calls are those of one carrier, and
+    /// the truth is that for any of them.
     ///
     /// `counts` has the results of [`Self::sample_tests`] in their order. Without them, or if some of
     /// them are still [open](SampleCount::open), the result can have several outcomes, among which is
@@ -417,12 +419,19 @@ impl Filter {
         gene_effect: Option<(u32, u32)>,
         counts: Option<&[SampleCount]>,
     ) -> Outcomes {
-        let row = Row {
-            site,
-            gene_effect,
-            counts,
+        let of = |carrier| {
+            let row = Row {
+                site,
+                gene_effect,
+                counts,
+                carrier,
+            };
+            self.outcome(&self.tree, &row)
         };
-        self.outcome(&self.tree, &row)
+        match site.sv_metrics() {
+            [] => of(SvFormatMetrics::default()),
+            carriers => Outcomes::any(carriers.iter().map(|carrier| of(*carrier))),
+        }
     }
 
     fn outcome<S: SiteValues + ?Sized>(&self, tree: &Tree, row: &Row<'_, S>) -> Outcomes {
@@ -433,11 +442,7 @@ impl Filter {
                 leaf.map_or(Outcomes::UNKNOWN, |leaf| leaf.outcome(row))
             }
             Tree::Not(part) => self.outcome(part, row).not(),
-            Tree::And(parts) => {
-                evaluate_sv::eval_and_tree(parts, &self.leaves, row.site.sv_metrics(), |part| {
-                    self.outcome(part, row)
-                })
-            }
+            Tree::And(parts) => Outcomes::all(parts.iter().map(|part| self.outcome(part, row))),
             Tree::Or(parts) => Outcomes::any(parts.iter().map(|part| self.outcome(part, row))),
         }
     }
@@ -480,8 +485,8 @@ impl Leaf {
                     .any(|(name, on)| *on && *name == kind);
                 Outcomes::of(wanted)
             }
-            Self::Number(field, test) => field.outcome(site, test),
-            Self::NumberMissing(field) => field.is_missing(site),
+            Self::Number(field, test) => test.outcome(field.value(site, row.carrier)),
+            Self::NumberMissing(field) => Outcomes::of(field.value(site, row.carrier).is_nan()),
             Self::Column(field, test) => test.outcome(site.number(*field)),
             Self::ColumnMissing(field) => Outcomes::of(site.number(*field).is_nan()),
             Self::Text(field, wanted) => {
@@ -577,8 +582,8 @@ impl GroupNumber {
 }
 
 impl NumberField {
-    /// Value of the field, `NaN` if missing.
-    pub(super) fn value<S: SiteValues + ?Sized>(self, site: &S) -> f64 {
+    /// Value of the field, `NaN` if missing. Metrics of SV calls are those of `carrier`.
+    pub(super) fn value<S: SiteValues + ?Sized>(self, site: &S, carrier: SvFormatMetrics) -> f64 {
         // Exact up to 2^53, far above any count of alleles.
         #[allow(clippy::cast_precision_loss)]
         let float = |count: u64| count as f64;
@@ -597,12 +602,7 @@ impl NumberField {
             Self::Hets => float(site.hets_and_homs().0),
             Self::Homs => float(site.hets_and_homs().1),
             Self::Hwe => rounded(site.hwe()),
-            Self::Cn | Self::Qs | Self::Np | Self::Pe | Self::Sr => site
-                .sv_metrics()
-                .iter()
-                .filter_map(|&m| self.sv_value(m))
-                .reduce(f64::max)
-                .unwrap_or(f64::NAN),
+            Self::Cn | Self::Qs | Self::Np | Self::Pe | Self::Sr => self.sv_value(carrier),
         }
     }
 }

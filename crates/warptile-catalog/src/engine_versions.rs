@@ -102,6 +102,7 @@ impl WarptileEngine {
     ) -> Result<UseReceipt, CoreError> {
         self.prepare_mutation().await?;
         let desc = self.check_use(content)?;
+        self.ensure_alone(&desc)?;
         let facts = derive_callset_facts(content, self.staged.policy.min_dp)?;
         self.use_facts(desc, &facts, None).await
     }
@@ -112,15 +113,12 @@ impl WarptileEngine {
         content: &CallsetSubmission,
     ) -> Result<CallsetDescriptor, CoreError> {
         let desc = self.usable_callset(content.callset_id)?;
-        if (
-            content.subject,
-            content.modality,
-            content.partition,
-            content.domain,
-        ) != (desc.subject, desc.modality, desc.partition, desc.domain)
+        // A capsule does not say its domain, so `content.domain` is not compared; `desc` has it.
+        if (content.subject, content.modality, content.partition)
+            != (desc.subject, desc.modality, desc.partition)
         {
             return Err(CoreError::Storage(format!(
-                "the capsule of callset {} belongs to another subject, modality, partition or domain",
+                "the capsule of callset {} belongs to another subject, modality or partition",
                 desc.callset_id.0
             )));
         }
@@ -141,7 +139,6 @@ impl WarptileEngine {
                 }
             )));
         }
-        self.ensure_no_active_sibling_domain(&desc, "switch")?;
         Ok(desc)
     }
 

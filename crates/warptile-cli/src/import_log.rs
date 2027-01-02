@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use warptile_catalog::frame::{decode_json_frame, encode_json_frame};
 use warptile_catalog::{CallsetDescriptor, CallsetRange, CallsetStatus, WarptileEngine};
 use warptile_core::{CallsetId, CoreError, GlobalSubjectId};
-use warptile_io::ReferenceGenome;
+use warptile_io::{DEFAULT_MAX_SPANNING_DEL_BP, VcfIngestOptions};
 
 use crate::cmd_annotate::sha256_of;
 use crate::run_record::{name_of, timestamp};
@@ -37,10 +37,13 @@ pub struct ImportRecord {
     /// `None` for input that is not a regular file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// [`ReferenceGenome::index_digest`] of `--reference`, with which the same file can give other
+    /// [`warptile_io::ReferenceGenome::index_digest`] of `--reference`, with which the same file can give other
     /// alleles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// `--max-spanning-del-bp` if it was not the default, for the next `replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spanning_del_bp: Option<u32>,
     /// Time of the import in UTC.
     pub imported: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,11 @@ pub fn parse_label(text: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// The limit of spanning deletions, unless it is the default.
+pub(crate) fn unusual_limit(options: &VcfIngestOptions) -> Option<u32> {
+    Some(options.max_spanning_del_bp).filter(|limit| *limit != DEFAULT_MAX_SPANNING_DEL_BP)
+}
+
 /// An input file whose SHA-256 is computed on a thread of its own while the file is read.
 pub struct ImportedFile {
     record: ImportRecord,
@@ -98,6 +106,7 @@ impl ImportedFile {
                 file: name_of(path),
                 sha256: None,
                 reference: None,
+                max_spanning_del_bp: None,
                 imported: timestamp(SystemTime::now()),
                 label: label.map(str::to_owned),
             },
@@ -105,9 +114,11 @@ impl ImportedFile {
         }
     }
 
-    /// Notes the genome that the file is aligned to, if any.
-    pub fn aligned_to(mut self, genome: Option<&ReferenceGenome>) -> Self {
+    /// Notes the genome that the file is aligned to, if any, and the limit of spanning deletions.
+    pub fn read_with(mut self, options: &VcfIngestOptions) -> Self {
+        let genome = options.reference.as_ref();
         self.record.reference = genome.map(|g| g.index_digest().to_owned());
+        self.record.max_spanning_del_bp = unusual_limit(options);
         self
     }
 
@@ -296,6 +307,33 @@ impl ImportLog {
         Ok(out)
     }
 
+    /// Whether one of `callsets` was read from a file that also gave callsets which `is_other` accepts,
+    /// or may have been, because its import is not recorded.
+    ///
+    /// # Errors
+    /// Same as [`Self::of`].
+    pub fn share_file(
+        &self,
+        callsets: &[CallsetId],
+        is_other: impl Fn(CallsetId) -> bool,
+    ) -> Result<bool, CoreError> {
+        let imports = self.read()?;
+        let has = |i: &Import, id: u64| i.callsets.iter().any(|&(a, b)| (a..=b).contains(&id));
+        Ok(callsets.iter().any(|id| {
+            let Some(own) = imports.iter().find(|i| has(i, id.0)) else {
+                return true;
+            };
+            let source = own.record.source();
+            let mut same_file = imports.iter().filter(|i| {
+                std::ptr::eq(*i, own) || (source.is_some() && i.record.source() == source)
+            });
+            same_file.any(|i| {
+                let mut ids = i.callsets.iter().flat_map(|&(first, last)| first..=last);
+                ids.any(|id| is_other(CallsetId(id)))
+            })
+        }))
+    }
+
     /// Records by callset. Those of callsets that the catalog does not know are of no meaning.
     ///
     /// # Errors
@@ -438,6 +476,7 @@ mod tests {
             file: file.to_owned(),
             sha256: None,
             reference: None,
+            max_spanning_del_bp: None,
             imported: "2026-01-31T00:00:00+00:00".to_owned(),
             label: None,
         }

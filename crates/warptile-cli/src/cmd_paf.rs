@@ -20,13 +20,14 @@ use crate::cmd_write::{
 use crate::import_log::ImportedFile;
 use crate::ingest_plan::{PlannedCallset, check_new_callsets, register_samples};
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 
-/// Extra flags for `PAF + FASTA` (and linear-segment `GAF + FASTA`) *de novo* assembly ingest.
+/// Extra flags for `PAF + FASTA` *de novo* assembly ingest.
 #[derive(Debug, Args)]
 pub struct PafIngestArgs {
-    /// Assembly query contig `FASTA` (plain or `.gz`) when `--format paf` (or linear `--format gaf`).
+    /// Assembly query contig `FASTA` (plain or `.gz`) when `--format paf`.
     #[arg(long, visible_alias = "query-fasta", value_name = "FASTA")]
     pub fasta: Option<PathBuf>,
     /// Reference genome `FASTA` (plain or `.gz`) for `--format paf` (falls back to `--reference`).
@@ -169,6 +170,7 @@ pub(crate) async fn ingest_paf_file(
     {
         engine.flush().await?;
     }
+    persist_sv_metrics(engine, meta, Vec::new(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
 
     let mut sub = CallsetSubmission::new(

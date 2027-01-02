@@ -24,6 +24,17 @@ pub(super) fn site_end(site: &CohortVariantSite) -> u32 {
     end.max(symbolic_end(site).unwrap_or(0))
 }
 
+/// Length of a symbolic allele as `VCFv4.4` and later write it, without the sign.
+pub(in crate::vcf_export) fn symbolic_length(site: &CohortVariantSite) -> Option<u32> {
+    let known = site.svlen.map(i32::unsigned_abs);
+    let by_end = || symbolic_end(site)?.checked_sub(site.pos_0based.saturating_add(1));
+    match site.alt_bases.as_slice() {
+        [b'<', b'I', b'N', b'S', ..] => known,
+        [b'<', ..] => known.or_else(by_end).filter(|length| *length > 0),
+        _ => None,
+    }
+}
+
 /// Fills the calls of `codes`, which stop at `ends`, up to `width`.
 pub(super) fn pad_calls(codes: Vec<i16>, ends: &[usize], width: usize) -> Vec<i16> {
     if codes.len() == ends.len().saturating_mul(width) {

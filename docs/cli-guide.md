@@ -64,6 +64,10 @@ treats sites missing from a variant-only store (zero reference blocks) as `0/0`,
 | `--pos`, `--start`, `--end` | 0-based (`[start, end)` half-open) | `query`, `an`, `annotate` |
 | `--regions chr:start-end` | 1-based inclusive (as in `bcftools -r`) | `export`, `ingest`, `stats`, `qc`, `pca` |
 
+`query --mode summary --start --end` lists the alleles whose `POS` is in the range, so that adjacent ranges count none
+twice. `--regions` takes all that overlap it, like `bcftools view -r`, also a `<DEL>` that starts before. For a summary
+of these, leave out `--start` and `--end` and give a BED file: `--where 'in_bed(@region.bed)'`.
+
 Note that `gene-test --regions` takes a BED file path rather than a `chr:start-end` string.
 
 ### `query` and `an`
@@ -78,8 +82,15 @@ Note that `gene-test --regions` takes a BED file path rather than a `chr:start-e
 
 ### Filtered variant counts (`warptile stats`)
 
-Counts variants by cohort, contig, sample group, consequence, or sample. Per-sample counts match
-`bcftools stats`.
+Counts variants by cohort, contig, sample group, consequence, or sample. Per-sample `N_MISSING`,
+`N_TS` and `N_TV` match the `PSC` lines of `bcftools stats`. The others count each `ALT` allele by itself
+and differ by definition:
+
+- `N_HOM_REF`, `N_HET`, `N_HOM_ALT` and `HET_HOM` cover all alleles. In `PSC`, het and hom-alt calls
+  are only those of SNVs.
+- `N_INDEL` leaves out changes of 50 bases or more, which are in `N_SV`.
+- `N_SINGLETONS` counts alleles with `AC = 1`, `PSC` records with one non-reference person, who can
+  be homozygous.
 
 ```bash
 warptile stats --store "$STORE" --regions chr1:1-50000000 --consequence lof,missense \
@@ -116,6 +127,15 @@ Run read-only Apache DataFusion SQL on four tables (`variants`, `annotations`, `
 `genotypes`). Filters on position or consequence reduce the data read. Statements that modify data
 or settings (DDL, DML, `COPY`, `SET`) are disabled.
 
+A query holds at most half of the free memory. For plaintext stores, larger sorts and groupings continue
+in temporary files in `$TMPDIR`, which only you can read. They are removed in the end, but stay if the
+process is killed. **Encrypted stores never write them**, so that no decrypted genotypes reach the disk:
+a query above the limit fails and names the limit. Select a smaller region, fewer people or fewer
+columns, or leave out `ORDER BY`. Large joins can fail in the same way for every store.
+
+All formats are written while the rows arrive, so a query that fails halfway has already written some to
+standard output.
+
 > **SQL does not see VEP or SnpEff annotations.** `annotations` and `variants.consequence` contain
 > only classes added with `warptile annotate --consequence` (not `.wann` layers from `--vep` or
 > `--input`, nor local score sidecars from `diagnose --index-scores`). Without those tags, a filter
@@ -131,13 +151,15 @@ warptile sql --store "$STORE" --format parquet --out chr1_lof.parquet \
 Table columns:
 - `variants`: `contig`, `pos_0based`, `pos_1based`, `ref`, `alt`, `allele_uid`, `ac`,
   `an_non_star`, `an_total`, `star_ac`, `af`, `carrier_subjects`, `hom_alt_subjects`,
-  `callable_subjects`, `consequence`.
+  `callable_subjects`, `consequence`, `end_1based` (last base, also of symbolic alleles such as
+  `<DEL>`; insertions of different lengths differ only in `allele_uid`, so join on that).
 - `annotations`: `contig`, `pos_0based`, `pos_1based`, `allele_uid`, `consequence`.
 - `subjects`: `subject_id`, `stripe_id`, `sample_name`, `karyotype`.
 - `genotypes`: `contig`, `pos_0based`, `pos_1based`, `allele_uid`, `subject_id`, `stripe_id`,
   `dosage`, `hom_alt`, `modality`.
 
-Supported `--format` values: `tsv` (default), `json`, `parquet`, `arrow-ipc`.
+Supported `--format` values: `tsv` (default), `json`, `parquet`, `arrow-ipc`. In `tsv`, tabs, line breaks
+and backslashes inside a value are written as `\t`, `\n`, `\r` and `\\`. In `json`, `rows` is the first key.
 
 ## Annotation (`warptile annotate`)
 
@@ -171,6 +193,8 @@ aggregation.
 Conflicting transcript values take the maximum by default (minimum for scores like `SIFT` and
 `LOEUF`, nearest-to-zero for `DISTANCE`; override with `FIELD:min`, `FIELD:max`, `FIELD:abs`).
 Missing scores stay `NA`.
+
+If the command is killed, it stops VEP too. A VEP that a wrapper script starts without `exec` keeps running.
 
 Attach canonical 9-class consequence tags directly with `--contig`, `--pos` (or `--allele`), and
 `--consequence missense,loss-of-function,synonymous,splice,intronic,intergenic,regulatory,structural,repeat-expansion`.
@@ -228,13 +252,17 @@ using the loaded FASTA and stored symbolic span (assumes exact breakpoints; filt
 `.vcf.gz` automatically writes `.tbi` (`.csi` beyond `512 Mb`) and `.bcf` writes `.csi`; control
 this with `--write-index auto|tbi|csi|none` or `--no-index`. Output files are replaced atomically
 only on success. Cohort `vcf`/`bcf` exports write `GT` (and carrier `GQ`, no `DP`) over selected
-`--samples`.
+`--samples`. Alleles that share `POS` and `REF` become one record where the genotypes of these samples
+allow it, so the records can differ between two selections; `--split-alleles` writes one per allele.
+
+These exports are `VCFv4.5`, which `vcftools` refuses (it reads up to `4.2`). For `vcftools`, change the first line:
+`warptile export ... --output - | sed '1s/VCFv4.5/VCFv4.2/' | vcftools --vcf - ...`.
 
 | Detail | `vcf`, `bcf`, `vcz` | `pgen` |
 | --- | --- | --- |
 | Phase (`\|` vs `/`) and allele order | Preserved (`PS`/`PGT`/`PID` appear in `--callset-id` exports) | Preserved on heterozygous calls |
 | Half-calls (`./1`) | Kept | Converted to missing |
-| `FILTER` | `PASS` if any carrier passed, `WARP_NONPASS` if none did, `.` without carriers | Same in `.pvar` |
+| `FILTER` (`vcf`, `bcf`) | `PASS` if all carriers passed, `WARP_NONPASS` if at least one did not, `.` without carriers | Not written, nor in `vcz` |
 
 ## Structural variants (SNV+SV ingest and SV-QTL)
 
@@ -274,17 +302,52 @@ Multi-sample `.gbz` graphs are rejected on `warptile ingest` (use `warptile gbz 
 ### Subject erasure (`warptile delete --shred-subject ID`)
 
 Removes a subject's key, capsules, genotypes, sample name, coverage/repeat/methylation tracks, all
-callset versions, and private-allele annotations and listings.
+callset versions, and private-allele annotations and listings. What other people of the same input file
+keep can still show where the subject had a variant, see [Files with several people](#files-with-several-people).
 
 - **If interrupted**: Reads refuse the store until a writing command (such as `warptile compact`)
   finishes the scrub. If an *older* Warptile release was interrupted during a shred, private alleles
   may remain in allele lists—re-ingest the store without the erased subject.
 - **Files outside the store**: Delete any previously exported `.wloc` files (from `--save-loco`),
   summary tables, or backups that may still reflect the erased subject.
-- **Multi-sample VCFs**: Without `--bulk-load`, lossless capsules of *other* people imported from
-  the same multi-sample VCF retain source record lines (`ALT` and `INFO`, never the erased subject's
-  genotype or name). With `--bulk-load`, non-carrier sites live in a shared site list from which
-  private alleles are scrubbed directly.
+
+#### Files with several people
+
+A file with several people has a line for each variant that only the erased person had, with calls of the
+others such as `0/0`. These are data of the others and stay. They never name the erased person or the
+genotype, but show that someone in the file had a variant there:
+
+| Import | What stays of such a line |
+| --- | --- |
+| All profiles, with and without `--bulk-load` | The position: `AN` there still counts the calls of the others. |
+| `clinical-dual` without `--bulk-load` | Also `REF`, `ALT`, `ID` and `INFO`, in the capsules of the others, for example `200 A G 0/0`. |
+| `clinical-dual` and `biobank-dual` | The position in the capsules of the others, as the start or end of blocks; with `--bulk-load` also in the site list of the file. |
+
+`delete` prints a note and sets `others_may_show_positions` in its JSON if other people of the file are still
+stored, or if the store cannot tell, for example because a callset of the person was deleted before.
+
+In `locus-bcf` and `locus-gt` stores the allele goes together with the `./.` that others have on its line. If it is
+imported again later, from another person, those with a reference block over the position count as `0/0` for it and
+`AN` is too high by them. Stores with capsules keep the `./.`.
+
+An allele that the person's file named without anybody carrying it (`300 A T 0/0`) can stay listed with `AC=0` in
+`locus-*` and quantized `biobank-dual` stores. It does not show whose file named it.
+
+To avoid this and remove what stays, make the store again from a file without the person, here `ID`:
+
+```bash
+bcftools view --no-version -s ^ID -c 1 --trim-alt-alleles cohort.vcf.gz -Ob -o remaining.bcf
+warptile init --store "$NEW_STORE" --profile clinical-dual
+warptile ingest --store "$NEW_STORE" --input remaining.bcf --profile clinical-dual
+```
+
+- `-c 1` leaves out lines that none of the others carries, and `--trim-alt-alleles` the unused `ALT` alleles of
+  other lines. Without `--no-version`, `bcftools` writes its command with the `ID` into the header, which the
+  store keeps.
+- `bcftools` recomputes only `AC` and `AN`. Other `INFO` fields such as `AF` or consequences still describe the whole file;
+  remove them with `bcftools annotate --no-version -x INFO`. Also look for the `ID` in the header of the file.
+- Import all other files, annotations and tracks of the remaining people again. Then delete the old store, its
+  keyring, its backups and exports, and the old file.
 
 ### Compaction and cleanup
 
@@ -303,7 +366,13 @@ warptile serve --store "$STORE" --beacon-v2 --bind 127.0.0.1:8080 \
 ```
 
 The Beacon returns presence (`boolean`), `count`, or `aggregated` summaries—never individual-level
-records. Counts below `--min-count` are hidden for both carriers and non-carriers. Access can be
-restricted by DUO consent codes, and requests without valid permission are refused. For remote
+records. Counts below `--min-count` are hidden for both carriers and non-carriers: such an allele is
+reported as `exists: false`, like an absent one, and `info.note` of every answer says so. Access can be
+restricted by DUO consent codes, and requests without valid permission are refused. Both consent
+files are read again when they change, so a withdrawn consent applies from the next request. While one of them
+is missing or invalid, queries get status 503 and the reason is logged; `/healthz` still answers. Replace the files with `mv`, so
+that no request meets a file that is half written. New samples and contigs are also seen without a restart, but
+the VRS ids of a new contig use `--reference` only after one. On a public `--bind` address without `--duo-tokens`, the server warns
+that anyone who reaches it can query. For remote
 stores, pass `--disk-cache-dir` to enable an encrypted local NVMe read cache
 (`--disk-cache-max-bytes`, default 1 GiB).

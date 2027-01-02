@@ -193,9 +193,9 @@ fn keep_exact_attrs(aux: &mut TileAuxData, tile: &SuperTile, other: &SuperTile) 
             if count.saturating_add(theirs.copied().unwrap_or(0)) < COMMON_CARRIERS {
                 continue;
             }
-            let entry = aux.exact_call_attrs.entry((section.modality, allele.uid));
-            let known = entry.or_default();
-            let mut before = std::mem::take(known).into_iter().peekable();
+            let key = (section.modality, allele.uid);
+            let before = aux.exact_call_attrs.remove(&key).unwrap_or_default();
+            let (mut before, mut known) = (before.into_iter().peekable(), Vec::new());
             for (rank, raw) in site.carriers().iter().enumerate() {
                 let Ok(local) = u16::try_from(raw) else {
                     continue;
@@ -203,7 +203,10 @@ fn keep_exact_attrs(aux: &mut TileAuxData, tile: &SuperTile, other: &SuperTile) 
                 let gq = site.gq_bins().get(rank).copied().map_or(0, dequantize_gq);
                 let plain = (local, gq, site.hom_alt().contains(raw));
                 let exact = before.next_if(|(id, ..)| *id == local);
-                known.push(exact.unwrap_or(plain));
+                known.extend(exact.or((gq != 0).then_some(plain)));
+            }
+            if !known.is_empty() {
+                aux.exact_call_attrs.insert(key, known);
             }
         }
     }

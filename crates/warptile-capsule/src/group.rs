@@ -5,7 +5,7 @@
 //! 1. `u8` version, `u8` mode, varint counts (records, ref blocks, spanning, witnesses).
 //! 2. Coordinate-system digest table (24 bytes each) and allele payload dictionary.
 //! 3. Three length-prefixed columnar record streams: `ZigZag` LEB128 delta `1-Mbp` block
-//!    indices, 3-byte `AlleleSnvCodec` tags, and per-record bodies.
+//!    indices, 3-byte allele tags, and per-record bodies.
 //! 4. Delta-coded reference blocks, spanning deletions, and witnesses (allele UIDs are
 //!    back-referenced to group records when possible).
 

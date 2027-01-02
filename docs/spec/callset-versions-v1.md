@@ -1,8 +1,8 @@
 # Kept Callsets v1
 
 A slot is a subject, a modality and a partition (germline or somatic). It has at most one callset
-that is current (`Active`). Others can be stored beside it. Only current callsets have facts in tiles,
-WAL deltas, MVCC vectors and window summaries.
+that is current (`Active`) per domain, see section 7. Others can be stored beside it. Only current callsets
+have facts in tiles, WAL deltas, MVCC vectors and window summaries.
 
 In the profiles `clinical-dual` and `biobank-dual` every callset has a `.warp` capsule. The locus-only
 profiles `locus-bcf` and `locus-gt` keep the tiles of current callsets and nothing else, until a person
@@ -126,11 +126,50 @@ of another current callset names them.
 A file can have a line for an allele without a genotype of a person whose position is called by another
 line or a reference block. The tile then holds an own-record call (flag `0x20` of the ploidy entries, see
 [`.wtl`](wtl-supertile-v1.md), section 5), and `AN` of this allele leaves the person out. Erasing the only
-carrier must not change that: a store that never held the erased person says the same.
+carrier must not change that: a store made from the same file without the column of the erased person says the same.
 
-- In profiles with capsules the capsule of the other person has the line, so the call stays in the tile.
+This holds for `delete --shred-subject`, too: the calls of the others at a line that only the erased person
+carried stay in the tiles of every profile, so the position can still be seen. A store without it has to be made
+from a file without the line ([CLI guide](../cli-guide.md#files-with-several-people)).
+
+- In profiles with capsules the capsule of the other person has the line, so the call stays in the tile. In
+  `clinical-dual` without a bulk load it has the whole line, with the erased allele.
+  For a bulk load the site list keeps the bare position of the line, without `REF`, `ALT`, `ID` and the other
+  fields ([`.warp`](warp-capsule-v1.md), section 4.1). It shows that some person of the file had an allele
+  there, not which one. It stays also if nobody else has a call at the position, because that would take
+  reading all capsules of the load, and goes with the list when the last callset of the load does.
 - In locus-only profiles nothing else names the allele, and its site list loses the `ALT`. The answer itself
   would tell that the file had the allele, because `AN` differs from that of any other allele at the position.
   Therefore the calls on the records of an allele that no current callset of any stripe carries are removed
   from tiles and WAL together with the `ALT`. From then on the allele is answered like one that no file
   names, by the call at its position. A callset with a capsule brings its own calls back when it is used.
+
+## 7. Several domains in one slot
+
+`--modality sv-rd` and `sv-sr` store a callset in the slot of `srs-wes`, with the domain `SvReadDepth` or
+`SvSplitRead` in its descriptor. Each domain can have a current callset. Facts do not record a domain,
+and a fact that two callsets share is stored once, so those of one callset cannot be taken out alone.
+
+Before facts of a further callset are stored with those of the others, they are settled for each allele:
+
+1. The record of the allele decides what a callset says; without one, the call at its position, which can be a
+   reference block.
+2. From the lowest to the highest: no call (`./.`), a half call without the allele (`0/.`), a complete call without it
+   (`0/0`, `0`), a half call with it (`./1`), a complete call with it (`0/1`, `1/1`, `1`). The highest stays, and the
+   facts of a lower one on this allele are not stored. So an allele that a current callset carries is carried.
+3. If both are equally high, the facts of both are stored: homozygous if one of them is.
+
+A position has one number of copies and one mark for half calls, whatever alleles its lines have. So where several
+callsets call a position and one of them has a haploid call there, of whichever allele, the position is haploid for all
+alleles afterwards: `./1` and `0/1` become `1`, `0/.` and `0/0` become `0`.
+
+So the order of the imports does not matter, except for a half-called `*` if a third callset is haploid there. This is the rule of version `3` of `ingest_rules`.
+
+When one of several current callsets in a slot is replaced, deleted, set aside or exchanged for another:
+
+- In profiles with capsules, all facts of the slot are exchanged for those of the callsets that are current
+  afterwards. They are derived from the capsules by the rules of the running release, as in section 1. This
+  is always one compaction and one manifest without WAL records. If the capsule of a callset that stays is
+  quantized, its `GQ` and `DP` are the rounded ones from then on.
+- Locus-only profiles refuse, because there is nothing to derive the facts of the others from. Erasing the
+  person is possible, as it removes all of them.

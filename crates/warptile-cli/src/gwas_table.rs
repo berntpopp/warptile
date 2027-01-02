@@ -1,6 +1,6 @@
 //! Result table of `warptile gwas`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -9,7 +9,7 @@ use warptile_analytics::AnalyticsEngine;
 use serde_json::json;
 use warptile_analytics::{CaseControlTest, GroupCounts, GwasPlan, GwasRegion, GwasSite};
 use warptile_catalog::{WarptileEngine, allele_list_digest, map_in_order};
-use warptile_core::{ContigId, CoreError, WindowId};
+use warptile_core::{AlleleUid, ContigId, CoreError, WindowId};
 use warptile_io::encode_uid_hex;
 
 use crate::gwas_summary::TestSummary;
@@ -94,6 +94,8 @@ pub struct GwasOutput {
     pub preview: Vec<serde_json::Value>,
     /// Traits skipped with explicit reasons (e.g. covariate separation in multi-trait batch; `#41`).
     pub skipped_traits: BTreeMap<String, String>,
+    /// Tests of an allele and a trait for which Firth's test found no maximum.
+    pub failed_fits: usize,
 }
 
 /// Tests every allele of `region`, or those `selected`, and writes one line per allele and trait to `results.out_path`,
@@ -169,9 +171,13 @@ pub fn test_region(
         map_in_order(
             windows,
             |&window| {
-                let alleles = selected.and_then(|s| s.in_window(window));
-                let sites = engine.gwas_window(plan, region, window, alleles)?;
                 let labels = labels.labels_of(window)?;
+                // A scan of all alleles finds none that have dosages but no whole copy.
+                let all: Option<BTreeSet<AlleleUid>> = (has_dosages && selected.is_none())
+                    .then(|| labels.alleles().map(BTreeSet::from_iter))
+                    .transpose()?;
+                let alleles = selected.map_or(all.as_ref(), |s| s.in_window(window));
+                let sites = engine.gwas_window(plan, region, window, alleles)?;
                 let chrom = contigs.name_or_fallback(window.contig);
                 Part::new(&chrom, &labels, &sites, traits, format)
             },
@@ -181,6 +187,7 @@ pub fn test_region(
                 output.preview.append(&mut part.preview);
                 output.preview.truncate(PREVIEW_LIMIT);
                 output.skipped_traits.extend(part.skipped_traits);
+                output.failed_fits = output.failed_fits.saturating_add(part.failed_fits);
                 write(&part.text)
             },
         )?;
@@ -219,6 +226,7 @@ struct Part {
     text: String,
     preview: Vec<serde_json::Value>,
     skipped_traits: BTreeMap<String, String>,
+    failed_fits: usize,
 }
 
 impl Part {
@@ -231,6 +239,11 @@ impl Part {
     ) -> Result<Self, CoreError> {
         let mut part = Self {
             sites: sites.len(),
+            failed_fits: sites
+                .iter()
+                .flat_map(|site| &site.case_control)
+                .filter(|counts| counts.test == CaseControlTest::Failed)
+                .count(),
             ..Self::default()
         };
         if let Some(first) = sites.first() {
@@ -390,6 +403,7 @@ const fn test_name(test: CaseControlTest) -> &'static str {
         CaseControlTest::Firth => "FIRTH",
         CaseControlTest::ApproximateFirth => "FIRTH_APPROX",
         CaseControlTest::Spa => "SPA",
+        CaseControlTest::Failed => "NA_FIRTH",
     }
 }
 

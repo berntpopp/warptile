@@ -33,13 +33,20 @@ const fn min_gq(policy: QueryPolicy) -> u8 {
 }
 
 fn warn_about_old_rules(engine: &WarptileEngine) {
-    if oldest_rules(engine) < INGEST_RULES_VERSION {
-        warn!(
+    match oldest_rules(engine) {
+        0 => warn!(
             "this store holds data ingested by an older release, which stored hom-ref genotypes \
              without GQ or DP as not called: AN is too low where the source files have such \
              genotypes, and they are reported as missing. Ingest the source files into a new store \
              to correct this; {README_HINT}"
-        );
+        ),
+        1 => warn!(
+            "this store holds data ingested by version 0.6.2 or older, which stored no-calls with \
+             FORMAT/CN as carriers, and some missing genotypes of PGEN and BGEN files as 0/0 or *. \
+             If the source files have such genotypes, ingest each VCF or BCF file again with \
+             --make-current; for PGEN, BGEN and files per chromosome use a new store; {README_HINT}"
+        ),
+        _ => {}
     }
 }
 

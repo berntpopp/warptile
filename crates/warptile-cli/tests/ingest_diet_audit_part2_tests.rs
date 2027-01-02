@@ -375,3 +375,89 @@ fn m1_make_current_multi_file_and_sequential_chrom_append_respect_min_witness_ad
         "sequential chromosome append with --min-witness-ad 2 must suppress ad_alt=1 on both contigs"
     );
 }
+
+#[test]
+fn bgen_import_warns_that_the_first_allele_is_ref() {
+    let record = BgenVariantRecord {
+        variant_id: "v0".to_owned(),
+        rsid: "rs0".to_owned(),
+        chrom: "chr1".to_owned(),
+        pos_1based: 5000,
+        alleles: vec!["A".to_owned(), "G".to_owned()],
+        calls: vec![BgenGenotypeProb::from_gp([0.0, 1.0, 0.0])],
+    };
+    let samples = ["S0".to_owned()];
+    let mut bgen = Vec::new();
+    write_bgen_v12_with_compression(&mut bgen, &samples, &[record], BgenCompression::Zlib, true)
+        .unwrap();
+    for format in [&[][..], &["--format", "bgen"]] {
+        let store = Store::init(&["--plaintext"]);
+        let input = store.path("plink.bgen");
+        fs::write(&input, &bgen).unwrap();
+        let out = store.output("ingest", &[&["--input", &input], format].concat());
+        assert!(out.status.success());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr.matches("ref-first").count(), 1, "{stderr}");
+        // The report on stdout stays valid.
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["format"], "bgen");
+    }
+}
+
+/// `fixtures/bgen_order` was made with `plink2 --vcf genotypes.vcf dosage=DS --split-par hg38
+/// --update-sex ... --export bgen-1.2`, without (`ref_last`) and with `ref-first`.
+#[test]
+fn bgen_files_of_plink2_in_both_allele_orders_equal_the_vcf() {
+    let fixture = |name: &str| {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bgen_order");
+        format!("{dir}/{name}")
+    };
+    // The exported genotypes, and a score per person that depends on the dosages.
+    let read = |args: &[&str]| {
+        let store = Store::init(&["--plaintext"]);
+        let map =
+            "sample\tsubject_id\tsex\nS1\t1\tM\nS2\t2\tM\nS3\t3\tM\nS4\t4\tF\nS5\t5\tF\nS6\t6\tF\n";
+        let map = store.write("map.tsv", map);
+        let out = store.output("ingest", &[&["--samples", &map], args].concat());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("which allele is REF"), "{stderr}");
+        let vcf = store.path("out.vcf");
+        store.run("export", &["--format", "vcf", "--output", &vcf]);
+        let weights = "P\tchr1\t1000\tA\tG\t1\nP\tchr1\t3000\tGAA\tG\t10\n";
+        let weights = store.write("weights.tsv", weights);
+        let scores = store.path("scores.tsv");
+        store.run("prs", &["--weights", &weights, "--out", &scores]);
+        let scores = fs::read_to_string(&scores).unwrap();
+        let mut rows = scores.lines().map(|l| l.split('\t'));
+        let column = rows.next().unwrap().position(|c| c == "P").unwrap();
+        let scores: Vec<f64> = rows
+            .map(|mut row| row.nth(column).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(scores.len(), 6);
+        // Only the VCF has a header that confirms the contig lengths.
+        let vcf = fs::read_to_string(&vcf).unwrap();
+        let rows = vcf.lines().filter(|l| !l.starts_with("##"));
+        (rows.map(str::to_owned).collect::<Vec<_>>(), scores)
+    };
+    let (genotypes, scores) = read(&["--input", &fixture("genotypes.vcf"), "--dosages"]);
+    for order in ["ref-first", "ref-last"] {
+        let file = fixture(&format!("{}.bgen", order.replace('-', "_")));
+        let (found, sums) = read(&["--input", &file, "--bgen-alleles", order]);
+        assert_eq!(found, genotypes, "{order}");
+        for (sum, expected) in sums.iter().zip(&scores) {
+            // Probabilities have 8 bits.
+            assert!(
+                (sum - expected).abs() < 0.06,
+                "{order}: {sums:?} {scores:?}"
+            );
+        }
+    }
+    let store = Store::init(&["--plaintext"]);
+    let vcf = fixture("genotypes.vcf");
+    let refused = store.fail("ingest", &["--input", &vcf, "--bgen-alleles", "ref-last"]);
+    assert!(
+        refused.contains("--bgen-alleles applies to BGEN input only"),
+        "{refused}"
+    );
+}

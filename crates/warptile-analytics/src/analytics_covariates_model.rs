@@ -31,6 +31,25 @@ pub struct AdjustedGwas {
     pub constant_covariates: Vec<Vec<String>>,
 }
 
+/// Columns of the traits that are constant or explained by the covariates, so that no test has a result.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] on dimension mismatches, non-finite values, or collinear covariates.
+pub fn untestable_traits(
+    phenotypes: &[Vec<Option<f64>>],
+    covariates: Option<&GwasCovariates>,
+) -> Result<Vec<usize>, CoreError> {
+    let none = GwasCovariates::default();
+    let subjects = phenotypes.first().map_or(0, Vec::len);
+    let model = AdjustedModel::new(phenotypes, covariates.unwrap_or(&none), subjects)?;
+    let all = model.designs.iter();
+    let all = all.flat_map(|d| d.traits.iter().zip(&d.residual_squares));
+    Ok(all
+        .filter(|(_, left)| **left <= 0.0)
+        .map(|(t, _)| *t)
+        .collect())
+}
+
 /// Regressions of a GWAS with covariates, ready to be applied to sites.
 pub(crate) struct AdjustedModel {
     table: Table,

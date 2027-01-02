@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::Read as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -30,6 +31,30 @@ pub const MAGIC_TILE_AUX_V2: [u8; 8] = *b"WAUX\x02\x00\x00\x00";
 pub const MAGIC_TILE_AUX_V3: [u8; 8] = *b"WAUX\x03\x00\x00\x00";
 /// Magic header for compact binary `TileAuxData` (per-group flags + 1-bit `hom` + binary `star_facts`) (v4).
 pub const MAGIC_TILE_AUX_V4: [u8; 8] = *b"WAUX\x04\x00\x00\x00";
+
+/// Decompresses a `Zstd` frame of a store file. Fails if the content is larger than 1 GiB and more than
+/// 1024 times the size of the frame: no writer makes such a file, and it could take all memory.
+///
+/// # Errors
+/// Returns [`CoreError::Codec`] then, and for a damaged frame.
+pub fn unpack(packed: &[u8], what: &str) -> Result<Vec<u8>, CoreError> {
+    let limit = len_u64(packed.len(), "compressed length")?
+        .saturating_mul(1_024)
+        .max(1 << 30);
+    let failed = |e| CoreError::Codec(format!("decompress {what}: {e}"));
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(packed)
+        .map_err(failed)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(failed)?;
+    if len_u64(out.len(), "decompressed length")? > limit {
+        return Err(CoreError::Codec(format!(
+            "{what}: content exceeds {limit} bytes"
+        )));
+    }
+    Ok(out)
+}
 
 /// Converts a `serde_json` failure into [`CoreError::Codec`].
 pub(crate) fn json_err(err: &serde_json::Error) -> CoreError {

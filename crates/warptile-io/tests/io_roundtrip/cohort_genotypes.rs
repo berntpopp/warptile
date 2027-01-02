@@ -81,7 +81,9 @@ fn text_rows_match_the_cells() {
     let options = CohortVcfOptions {
         format: CohortVcfFormat::Vcf,
         genotypes: true,
+        split_alleles: false,
         quality: true,
+        contig_lengths: true,
     };
     let mut writer = CohortVcfWriter::create(
         Vec::new(),
@@ -151,7 +153,9 @@ fn bcf_marks_the_first_allele_as_phased_like_htslib() {
     let options = CohortVcfOptions {
         format: CohortVcfFormat::Bcf,
         genotypes: true,
+        split_alleles: false,
         quality: false,
+        contig_lengths: true,
     };
     let par = ParIntervals::grch38();
     let mut writer = CohortVcfWriter::create(
@@ -171,4 +175,89 @@ fn bcf_marks_the_first_allele_as_phased_like_htslib() {
         .unwrap();
     let codes = [5, 0x81, 0, 0, 1, 1, 2, 4, 5, 5, 0, 4];
     assert!(raw.ends_with(&codes), "{:x?}", &raw[raw.len() - 16..]);
+}
+
+/// An export of `sites` without genotypes of one sample, decompressed.
+fn without_calls(
+    sites: &[CohortVariantSite],
+    format: CohortVcfFormat,
+    par: ParIntervals,
+) -> Vec<u8> {
+    let contigs = ContigRegistry::grch38_default();
+    let sample = CohortSample {
+        name: "s".to_owned(),
+        karyotype: SexKaryotype::Unknown,
+    };
+    let options = CohortVcfOptions {
+        format,
+        genotypes: true,
+        split_alleles: false,
+        quality: false,
+        contig_lengths: true,
+    };
+    let samples = vec![sample];
+    let writer = CohortVcfWriter::create(Vec::new(), &contigs, sites, samples, options, par);
+    let mut writer = writer.unwrap();
+    let rows = vec![cells(&[(0, 0, 0)]); sites.len()];
+    writer.write_sites(sites, &rows).unwrap();
+    let (bytes, _) = writer.finish().unwrap();
+    if format == CohortVcfFormat::Vcf {
+        return bytes;
+    }
+    let mut raw = Vec::new();
+    let mut reader = noodles::bgzf::io::Reader::new(&bytes[..]);
+    reader.read_to_end(&mut raw).unwrap();
+    raw
+}
+
+#[test]
+fn the_header_has_the_contig_lengths_of_a_known_assembly() {
+    let header = |sites: &[CohortVariantSite], par| {
+        let text = without_calls(sites, CohortVcfFormat::Vcf, par);
+        let text = String::from_utf8(text).unwrap();
+        let lines = text.lines().filter_map(|l| l.strip_prefix("##contig="));
+        lines.collect::<Vec<_>>().join(" ")
+    };
+    let sites = [1, 25].map(|contig| site(ContigId(contig), 99, b"A", b"C"));
+    for (par, expected) in [
+        (
+            ParIntervals::grch38(),
+            "<ID=chr1,length=248956422> <ID=chrM,length=16569>",
+        ),
+        // `chrM` of hg19 and b37 differ.
+        (
+            ParIntervals::grch37(),
+            "<ID=chr1,length=249250621> <ID=chrM>",
+        ),
+        (
+            ParIntervals::t2t_chm13v2(),
+            "<ID=chr1,length=248387328> <ID=chrM,length=16569>",
+        ),
+        (ParIntervals::default(), "<ID=chr1> <ID=chrM>"),
+    ] {
+        assert_eq!(header(&sites, par), expected);
+    }
+    // No site may lie beyond the length.
+    for (pos, expected) in [
+        (248_956_421, "<ID=chr1,length=248956422>"),
+        (248_956_422, "<ID=chr1>"),
+    ] {
+        let sites = [site(ContigId(1), pos, b"A", b"C")];
+        assert_eq!(header(&sites, ParIntervals::grch38()), expected);
+    }
+}
+
+#[test]
+fn a_site_without_calls_has_no_frequency() {
+    let sites = [site(ContigId(1), 99, b"A", b"C")];
+    let export = |format| without_calls(&sites, format, ParIntervals::grch38());
+    let text = String::from_utf8(export(CohortVcfFormat::Vcf)).unwrap();
+    assert!(
+        text.contains("\tAC=0;AN=0;AN_NON_STAR=0;STAR_AC=0;HOM_ALT=0;AF=.\t"),
+        "{text}"
+    );
+    // One float with the code of a missing value.
+    let missing = [0x15, 0x01, 0x00, 0x80, 0x7f];
+    let raw = export(CohortVcfFormat::Bcf);
+    assert!(raw.windows(missing.len()).any(|w| w == missing), "{raw:x?}");
 }

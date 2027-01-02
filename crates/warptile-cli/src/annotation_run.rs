@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use tracing::warn;
 use warptile_core::{AlleleUid, CoreError, WindowId};
 use warptile_io::ContigRegistry;
 
@@ -78,6 +79,7 @@ impl VepCommand {
         let io_err = |e| CoreError::Storage(format!("write the sites for VEP: {e}"));
         let input = tempfile::Builder::new().suffix(".vcf").tempfile();
         let input = input.map_err(io_err)?;
+        let mut watcher = Watcher::start(input.path());
         let written = write_sites_streaming(
             sites,
             contigs,
@@ -104,10 +106,15 @@ impl VepCommand {
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let child = command.spawn();
         let child = child.map_err(|e| self.error(&format!("cannot be started: {e}")))?;
+        // A watcher that already ended has nothing to read this.
+        if let Some(pipe) = watcher.0.as_mut().and_then(|w| w.stdin.as_mut()) {
+            let _ = writeln!(pipe, "{}", child.id());
+        }
         Ok((
             Some(RunningVep {
                 command: self.clone(),
                 child,
+                _watcher: watcher,
                 _input: input,
             }),
             written,
@@ -208,7 +215,38 @@ fn seed_input_from_existing(
 pub struct RunningVep {
     command: VepCommand,
     child: Child,
+    _watcher: Watcher,
     _input: NamedTempFile,
+}
+
+/// A shell that waits for the end of its input, which comes when this process ends in whatever way. If
+/// that is before the watcher is dropped, such as after a signal, it stops the program and removes the sites.
+struct Watcher(Option<Child>);
+
+impl Watcher {
+    fn start(sites: &Path) -> Self {
+        let script = "trap '' HUP INT QUIT TERM; while read -r line; do pid=$line; done; \
+                      [ -z \"$pid\" ] || kill \"$pid\"; rm -f -- \"$0\"";
+        let mut shell = Command::new("sh");
+        shell.args(["-c", script]).arg(sites).env_remove("pid");
+        shell.stdin(Stdio::piped());
+        shell.stdout(Stdio::null()).stderr(Stdio::null());
+        let shell = shell.spawn();
+        if let Err(e) = &shell {
+            warn!("if this command is killed, the sites for VEP stay in the temporary folder: {e}");
+        }
+        Self(shell.ok())
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        if let Some(shell) = &mut self.0 {
+            // Not by closing its input: it would stop a process that no longer is the program.
+            let _ = shell.kill();
+            let _ = shell.wait();
+        }
+    }
 }
 
 impl RunningVep {

@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use warptile_capsule::{HeaderTemplateStore, WarpCapsuleData, WarpCapsuleWriter};
 use warptile_catalog::{
-    BandFact, CallColumn, Carrier, Carriers, ColumnarWindow, Fact, PloidyFact, SharedFact,
+    BandFact, CallColumn, Carrier, Carriers, ColumnarWindow, Fact, OwnFact, PloidyFact, SharedFact,
+    cut_stars_at_no_calls,
 };
 use warptile_codec::bitmap_from_u16s;
 use warptile_core::bits::set_bit;
 use warptile_core::{
-    AlleleUidHashSet, CallabilityBand, CallsetId, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    LocalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
+    AlleleUid, AlleleUidHashSet, CallabilityBand, CallsetId, CoreError, EnvelopeCryptor,
+    GlobalSubjectId, LocalSubjectId, PartitionKind, SexKaryotype, SubjectStripeId, WindowId,
 };
 
 use crate::bgen_ingest::{ImputedAllele, bgen_genotype_call, init_capsules};
@@ -26,6 +27,7 @@ use crate::bgen_stream::{
 };
 use crate::bgen_write::push_imputed_call;
 use crate::vcf_export::CohortVariantSite;
+use crate::vcf_ingest::columns::take_stars_of_no_calls;
 use crate::vcf_ingest::held_capsules::HeldCapsules;
 use crate::vcf_ingest::sample_slots::SampleSlots;
 use crate::vcf_ingest::swar_transpose::transpose_rows_to_cols;
@@ -55,7 +57,8 @@ struct OpenImputedWindow {
     /// bounding chrX/chrY memory to O(1) fact per subject per 64-kb window (H5).
     ploidy_runs: Vec<BTreeMap<LocalSubjectId, (u8, u32, u32)>>,
     shared: Vec<Vec<SharedFact>>,
-    missing_rows: Vec<(u32, Vec<u64>)>,
+    /// Position and allele of each variant, and the samples without a genotype.
+    missing_rows: Vec<(u32, AlleleUid, Vec<u64>)>,
     sites: Vec<CohortVariantSite>,
     allele_dosages: Vec<AlleleDosages>,
     record_count: usize,
@@ -291,7 +294,7 @@ impl ImputedWindowStream {
 
         let is_new_allele = open.seen_alleles.insert(uid);
         open.positions.push(norm_pos);
-        open.missing_rows.push((norm_pos, missing_row));
+        open.missing_rows.push((norm_pos, uid, missing_row));
         open.record_count = open.record_count.saturating_add(variant_records);
         self.open_carriers = self
             .open_carriers
@@ -411,18 +414,15 @@ impl ImputedWindowStream {
 
         let sample_count = self.slots.count();
         let mut missing_by_sample: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for slab in open.missing_rows.chunks(64) {
-            if slab.iter().all(|(_, r)| r.is_empty()) {
+        for (slab, first_row) in open.missing_rows.chunks(64).zip((0_u32..).step_by(64)) {
+            if slab.iter().all(|(_, _, r)| r.is_empty()) {
                 continue;
             }
-            let row_slices: Vec<&[u64]> = slab.iter().map(|(_, r)| r.as_slice()).collect();
+            let row_slices: Vec<&[u64]> = slab.iter().map(|(_, _, r)| r.as_slice()).collect();
             transpose_rows_to_cols(&row_slices, sample_count, |sample, mut mask| {
                 let entry = missing_by_sample.entry(sample).or_default();
                 while mask != 0 {
-                    let bit = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
-                    if let Some(&(pos, _)) = slab.get(bit) {
-                        entry.push(pos);
-                    }
+                    entry.push(first_row.saturating_add(mask.trailing_zeros()));
                     mask &= mask.wrapping_sub(1);
                 }
             });
@@ -455,8 +455,14 @@ impl ImputedWindowStream {
             let Some((stripe_idx, local)) = self.slots.get(sample_u32) else {
                 continue;
             };
-            if let Some(mut missing_pos) = missing_by_sample.remove(&sample_u32) {
-                missing_pos.sort_unstable();
+            if let Some(rows) = missing_by_sample.remove(&sample_u32) {
+                let rows = rows.iter().filter_map(|row| {
+                    let row = open.missing_rows.get(usize::try_from(*row).ok()?)?;
+                    Some((row.0, row.1))
+                });
+                let mut missing: Vec<(u32, AlleleUid)> = rows.collect();
+                missing.sort_unstable();
+                let missing_pos: Vec<u32> = missing.iter().map(|m| m.0).collect();
                 let runs = coverage_runs(&unique_positions, &line_counts, &missing_pos);
                 ref_block_count = ref_block_count.saturating_add(runs.len());
                 if let (Some(subject), Some(fvec)) = (
@@ -471,6 +477,34 @@ impl ImputedWindowStream {
                             end_0based_excl: end,
                             band: CallabilityBand::Band3HighPass,
                         }));
+                    }
+                    for here in missing.chunk_by(|a, b| a.0 == b.0) {
+                        let Some(&(pos, _)) = here.first() else {
+                            continue;
+                        };
+                        // As in VCF ingest, neither an inferred `*` nor `--assume-hom-ref` calls it.
+                        fvec.push(Fact::Band(BandFact {
+                            subject,
+                            modality: self.slots.modality,
+                            start_0based: pos,
+                            end_0based_excl: pos.saturating_add(1),
+                            band: CallabilityBand::Band0Uncallable,
+                        }));
+                        // Another variant at the position has a genotype.
+                        let variants = unique_positions.binary_search(&pos).ok();
+                        let variants = variants.and_then(|i| line_counts.get(i));
+                        if variants
+                            .is_some_and(|n| usize::try_from(*n).is_ok_and(|n| here.len() < n))
+                        {
+                            fvec.extend(here.iter().map(|&(_, allele_uid)| {
+                                Fact::Own(OwnFact {
+                                    subject,
+                                    modality: self.slots.modality,
+                                    allele_uid,
+                                    copies: 0,
+                                })
+                            }));
+                        }
                     }
                 }
             } else if let Some(ids) = whole_by_stripe.get_mut(stripe_idx) {
@@ -515,6 +549,8 @@ impl ImputedWindowStream {
                     self.slots.modality,
                 ));
             }
+            take_stars_of_no_calls(*stripe, &mut shared, &mut facts);
+            cut_stars_at_no_calls(&mut facts);
             if !cols.is_empty() || !facts.is_empty() || !shared.is_empty() {
                 columns_by_stripe_window.insert(
                     (*stripe, window),

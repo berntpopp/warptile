@@ -13,6 +13,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -393,15 +394,15 @@ fn audit_h2_h3_h5_m2_hom_cn_sex_chrom_per_carrier_and_encrypted_erasure() {
         &["--input", &vcf_path, "--modality", "srs-wes", "--bulk-load"],
     );
 
-    // H5: sv_format.wsv must be encrypted (`WTSV\x02`), not plaintext (`WTSV\x01`).
+    // H5: sv_format.wsv must be encrypted (`WTSV\x04`), not plaintext (`WTSV\x03`).
     let wsv_path = store
         .store_dir()
         .join("warptile_meta")
         .join("sv_format.wsv");
     let raw = std::fs::read(&wsv_path).unwrap();
     assert!(
-        raw.starts_with(b"WTSV\x02"),
-        "expected encrypted WTSV\\x02 sidecar"
+        raw.starts_with(b"WTSV\x04"),
+        "expected encrypted WTSV\\x04 sidecar"
     );
 
     let all_tsv = store.path("audit_all.tsv");
@@ -464,4 +465,180 @@ fn audit_h2_h3_h5_m2_hom_cn_sex_chrom_per_carrier_and_encrypted_erasure() {
         0,
         "H5: S1 CN=4 scrubbed on shred"
     );
+}
+
+/// Genotypes of the samples on the line of `alt` in a cohort export.
+fn genotypes(store: &Store, alt: &str) -> Vec<String> {
+    let out = store.path("out.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let text = std::fs::read_to_string(out).unwrap();
+    let line = text.lines().find(|l| l.split('\t').nth(4) == Some(alt));
+    let cells = line.unwrap().split('\t').skip(9);
+    cells
+        .map(|c| c.split(':').next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn only_gcnv_no_calls_of_del_and_dup_are_called_from_cn() {
+    let input = |format: &str, rest: &str| {
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=242193529>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n\
+             ##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n\
+             ##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\n",
+        );
+        // All start at one position, where S1 has a call for `<DEL>` only.
+        for (alt, end, cells) in [
+            ("<DEL>", 90_000, ["0/0:2", "./.:1", "./.:2"]),
+            ("<DUP>", 80_000, ["./.:3", "./.:1", "./.:5"]),
+            ("<CNV>", 70_000, ["./.:3", "0/1:1", "./.:5"]),
+        ] {
+            write!(
+                vcf,
+                "chr2\t60000\t.\tN\t{alt}\t.\tPASS\tEND={end}\t{format}"
+            )
+            .unwrap();
+            for cell in cells {
+                write!(vcf, "\t{cell}{rest}").unwrap();
+            }
+            vcf.push('\n');
+        }
+        vcf
+    };
+    let gcnv = input("GT:CN:NP:QS", ":5:300");
+    let other = input("GT:CN", "");
+    for (profile, load) in [
+        ("locus-bcf", &["--bulk-load"][..]),
+        ("clinical-dual", &["--bulk-load"]),
+        ("clinical-dual", &[]),
+    ] {
+        for (text, calls, del, dup) in [
+            (&gcnv, 3, ["0/0", "0/1", "./."], ["0/1", "./.", "1/1"]),
+            (&other, 0, ["0/0", "./.", "./."], ["./.", "./.", "./."]),
+        ] {
+            let store = Store::new(profile);
+            let vcf = store.write("in.vcf", text);
+            let (report, stderr) = store.run("ingest", &[&["--input", &vcf][..], load].concat());
+            let case = format!("{profile} {load:?} {calls}");
+            assert_eq!(genotypes(&store, "<DEL>"), del, "{case}");
+            assert_eq!(genotypes(&store, "<DUP>"), dup, "{case}");
+            assert_eq!(genotypes(&store, "<CNV>"), ["./.", "0/1", "./."], "{case}");
+            assert_eq!(report["genotypes_called_from_cn"], calls, "{case}");
+            assert_eq!(stderr.contains("FORMAT/CN"), calls > 0, "{case}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn per_chromosome_files_report_the_calls_from_cn() {
+    let store = Store::new("locus-bcf");
+    let files = ["chr2", "chr3"].map(|chrom| {
+        let text = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID={chrom}>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n\
+             ##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n\
+             ##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+             {chrom}\t60000\t.\tN\t<DEL>\t.\tPASS\tEND=90000\tGT:CN:NP:QS\t./.:1:5:300\t0/0:2:5:300\n"
+        );
+        store.write(&format!("{chrom}.vcf"), &text)
+    });
+    let (report, stderr) = store.run("ingest", &["--input", &files[0], "--input", &files[1]]);
+    assert_eq!(report["per_chromosome"], true);
+    assert_eq!(report["genotypes_called_from_cn"], 2);
+    assert!(stderr.contains("FORMAT/CN"), "{stderr}");
+}
+
+/// An expression holds for one carrier or for none, however it is written.
+#[test]
+fn sv_metrics_are_of_one_carrier_in_every_expression() {
+    let store = Store::new("locus-bcf");
+    let vcf = concat!(
+        "##fileformat=VCFv4.2\n",
+        "##contig=<ID=chr9,length=138394717>\n",
+        "##ALT=<ID=DUP,Description=\"Duplication\">\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type\">\n",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
+        "##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"CN\">\n",
+        "##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"QS\">\n",
+        "##FORMAT=<ID=NP,Number=1,Type=Integer,Description=\"NP\">\n",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n",
+        "chr9\t1000\t.\tN\t<DUP>\t.\tPASS\tEND=9000;SVTYPE=DUP\tGT:CN:QS:NP\t0/1:3:20:30\t0/1:3:400:1\n",
+    );
+    let vcf = store.write("split.vcf", vcf);
+    store.run(
+        "ingest",
+        &["--plaintext", "--input", &vcf, "--modality", "sv-rd"],
+    );
+    let out = store.path("split.tsv");
+    for (expression, selected) in [
+        ("np >= 5 and qs >= 200", 0),
+        ("np >= 5 and (qs >= 200 or cn == 0)", 0),
+        ("np >= 5 and not (qs < 200 and cn > 0)", 0),
+        ("np >= 5 and (qs >= 200 or pos < 5)", 0),
+        ("np >= 5 and (qs < 200 or cn == 0)", 1),
+        ("not (np < 5)", 1),
+        ("not (np < 5) and qs >= 0", 1),
+        ("not (np < 5 or qs < 200)", 0),
+        // Of S1 alone.
+        ("np > qs", 1),
+        ("np >= 5 and abs(qs - np) >= 300", 0),
+    ] {
+        let args = ["--mode", "summary", "--out", &out, "--where", expression];
+        store.run("query", &args);
+        assert_eq!(read_tsv(&out).len(), selected, "{expression}");
+    }
+}
+
+/// With genotypes called from `CN`, and the values of the version that is current.
+#[test]
+fn metrics_of_one_carrier_follow_the_current_version() {
+    for profile in ["locus-bcf", "clinical-dual"] {
+        let store = Store::new(profile);
+        for (name, metrics, kept) in [("a", "1:20:30", false), ("b", "1:400:1", true)] {
+            let vcf = format!(
+                "##fileformat=VCFv4.2\n##contig=<ID=chr9>\n\
+                 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                 chr9\t1000\t.\tN\t<DEL>\t.\tPASS\tEND=9000\tGT:CN:QS:NP\t./.:{metrics}\n"
+            );
+            let vcf = store.write(name, &vcf);
+            let args = [
+                "--plaintext",
+                "--input",
+                &vcf,
+                "--modality",
+                "sv-rd",
+                "--format",
+                "vcf",
+            ];
+            let keep: &[&str] = if kept { &["--keep-current"] } else { &[] };
+            store.run("ingest", &[&args, keep].concat());
+        }
+        let out = store.path("one.tsv");
+        let check = |wanted: [usize; 3]| {
+            for (expression, selected) in [
+                "np >= 5 and (qs < 200 or cn == 0)",
+                "np < 5 and (qs >= 200 or cn == 0)",
+                "np >= 5 and (qs >= 200 or cn == 0)",
+            ]
+            .into_iter()
+            .zip(wanted)
+            {
+                let args = ["--mode", "summary", "--out", &out, "--where", expression];
+                store.run("query", &args);
+                assert_eq!(read_tsv(&out).len(), selected, "{profile} {expression}");
+            }
+        };
+        check([1, 0, 0]);
+        store.run("callsets", &["--use", "2"]);
+        check([0, 1, 0]);
+    }
 }

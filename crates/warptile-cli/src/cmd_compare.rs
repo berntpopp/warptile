@@ -10,7 +10,7 @@ use warptile_core::{
 };
 use warptile_io::{CohortVariantSite, ContigCalls, StoredCall};
 
-use crate::args::technology_name;
+use crate::args::callset_technology;
 use crate::args_catalog::CallsetsArgs;
 use crate::output::OutputFile;
 use crate::sample_columns::Sample;
@@ -183,7 +183,7 @@ fn describe(engine: &WarptileEngine, meta: &StoreMeta, id: CallsetId) -> Result<
     Ok(json!({
         "callset_id": id.0,
         "sample": sample.map(Sample::name),
-        "technology": desc.map(|c| technology_name(c.modality)),
+        "technology": desc.map(|c| callset_technology(&c)),
         "label": import.as_ref().and_then(|i| i.label.clone()),
         "file": import.map(|i| i.file),
     }))

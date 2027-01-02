@@ -3,7 +3,7 @@
 [![CI](https://github.com/berntpopp/warptile/actions/workflows/ci.yml/badge.svg)](https://github.com/berntpopp/warptile/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MSRV 1.95](https://img.shields.io/badge/MSRV-1.95-orange.svg)](docs/getting-started.md#build-from-source)
-[![Version v0.6.2](https://img.shields.io/badge/version-v0.6.2-informational)](https://github.com/berntpopp/warptile/releases/tag/v0.6.2)
+[![Version v0.7.0](https://img.shields.io/badge/version-v0.7.0-informational)](https://github.com/berntpopp/warptile/releases/tag/v0.7.0)
 ![Research use only](https://img.shields.io/badge/use-research%20only-lightgrey.svg)
 
 Warptile stores genotypes from VCF, gVCF, BCF, PGEN, BGEN, and pangenome files in a compact cohort
@@ -48,20 +48,20 @@ warptile sql --store "$STORE" \
 ## Benchmarks
 
 Measured on the public 1000 Genomes 30× GRCh38 `chr22` phased panel (`N = 3,202` samples,
-`1,066,557` records, `425.1 MiB` `.vcf.gz`) using **Warptile v0.6.2**, `bcftools 1.21`, and
-`PLINK v2.0.0-a.7.13` with 16 threads on an x86-64 Linux compute node (Intel Xeon E5-2667 v4).
-Full tables, dataset SHA-256, and runnable commands are in the
-[benchmark report](docs/benchmarks/current-release.md).
+`1,066,557` records, `425.1 MiB` `.vcf.gz`) using a **Warptile build just before v0.7.0** (2027-01-01), `bcftools 1.21`, and
+`PLINK v2.0.0-a.7.13` with 16 threads on an x86-64 Linux compute node (Intel Xeon E5-2667 v4). Each time is the median
+of three runs; the tools of a row ran on the same node in turn. Full tables, dataset SHA-256, and runnable commands are in the [benchmark report](docs/benchmarks/current-release.md).
 
 | Task | **Warptile** (`locus-bcf`) | Comparator | Notes |
 | --- | ---: | ---: | --- |
-| **Disk footprint** | **137.4 MiB** | 330.7 MiB (`.bcf`) · 205.6 MiB (`pgen vzs`) | **3.1× smaller** than `.vcf.gz` (425.1 MiB); `biobank-dual` with encrypted per-sample capsules is 1.12 GiB |
-| **Cohort import** | **17.2 s** (1.23 GiB) | 68.2 s (`bcftools`) · **13.3 s** (`plink2 vzs`) | **3.9× faster** than `bcftools view -Ob` + `index`; `biobank-dual` takes 2m34s |
-| **Variant / allele stats** | **0.54 s** (193 MiB) | 2.24 s (`bcftools` `.bcf`) · 0.79 s (`plink2 --freq`) | **4.1× faster** than `bcftools` on `.bcf` (**11.8×** vs `.vcf.gz`) |
-| **PCA (10 PCs, MAF >= 0.01)** | **6.30 s** (**213 MiB**) | 53.52 s (1.71 GiB, `plink2 --pca approx`) | **8.5× faster**, **8.2× less RAM**; PC1/PC2 `\|r\|` = 0.996 / 0.992 |
-| **1-Mb region query / export** | **0.02 s** summary · **1.70 s** VCF | 3.58 s (`bcftools` `.vcf.gz`) · **1.45 s** (`.bcf`) | `chr22:20000000-21000000` (29,874 variants, 3,202 samples) |
-| **GWAS (MAF >= 0.01)** | 2.85 s (202 MiB) | **0.86 s** (164 MiB, `plink2 --glm`) | 241,935/241,935 alleles matched; `BETA` & `-log10(P)` `r = 1.000000` |
-| **Sample QC** | 36.8 s (`--kinship false`) | **0.97 s** (`plink2 --missing --het`) | `warptile qc` also computes Ti/Tv, Het/Hom, sex check, and `F_ROH` |
+| **Disk footprint** | **100.3 MiB** | 323.1 MiB (`.bcf`) · 205.6 MiB (`pgen vzs`) | The other files also hold `INFO`, which a bulk import drops. Without it: `.bcf` 173.8 MiB, `pgen vzs` 134.1 MiB. `biobank-dual` with encrypted per-sample capsules is 1.08 GiB |
+| **Cohort import** | **11.1 s** (1.21 GiB) | 78.4 s (`bcftools`) · 13.1 s (1.79 GiB, `plink2 vzs`) | **7.1× faster** than `bcftools view -Ob` + `index`; `biobank-dual` takes 1m48s |
+| **Variant / allele stats** | 0.60 s (194 MiB) | 3.91 s (`bcftools` `.bcf`) · **0.42 s** (132 MiB, `plink2 --freq`) | Warptile reads summaries made at import, the others read all genotypes |
+| **PCA with LD pruning (10 PCs, MAF >= 0.01)** | **5.6 s** (233 MiB) | 7.1 s (225 MiB, `plink2 --indep-pairwise` + `--pca`) | PC1/PC2 `\|r\|` = 0.9992 / 0.9989 |
+| **PCA without pruning** | **3.3 s** (528 MiB) | 19.5 s (**217 MiB**, `plink2 --pca`) | 5.9× faster with 2.4× the memory; PC1/PC2 `\|r\|` = 1.0000 / 0.9999 |
+| **1-Mb region export to VCF** | 1.09 s (1.18 GiB) | **0.38 s** (107 MiB, `plink2`) · 1.89 s (20 MiB, `bcftools` `.bcf`) | `chr22:20000000-21000000` (29,874 variants, 3,202 samples); the allele summary alone takes 0.03 s |
+| **GWAS (MAF >= 0.01)** | **0.75 s** (260 MiB) | 0.95 s (134 MiB, `plink2 --glm`) | 50 traits: 7.9 s, `plink2` 7.8 s. 241,935/241,935 alleles matched; `BETA` & `-log10(P)` `r = 1.000000` |
+| **Sample QC** | 12.0 s (`--kinship false`) | **0.99 s** (`plink2 --missing --het`) | `warptile qc` also computes Ti/Tv, Het/Hom, sex check, and `F_ROH` |
 
 ## What it does
 
@@ -93,14 +93,15 @@ encrypted, so restrict access to the whole store. See
 - [Analytics guide](docs/analytics-guide.md): association, population, family, somatic, repeat, and methylation analyses
 - [Gene tests and standard formats](docs/gene-tests-and-standards.md): masks, GWAS-SSF, VRS 2.0, and RO-Crate
 - [Cluster filesystems and SLURM](docs/CLUSTER_FILESYSTEMS.md)
-- [Benchmark report (v0.6.2)](docs/benchmarks/current-release.md) and [Criterion / GCS tests](docs/benchmarks-and-gcs.md)
+- [Benchmark report](docs/benchmarks/current-release.md) and [Criterion / GCS tests](docs/benchmarks-and-gcs.md)
 - [Architecture](docs/architecture.md) and [file format specifications](docs/README.md#open-specifications)
 
 ## Stores of older releases
 
 Older stores remain readable, but some homozygous-reference calls without `GQ` or `DP` were saved as
 uncalled. Re-import the source files into a new store if you need exact `AN`, `prs`, or `gwas`
-results; see [Stores of older releases](docs/getting-started.md#stores-of-older-releases).
+results. Stores of version 0.6.2 and before can also hold wrong genotypes from files with `FORMAT/CN` and from
+PGEN and BGEN files; see [Stores of older releases](docs/getting-started.md#stores-of-older-releases).
 
 ## Disclaimer
 

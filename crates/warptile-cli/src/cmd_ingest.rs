@@ -9,6 +9,7 @@ use warptile_capsule::CapsuleMode;
 use warptile_catalog::{
     BulkCallsetMeta, BulkIngestReport, BulkWindowIngestSession, WarptileEngine,
 };
+use warptile_core::seqcol::SeqColMetadata;
 use warptile_core::{
     CallsetDomain, CallsetId, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId,
     ModalitySlot, PartitionKind, SexKaryotype, StorageProfile,
@@ -36,6 +37,7 @@ use crate::ingest_plan::{
 pub(crate) use crate::ingest_plan::{maybe_prune_superseded, next_subject_id};
 use crate::ingest_versions;
 use crate::sample_values::ImportValues;
+use crate::selection::persist_sv_metrics;
 use crate::store_meta::StoreMeta;
 use crate::store_open::coord_system_of;
 pub(crate) use graph::{
@@ -138,12 +140,10 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     dosage_import::check(input_path, args.dosages)?;
     let values = ImportValues::read(&args.values, meta)?;
     let genome = open_genome(args.reference.as_deref())?;
-    if let Some(ref_path) = args.reference.as_deref() {
-        record_and_verify_seqcol(meta, ref_path)?;
-    }
-    let input = ImportedFile::new(input_path, args.label.as_deref()).aligned_to(genome.as_deref());
+    let seqcol = verify_seqcol(meta, args.reference.as_deref())?;
     let sample_map = args.samples.as_deref().map(SampleMap::read).transpose()?;
     let mut options = build_vcf_options(engine, args, params, sample_map.as_ref(), genome)?;
+    let input = ImportedFile::new(input_path, args.label.as_deref()).read_with(&options);
     if let Some(ro) = args.sv_cluster_ro {
         let map = warptile_io::build_sv_cluster_map(
             &[input_path],
@@ -166,10 +166,8 @@ pub(crate) async fn ingest_vcf_or_bcf_file(
     } else {
         ingest_vcf_by_callset(engine, meta, cryptor, args, params, how).await?
     };
+    record_seqcol(meta, seqcol)?;
     report_notes(input_path, &options, &mut report)?;
-    if options.notes.has_sv_metrics() {
-        crate::selection::persist_sv_metrics(meta, options.notes.take_sv_metrics(), cryptor)?;
-    }
     maybe_prune_superseded(engine, args.prune_superseded, &mut report).await?;
     Ok(report)
 }
@@ -183,40 +181,46 @@ pub(crate) fn open_genome(path: Option<&Path>) -> Result<Option<Arc<ReferenceGen
 const SEQCOL_FILE: &str = "seqcol.json";
 
 /// Loads persisted GA4GH `seqcol` reference metadata from `warptile_meta/seqcol.json` if present.
-pub(crate) fn load_stored_seqcol(
-    state_root: &Path,
-) -> Result<Option<warptile_core::seqcol::SeqColMetadata>, CoreError> {
-    let path = state_root.join("warptile_meta").join(SEQCOL_FILE);
+pub(crate) fn load_stored_seqcol(state_root: &Path) -> Result<Option<SeqColMetadata>, CoreError> {
+    read_seqcol(&state_root.join("warptile_meta").join(SEQCOL_FILE))
+}
+
+fn read_seqcol(path: &Path) -> Result<Option<SeqColMetadata>, CoreError> {
     if !path.exists() {
         return Ok(None);
     }
-    let raw = std::fs::read(&path)
+    let raw = std::fs::read(path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
     let parsed = serde_json::from_slice(&raw)
         .map_err(|e| CoreError::Codec(format!("parse {}: {e}", path.display())))?;
     Ok(Some(parsed))
 }
 
-/// Computes `seqcol` Level-1 RFC-8785 metadata from `fasta_path`, verifies shared contigs against
-/// any stored `seqcol.json` (warning on NCBI `chrY` PAR-masking, rejecting hard length/sequence
-/// mismatches), and persists `seqcol.json` if absent. Never alters `AlleleUid`.
-pub(crate) fn record_and_verify_seqcol(
+/// Verifies the FASTA against the stored `seqcol.json`, or returns what [`record_seqcol`] stores.
+pub(crate) fn verify_seqcol(
     meta: &StoreMeta,
-    fasta_path: &Path,
+    fasta_path: Option<&Path>,
+) -> Result<Option<SeqColMetadata>, CoreError> {
+    let Some(fasta_path) = fasta_path else {
+        return Ok(None);
+    };
+    let incoming = SeqColMetadata::from_fasta_reader(crate::cmd_tr::open_buf_reader(fasta_path)?)?;
+    match read_seqcol(&crate::cmd_tr::meta_root(meta).join(SEQCOL_FILE))? {
+        Some(existing) => verify_seqcol_pair(&existing, &incoming, fasta_path).map(|()| None),
+        None => Ok(Some(incoming)),
+    }
+}
+
+/// Call it after the commit, so that a failed import records nothing. After a kill the next one does.
+pub(crate) fn record_seqcol(
+    meta: &StoreMeta,
+    seqcol: Option<SeqColMetadata>,
 ) -> Result<(), CoreError> {
-    let reader = crate::cmd_tr::open_buf_reader(fasta_path)?;
-    let incoming = warptile_core::seqcol::SeqColMetadata::from_fasta_reader(reader)?;
-    let seqcol_path = crate::cmd_tr::meta_root(meta).join(SEQCOL_FILE);
-    if seqcol_path.exists() {
-        let raw = std::fs::read(&seqcol_path)
-            .map_err(|e| CoreError::Storage(format!("read {}: {e}", seqcol_path.display())))?;
-        let existing: warptile_core::seqcol::SeqColMetadata = serde_json::from_slice(&raw)
-            .map_err(|e| CoreError::Codec(format!("parse {}: {e}", seqcol_path.display())))?;
-        verify_seqcol_pair(&existing, &incoming, fasta_path)?;
-    } else {
-        let encoded = serde_json::to_vec_pretty(&incoming)
+    if let Some(seqcol) = seqcol {
+        let encoded = serde_json::to_vec_pretty(&seqcol)
             .map_err(|e| CoreError::Codec(format!("serialize seqcol metadata: {e}")))?;
-        crate::cmd_tr::atomic_write_private_bytes(&seqcol_path, &encoded)?;
+        let path = crate::cmd_tr::meta_root(meta).join(SEQCOL_FILE);
+        crate::cmd_tr::atomic_write_private_bytes(&path, &encoded)?;
     }
     Ok(())
 }
@@ -231,13 +235,13 @@ pub(crate) fn verify_reference_seqcol_file(
         return Ok(());
     };
     let reader = crate::cmd_tr::open_buf_reader(fasta_path)?;
-    let incoming = warptile_core::seqcol::SeqColMetadata::from_fasta_reader(reader)?;
+    let incoming = SeqColMetadata::from_fasta_reader(reader)?;
     verify_seqcol_pair(&existing, &incoming, fasta_path)
 }
 
 fn verify_seqcol_pair(
-    existing: &warptile_core::seqcol::SeqColMetadata,
-    incoming: &warptile_core::seqcol::SeqColMetadata,
+    existing: &SeqColMetadata,
+    incoming: &SeqColMetadata,
     fasta_path: &Path,
 ) -> Result<(), CoreError> {
     let cmp = warptile_core::seqcol::compare_shared_contigs(&existing.contigs, &incoming.contigs);
@@ -309,7 +313,7 @@ async fn ingest_vcf_by_callset(
             cap_cryptor,
             args,
             params,
-            options.effective_min_witness_ad(),
+            options,
             sample_map,
             &mut callsets,
             &incoming_sites,
@@ -347,6 +351,7 @@ async fn ingest_vcf_by_callset(
         (import_file, dosage_src, import_vals),
     )?;
     commit_scope_first(engine, args).await?;
+    persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let min_witness_ad = options.effective_min_witness_ad();
     let (committed_seq, per_callset) = if callsets.len() > FEW_CALLSETS {
@@ -480,6 +485,7 @@ async fn ingest_vcf_bulk_streaming(
     let t_meta_save = Instant::now();
     meta.site_lists().save(output.site_list.as_deref())?;
     let dosages = check_and_register(engine, meta, sample_map, params, &planned, input)?;
+    persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
     prepare_sites_for_commit(&args.access, engine, meta)?;
     let report = commit_bulk_session(active_session, engine, params.storage_profile).await?;
     finish_sites_after_commit(&args.access, meta)?;
@@ -639,5 +645,5 @@ pub(super) fn callset_receipt(item: &IngestedCallset, added_events: u64) -> serd
 }
 
 #[path = "cmd_ingest_spool.rs"]
-mod spool;
+pub(crate) mod spool;
 use spool::{build_bulk_stream_cfg, ingest_spooled_bulk, stream_ingested_callsets};

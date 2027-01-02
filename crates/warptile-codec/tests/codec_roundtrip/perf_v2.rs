@@ -1,15 +1,12 @@
 //! Regression, compression-ratio, and scalar-oracle parity tests for Phase 2–3 codec upgrades:
-//! * `[C-P0-4]` L1d-resident `FsstSymbolTable` (`compress_into` / `decompress_into`)
 //! * `[C-P0-3]` Columnar multi-site `RareMiniBlock` v2 (`<= 4.5 B/carrier` singletons)
 //! * `[C-P1-1]` `CommonPlaneBlock` (`LD_ANCHOR_WINDOW = 16`, 1-bit complement LD, `fail = carriers \ pass`, `2W` PBWT)
 //! * `[C-P0-2]` Vectorized `LocusPloidyMasks` & `locus_an_summary_masked` vs. scalar oracle
-//! * `[C-P2-1]` `AlleleSnvCodec` 24-byte `DEC_LUT` decode parity
 
 use proptest::prelude::*;
 use warptile_codec::RoaringBitmap as Bitmap;
 use warptile_codec::{
-    AlleleSnvCodec, CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, DecodedAllele,
-    EscapeTag, FSST_ESCAPE, FsstSymbolTable, LD_ANCHOR_WINDOW, LocusPloidyMasks, Nucleotide,
+    CommonPlaneBlock, CommonSitePosting, ComplementBsiBuilder, LD_ANCHOR_WINDOW, LocusPloidyMasks,
     PostingEncoding, RARE_CHECKPOINT_STRIDE, RareCarrierCall, RarePlaneCodec, RareSiteEntry,
     SpanningDeletionBuilder, locus_an_summary, locus_an_summary_masked,
 };
@@ -105,54 +102,6 @@ fn rare_miniblock_v2_covers_all_cardinality_tiers_and_uniform_planes() {
             Some(e)
         );
     }
-}
-
-#[test]
-fn fsst_compress_into_and_decompress_into_preserve_prefixes_and_rollback_on_error() {
-    assert!(
-        std::mem::size_of::<FsstSymbolTable>() <= 64,
-        "FsstSymbolTable stack footprint must stay tiny"
-    );
-    let mut rng = Lcg::new(0xF557);
-    let motifs: &[&[u8]] = &[b"CAGCAG", b"GATA", b"TTAGGG", b"ACACAC", b"CTCT"];
-    let mut indels = Vec::with_capacity(512);
-    for i in 0..512 {
-        let motif = motifs[i % motifs.len()];
-        let reps = 3 + (rng.below(12) as usize);
-        let mut s = Vec::with_capacity(motif.len() * reps + 4);
-        s.push(b"ACGT"[(rng.below(4)) as usize]);
-        for _ in 0..reps {
-            s.extend_from_slice(motif);
-        }
-        s.push(b"ACGT"[(rng.below(4)) as usize]);
-        indels.push(s);
-    }
-    let refs: Vec<&[u8]> = indels.iter().map(Vec::as_slice).collect();
-    let table = FsstSymbolTable::train(&refs);
-
-    let mut comp_buf = b"PREFIX".to_vec();
-    let mut decomp_buf = b"HEADER".to_vec();
-    for orig in &indels {
-        comp_buf.truncate(6);
-        table.compress_into(orig, &mut comp_buf);
-        assert_eq!(&comp_buf[..6], b"PREFIX");
-        assert_eq!(&comp_buf[6..], table.compress(orig).as_slice());
-
-        decomp_buf.truncate(6);
-        table
-            .decompress_into(&comp_buf[6..], &mut decomp_buf)
-            .unwrap();
-        assert_eq!(&decomp_buf[..6], b"HEADER");
-        assert_eq!(&decomp_buf[6..], orig.as_slice());
-    }
-
-    // Error rollback must leave existing prefix intact.
-    let small = FsstSymbolTable::from_symbols(vec![b"ACG".to_vec()]).unwrap();
-    let mut out = b"KEEP".to_vec();
-    assert!(small.decompress_into(&[FSST_ESCAPE], &mut out).is_err());
-    assert_eq!(out, b"KEEP");
-    assert!(small.decompress_into(&[42], &mut out).is_err());
-    assert_eq!(out, b"KEEP");
 }
 
 #[test]
@@ -476,40 +425,4 @@ proptest! {
         prop_assert_eq!(got_masked, want);
         prop_assert_eq!(got_fn, want);
     }
-}
-
-#[test]
-fn allele_snv_lut_exhaustive_parity() {
-    for code in 0_u8..16 {
-        let key = AlleleSnvCodec([0x12, 0x34, 0x50 | code]);
-        assert_eq!(key.offset(), 0x12345);
-        assert_eq!(key.code(), code);
-        if code < 12 {
-            let (r, a) = AlleleSnvCodec::snv_pair(code).unwrap();
-            assert_eq!(AlleleSnvCodec::snv_code(r, a).unwrap(), code);
-            assert_eq!(
-                key.decode(),
-                DecodedAllele::Snv {
-                    offset: 0x12345,
-                    reference: r,
-                    alternate: a,
-                }
-            );
-            assert_eq!(
-                key.decode_snv().unwrap(),
-                (0x12345, r.to_ascii(), a.to_ascii())
-            );
-        } else {
-            assert!(AlleleSnvCodec::snv_pair(code).is_err());
-            assert!(key.decode_snv().is_err());
-            assert_eq!(
-                key.decode(),
-                DecodedAllele::Escape {
-                    offset: 0x12345,
-                    tag: EscapeTag::from_code(code).unwrap(),
-                }
-            );
-        }
-    }
-    assert_eq!(Nucleotide::ALL.len(), 4);
 }

@@ -15,12 +15,11 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use warptile_capsule::ReadOnlyStripeKeyring;
-use warptile_codec::RoaringBitmap as Bitmap;
-use warptile_core::duo::AccessRequest;
+use warptile_core::duo::{AccessRequest, ConsentMask};
 use warptile_core::vrs::{VrsAllele, vrs2_substitution_from_linear};
 use warptile_core::{
     AllelePayload, AlleleUid, ContigId, CoordSystemDigest, CoreError, GlobalSubjectId, LocusAnchor,
-    ModalitySlot, SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
+    SubjectStripeId, VariantClass, WindowId, normalize_linear_allele,
 };
 use warptile_stripe::StripeBitset;
 
@@ -30,6 +29,7 @@ pub use crate::beacon_types::{
 };
 use crate::engine::WarptileEngine;
 use crate::model::LocusQuery;
+use crate::query_lazy::count_active_in_vectors;
 
 #[path = "beacon_lazy.rs"]
 mod lazy;
@@ -49,7 +49,7 @@ pub struct BeaconService {
     config: BeaconConfig,
     coord_digest: CoordSystemDigest,
     readonly_keyring: Option<Arc<ReadOnlyStripeKeyring>>,
-    lazy_cache: LazyBeaconCache,
+    lazy_cache: Arc<LazyBeaconCache>,
 }
 
 impl std::fmt::Debug for BeaconService {
@@ -76,7 +76,7 @@ impl BeaconService {
             .unwrap_or(&config.assembly_id)
             .to_owned();
         let coord_digest = CoordSystemDigest::from_descriptor(&asm);
-        let lazy_cache = LazyBeaconCache::new(Arc::clone(&engine));
+        let lazy_cache = Arc::new(LazyBeaconCache::new(Arc::clone(&engine)));
         Self {
             engine,
             config,
@@ -84,6 +84,24 @@ impl BeaconService {
             readonly_keyring,
             lazy_cache,
         }
+    }
+
+    /// The same store with another configuration. Both share the cached windows.
+    #[must_use]
+    pub fn with_config(&self, config: BeaconConfig) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            config,
+            coord_digest: self.coord_digest,
+            readonly_keyring: self.readonly_keyring.clone(),
+            lazy_cache: Arc::clone(&self.lazy_cache),
+        }
+    }
+
+    /// The configuration, with the consent rules that are applied.
+    #[must_use]
+    pub const fn config(&self) -> &BeaconConfig {
+        &self.config
     }
 
     /// Number of lazily hydrated V9 single-window engines currently cached in RAM.
@@ -185,19 +203,10 @@ impl BeaconService {
         }
     }
 
-    /// Counts distinct active subjects across all stripes and modalities in the engine.
-    fn total_active_subjects(&self) -> u64 {
-        let mut total = 0_u64;
-        for stripe in self.engine.known_stripes() {
-            if let Some(vec) = self.engine.stripe_vector(stripe) {
-                let mut union = Bitmap::new();
-                for slot in ModalitySlot::ALL {
-                    union.or_inplace(&vec.effective_active(slot));
-                }
-                total = total.saturating_add(union.cardinality());
-            }
-        }
-        total
+    /// Subjects that the consent registry permits for `access`, or `None` without a registry.
+    fn permitted(&self, access: &AccessRequest) -> Option<ConsentMask> {
+        let registry = self.config.consent_registry.as_ref();
+        registry.map(|r| r.authorize(access))
     }
 
     /// Handles `GET /api/info` (`beaconInfoResponse` v2.0).
@@ -299,6 +308,7 @@ impl BeaconService {
                 "returnedGranularity": gran,
             },
             "responseSummary": Value::Object(response_summary),
+            "info": self.suppression_info(),
             "response": { "resultSets": [Value::Object(result_set)] }
         });
         BeaconHttpResponse {
@@ -323,34 +333,32 @@ impl BeaconService {
             Err(resp) => return resp,
         };
         let gran = self.effective_granularity(requested_granularity);
-        let authorized_subjects = match &self.config.consent_registry {
-            Some(reg) => reg.authorize(&access).authorized_count,
-            None if self.engine.is_lazy_readonly() => {
-                return self.err_response(500, "beacon requires hydrated catalog engine");
-            }
-            None => self.total_active_subjects(),
-        };
+        if self.engine.is_lazy_readonly() {
+            return self.err_response(500, "beacon requires hydrated catalog engine");
+        }
+        let permitted = self.permitted(&access);
+        let authorized_subjects = count_active_in_vectors(&self.engine.vectors, permitted.as_ref());
         self.build_individuals_response(gran, authorized_subjects, t0)
     }
 
-    /// Async version of [`Self::handle_individuals`] supporting V9 `lazy_directory: true` engines
-    /// with automatic manifest-change invalidation and zero tile/callset/pack shard reads (`#29`).
+    /// Async version of [`Self::handle_individuals`] that also supports V9 `lazy_directory: true`
+    /// engines (`#29`) and reopens the store when a newer manifest was committed.
     pub async fn handle_individuals_async(
         &self,
         bearer_token: Option<&str>,
         duo_codes: Option<&str>,
         requested_granularity: Option<BeaconGranularity>,
     ) -> BeaconHttpResponse {
-        if !self.engine.is_lazy_readonly() || self.config.consent_registry.is_some() {
-            return self.handle_individuals(bearer_token, duo_codes, requested_granularity);
-        }
         let t0 = Instant::now();
         // M1: enforce auth/access BEFORE any catalog I/O.
-        if let Err(resp) = self.resolve_access(bearer_token, duo_codes) {
-            return resp;
-        }
+        let access = match self.resolve_access(bearer_token, duo_codes) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
         let gran = self.effective_granularity(requested_granularity);
-        let authorized_subjects = match self.lazy_cache.count_active_subjects().await {
+        let permitted = self.permitted(&access);
+        let counted = self.lazy_cache.count_active_subjects(permitted.as_ref());
+        let authorized_subjects = match counted.await {
             Ok(n) => n,
             Err(e) => {
                 tracing::error!(error = %e, "lazy V9 Beacon individual count failed");
@@ -402,6 +410,13 @@ impl BeaconService {
                 ),
             ));
         }
+        let is_base = |b: u8| b"ACGTUNRYSWKMBDHV".contains(&b);
+        if !ref_upper.bytes().chain(alt_upper.bytes()).all(is_base) {
+            return Err(self.err_response(
+                400,
+                "referenceBases and alternateBases must be IUPAC nucleotide codes",
+            ));
+        }
         let (norm_pos, norm_ref, norm_alt) =
             normalize_linear_allele(query.start, ref_upper.as_bytes(), alt_upper.as_bytes());
         Ok(ValidatedVariantRequest {
@@ -421,9 +436,6 @@ impl BeaconService {
         query: &BeaconVariantQuery,
         bearer_token: Option<&str>,
     ) -> BeaconHttpResponse {
-        if !self.engine.is_lazy_readonly() {
-            return self.handle_g_variants(query, bearer_token);
-        }
         // M1: enforce auth/access and validate assembly/contig/bases BEFORE touching cache or I/O!
         let access = match self.resolve_access(bearer_token, query.duo_codes.as_deref()) {
             Ok(a) => a,

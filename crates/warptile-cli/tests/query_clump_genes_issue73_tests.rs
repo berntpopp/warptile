@@ -252,6 +252,7 @@ fn issue73_1_and_2_survival_and_interaction_respect_where_on_empty_windows_and_m
             "af >= 0.10",
             "--max-p",
             "0.01",
+            "--no-allele-uid",
             "--out",
             &surv_maxp,
         ],
@@ -278,6 +279,7 @@ fn issue73_1_and_2_survival_and_interaction_respect_where_on_empty_windows_and_m
             "af >= 0.10",
             "--max-p",
             "0.01",
+            "--no-allele-uid",
             "--out",
             &gxe_maxp,
         ],
@@ -287,6 +289,13 @@ fn issue73_1_and_2_survival_and_interaction_respect_where_on_empty_windows_and_m
     let gxe_maxp_rows = read_tsv(&gxe_maxp);
     assert_eq!(gxe_maxp_rows.len(), 1);
     assert_eq!(gxe_maxp_rows[0]["POS"], "1000");
+
+    // 2c. Both leave out the identifiers with `--no-allele-uid`, and nothing else.
+    for (with, without) in [(&surv_rows, &surv_maxp_rows), (&gxe_rows, &gxe_maxp_rows)] {
+        let mut with = with.iter().find(|r| r["POS"] == "1000").unwrap().clone();
+        assert!(with.remove("ALLELE_UID").is_some());
+        assert_eq!(with, without[0]);
+    }
 }
 
 #[test]

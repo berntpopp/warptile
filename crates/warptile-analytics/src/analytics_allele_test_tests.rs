@@ -398,7 +398,9 @@ fn spa_with_missing_genotypes_uses_close_and_matches_exact_refit() {
             CaseControlTest::Score => saw_score += 1,
             CaseControlTest::Spa => saw_spa += 1,
             CaseControlTest::Firth => saw_firth += 1,
-            CaseControlTest::ApproximateFirth | CaseControlTest::Undefined => {}
+            CaseControlTest::ApproximateFirth
+            | CaseControlTest::Undefined
+            | CaseControlTest::Failed => {}
         }
     }
     assert!(

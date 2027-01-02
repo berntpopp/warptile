@@ -42,10 +42,14 @@ on `chrX`.
 test; Firth regression follows when `P < 0.05` or when there are fewer than 10 cases or controls per
 predictor.
 
-- `BETA` and `SE` match `plink2 --glm firth`; `P` is from the penalized likelihood ratio.
+- Where `TEST` is `FIRTH`, `BETA` and `SE` match `plink2 --glm firth`; `P` is from the penalized
+  likelihood ratio. Where it is `SCORE`, they are one-step estimates from the score test, which differ
+  from those of a fitted model.
 - `FIRTH_APPROX` marks tests that kept covariate effects fixed. This applies at `P >= 0.1` with
   fewer than 10 cases or controls per predictor and at least 1,000 samples; `--exact-firth` turns
   it off.
+- `TEST` is `NA_FIRTH` and the statistics are `NA` if Firth's test found no maximum. `failed_firth_fits` in the
+  closing JSON counts these tests, and a warning says so.
 - `--fast-firth` adds a faster approximation for sites with at most 10% carriers.
 - `--spa` is for unbalanced traits. It uses the score test up to `|Z| = 2`, then a saddlepoint
   approximation, then exact Firth below `--firth-p-threshold` (default `0.01`).
@@ -55,7 +59,13 @@ Output includes per-group counts and `P_MISSING` (Fisher's exact test for differ
 ### Genetic models, conditioning, related samples, and LOCO
 
 - **Models and conditioning**: `--model additive|dominant|recessive|hetonly|genotypic` (2-df joint
-  additive + dominance) and `--condition chr:pos:ref:alt,...` (1-based).
+  additive + dominance; for case-control traits a score test, and Firth's likelihood ratio test
+  where its p-value is below `0.05` or there are few cases) and `--condition chr:pos:ref:alt,...` (1-based).
+  With fewer than 10 cases or controls per predictor, `genotypic` fits every allele with Firth's method, without the
+  approximation of the other models: for 3,202 people, 80 cases and 10 covariates this took 18 times as long as with as
+  many cases as controls.
+  With `genotypic`, `T_STAT` belongs to both effects together and is never negative: `T_STAT^2 / 2` is the
+  `F` statistic, or for case-control traits `T_STAT^2` the chi-squared statistic with two degrees of freedom.
 - **Related samples**: Pass `--related related.tsv` (from `warptile relatedness`) for REML/GLS
   (quantitative) or `GMMAT` penalized quasi-likelihood (case-control). `GMMAT` underestimates the
   polygenic share of binary traits; when families have several cases, consider restricting to
@@ -64,7 +74,8 @@ Output includes per-group counts and `P_MISSING` (Fisher's exact test for differ
   100000`, `--loco-memory GB`), persisted via `--save-loco` and `--load-loco`
   ([spec](spec/wloc-v1.md)). A `.wloc` file works only with the same traits, covariates, sample set,
   QC filters, and unchanged store; any store commit invalidates it, and saved `.wloc` files must be
-  deleted after a GDPR `--shred-subject` erasure.
+  deleted after a GDPR `--shred-subject` erasure, which does not reach files outside the store
+  ([what it removes](cli-guide.md#subject-erasure-warptile-delete---shred-subject-id)).
 
 ### gVCF hom-ref quality
 
@@ -138,6 +149,18 @@ warptile prs --store "$STORE" --weights pgs_weights.tsv --out scores.tsv
 Computes polygenic scores for one or more traits, using `.wdos` dosages when available (unless
 `--hard-calls` is set). Missing genotypes default to cohort mean imputation (`--no-mean-imputation`
 scores them as `0`). Haploid male calls on `chrX` contribute `0` or `1`.
+
+Each row of the weights is `TRAIT CHROM POS REF ALT WEIGHT`, with the weight of `ALT`. For a single base, the row
+may name the two alleles the other way round than the store: it then counts the copies of the reference base, as
+`plink2 --score` does for a weight of `REF`. That is what is left without the copies of all other bases at the
+position and of `*`. `reference_weight_rows` of the status says for how many rows this was so. Alleles are those
+of the forward strand.
+
+Other rows that match no stored allele do not count, and a warning says how many there are. Insertions and deletions
+are not turned round: where the store has `AT>A`, a row `A AT` may be the same variant or an insertion that the store
+does not have. The warning says how many rows this concerns. If you know
+that they are the same variant, write the row as the store has it and change the sign of its weight: all scores then
+differ by the same constant, if no genotype is missing.
 
 ## Kinship, LD, PCA, and ancestry (`relatedness`, `ld`, `pca`, `ancestry`)
 

@@ -13,9 +13,9 @@ use crate::{
     GwasRegion, GwasSite, GwasSiteScore, GwasSurvivalSite, InteractionPlan, Kinship,
     KinshipOptions, KinshipPlan, KnownReadsByAllele, LdMatrix, LdMatrixOptions, LocoOptions,
     LocoPrediction, NewAlleles, PairFractions, Pca, PcaLoadings, PcaOptions, Projection,
-    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport, RohParams,
-    RohReport, RohRequest, RohSegment, SexEvidence, SitePlan, StatsCountConfig, StatsCountReport,
-    StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
+    PrsCohortReport, PrsOptions, PrsWeightEntry, Pruned, Pruning, QcOptions, QcReport,
+    ReferenceWeight, RohParams, RohReport, RohRequest, RohSegment, SexEvidence, SitePlan,
+    StatsCountConfig, StatsCountReport, StatsWindowInput, TraitKind, TrioPlan, UpdCalls, UpdParams,
 };
 
 /// Native biobank analytics methods implemented for [`warptile_catalog::WarptileEngine`].
@@ -343,13 +343,15 @@ pub trait AnalyticsEngine {
         options: PrsOptions,
     ) -> Result<BatchPrsOutput, CoreError>;
 
-    /// [`Self::score_prs_batch_with`] with the dosages of `dosages` instead of whole copies.
+    /// [`Self::score_prs_batch_with`] with the weights of `references` too, whose traits are those of
+    /// `traits`, and with the dosages of `dosages` instead of whole copies.
     ///
     /// # Errors
     /// Same as [`Self::score_prs_batch_with`] and [`GwasPlan::use_dosages`].
     fn score_prs_batch_dosages(
         &self,
         traits: &[BatchPrsTraitSpec],
+        references: &[ReferenceWeight],
         modality: Option<ModalitySlot>,
         options: PrsOptions,
         dosages: Option<DosageSource>,

@@ -98,28 +98,15 @@ impl WarptileEngine {
                 submission.partition, submission.subject.0, submission.modality, submission.domain
             )));
         }
-        let hidden = if self.may_hide_facts(
-            submission.subject,
-            submission.modality,
-            submission.partition,
-        ) {
-            self.collect_slot_facts(
-                submission.subject.stripe_id()?,
-                submission.subject,
-                submission.modality,
-                SlotKind::of(submission.partition),
-            )?
-        } else {
-            BTreeSet::new()
-        };
         let facts = derive_callset_facts(&submission, self.staged.policy.min_dp)?;
         // The facts replace the rows, which take several times their memory.
         submission.records = Vec::new();
         submission.ref_blocks = Vec::new();
         submission.spanning_deletions = Vec::new();
         submission.witnesses = Vec::new();
-        let (retracted, added) = encode_fact_changes(&hidden, &facts)?;
-        drop((hidden, facts));
+        let (old, facts) = self.joined_to_slot(&submission, facts)?;
+        let (retracted, added) = encode_fact_changes(&old, &facts)?;
+        drop((old, facts));
         let change = SlotChange {
             retracted,
             added,
@@ -165,7 +152,6 @@ impl WarptileEngine {
                 new_submission.callset_id.0, old_callset.0
             )));
         }
-        self.ensure_no_active_sibling_domain(&old, "replace")?;
         Ok(old)
     }
 
@@ -391,7 +377,8 @@ impl WarptileEngine {
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] if unknown, [`CoreError::CryptoShredded`] if shredded, or
-    /// [`CoreError::Storage`] if already inactive.
+    /// [`CoreError::Storage`] if already inactive, or if another current callset shares the slot; see
+    /// [`Self::plan_retire`].
     pub fn delete_callset(&mut self, callset: CallsetId) -> Result<(), CoreError> {
         self.ensure_writable()?;
         self.ensure_no_bulk_session()?;
@@ -410,7 +397,7 @@ impl WarptileEngine {
         let stripe = desc.subject.stripe_id()?;
         let local = desc.subject.local_id();
         let slot = SlotKind::of(desc.partition);
-        self.ensure_no_active_sibling_domain(desc, "retire")?;
+        self.ensure_alone(desc)?;
         let retract_records = match slot {
             SlotKind::Germline => Vec::new(),
             SlotKind::Somatic => encode_fact_deltas(

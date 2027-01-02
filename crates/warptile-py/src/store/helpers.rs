@@ -47,9 +47,7 @@ pub(super) fn site_overlaps_region(site: &CohortVariantSite, region: RegionSpec)
     if site.contig != region.contig {
         return false;
     }
-    let ref_len = u32::try_from(site.ref_bases.len().max(1)).unwrap_or(u32::MAX);
-    let end_excl = site.pos_0based.saturating_add(ref_len);
-    site.pos_0based < region.end_0based_excl && end_excl > region.start_0based
+    site.pos_0based < region.end_0based_excl && site.end_0based_excl() > region.start_0based
 }
 
 pub(super) fn linear_pos_from_uid(uid: &AlleleUid) -> Option<u32> {

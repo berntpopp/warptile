@@ -399,6 +399,11 @@ impl HeaderTemplateStore {
         self.templates.contains_key(digest)
     }
 
+    /// All templates.
+    pub fn templates(&self) -> impl Iterator<Item = &VcfHeaderTemplate> {
+        self.templates.values()
+    }
+
     /// Returns the number of unique templates stored.
     #[must_use]
     pub fn len(&self) -> usize {

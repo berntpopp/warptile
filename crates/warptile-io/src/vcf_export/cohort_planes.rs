@@ -12,6 +12,7 @@ use warptile_core::{ContigId, ContigPloidyKind, CoreError};
 use super::CohortVariantSite;
 use super::cohort::{
     CohortVcfFormat, CohortVcfWriter, Counts, EncodedRecords, Layout, Record, site_batches,
+    symbolic_length,
 };
 use super::cohort_encode::encode_bcf_planes;
 
@@ -279,6 +280,7 @@ fn encode_site_planes(
         ref_bases: &site.ref_bases,
         alts: vec![site.alt_bases.as_slice()],
         end: symbolic_end(site),
+        svlen: symbolic_length(site),
         counts,
         calls: None,
     };

@@ -7,7 +7,7 @@ mod sites;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
@@ -31,7 +31,7 @@ use self::helpers::{
     load_contigs, load_keyring, merge_annotations, site_overlaps_region,
 };
 pub use self::helpers::{parse_arrow_column, parse_consequence_class, parse_region_spec};
-use self::sites::load_sites_for_windows;
+use self::sites::{BlockEnds, load_sites_for_windows};
 
 /// Parsed 0-based half-open genomic region filter (`chr`, `chr:pos`, or `chr:start-end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +279,8 @@ pub struct WarptileStoreHandle {
     meta_dir: PathBuf,
     keyring: Option<Arc<FileEnvelopeKeyring>>,
     state: Mutex<LoadedStore>,
+    /// Spares the next region reads the alleles before their region.
+    block_ends: Mutex<BlockEnds>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -321,6 +323,7 @@ impl WarptileStoreHandle {
             meta_dir,
             keyring,
             state: Mutex::new(loaded),
+            block_ends: Mutex::default(),
             runtime,
         })
     }
@@ -360,10 +363,7 @@ impl WarptileStoreHandle {
 
     fn current_snapshot(&self) -> Result<(Arc<WarptileEngine>, Arc<ContigRegistry>), CoreError> {
         ensure_no_pending_erasure(&self.meta_dir)?;
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let uri = self.store_path.to_str().ok_or_else(|| {
             CoreError::Storage(format!(
                 "non-UTF-8 store path {}",
@@ -424,9 +424,26 @@ impl WarptileStoreHandle {
             request.batch_size
         };
 
-        let windows = Self::select_windows(&engine, region);
+        let mut windows = Self::select_windows(&engine, region);
         let window_set: BTreeSet<WindowId> = windows.iter().copied().collect();
-        let sidecar_sites = load_sites_for_windows(&self.meta_dir, &window_set)?;
+        let sidecar_sites = load_sites_for_windows(
+            &self.meta_dir,
+            &window_set,
+            region,
+            &mut self
+                .block_ends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )?;
+        // Without these sites nothing is known about the windows, so that all must be read.
+        if let (Some(r), Some(sites)) = (region, &sidecar_sites) {
+            let hit: BTreeSet<WindowId> = sites
+                .values()
+                .map(|s| WindowId::from_linear_pos(s.contig, s.pos_0based).0)
+                .collect();
+            windows.retain(|w| hit.contains(w) || w.window_idx >= r.start_0based / WINDOW_SIZE_BP);
+        }
+        let sidecar_sites = sidecar_sites.unwrap_or_default();
         let stripes = engine.known_stripes();
         let mut annotations = AlleleAnnotationTable::new(WindowId {
             contig: ContigId(0),
@@ -559,9 +576,8 @@ impl WarptileStoreHandle {
                     return;
                 }
                 let lo = w.window_idx.saturating_mul(WINDOW_SIZE_BP);
-                let hi = lo.saturating_add(WINDOW_SIZE_BP);
-                // Include preceding window if a multi-bp deletion near its right edge could overlap.
-                if hi <= r.start_0based.saturating_sub(WINDOW_SIZE_BP) || lo >= r.end_0based_excl {
+                // Large deletions can reach the region from any window before it.
+                if lo >= r.end_0based_excl {
                     return;
                 }
             }

@@ -197,7 +197,9 @@ impl KeyringLock {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     if started.elapsed() >= LEASE_FALLBACK_WAIT {
                         return Err(CoreError::Storage(format!(
-                            "timed out waiting for keyring lease {}",
+                            "timed out waiting for the keyring lease {0}; another command is \
+                             changing the keys, or one was killed while it did. If no warptile \
+                             command runs on any machine that uses this keyring, remove {0}",
                             lease_path.display()
                         )));
                     }
@@ -398,4 +400,23 @@ fn sync_dir(dir: &Path) -> Result<(), CoreError> {
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> Result<(), CoreError> {
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_that_was_left_behind_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = dir.path().join("k.wkey");
+        let lease = sibling(&keyring, ".lease");
+        fs::write(&lease, "").unwrap();
+        let error = KeyringLock::acquire_lease_fallback(&keyring).unwrap_err();
+        let advice = format!("remove {}", lease.display());
+        assert!(error.to_string().contains(&advice), "{error}");
+        // It may belong to a live writer.
+        assert!(lease.exists());
+    }
 }

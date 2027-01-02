@@ -112,12 +112,12 @@ pub use analytics_cosmic::{
     decompose_sbs96_nnls, decompose_sbs96_nnls_with_metadata, parse_cosmic_sbs96_tsv,
     parse_sbs96_label, sbs96_channel_index, sbs96_channel_label, tally_sbs96_spectrum,
 };
-pub use analytics_covariates::{AdjustedGwas, GwasCovariates};
+pub use analytics_covariates::{AdjustedGwas, GwasCovariates, untestable_traits};
 pub use analytics_depth::{CoverageChange, DepthFilter};
 pub use analytics_depth_levels::{DepthLevelChange, DepthLevels, MAX_DEPTH_LEVELS};
 pub use analytics_diagnose::{
-    DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams, DiagnoseReport, DiagnoseRequest,
-    InheritanceClass, PedigreeSanity, ProbandPhaseMap,
+    CURATED_GERMLINE_ICRS, DiagnoseAlleleAnnotation, DiagnoseCandidate, DiagnoseParams,
+    DiagnoseReport, DiagnoseRequest, InheritanceClass, PedigreeSanity, ProbandPhaseMap,
 };
 pub use analytics_diagnose_hpo::{
     GeneHpoMatch, HpoPrioritizer, PhenopacketQuery, normalize_hpo_id,
@@ -138,7 +138,8 @@ pub use analytics_ld_matrix::{
     format_ld_matrix_coo, format_ld_matrix_mtx, format_ld_matrix_tsv,
 };
 pub use analytics_loco::{LocoOptions, LocoPrediction};
-pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions};
+pub use analytics_loco_memory::half_of_free_memory;
+pub use analytics_matmul::{BatchPrsOutput, BatchPrsTraitSpec, PrsOptions, ReferenceWeight};
 pub use analytics_meta::{
     CovEntry, GeneSummary, MAX_META_VARIANTS, MetaGeneMode, MetaGeneOptions, MetaGeneResult,
     VariantSummary, meta_analyze_gene, meta_analyze_gene_checked,

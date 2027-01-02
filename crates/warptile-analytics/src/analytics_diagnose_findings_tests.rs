@@ -73,13 +73,16 @@ fn detects_fxn_second_hit_and_unphaseable_icr_isodisomy() {
             },
         ],
     );
-    meth.upsert_track(MethSampleTrack {
-        subject_id: proband,
-        sample_name: "PROBAND".to_owned(),
-        mod_kind: MethModKind::M5mC,
-        haplotype: HaplotypeTrack::Unphased,
-        contigs,
-    });
+    // The track of a haplotype has reads of the combined one again.
+    for haplotype in [HaplotypeTrack::Unphased, HaplotypeTrack::Hap1] {
+        meth.upsert_track(MethSampleTrack {
+            subject_id: proband,
+            sample_name: "PROBAND".to_owned(),
+            mod_kind: MethModKind::M5mC,
+            haplotype,
+            contigs: contigs.clone(),
+        });
+    }
 
     let cons = ConsequenceSet::of(&[ConsequenceClass::LossOfFunction]);
     let cand = DiagnoseCandidate {
@@ -142,6 +145,7 @@ fn detects_fxn_second_hit_and_unphaseable_icr_isodisomy() {
         .unwrap();
     assert_eq!(snrpn.upd_overlap.as_deref(), Some("maternal_isodisomy"));
     assert!(snrpn.isodisomy_meth_flag);
+    assert_eq!(snrpn.proband_cov, 50);
 
     // M6: non-GRCh38 skips GRCh38 ICRs; M5: benign-scored missense is not a second_hit.
     let mut benign_missense = cand;

@@ -208,7 +208,7 @@ pub fn call_cna_segments(
             .unwrap_or(2.0);
         let mut ranges = Vec::new();
         recursive_segment(
-            &c_bins,
+            &RunningSums::of(&c_bins),
             0,
             c_bins.len(),
             config.min_segment_bins.max(1),
@@ -259,8 +259,38 @@ pub fn call_cna_segments(
     })
 }
 
+/// Number, sum and sum of squares of values.
+type Sums = [f64; 3];
+
+/// Sums over the bins before each one and over all, so that those of any range are a difference.
+struct RunningSums {
+    log2_r: Vec<Sums>,
+    mbaf: Vec<Sums>,
+}
+
+impl RunningSums {
+    fn of(bins: &[NormBin]) -> Self {
+        Self {
+            log2_r: running(bins.iter().map(|b| Some(b.log2_r))),
+            mbaf: running(bins.iter().map(|b| b.mbaf)),
+        }
+    }
+}
+
+fn running(values: impl Iterator<Item = Option<f64>>) -> Vec<Sums> {
+    let mut sums = [0.0; 3];
+    let after = values.map(|value| {
+        if let Some(v) = value {
+            let [n, sum, squares] = sums;
+            sums = [n + 1.0, sum + v, v.mul_add(v, squares)];
+        }
+        sums
+    });
+    std::iter::once([0.0; 3]).chain(after).collect()
+}
+
 fn recursive_segment(
-    bins: &[NormBin],
+    sums: &RunningSums,
     lo: usize,
     hi: usize,
     min_bins: usize,
@@ -276,20 +306,9 @@ fn recursive_segment(
     let mut best_score = 0.0_f64;
 
     for mid in (lo + min_bins)..=(hi - min_bins) {
-        let (Some(left), Some(right)) = (bins.get(lo..mid), bins.get(mid..hi)) else {
-            continue;
-        };
-        let t_logr = two_sample_t(
-            left.iter().map(|b| b.log2_r),
-            right.iter().map(|b| b.log2_r),
-            0.05,
-        );
+        let t_logr = two_sample_t(&sums.log2_r, [lo, mid, hi], 0.05);
         // Ignore BAF difference whenever either side has zero germline-het markers!
-        let t_baf = two_sample_t(
-            left.iter().filter_map(|b| b.mbaf),
-            right.iter().filter_map(|b| b.mbaf),
-            0.025,
-        );
+        let t_baf = two_sample_t(&sums.mbaf, [lo, mid, hi], 0.025);
         let score = (t_logr * t_logr + t_baf * t_baf).sqrt();
         if score > best_score {
             best_score = score;
@@ -300,32 +319,25 @@ fn recursive_segment(
     if let Some(split) = best_split
         && best_score >= threshold
     {
-        recursive_segment(bins, lo, split, min_bins, threshold, out);
-        recursive_segment(bins, split, hi, min_bins, threshold, out);
+        recursive_segment(sums, lo, split, min_bins, threshold, out);
+        recursive_segment(sums, split, hi, min_bins, threshold, out);
     } else {
         out.push((lo, hi));
     }
 }
 
-/// Variance- and length-scaled CBS two-sample t-statistic with minimum noise floor `min_sd`.
-fn two_sample_t(
-    left: impl Iterator<Item = f64>,
-    right: impl Iterator<Item = f64>,
-    min_sd: f64,
-) -> f64 {
-    let lv: Vec<f64> = left.collect();
-    let rv: Vec<f64> = right.collect();
-    if lv.is_empty() || rv.is_empty() {
+/// Variance- and length-scaled CBS two-sample t-statistic of the values in `lo..mid` and `mid..hi`
+/// with minimum noise floor `min_sd`.
+fn two_sample_t(sums: &[Sums], [lo, mid, hi]: [usize; 3], min_sd: f64) -> f64 {
+    // Number, mean and squares around the mean.
+    let side = |from: usize, to: usize| {
+        let (before, [n, sum, squares]) = (*sums.get(from)?, *sums.get(to)?);
+        let (n, sum) = (n - before[0], sum - before[1]);
+        (n > 0.0).then(|| (n, sum / n, (squares - before[2] - sum * sum / n).max(0.0)))
+    };
+    let (Some((nl, ml, ss_l)), Some((nr, mr, ss_r))) = (side(lo, mid), side(mid, hi)) else {
         return 0.0;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let nl = lv.len() as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let nr = rv.len() as f64;
-    let ml = lv.iter().sum::<f64>() / nl;
-    let mr = rv.iter().sum::<f64>() / nr;
-    let ss_l: f64 = lv.iter().map(|v| (v - ml) * (v - ml)).sum();
-    let ss_r: f64 = rv.iter().map(|v| (v - mr) * (v - mr)).sum();
+    };
     let df = (nl + nr - 2.0).max(1.0);
     let pooled_sd = ((ss_l + ss_r) / df).sqrt().max(min_sd);
     let se = pooled_sd * (1.0 / nl + 1.0 / nr).sqrt();

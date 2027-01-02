@@ -17,9 +17,9 @@ use clap::Args;
 use serde_json::{Value, json};
 use tracing::warn;
 use warptile_analytics::{
-    DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion, HpoPrioritizer, MethCatalog,
-    MethModKind, MethSampleTrack, MethSite, PhenopacketQuery, RohParams, RohPreset, TrCatalog,
-    UpdKind, UpdParams,
+    CURATED_GERMLINE_ICRS, DiagnoseCandidate, DiagnoseParams, DiagnoseRequest, GwasRegion,
+    HpoPrioritizer, MethCatalog, MethModKind, MethSampleTrack, MethSite, PhenopacketQuery,
+    RohParams, RohPreset, TrCatalog, UpdKind, UpdParams,
 };
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_core::{
@@ -43,6 +43,7 @@ use crate::sample_lookup::SampleLookup;
 use crate::shared_state::changing;
 use crate::store_meta::StoreMeta;
 use crate::store_open::{open_store_for_read, open_store_for_write};
+use crate::summary_tsv::decimal_text;
 use warptile_analytics::HaplotypeTrack;
 use warptile_io::meth_v2::{
     MethFileKind, MethV2Haplotype, MethV2ModKind, MethV2Reader, decode_legacy_v1_payload,
@@ -445,23 +446,11 @@ fn load_optional_tr_catalog(
 }
 
 /// Loads `5mC` methylation over the 15 curated `GRCh38` germline ICR intervals (`WMTH\x02` + v1).
-#[expect(
-    clippy::too_many_lines,
-    reason = "loads v2 and legacy v1 ICR methylation"
-)]
 fn load_optional_icr_meth_catalog(
     meta: &StoreMeta,
     live: &BTreeSet<GlobalSubjectId>,
     keyring: Option<&FileEnvelopeKeyring>,
 ) -> Result<Option<MethCatalog>, CoreError> {
-    #[rustfmt::skip]
-    const ICR_INTERVALS: &[(&str, u32, u32)] = &[
-        ("chr1", 68_049_000, 68_052_000), ("chr6", 144_007_549, 144_009_098), ("chr7", 50_782_238, 50_784_139),
-        ("chr7", 130_491_000, 130_494_500), ("chr11", 1_997_800, 2_003_500), ("chr11", 2_698_700, 2_701_200),
-        ("chr13", 48_318_000, 48_320_000), ("chr14", 100_809_000, 100_811_500), ("chr14", 100_824_100, 100_827_600),
-        ("chr15", 23_645_000, 23_648_000), ("chr15", 24_954_800, 24_957_000), ("chr19", 56_837_500, 56_841_500),
-        ("chr20", 58_839_000, 58_843_000), ("chr20", 58_850_500, 58_856_500), ("chr20", 58_888_500, 58_891_500),
-    ];
     let dir = meta_root(meta).join(METH_DIR);
     if !dir.exists() {
         return Ok(None);
@@ -511,15 +500,15 @@ fn load_optional_icr_meth_catalog(
         match kind {
             MethFileKind::V2Subject(subject_id) if live.contains(&subject_id) => {
                 let mut reader = MethV2Reader::open(&path)?;
-                for &(contig, start, end) in ICR_INTERVALS {
-                    let cname = meta.contigs.id_of(contig).map_or_else(
-                        || contig.to_owned(),
+                for icr in CURATED_GERMLINE_ICRS {
+                    let cname = meta.contigs.id_of(icr.contig).map_or_else(
+                        || icr.contig.to_owned(),
                         |cid| meta.contigs.name_or_fallback(cid),
                     );
                     let blocks = reader.read_region(
                         &cname,
-                        start,
-                        end,
+                        icr.start_0based,
+                        icr.end_0based_excl,
                         Some(MethV2ModKind::M5mC),
                         None,
                         cryptor,
@@ -542,9 +531,9 @@ fn load_optional_icr_meth_catalog(
                     for ((cname, mod_k, hap), v2_sites) in tracks {
                         if live.contains(&subject_id)
                             && mod_k == MethV2ModKind::M5mC
-                            && ICR_INTERVALS.iter().any(|&(ic, _, _)| {
-                                meta.contigs.id_of(ic) == Some(fcid)
-                                    || ic.eq_ignore_ascii_case(&cname)
+                            && CURATED_GERMLINE_ICRS.iter().any(|icr| {
+                                meta.contigs.id_of(icr.contig) == Some(fcid)
+                                    || icr.contig.eq_ignore_ascii_case(&cname)
                             })
                         {
                             push_sites(&mut combined, subject_id, hap, cname, v2_sites);
@@ -617,7 +606,7 @@ fn format_candidates_tsv(
             .map_or_else(|| ".".to_owned(), |p| p.saturating_add(1).to_string());
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
+            "{}\t{}\t{}\t{}\t{ref_b}\t{alt_b}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{clinvar}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{hpo_list}\t{partner}\t{:.2}",
             c.rank,
             c.gene_symbol,
             meta.contigs.name_or_fallback(c.contig),
@@ -628,7 +617,7 @@ fn format_candidates_tsv(
             fmt_u8(c.mother_copies),
             c.internal_ac,
             c.internal_an,
-            c.internal_af,
+            decimal_text(c.internal_af),
             if c.clinvar_rescued { "yes" } else { "no" },
             fmt_f32(c.scores.alpha_missense),
             fmt_f32(c.scores.spliceai_ds_max),

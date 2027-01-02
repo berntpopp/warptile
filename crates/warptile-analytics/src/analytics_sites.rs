@@ -199,7 +199,7 @@ impl StripeMembers {
 pub(crate) struct SiteGenotypes {
     pub(crate) pos: u32,
     pub(crate) uid: Option<AlleleUid>,
-    /// Whether any stripe's data mentions the allele.
+    /// Whether any stripe's data mentions the allele, or a subject has a dosage of it.
     pub(crate) known: bool,
     /// Counts over the whole cohort, not only the indexed subjects.
     pub(crate) ac: u64,
@@ -220,6 +220,8 @@ pub(crate) struct SiteGenotypes {
     pub(crate) haploid: Vec<u32>,
     /// Subjects with at least one `*` copy.
     pub(crate) star: Vec<u32>,
+    /// Those of them with two.
+    pub(crate) two_stars: Vec<u32>,
     /// Whether the dosages of the site were looked up.
     pub(crate) has_dosages: bool,
     /// Subjects with a genotype and another dosage than its copies, ascending.
@@ -257,6 +259,7 @@ impl SiteGenotypes {
             &mut self.absent,
             &mut self.haploid,
             &mut self.star,
+            &mut self.two_stars,
         ] {
             list.clear();
         }
@@ -405,6 +408,7 @@ impl SiteGenotypes {
         if state.has_star {
             let (one, two) = (state.star_one.as_words(), state.star_two.as_words());
             members.select(|i, _| word(one, i) | word(two, i), &mut self.star);
+            members.select(|i, _| word(two, i), &mut self.two_stars);
         }
     }
 }

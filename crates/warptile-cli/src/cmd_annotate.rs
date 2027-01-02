@@ -250,8 +250,14 @@ async fn import(args: &AnnotateArgs) -> Result<Value, CoreError> {
         )));
     }
     if finished.totals.annotated < finished.totals.sites {
+        let hint = match vep {
+            Some(_) => {
+                "; later runs do not send them to VEP again, unless with --force-full-refresh"
+            }
+            None => "",
+        };
         warn!(
-            "{} of {} alleles of the store are not in the input and stay without annotation",
+            "{} of {} alleles of the store are not in the input and stay without annotation{hint}",
             finished
                 .totals
                 .sites

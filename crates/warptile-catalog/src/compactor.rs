@@ -24,6 +24,7 @@ use warptile_core::{
 use crate::columns::sort_facts;
 use crate::deletion_vectors::StripeMvccVector;
 use crate::facts::{Fact, apply_fact_delta, is_fact_live};
+use crate::facts_clear::settle_added;
 use crate::facts_fold::apply_wal;
 use crate::facts_runs::separate_covers;
 use crate::memwal::{CATALOG_WINDOW, WalEntry};
@@ -251,6 +252,7 @@ pub(crate) fn compact_window_direct_facts(
             }
         }
         separate_covers(&mut counts, &mut added_facts);
+        settle_added(&mut counts, &mut added_facts);
         for fact in added_facts {
             if fact.subject().stripe_id().ok() != Some(stripe) {
                 return Err(foreign_stripe_err(stripe));

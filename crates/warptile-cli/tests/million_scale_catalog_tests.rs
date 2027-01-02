@@ -1,4 +1,4 @@
-//! Integration & scale tests for #29 (2-level directory, encrypted unified metadata, LSM deltas).
+//! Integration & scale tests for #29 (2-level directory, encrypted unified metadata).
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
 
@@ -7,18 +7,15 @@ use std::sync::Arc;
 
 use warptile_capsule::ChaCha20EnvelopeCryptor;
 use warptile_catalog::{
-    AlleleCountDelta, CatalogAlleleRecord, CatalogSampleRecord, CompactionOptions, EngineConfig,
-    InMemoryCatalogKv, LsmWindowSummary, MAGIC_ALLELE_PAGE_V1, MAGIC_MANIFEST_V9,
-    MAGIC_SAMPLE_PAGE_V1, ManifestDirectoryRoot, ManifestManager, ManifestSnapshot,
-    PagedCatalogDirectory, StripeWatermark, WarptileEngine, WindowPageId, WindowSummaryDelta,
+    CatalogAlleleRecord, CatalogSampleRecord, EngineConfig, InMemoryCatalogKv,
+    MAGIC_ALLELE_PAGE_V1, MAGIC_MANIFEST_V9, MAGIC_SAMPLE_PAGE_V1, ManifestDirectoryRoot,
+    ManifestManager, ManifestSnapshot, PagedCatalogDirectory, WarptileEngine, WindowPageId,
 };
-use warptile_core::popgen::hwe_mid_p;
 use warptile_core::wire::MAGIC_WARPENC_V1;
 use warptile_core::{
     AllelePayload, AlleleUid, CatalogEpochId, ConsequenceClass, ConsequenceSet, ContigId,
     ContigPloidyKind, CoordSystemDigest, CoreError, EnvelopeCryptor, GlobalSubjectId,
-    LocalSubjectId, LocusAnchor, SexKaryotype, SnapshotSeq, SubjectStripeId, VariantClass,
-    WindowId,
+    LocalSubjectId, LocusAnchor, SexKaryotype, SubjectStripeId, VariantClass, WindowId,
 };
 
 fn make_uid(contig: ContigId, pos: u32, ref_b: &[u8], alt_b: &[u8]) -> AlleleUid {
@@ -456,149 +453,4 @@ async fn encrypted_wcsp_zero_plaintext_gdpr_shred_and_over_limit_walp_splitting(
         .unwrap();
     with_key.flush().await.unwrap();
     assert!(with_key.query_catalog_sample(s0).await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn lsm_delta_summaries_persist_dedup_and_track_cumulative_background() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut engine = WarptileEngine::open_local(dir.path(), EngineConfig::default())
-        .await
-        .unwrap();
-
-    let win = WindowId {
-        contig: ContigId(1),
-        window_idx: 0,
-    };
-    let a1 = make_uid(ContigId(1), 500, b"A", b"G");
-    let a2 = make_uid(ContigId(1), 600, b"C", b"T");
-
-    // Missing tile must error instead of silently dropping delta (A-H4).
-    let orphan = WindowSummaryDelta::new(
-        WindowId {
-            contig: ContigId(1),
-            window_idx: 99,
-        },
-        SnapshotSeq(1),
-    );
-    assert!(engine.append_window_summary_delta(&orphan).await.is_err());
-
-    let vcf = concat!(
-        "##fileformat=VCFv4.2\n",
-        "##contig=<ID=chr1,length=248956422>\n",
-        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n",
-        "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n",
-        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n",
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\n",
-        "chr1\t501\t.\tA\tG\t.\tPASS\t.\tGT:GQ:DP\t0/1:50:30\n",
-    );
-    let mut headers = warptile_capsule::HeaderTemplateStore::new();
-    let mut contigs = warptile_io::ContigRegistry::grch38_default();
-    let opts = warptile_io::VcfIngestOptions::default();
-    let ingested =
-        warptile_io::ingest_vcf_str(vcf, &opts, &mut headers, &mut contigs, None).unwrap();
-    let sub = warptile_io::into_callset_submission(ingested.into_iter().next().unwrap());
-    engine.ingest_callset(sub).await.unwrap();
-    engine
-        .compact_stripe(SubjectStripeId(0), CompactionOptions { force: true })
-        .await
-        .unwrap();
-
-    let mut d1 = WindowSummaryDelta::new(win, SnapshotSeq(2));
-    d1.background_ref_delta = [0, 0, 2000, 0, 2000, 0, 0, 1000, 0, 0];
-    d1.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(0),
-        generation: 1,
-        folded_lsn: 10,
-    });
-    d1.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a1,
-        delta: [10, 10, 2000, 0, 2000, 0, 0, 990, 10, 0],
-    });
-    engine.append_window_summary_delta(&d1).await.unwrap();
-    assert!(engine.has_unsummarized_windows());
-
-    let mut d2 = WindowSummaryDelta::new(win, SnapshotSeq(3));
-    d2.background_ref_delta = [0, 0, 2000, 0, 2000, 0, 0, 1000, 0, 0];
-    d2.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(1),
-        generation: 1,
-        folded_lsn: 20,
-    });
-    d2.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a1,
-        delta: [4, 2, 2000, 0, 2000, 2, 0, 998, 0, 2],
-    });
-    d2.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a2,
-        delta: [1, 1, 2000, 0, 2000, 0, 0, 999, 1, 0],
-    });
-    engine.append_window_summary_delta(&d2).await.unwrap();
-
-    let mut d3 = WindowSummaryDelta::new(win, SnapshotSeq(4));
-    d3.watermarks.push(StripeWatermark {
-        stripe: SubjectStripeId(0),
-        generation: 2,
-        folded_lsn: 30,
-    });
-    d3.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a1,
-        delta: [-1, -1, -2, 0, -2, 0, 0, 0, -1, 0],
-    });
-    engine.append_window_summary_delta(&d3).await.unwrap();
-    engine.flush().await.unwrap();
-    assert!(
-        engine
-            .current_snapshot()
-            .encode()
-            .unwrap()
-            .starts_with(&MAGIC_MANIFEST_V9)
-    );
-
-    let mut reopened = WarptileEngine::open_local(dir.path(), EngineConfig::default())
-        .await
-        .unwrap();
-    let mut lsm: LsmWindowSummary = reopened
-        .load_lsm_window_summary(win)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(lsm.uncompacted_deltas, 3);
-    let counts = lsm.counts.get(&a1).unwrap();
-    assert_eq!(counts.ac, 13);
-    assert_eq!(counts.an(), 3998);
-    assert_eq!(counts.hwe, [1988, 9, 2]);
-    assert!((counts.hwe_mid_p - hwe_mid_p(1988, 9, 2)).abs() < 1e-12);
-    let counts_a2 = lsm.counts.get(&a2).unwrap();
-    assert_eq!(counts_a2.ac, 1);
-    assert_eq!(counts_a2.an(), 4000);
-    assert_eq!(counts_a2.hwe, [1999, 1, 0]);
-
-    // Retry dedup + duplicate allele rejection (A-H4, A-M4).
-    lsm.apply_delta(&d3).unwrap();
-    assert_eq!(lsm.counts.get(&a1).unwrap().ac, 13);
-    let mut dup = WindowSummaryDelta::new(win, SnapshotSeq(5));
-    dup.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a1,
-        delta: [1, 1, 2, 0, 2, 0, 0, 0, 1, 0],
-    });
-    dup.allele_deltas.push(AlleleCountDelta {
-        allele_uid: a1,
-        delta: [1, 1, 2, 0, 2, 0, 0, 0, 1, 0],
-    });
-    assert!(lsm.apply_delta(&dup).is_err());
-
-    assert!(
-        reopened
-            .compact_window_summary_deltas(win, 3)
-            .await
-            .unwrap()
-    );
-    reopened.flush().await.unwrap();
-    let after = WarptileEngine::open_local(dir.path(), EngineConfig::default())
-        .await
-        .unwrap();
-    let compacted = after.load_lsm_window_summary(win).await.unwrap().unwrap();
-    assert_eq!(compacted.uncompacted_deltas, 1);
-    assert_eq!(compacted.counts, lsm.counts);
-    assert_eq!(compacted.watermarks, lsm.watermarks);
 }

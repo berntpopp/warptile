@@ -2,6 +2,7 @@
 //! STAAR-O multi-annotation tests, and federated rare-variant summary export for [`GenePlan`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 
 use warptile_core::{AlleleUid, GlobalSubjectId};
 
@@ -153,6 +154,15 @@ impl GenePlan {
         }
     }
 
+    /// How many tests of an allele or a set since the last call have no result because Firth's test found
+    /// no maximum.
+    #[must_use]
+    pub fn take_failed_fits(&self) -> u64 {
+        let of_trait =
+            |t: &crate::analytics_case_control::Trait| t.failed_fits.swap(0, Ordering::Relaxed);
+        self.traits.iter().map(of_trait).sum()
+    }
+
     /// Like [`Self::test_sets`], with optional per-allele functional annotation tracks and
     /// declared [`AnnotationScale`]s for `STAAR-O`.
     #[must_use]
@@ -266,7 +276,8 @@ impl Fitted<'_> {
         };
         match self.of.kind {
             TraitKind::Quantitative => {
-                let left = null.squares();
+                // Covariates can explain the trait, so that there is nothing to test.
+                let left = Some(null.squares()).filter(|left| *left > 0.0)?;
                 let slope = slope_of(variance, score, left, &StudentT::new(self.freedom(1)?));
                 (out.p, out.effect) = (slope.p, (slope.beta, slope.se));
             }
@@ -278,9 +289,12 @@ impl Fitted<'_> {
                     self.groups,
                     u64::try_from(out.entries.len()).unwrap_or(u64::MAX),
                 );
-                let (test, estimate) =
-                    self.of
-                        .test(null, &null.recode(&out.entries), effort, None)?;
+                let Some((test, estimate)) =
+                    self.of.test(null, &null.recode(&out.entries), effort, None)
+                else {
+                    self.of.failed_fits.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                };
                 let chi_square = estimate.z * estimate.z;
                 out.p = chi_square_1_tail(chi_square);
                 out.effect = (estimate.beta, estimate.se);

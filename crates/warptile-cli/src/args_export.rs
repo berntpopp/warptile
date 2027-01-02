@@ -10,6 +10,10 @@ use crate::args_filter::{FilterArgs, USES_GROUPS};
 
 /// Arguments for `warptile export`.
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI boolean flags for export"
+)]
 pub struct ExportArgs {
     /// Store location and keyring options.
     #[command(flatten)]
@@ -40,6 +44,11 @@ pub struct ExportArgs {
     /// cohort `vcf` and `bcf`.
     #[arg(long, default_value_t = false, conflicts_with = "callset_id")]
     pub sites_only: bool,
+    /// Write every allele of a cohort `vcf` or `bcf` export as a record of its own, so that the
+    /// records do not depend on the chosen samples. Otherwise alleles that share `POS` and `REF` are
+    /// joined where the genotypes allow it. A spanning deletion stays in the record as `*`.
+    #[arg(long, default_value_t = false, conflicts_with = "callset_id")]
+    pub split_alleles: bool,
     /// Restrict a cohort export to records overlapping these comma-separated regions: `chr`,
     /// `chr:pos`, or `chr:start-end` (1-based, inclusive, as in `bcftools -r`).
     #[arg(long, value_delimiter = ',', conflicts_with = "callset_id")]

@@ -93,6 +93,17 @@ impl IngestRegion {
     }
 }
 
+/// What to add to the message that there is no contig `name`, if it looks like a part of a position.
+#[must_use]
+pub fn separator_hint(name: &str) -> &'static str {
+    let first = name.split('-').next().unwrap_or(name);
+    if first.len() == 3 && name.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        "; commas separate regions, so write positions without thousands separators"
+    } else {
+        ""
+    }
+}
+
 /// Validates that every requested region's contig is present in `header_contigs` when the input
 /// header declares `##contig` records.
 ///
@@ -113,8 +124,9 @@ pub fn validate_regions_against_header(
     for r in regions {
         if !header_contigs.iter().any(|c| r.matches_contig(c)) {
             return Err(CoreError::Codec(format!(
-                "--region contig {:?} is not present in the input header",
-                r.contig
+                "--region contig {:?} is not present in the input header{}",
+                r.contig,
+                separator_hint(&r.contig)
             )));
         }
     }

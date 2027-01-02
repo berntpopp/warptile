@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
+use warptile_catalog::allele_linear_locus;
 use warptile_codec::zstd_decompress_exact;
 use warptile_core::wire::{WireCursor, verify_crc32};
 use warptile_core::{
@@ -14,6 +15,9 @@ use warptile_core::{
     WindowId,
 };
 use warptile_io::CohortVariantSite;
+
+use super::RegionSpec;
+use super::helpers::site_overlaps_region;
 
 const MAGIC_V2: [u8; 8] = *b"WMTA\x02\x00\x00\x00";
 const MAGIC_V3: [u8; 8] = *b"WMTA\x03\x00\x00\x00";
@@ -27,17 +31,45 @@ const V3_ENTRY_LEN: usize = 22;
 const V4_ENTRY_LEN: usize = 38;
 const MAX_BLOCK_BYTES: usize = 1 << 28;
 
+/// For blocks read before: count, lengths and checksum, and the last end of their alleles. No file
+/// states that end, and large deletions can start anywhere before a region.
+pub(super) type BlockEnds = BTreeMap<WindowId, ([u32; 4], u32)>;
+
+/// Which sites to read, and those found.
+struct Search<'a> {
+    windows: &'a BTreeSet<WindowId>,
+    region: Option<RegionSpec>,
+    ends: &'a mut BlockEnds,
+    sites: BTreeMap<AlleleUid, CohortVariantSite>,
+    /// The windows hold sites, in the region or not.
+    any: bool,
+}
+
 /// Loads [`CohortVariantSite`] metadata (`ref_bases`, `alt_bases`, `variant_class`, `record_id`)
-/// for `windows` from `meta_dir/alleles.wmeta` (v4/v3/v2) or `meta_dir/alleles.json`.
+/// for `windows` from `meta_dir/alleles.wmeta` (v4/v3/v2) or `meta_dir/alleles.json`, only of sites
+/// that overlap `region`.
 ///
-/// Missing sidecars return an empty map so minimal/in-memory test stores still scan cleanly.
+/// `None` if no site is known in `windows`, so minimal/in-memory test stores still scan cleanly.
 pub(super) fn load_sites_for_windows(
     meta_dir: &Path,
     windows: &BTreeSet<WindowId>,
-) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
-    if windows.is_empty() {
-        return Ok(BTreeMap::new());
+    region: Option<RegionSpec>,
+    ends: &mut BlockEnds,
+) -> Result<Option<BTreeMap<AlleleUid, CohortVariantSite>>, CoreError> {
+    let mut search = Search {
+        windows,
+        region,
+        ends,
+        sites: BTreeMap::new(),
+        any: false,
+    };
+    if !windows.is_empty() {
+        load(meta_dir, &mut search)?;
     }
+    Ok(search.any.then_some(search.sites))
+}
+
+fn load(meta_dir: &Path, search: &mut Search<'_>) -> Result<(), CoreError> {
     let wmeta = meta_dir.join("alleles.wmeta");
     if wmeta.exists() {
         let mut f = File::open(&wmeta)
@@ -45,10 +77,14 @@ pub(super) fn load_sites_for_windows(
         let mut magic = [0_u8; 8];
         if f.read_exact(&mut magic).is_ok() {
             return match magic {
-                MAGIC_V4 => load_v4(meta_dir, &wmeta, windows),
-                MAGIC_V3 => load_v3(&wmeta, windows),
-                MAGIC_V2 => load_v2(&wmeta, windows),
-                _ => Ok(BTreeMap::new()),
+                MAGIC_V4 => load_v4(meta_dir, &wmeta, search),
+                MAGIC_V3 => load_v3(&wmeta, search),
+                MAGIC_V2 => load_v2(&wmeta, search),
+                // Without this, a scan would show blank `ref` and `alt`.
+                _ => Err(CoreError::Codec(format!(
+                    "{} has an unknown version; update the Python package",
+                    wmeta.display()
+                ))),
             };
         }
     }
@@ -58,23 +94,20 @@ pub(super) fn load_sites_for_windows(
             .map_err(|e| CoreError::Storage(format!("read {}: {e}", json_path.display())))?;
         let all: Vec<CohortVariantSite> = serde_json::from_str(&text)
             .map_err(|e| CoreError::Codec(format!("parse {}: {e}", json_path.display())))?;
-        let mut out = BTreeMap::new();
         for s in all {
             let (w, _) = WindowId::from_linear_pos(s.contig, s.pos_0based);
-            if windows.contains(&w) {
-                out.insert(s.allele_uid, s);
+            if search.windows.contains(&w) {
+                search.any = true;
+                if search.region.is_none_or(|r| site_overlaps_region(&s, r)) {
+                    search.sites.insert(s.allele_uid, s);
+                }
             }
         }
-        return Ok(out);
     }
-    Ok(BTreeMap::new())
+    Ok(())
 }
 
-fn load_v4(
-    meta_dir: &Path,
-    index_path: &Path,
-    windows: &BTreeSet<WindowId>,
-) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
+fn load_v4(meta_dir: &Path, index_path: &Path, search: &mut Search<'_>) -> Result<(), CoreError> {
     const MAX_ATTEMPTS: usize = 3;
     let parts_dir = meta_dir.join("alleles");
     for attempt in 0..MAX_ATTEMPTS {
@@ -109,7 +142,7 @@ fn load_v4(
             ));
         }
         let mut needed_parts: BTreeSet<String> = BTreeSet::new();
-        for &w in windows {
+        for &w in search.windows {
             let idx = parts.partition_point(|(first, _)| *first <= w);
             if let Some(prev) = idx.checked_sub(1)
                 && let Some((_, name)) = parts.get(prev)
@@ -117,7 +150,7 @@ fn load_v4(
                 needed_parts.insert(name.clone());
             }
         }
-        let mut out = BTreeMap::new();
+        search.sites.clear();
         let mut missing_part = None;
         for name in needed_parts {
             let path = parts_dir.join(&name);
@@ -125,7 +158,7 @@ fn load_v4(
                 missing_part = Some(path);
                 break;
             }
-            out.extend(load_v3(&path, windows)?);
+            load_v3(&path, search)?;
         }
         if let Some(missing) = missing_part {
             if attempt + 1 == MAX_ATTEMPTS {
@@ -136,15 +169,12 @@ fn load_v4(
             }
             continue;
         }
-        return Ok(out);
+        return Ok(());
     }
-    Ok(BTreeMap::new())
+    Ok(())
 }
 
-fn load_v3(
-    path: &Path,
-    windows: &BTreeSet<WindowId>,
-) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
+fn load_v3(path: &Path, search: &mut Search<'_>) -> Result<(), CoreError> {
     let mut file = File::open(path)
         .map_err(|e| CoreError::Storage(format!("open {}: {e}", path.display())))?;
     let mut hdr = [0_u8; 16];
@@ -161,16 +191,27 @@ fn load_v3(
 
     let mut dcur = WireCursor::new(&dir_bytes);
     let mut offset = 16_u64.saturating_add(u64::try_from(dir_len).unwrap_or(0));
-    let mut out = BTreeMap::new();
     for _ in 0..(dir_len / V3_ENTRY_LEN) {
         let contig = ContigId(dcur.read_u16()?);
         let window_idx = dcur.read_u32()?;
-        let site_count = usize::try_from(dcur.read_u32()?).unwrap_or(0);
-        let raw_len = usize::try_from(dcur.read_u32()?).unwrap_or(0);
-        let packed_len = usize::try_from(dcur.read_u32()?).unwrap_or(0);
-        let packed_crc = dcur.read_u32()?;
+        let block = [
+            dcur.read_u32()?,
+            dcur.read_u32()?,
+            dcur.read_u32()?,
+            dcur.read_u32()?,
+        ];
+        let [site_count, raw_len, packed_len, packed_crc] = block;
+        let site_count = usize::try_from(site_count).unwrap_or(0);
+        let raw_len = usize::try_from(raw_len).unwrap_or(0);
+        let packed_len = usize::try_from(packed_len).unwrap_or(0);
         let w = WindowId { contig, window_idx };
-        if windows.contains(&w) && site_count > 0 && raw_len <= MAX_BLOCK_BYTES {
+        let is_wanted = search.windows.contains(&w) && site_count > 0 && raw_len <= MAX_BLOCK_BYTES;
+        search.any |= is_wanted;
+        let known = search.ends.get(&w).filter(|(of, _)| *of == block);
+        let ends_before = known
+            .zip(search.region)
+            .is_some_and(|(k, r)| k.1 <= r.start_0based);
+        if is_wanted && !ends_before {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| CoreError::Storage(format!("seek {}: {e}", path.display())))?;
             let mut packed = vec![0_u8; packed_len];
@@ -179,20 +220,18 @@ fn load_v3(
             verify_crc32(&packed, packed_crc)?;
             let raw = zstd_decompress_exact(&packed, raw_len, MAX_BLOCK_BYTES, "alleles.wmeta v3")?;
             if let Some(payload) = raw.get(DIGEST_LEN..) {
-                for site in decode_v2_payload(payload, site_count)? {
-                    out.insert(site.allele_uid, site);
-                }
+                let (sites, end) = decode_v2_payload(payload, site_count, search.region)?;
+                search.ends.insert(w, (block, end));
+                let sites = sites.into_iter().map(|site| (site.allele_uid, site));
+                search.sites.extend(sites);
             }
         }
         offset = offset.saturating_add(u64::try_from(packed_len).unwrap_or(0));
     }
-    Ok(out)
+    Ok(())
 }
 
-fn load_v2(
-    path: &Path,
-    windows: &BTreeSet<WindowId>,
-) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
+fn load_v2(path: &Path, search: &mut Search<'_>) -> Result<(), CoreError> {
     let bytes = std::fs::read(path)
         .map_err(|e| CoreError::Storage(format!("read {}: {e}", path.display())))?;
     let mut cur = WireCursor::new(&bytes);
@@ -202,25 +241,31 @@ fn load_v2(
     let comp_len = usize::try_from(cur.read_u32()?).unwrap_or(0);
     let crc = cur.read_u32()?;
     if entry_count == 0 {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     let comp = cur.read_slice(comp_len)?;
     verify_crc32(comp, crc)?;
     let raw = zstd_decompress_exact(comp, raw_len, MAX_BLOCK_BYTES, "alleles.wmeta v2")?;
-    let mut out = BTreeMap::new();
-    for site in decode_v2_payload(&raw, entry_count)? {
+    // Without a region, as `any` is about all sites of the windows.
+    let (sites, _) = decode_v2_payload(&raw, entry_count, None)?;
+    for site in sites {
         let (w, _) = WindowId::from_linear_pos(site.contig, site.pos_0based);
-        if windows.contains(&w) {
-            out.insert(site.allele_uid, site);
+        if search.windows.contains(&w) {
+            search.any = true;
+            if search.region.is_none_or(|r| site_overlaps_region(&site, r)) {
+                search.sites.insert(site.allele_uid, site);
+            }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
+/// The sites that overlap `region`, and the last end of all sites.
 fn decode_v2_payload(
     bytes: &[u8],
     entry_count: usize,
-) -> Result<Vec<CohortVariantSite>, CoreError> {
+    region: Option<RegionSpec>,
+) -> Result<(Vec<CohortVariantSite>, u32), CoreError> {
     let mut cur = WireCursor::new(bytes);
     let coord_ct = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
     if coord_ct > cur.remaining() / 24 {
@@ -233,7 +278,8 @@ fn decode_v2_payload(
     for _ in 0..coord_ct {
         coords.push(CoordSystemDigest(cur.read_array::<24>()?));
     }
-    let mut out = Vec::with_capacity(entry_count.min(cur.remaining()));
+    let mut out = Vec::new();
+    let mut last_end = 0;
     let (mut prev_contig, mut prev_pos) = (0_u16, 0_u32);
     for _ in 0..entry_count {
         let c_delta = u16::try_from(cur.read_varint_u64()?).unwrap_or(0);
@@ -253,29 +299,25 @@ fn decode_v2_payload(
         let is_computed = (flags & FLAG_COMPUTED_UID) != 0;
         let has_record_id = (flags & FLAG_HAS_RECORD_ID) != 0;
         let has_svlen = (flags & FLAG_HAS_SVLEN) != 0;
-        let computed_coord = if is_computed {
+        // The identifier, or the coordinate system that it is computed with.
+        let uid = if is_computed {
             let idx = usize::try_from(cur.read_varint_u64()?).unwrap_or(usize::MAX);
-            Some(coords.get(idx).copied().ok_or_else(|| {
+            Err(coords.get(idx).copied().ok_or_else(|| {
                 CoreError::Codec("alleles.wmeta coord_idx out of bounds".to_owned())
             })?)
         } else {
-            None
-        };
-        let exact_uid = if is_computed {
-            None
-        } else {
-            Some(AlleleUid::from_bytes(
+            Ok(AlleleUid::from_bytes(
                 cur.read_array::<{ AlleleUid::WIRE_LEN }>()?,
             )?)
         };
         let ref_len = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
-        let ref_bases = cur.read_slice(ref_len)?.to_vec();
+        let ref_bases = cur.read_slice(ref_len)?;
         let alt_len = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
-        let alt_bases = cur.read_slice(alt_len)?.to_vec();
+        let alt_bases = cur.read_slice(alt_len)?;
         let record_id = if has_record_id {
             let rlen = usize::try_from(cur.read_varint_u64()?).unwrap_or(0);
             let raw = cur.read_slice(rlen)?;
-            Some(String::from_utf8_lossy(raw).into_owned())
+            Some(raw)
         } else {
             None
         };
@@ -285,36 +327,46 @@ fn decode_v2_payload(
             None
         };
         let contig = ContigId(contig_raw);
-        let allele_uid = match (exact_uid, computed_coord) {
-            (Some(u), _) => u,
-            (None, Some(coord)) => {
+        prev_contig = contig_raw;
+        prev_pos = pos_0based;
+        // As `CohortVariantSite::end_0based_excl`. Checked before the costly parts below.
+        let span = uid.as_ref().ok().and_then(allele_linear_locus);
+        let span = span.map_or(1, |(_, _, span)| span.max(1));
+        let ref_bp = u32::try_from(ref_len).unwrap_or(u32::MAX);
+        let end = pos_0based.saturating_add(ref_bp.max(span));
+        last_end = last_end.max(end);
+        if region.is_some_and(|r| {
+            contig != r.contig || pos_0based >= r.end_0based_excl || end <= r.start_0based
+        }) {
+            continue;
+        }
+        let allele_uid = match uid {
+            Ok(uid) => uid,
+            Err(coord) => {
                 let anchor = LocusAnchor::Linear {
                     contig,
                     pos_0based,
-                    ref_len: u32::try_from(ref_bases.len()).unwrap_or(u32::MAX),
+                    ref_len: ref_bp,
                 };
                 let payload = AllelePayload::LinearAlt {
-                    ref_bases: ref_bases.clone(),
-                    alt_bases: alt_bases.clone(),
+                    ref_bases: ref_bases.to_vec(),
+                    alt_bases: alt_bases.to_vec(),
                 };
                 AlleleUid::compute(coord, &anchor, &payload)
             }
-            (None, None) => continue,
         };
-        prev_contig = contig_raw;
-        prev_pos = pos_0based;
         out.push(CohortVariantSite {
             contig,
             pos_0based,
-            record_id,
-            ref_bases,
-            alt_bases,
+            record_id: record_id.map(|raw| String::from_utf8_lossy(raw).into_owned()),
+            ref_bases: ref_bases.to_vec(),
+            alt_bases: alt_bases.to_vec(),
             allele_uid,
             variant_class,
             svlen,
         });
     }
-    Ok(out)
+    Ok((out, last_end))
 }
 
 fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
@@ -336,6 +388,105 @@ fn variant_class_from_u8(tag: u8) -> Result<VariantClass, CoreError> {
 mod tests {
     use super::*;
     use warptile_core::wire::WireWriter;
+
+    #[test]
+    fn an_unknown_version_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alleles.wmeta"), b"WMTA\x05\x00\x00\x00").unwrap();
+        let (window, _) = WindowId::from_linear_pos(ContigId(1), 1);
+        assert!(
+            load_sites_for_windows(
+                dir.path(),
+                &BTreeSet::from([window]),
+                None,
+                &mut BlockEnds::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn blocks_that_end_before_a_region_are_read_once() {
+        // Windows 0 to 2 with a deletion of 5000-200000, and with one base at 70000 and at 140000.
+        let sites = [(5_000, 195_000), (70_000, 1), (140_000, 1)];
+        let (mut directory, mut blocks) = (WireWriter::new(), Vec::new());
+        for (window, (pos, span)) in (0_u32..).zip(sites) {
+            let anchor = LocusAnchor::Linear {
+                contig: ContigId(1),
+                pos_0based: pos,
+                ref_len: span,
+            };
+            let payload = AllelePayload::LinearAlt {
+                ref_bases: b"A".to_vec(),
+                alt_bases: b"<DEL>".to_vec(),
+            };
+            let coord = CoordSystemDigest::from_descriptor("GRCh38");
+            let mut w = WireWriter::new();
+            w.write_raw(&[0; DIGEST_LEN]);
+            w.write_varint_u64(0);
+            w.write_varint_u64(1);
+            w.write_varint_u64(pos.into());
+            w.write_u8(2 << 4);
+            w.write_raw(&AlleleUid::compute(coord, &anchor, &payload).to_bytes());
+            w.write_varint_u64(1);
+            w.write_raw(b"A");
+            w.write_varint_u64(5);
+            w.write_raw(b"<DEL>");
+            // A Zstd frame with one block that is not compressed.
+            let raw_len = u8::try_from(w.as_slice().len()).unwrap();
+            let [low, high, _, _] = ((u32::from(raw_len) << 3) | 1).to_le_bytes();
+            let mut packed = WireWriter::new();
+            packed.write_raw(&[0x28, 0xB5, 0x2F, 0xFD, 0x20, raw_len, low, high, 0]);
+            packed.write_raw(w.as_slice());
+            directory.write_u16(1);
+            directory.write_u32(window);
+            directory.write_u32(1);
+            directory.write_u32(raw_len.into());
+            directory.write_u32(u32::try_from(packed.as_slice().len()).unwrap());
+            directory.write_u32(packed.crc32());
+            blocks.push(packed.as_slice().to_vec());
+        }
+        let mut file = MAGIC_V3.to_vec();
+        file.extend(
+            u32::try_from(directory.as_slice().len())
+                .unwrap()
+                .to_le_bytes(),
+        );
+        file.extend(directory.crc32().to_le_bytes());
+        file.extend(directory.as_slice());
+        let second = file.len() + blocks[0].len();
+        file.extend(blocks.concat());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alleles.wmeta");
+        std::fs::write(&path, &file).unwrap();
+
+        let windows = (0..3).map(|window_idx| WindowId {
+            contig: ContigId(1),
+            window_idx,
+        });
+        let windows: BTreeSet<WindowId> = windows.collect();
+        let mut ends = BlockEnds::new();
+        let mut starts = |start: u32| -> Result<Vec<u32>, CoreError> {
+            let region = RegionSpec {
+                contig: ContigId(1),
+                start_0based: start,
+                end_0based_excl: start + 100,
+            };
+            let sites = load_sites_for_windows(dir.path(), &windows, Some(region), &mut ends)?;
+            let mut starts: Vec<u32> = sites.unwrap().values().map(|s| s.pos_0based).collect();
+            starts.sort_unstable();
+            Ok(starts)
+        };
+        assert_eq!(starts(139_950).unwrap(), [5_000, 140_000]);
+        // From now on, reading the second block is an error.
+        file[second] ^= 1;
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(starts(139_950).unwrap(), [5_000, 140_000]);
+        assert_eq!(starts(199_999).unwrap(), [5_000]);
+        // The windows hold sites, but none is here.
+        assert_eq!(starts(200_000).unwrap(), [0; 0]);
+        assert!(starts(69_950).is_err());
+    }
 
     #[test]
     fn decode_v2_payload_reads_svlen_flag_and_rejects_reserved_bit() {
@@ -375,7 +526,8 @@ mod tests {
         w.write_varint_u64(1);
         w.write_raw(b"T");
 
-        let sites = decode_v2_payload(w.as_slice(), 2).unwrap();
+        let (sites, last_end) = decode_v2_payload(w.as_slice(), 2, None).unwrap();
+        assert_eq!(last_end, 50_101);
         assert_eq!(sites.len(), 2);
         assert_eq!(sites[0].svlen, Some(500));
         assert_eq!(sites[0].alt_bases, b"<INS>");
@@ -390,6 +542,6 @@ mod tests {
         bad.write_varint_u64(1);
         bad.write_varint_u64(10);
         bad.write_u8(RESERVED_FLAGS_MASK);
-        assert!(decode_v2_payload(bad.as_slice(), 1).is_err());
+        assert!(decode_v2_payload(bad.as_slice(), 1, None).is_err());
     }
 }

@@ -11,13 +11,14 @@ pub(crate) use caps::collect_capsule_call_rejections;
 use warptile_analytics::{StatsCountReport, StatsSummary};
 use warptile_catalog::{AssumeHomRef, allele_linear_locus};
 use warptile_core::{AlleleUid, ConsequenceClass, ContigId, CoreError, WindowId};
-use warptile_io::{CohortVariantSite, ContigRegistry, IngestRegion};
+use warptile_io::{CohortVariantSite, ContigRegistry, IngestRegion, separator_hint};
 
 use crate::analytics_input::listed_alleles;
 use crate::cmd_relatedness::name_of;
 use crate::region_set::RegionSet;
 use crate::store_meta::StoreMeta;
 use crate::store_sites::RegionSites;
+use crate::summary_tsv::decimal_text;
 
 /// Parsed genomic interval filter combining `--regions`, `--bed`, and optional `--exclude-bed`.
 #[derive(Debug, Default)]
@@ -288,7 +289,8 @@ fn resolve_contig_name(name: &str, contigs: &ContigRegistry) -> Result<ContigId,
     if let Some(id) = contigs.id_of(&with_chr) {
         return Ok(id);
     }
-    Err(CoreError::NotFound(format!("contig {name:?}")))
+    let hint = separator_hint(name);
+    Err(CoreError::NotFound(format!("contig {name:?}{hint}")))
 }
 
 /// Parses a REGENIE `--set-list` file (`SET CHROM POS ALLELE1,ALLELE2,...`), optionally restricted
@@ -487,7 +489,7 @@ fn push_summary_row(out: &mut String, section: &str, key: &str, samples: u64, s:
     let ts_tv = fmt_opt(s.ts_tv);
     let _ = writeln!(
         out,
-        "{section}\t{key}\t{samples}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ts_tv}\t{}\t{}\t{}\t{}\t{:.6}",
+        "{section}\t{key}\t{samples}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{ts_tv}\t{}\t{}\t{}\t{}\t{}",
         s.records,
         s.snvs,
         s.indels,
@@ -503,7 +505,7 @@ fn push_summary_row(out: &mut String, section: &str, key: &str, samples: u64, s:
         s.doubletons,
         s.total_ac,
         s.total_an,
-        s.mean_af
+        decimal_text(s.mean_af)
     );
 }
 

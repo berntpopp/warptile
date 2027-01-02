@@ -45,6 +45,14 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         dosage_use::open_store(&args.access, args.hard_calls).await?;
     warn_about_basis(&engine, false);
     let weights = parse_prs_weights_tsv(&args.weights, &mut meta)?;
+    if weights.unknown_rows > 0 {
+        eprintln!(
+            "warning: {} weights are not part of the scores, because the store has no such allele; \
+             {} of them would match with REF and ALT exchanged, but may also be other insertions \
+             or deletions",
+            weights.unknown_rows, weights.swapped_rows
+        );
+    }
     meta.ensure_samples_loaded()?;
     let options = PrsOptions {
         mean_imputation: !args.no_mean_imputation,
@@ -53,7 +61,13 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
     let dosages = UsedDosages::find(&engine, &meta, modality, args.hard_calls)?;
     let source = dosages.source.clone();
     let chosen = chosen_samples(&args.samples, &args.group, &engine, &mut meta)?;
-    let mut output = engine.score_prs_batch_dosages(&weights.specs, modality, options, source)?;
+    let mut output = engine.score_prs_batch_dosages(
+        &weights.specs,
+        &weights.references,
+        modality,
+        options,
+        source,
+    )?;
     if let Some(chosen) = chosen {
         // Only now, so that a score does not depend on who else is chosen.
         keep_scores(&mut output, &chosen);
@@ -64,8 +78,10 @@ pub async fn run_prs(args: &PrsArgs) -> Result<serde_json::Value, CoreError> {
         "matched_alleles_per_trait": output.matched_alleles_per_trait,
         "mean_imputation": options.mean_imputation,
         "missing_genotypes": output.missing_genotypes.iter().sum::<u64>(),
+        "reference_weight_rows": weights.references.len(),
         "unknown_weight_rows": weights.unknown_rows,
         "unknown_weight_examples": weights.unknown_examples,
+        "swapped_weight_rows": weights.swapped_rows,
     });
     dosages.describe(&mut result);
     if let Some(out_path) = &args.out {
@@ -142,7 +158,7 @@ fn firth_accuracy(args: &GwasArgs, layout: Layout) -> Result<FirthAccuracy, Core
     if args.model == GeneticModelArg::Genotypic && (args.spa || args.exact_firth || args.fast_firth)
     {
         return Err(CoreError::Codec(
-            "--model genotypic uses a 2-df score test and cannot be combined with --spa, --exact-firth, or --fast-firth"
+            "--model genotypic chooses between a 2-df score test and Firth's test itself and cannot be combined with --spa, --exact-firth, or --fast-firth"
                 .to_owned(),
         ));
     }
@@ -537,6 +553,13 @@ fn finalize_gwas_result(
             );
         }
         set(&mut result, "skipped_traits", json!(output.skipped_traits));
+    }
+    set(&mut result, "failed_firth_fits", json!(output.failed_fits));
+    if output.failed_fits > 0 {
+        tracing::warn!(
+            "Firth's test found no result for {} tests, which are NA_FIRTH in the column TEST",
+            output.failed_fits
+        );
     }
     describe_rejected(&mut result, engine);
     traits.describe(&mut result);

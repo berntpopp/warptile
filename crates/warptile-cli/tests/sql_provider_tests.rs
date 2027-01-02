@@ -161,8 +161,8 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(m1.windows_total, 3);
     assert_eq!(m1.windows_pruned_region, 2);
     assert_eq!(
-        m1.tiles_decoded, 1,
-        "only the 1 matching window tile should decode"
+        m1.tiles_decoded, 0,
+        "the stored summary of the window has the counts"
     );
 
     // 2. Consequence-bitmap pushdown: query ONLY loss_of_function -> prunes 2 windows via
@@ -183,7 +183,7 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     assert_eq!(rows[0]["hom_alt_subjects"], 1);
     let m2 = session.metrics();
     assert_eq!(m2.windows_pruned_consequence, 2);
-    assert_eq!(m2.tiles_decoded, 1);
+    assert_eq!(m2.tiles_decoded, 0);
 
     // 3. `annotations` table reads ONLY .wtl.ann (`0` .wtl tile decodes!).
     session.reset_metrics();
@@ -244,7 +244,7 @@ async fn datafusion_sql_prunes_windows_by_region_and_consequence_bitmap() {
     let lof_rows = warptile_sql::format_batches_json(&lof_eq).unwrap();
     assert_eq!(lof_rows.len(), 1);
     assert_eq!(lof_rows[0]["pos_1based"], 200_001);
-    assert_eq!(session.metrics().tiles_decoded, 1);
+    assert_eq!(session.metrics().tiles_decoded, 0);
 
     let neq = session
         .execute_sql(
@@ -613,4 +613,35 @@ fn warptile_sql_cli_outputs_json_tsv_parquet_and_arrow_ipc() {
     let ipc_reader = IpcFileReader::try_new(ipc_file, None).unwrap();
     let ipc_rows: usize = ipc_reader.map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(ipc_rows, 2);
+}
+
+/// Two deletions of one position differ in SQL by more than their identifier.
+#[test]
+fn symbolic_alleles_of_one_position_have_their_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (store, input) = (path("store"), path("sv.vcf"));
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr2,length=242193529>\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+        chr2\t7000\t.\tA\t<DEL>\t.\t.\tEND=7900\tGT\t0/1\n\
+        chr2\t7000\t.\tA\t<DEL>\t.\t.\tEND=250000\tGT\t0/1\n\
+        chr2\t9000\t.\tACG\tA\t.\t.\t.\tGT\t0/1\n";
+    fs::write(&input, vcf).unwrap();
+    run_json(&["init", "--store", &store, "--plaintext"]);
+    run_json(&[
+        "ingest",
+        "--store",
+        &store,
+        "--plaintext",
+        "--input",
+        &input,
+    ]);
+    let query = "SELECT pos_1based, end_1based FROM variants ORDER BY 1, 2";
+    let args = ["sql", "--store", &store, "--plaintext", query];
+    let out = Command::new(warptile_bin()).args(args).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let rows: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(rows, ["7000\t7900", "7000\t250000", "9000\t9002"]);
 }

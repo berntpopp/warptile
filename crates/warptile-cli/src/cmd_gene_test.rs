@@ -267,7 +267,7 @@ fn run_gene_table(
         .transpose()?;
     let mut spool: Option<GeneRowSpool> =
         priors.map(|_| GeneRowSpool::new(&args.out)).transpose()?;
-    let mut tested_sets = 0_usize;
+    let (mut tested_sets, mut failed_fits) = (0_usize, 0_u64);
     for picks in alleles.picks.chunk_by(|a, b| a.0.contig == b.0.contig) {
         let contig = picks.first().map(|(id, _)| id.contig);
         let of_contig = if one.is_none() {
@@ -301,12 +301,14 @@ fn run_gene_table(
                 )?
             };
             tested_sets = tested_sets.saturating_add(sets);
+            failed_fits = failed_fits.saturating_add(plan.take_failed_fits());
         }
     }
     if let (Some(priors), Some(spool)) = (priors, spool) {
         spool.write_with_fdr(&mut write, priors)?;
     }
     file.commit()?;
+    diagnostics.failed_fits = failed_fits;
     Ok((tested_sets, diagnostics))
 }
 

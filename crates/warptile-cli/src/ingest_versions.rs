@@ -27,11 +27,12 @@ use crate::ingest_plan::{
 };
 use crate::named_sites::{AsidePlan, plan_aside};
 use crate::sample_columns::Sample;
+use crate::selection::persist_sv_metrics;
 use crate::slot_capsule::{Lists, SlotCapsule, encode_list};
 use crate::store_meta::StoreMeta;
 use crate::store_meta_bin::sort_and_dedup_sites;
 use crate::store_prune::is_set_aside;
-use crate::versions::ChangeBatch;
+use crate::versions::{ChangeBatch, with_beside};
 
 /// Checks what does not depend on the content of the input.
 ///
@@ -141,6 +142,7 @@ pub async fn ingest(
             .add(engine, import, new.iter().map(|p| p.callset))?;
         meta.save_without_sites()?;
         commit_scope_first(engine, args).await?;
+        persist_sv_metrics(engine, meta, options.notes.take_sv_metrics(), &[])?;
         prepare_sites_for_commit(&args.access, engine, meta)?;
         let out = store(
             engine,
@@ -333,7 +335,11 @@ fn steps(
                 )));
             }
             (Some((id, _)), _) => Step::Stored(*id),
-            (None, Some(id)) if args.make_current => Step::Replace(*id),
+            (None, Some(id)) if args.make_current => {
+                // Fails now if it cannot be replaced.
+                engine.callsets_beside(*id)?;
+                Step::Replace(*id)
+            }
             (None, Some(_)) => Step::Keep,
             (None, None) => Step::First,
         };
@@ -503,6 +509,7 @@ async fn store(
                             None => None,
                         };
                         let change = engine.plan_replacement(old, sub, aside)?;
+                        let change = with_beside(engine, meta, change).await?;
                         batch.push(engine, change).await?;
                         replaced.insert(id, out.len());
                         ("current", Some(old.0), (0, 0))

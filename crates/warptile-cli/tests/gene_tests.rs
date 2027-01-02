@@ -581,3 +581,69 @@ fn unusable_input_is_refused_without_output() {
         assert!(error.contains(message), "{args:?}: {error}");
     }
 }
+
+#[test]
+fn a_trait_without_variance_left_has_no_result() {
+    let store = Store::new();
+    let age = |i: usize| f64::from(u32::try_from(i * 37 % 61).unwrap());
+    let (mut constant, mut explained) = ("S\ty\n".to_owned(), "S\ty\n".to_owned());
+    let mut covariates = "S\tage\n".to_owned();
+    for i in 0..PEOPLE {
+        let _ = writeln!(constant, "P{i}\t0.3");
+        let _ = writeln!(explained, "P{i}\t{}", 0.7f64.mul_add(age(i), 1.1));
+        let _ = writeln!(covariates, "P{i}\t{}", age(i));
+    }
+    store.write("constant.tsv", &constant);
+    store.write("explained.tsv", &explained);
+    let covariates = store.write("age.tsv", &covariates);
+    let kin = "#IID1\tIID2\tNSNP\tHETHET\tIBS0\tKINSHIP\nP0\tP1\t9\t0.1\t0\t0.25\n";
+    let kin = store.write("kin.tsv", kin);
+    let covariates = ["--covariates", covariates.as_str()];
+    for traits in ["constant.tsv", "explained.tsv"] {
+        for more in [&[][..], &["--related", &kin]] {
+            let args = [&covariates[..], more].concat();
+            for (command, column) in [("gene-test", "BETA"), ("gene-test", "P"), ("gwas", "P")] {
+                let rows = store.table(command, traits, &args);
+                assert_ne!(rows.len(), 0);
+                for row in rows {
+                    assert_eq!(row[column], "NA", "{command} {traits} {more:?}");
+                }
+            }
+        }
+        let args = [&covariates[..], &["--interaction", "age"]].concat();
+        for row in store.table("gwas", traits, &args) {
+            assert_eq!(row["P_GXE"], "NA", "{traits}");
+        }
+    }
+}
+
+#[test]
+fn effects_on_traits_in_small_units_keep_their_digits() {
+    let store = Store::new();
+    let mut covariates = "S\tage\n".to_owned();
+    for i in 0..PEOPLE {
+        let _ = writeln!(covariates, "P{i}\t{}", i * 37 % 61);
+    }
+    let covariates = store.write("age.tsv", &covariates);
+    let values = fs::read_to_string(store.path("value.tsv")).unwrap();
+    let (header, values) = values.split_once('\n').unwrap();
+    let small = values.trim_end().replace('\n', "e-9\n");
+    store.write("small.tsv", &format!("{header}\n{small}e-9\n"));
+    let gxe = ["--covariates", covariates.as_str(), "--interaction", "age"];
+    for (command, args, columns) in [
+        ("gene-test", &[][..], &["BETA", "SE"][..]),
+        ("gwas", &gxe, &["BETA_G", "SE_G", "BETA_GXE", "SE_GXE"]),
+    ] {
+        let [large, small] = ["value.tsv", "small.tsv"].map(|t| store.table(command, t, args));
+        let rows = large.iter().zip(&small);
+        for (large, small) in rows.filter(|(l, _)| l[columns[0]] != "NA") {
+            for column in columns {
+                let ratio = number(small, column) / number(large, column);
+                assert!(
+                    (ratio * 1e9 - 1.0).abs() < 2e-5,
+                    "{command} {column} {ratio}"
+                );
+            }
+        }
+    }
+}

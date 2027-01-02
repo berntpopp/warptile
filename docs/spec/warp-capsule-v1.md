@@ -1,7 +1,6 @@
 # `.warp` Capsule, `.blob` Pack & `.wal` Segment Binary Format Specification (v1)
 
-All multi-byte wire integers are **little-endian** (except `warptile-codec`'s
-standalone big-endian `AlleleSnvCodec` sort key noted in Section 5 and
+All multi-byte wire integers are **little-endian** (except
 `LocusAnchor::sort_key` inside `AlleleUid`). No wire field uses pointer-sized
 (`usize`) or signed `i32` offsets/counts; wire layouts use explicit fixed-width
 types (`ByteOffset(u64)`, `ByteLen(u32)`, `CallsetId(u64)`,
@@ -268,7 +267,11 @@ The site list is `warptile_meta/site_lists/<list_id as 16 hex digits>.wslt`
   ended by a line feed.
 - An allele that no remaining subject carries is erased when subjects are shredded, deleted or replaced: its
   `ALT` becomes empty. The same holds for `*`. A line that is left with `*` only loses its `ID` and `END`,
-  and a line without `ALT`s is reduced to flag `0x01`. Lines keep their numbers.
+  and a line that loses its last `ALT` is erased. Lines keep their numbers.
+- An erased line keeps its contig and `POS` in profiles with capsules, with an empty `REF`, no `ALT` and no other
+  field, because the hom-ref runs stand for the lines inside them: "this person is reference here" is the call
+  of somebody else. In locus-only profiles it is reduced to flag `0x01`. Capsules of others are never rewritten
+  by an erasure: their blocks can start or end at the position, and one-copy and missing calls have a block there.
 
 Capsules without a list may have records whose `ALT` equals `REF`: these are source lines without `ALT`, and
 the blocks made of them are marked as listed, too, as are those of calls without an allele that starts there. gVCF reference blocks are not listed; they stay blocks of
@@ -299,14 +302,11 @@ Plaintext layout inside each contig group (`group.rs`, `record_codec.rs`,
    - `blocks`: ZigZag LEB128 delta `1-Mbp` block indices (`pos >> 20`,
      `SNV_OFFSET_BITS = 20`).
    - `tags`: `n_records × 3` bytes, packed `((offset & 0xFFFFF) << 4) | code`
-     (little-endian inside `.warp` groups; standalone `warptile-codec`
-     `AlleleSnvCodec` packs the same 24 bits big-endian for lexicographic sort
-     and decodes via a division-free 24-byte `DEC_LUT`). Codes `0..12` encode
-     the 12 canonical `(REF, ALT)` SNVs; escape codes inside `.warp` are
+     (little-endian). Codes `0..12` encode
+     the 12 canonical `(REF, ALT)` SNVs; escape codes are
      `12 = LinearIndel`, `13 = LinearOther`, `14 = RegionRepeat`,
-     `15 = GraphSnarl` (standalone `warptile-codec` `EscapeTag` maps
-     `12 = MultiBaseIndel` paired with `WIDX` FSST `IndelDictionaryCodec`,
-     `13 = StructuralVariant`, `14 = GraphWalk`, `15 = NovelAssemblySeq`).
+     `15 = GraphSnarl`. The tag `WIDX` is reserved: a dictionary of indels that
+     no file has.
    - `body`: per-record `coord_idx` (varint), escape anchor fields (`ref_len`
      varint for `12|13`; ZigZag `end - start` + `8 B` `motif_digest` for `14`;
      `start_node_id` varint + `end_node_id` varint + `2-bit` orientation byte

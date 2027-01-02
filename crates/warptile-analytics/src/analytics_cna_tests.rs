@@ -189,3 +189,25 @@ fn cna_caller_detects_diploid_cnloh_amplification_marker_free_and_subclonal_ccf(
         "expected ~50-copy focal amp, got {peak_cn}"
     );
 }
+
+/// Comparing both sides anew for every split would take half an hour here.
+#[test]
+fn a_long_contig_is_segmented_quickly() {
+    let bins: Vec<CnaMarkerBin> = (0..500_000_u32)
+        .map(|i| CnaMarkerBin {
+            contig: ContigId(1),
+            start_0based: i * 1_000,
+            end_0based: (i + 1) * 1_000,
+            tumor_dp: if (100_000..130_000).contains(&i) {
+                90
+            } else {
+                60
+            },
+            normal_dp: 65,
+            tumor_baf: None,
+        })
+        .collect();
+    let report = call_cna_segments(&bins, &CnaCallerConfig::default()).unwrap();
+    let starts: Vec<u32> = report.segments.iter().map(|s| s.start_0based).collect();
+    assert_eq!(starts, [0, 100_000_000, 130_000_000]);
+}

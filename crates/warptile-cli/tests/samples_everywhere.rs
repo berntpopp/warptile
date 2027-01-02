@@ -296,4 +296,157 @@ fn keep_and_samples_work_together() {
     assert_eq!(pca["samples"], 24, "{pca}");
     assert_eq!(pca["projected"]["samples"], 12, "{pca}");
     assert_eq!(table.lines().count(), 1 + 36);
+    // The usual words for the sexes mean the same as the codes.
+    for (words, codes) in [
+        ("sex == F", "sex == 2"),
+        ("sex != male", "sex != 1"),
+        ("sex in (m, Female) and ukb", "sex in (1, 2) and ukb"),
+    ] {
+        let [words, codes] = [words, codes].map(|samples| {
+            let args = ["--phenotypes", "TRAITS", "--samples", samples];
+            result((&store, &everybody), "gwas", &args).0["people"]["tested"].clone()
+        });
+        assert_ne!(codes, 0);
+        assert_eq!(words, codes);
+    }
+}
+
+/// Contig, position, `REF`, `ALT`, the base with the weight, the other base of its row, and genotypes
+/// of three women and three men.
+type Scored = (
+    &'static str,
+    u32,
+    &'static str,
+    &'static str,
+    [&'static str; 2],
+    &'static str,
+);
+
+/// Weights of `REF` count its copies: on chrX and chrY, at positions with several alleles, and for people
+/// without a genotype.
+#[test]
+fn prs_scores_the_reference_allele() {
+    let sites: [Scored; 7] = [
+        ("chr1", 100, "A", "G", ["A", "G"], "0/0 0/1 1/1 ./. 0/1 0/0"),
+        (
+            "chr1",
+            200,
+            "C",
+            "T,G",
+            ["C", "G"],
+            "0/2 1/2 0/0 ./. 2/2 0/1",
+        ),
+        // A base under a deletion is no copy either.
+        (
+            "chr1",
+            300,
+            "G",
+            "A,*",
+            ["G", "A"],
+            "0/2 2/2 1/2 0/0 ./. 0/1",
+        ),
+        // Behind the base of an indel is the reference base.
+        (
+            "chr1",
+            400,
+            "GC",
+            "G,AC",
+            ["G", "A"],
+            "0/1 1/1 0/2 1/2 ./. 0/0",
+        ),
+        // Nobody has the other allele.
+        ("chr1", 500, "T", "C", ["T", "C"], "0/0 0/0 0/0 ./. 0/0 0/0"),
+        (
+            "chrX",
+            50_000_000,
+            "G",
+            "A",
+            ["G", "A"],
+            "0/0 ./. 0/1 1 . 0",
+        ),
+        ("chrY", 15_000_000, "C", "T", ["C", "T"], ". . . 0 . 1"),
+    ];
+    let store = Store::init(&["--plaintext"]);
+    let names = ["W1", "W2", "W3", "M1", "M2", "M3"];
+    let mut vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=248956422>\n\
+         ##contig=<ID=chrX,length=156040895>\n##contig=<ID=chrY,length=57227415>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        .to_owned();
+    vcf += &names.join("\t");
+    let mut weights = "TRAIT\tCHROM\tPOS\tREF\tALT\tWEIGHT\n".to_owned();
+    let mut expected = [[0.0; 6]; 2];
+    for (nth, (contig, pos, reference, alts, [scored, other], calls)) in (0_u32..).zip(sites) {
+        let _ = write!(
+            vcf,
+            "\n{contig}\t{pos}\t.\t{reference}\t{alts}\t.\tPASS\t.\tGT"
+        );
+        let _ = write!(vcf, "\t{}", calls.replace(' ', "\t"));
+        // Different powers show which site is wrong.
+        let weight = 10_f64.powi(-i32::try_from(nth).unwrap());
+        let _ = writeln!(weights, "T\t{contig}\t{pos}\t{other}\t{scored}\t{weight}");
+        let calls: Vec<Vec<&str>> = calls.split(' ').map(|c| c.split('/').collect()).collect();
+        // The indel `1` keeps the base.
+        let is_copy = |allele: &&&str| **allele == "0" || pos == 400 && **allele == "1";
+        let count = |n: usize| f64::from(u32::try_from(n).unwrap());
+        let all = || calls.iter().flatten();
+        let called = all().filter(|allele| **allele != ".").count();
+        let mean = count(all().filter(is_copy).count()) / count(called);
+        for (person, call) in calls.iter().enumerate() {
+            let is_absent = contig == "chrY" && person < 3;
+            let missing = if is_absent {
+                0.0
+            } else {
+                count(call.len()) * mean
+            };
+            let copies = count(call.iter().filter(is_copy).count());
+            let is_missing = call[0] == ".";
+            expected[0][person] += weight * if is_missing { missing } else { copies };
+            expected[1][person] += weight * copies;
+        }
+    }
+    let vcf = store.write("in.vcf", &(vcf + "\n"));
+    let sex = store.write("sex.tsv", &sexes("W1:F W2:F W3:F M1:M M2:M M3:M"));
+    store.run("ingest", &["--input", &vcf, "--samples", &sex]);
+    let weights = store.write("weights.tsv", &weights);
+    for (args, expected) in [
+        (&[][..], expected[0]),
+        (&["--no-mean-imputation"], expected[1]),
+    ] {
+        let status = store.run("prs", &[&["--weights", &weights], args].concat());
+        assert_eq!(status["reference_weight_rows"], 7, "{status}");
+        assert_eq!(status["unknown_weight_rows"], 0);
+        assert_eq!(status["matched_alleles_per_trait"][0], 7);
+        assert_eq!(status["missing_genotypes"], 8);
+        for (row, expected) in status["scores"].as_array().unwrap().iter().zip(expected) {
+            let sum = row["scores"][0].as_f64().unwrap();
+            assert!((sum - expected).abs() < 1e-12, "{args:?} {row} {expected}");
+        }
+    }
+}
+
+#[test]
+fn prs_warns_of_weights_without_an_allele() {
+    let store = Store::init(&["--plaintext"]);
+    let input = common::one_site_vcf("S1", 100) + "chr1\t300\t.\tAT\tA\t.\tPASS\t.\tGT\t0/1\n";
+    let input = store.write("in.vcf", &input);
+    store.run("ingest", &["--input", &input]);
+    let header = "TRAIT\tCHROM\tPOS\tREF\tALT\tWEIGHT\n";
+    for (rows, unknown, swapped) in [
+        ("T\tchr1\t100\tA\tG\t1\nT\tchr1\t100\tG\tA\t1\n", 0, 0),
+        // The second may be the deletion of the store, or an insertion that it does not have.
+        ("T\tchr1\t200\tG\tA\t1\nT\tchr1\t300\tA\tAT\t1\n", 2, 1),
+    ] {
+        let weights = store.write("weights.tsv", &format!("{header}{rows}"));
+        let out = store.output("prs", &["--weights", &weights]);
+        assert!(out.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["unknown_weight_rows"], unknown);
+        assert_eq!(status["swapped_weight_rows"], swapped);
+        // One copy of each base, or nothing.
+        assert_eq!(status["scores"][0]["scores"][0], f64::from(2 - unknown));
+        let warning = String::from_utf8(out.stderr).unwrap();
+        let expected = format!("{unknown} weights are not part of the scores");
+        assert_eq!(warning.contains(&expected), unknown > 0, "{warning}");
+    }
 }

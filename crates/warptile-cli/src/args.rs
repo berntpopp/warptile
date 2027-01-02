@@ -165,6 +165,10 @@ pub struct IngestArgs {
     /// Optional companion Oxford `.sample` file when `--format bgen`.
     #[arg(long)]
     pub sample_file: Option<PathBuf>,
+    /// Which allele of a `BGEN` file is `REF`, as the file does not say it. Without this option the
+    /// first one is, with a warning.
+    #[arg(long, value_enum)]
+    pub bgen_alleles: Option<BgenAllelesArg>,
     /// Restrict ingest to variants/reference blocks overlapping these comma-separated 1-based
     /// inclusive regions (`chr`, `chr:pos`, or `chr:start-end`), clipping `<NON_REF>` blocks to
     /// region bounds and using `.tbi`/`.csi` indexes when present.
@@ -260,7 +264,8 @@ pub struct IngestArgs {
     pub prune_superseded: bool,
     /// Maximum symbolic `<DEL>` span in base pairs that emits inferred `Fact::Star` spanning-deletion
     /// intervals across covered windows (`0` disables `Fact::Star` expansion for symbolic `<DEL>`s
-    /// while preserving the `<DEL>` allele and its true `END`/`symbolic_span`; `#86.2`).
+    /// while preserving the `<DEL>` allele and its true `END`/`symbolic_span`; `#86.2`). `replace` uses the
+    /// limit with which the replaced callset was imported.
     #[arg(long, default_value_t = warptile_io::DEFAULT_MAX_SPANNING_DEL_BP)]
     pub max_spanning_del_bp: u32,
     /// Opt-in deterministic ingest-time reciprocal-overlap cohort SV clustering threshold in
@@ -297,7 +302,8 @@ pub struct DeleteArgs {
     /// Retract the current callset `CallsetId`, or erase one that is stored but not current.
     #[arg(long)]
     pub callset_id: Option<u64>,
-    /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`.
+    /// Irreversibly GDPR crypto-shred all data and sidecars for `GlobalSubjectId`. Calls of other people
+    /// from the same file stay, see "Files with several people" in the CLI guide.
     #[arg(long)]
     pub shred_subject: Option<u64>,
 }
@@ -330,7 +336,8 @@ pub struct QueryArgs {
     /// Zero-based genomic position (for `carriers` and `witnesses`).
     #[arg(long, default_value_t = 0)]
     pub pos: u32,
-    /// Inclusive 0-based start for `consequence` and `summary` range queries.
+    /// Inclusive 0-based start for `consequence` and `summary` range queries. `summary` lists alleles
+    /// whose `POS` is in the range, also of deletions; `--where 'in_bed(@region.bed)'` and `export --regions` take all that overlap it.
     #[arg(long, default_value_t = 0)]
     pub start: u32,
     /// Exclusive 0-based end for `consequence` and `summary` range queries.

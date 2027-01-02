@@ -94,7 +94,7 @@ impl WarptileEngine {
             let (places, slots): (Vec<usize>, Vec<_>) = slots.into_iter().unzip();
             for (place, facts) in places
                 .into_iter()
-                .zip(self.collect_facts_of_slots(stripe, &slots)?)
+                .zip(self.collect_facts_of_slots(stripe, &slots, None)?)
             {
                 found.push((place, facts_kept_by(self.storage_profile(), facts)?));
             }
@@ -130,6 +130,7 @@ impl WarptileEngine {
         self.prepare_mutation().await?;
         let desc = self.usable_callset(callset)?;
         ensure_facts_of(&desc, facts)?;
+        self.ensure_alone(&desc)?;
         self.use_facts(desc, facts, aside).await
     }
 
@@ -146,6 +147,7 @@ impl WarptileEngine {
     ) -> Result<IngestReceipt, CoreError> {
         self.prepare_mutation().await?;
         let old = self.check_replacement(old_callset, &new_submission)?;
+        self.ensure_alone(&old)?;
         let facts = derive_callset_facts(&new_submission, self.staged.policy.min_dp)?;
         self.replace_by_facts(old, &new_submission, &facts, aside)
             .await

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{
-    CatalogContigRegistry, EngineConfig, QueryPolicy, StoreUri, WarptileEngine,
+    CatalogContigRegistry, EngineConfig, QueryPolicy, StoreUri, WarptileEngine, WindowPageId,
 };
 use warptile_core::{
     AlleleUid, CallabilityBand, ContigId, CoreError, EnvelopeCryptor, GlobalSubjectId,
@@ -275,40 +275,62 @@ impl SqlStoreContext {
         windows.into_iter().collect()
     }
 
-    /// Loads `REF`/`ALT` allele metadata for `window` from V9 `WALP` pages when available, or
-    /// from the session-cached preloaded legacy index (`H10`).
+    /// Counts the tiles that a scan of `stripes` in `window` decodes.
+    pub(crate) fn count_tiles(&self, window: WindowId, stripes: &[SubjectStripeId]) {
+        let partitions = self.engine.partitions();
+        let tiles = stripes
+            .iter()
+            .filter(|&&s| partitions.tile_stripe_ref(window, s).is_some());
+        let tiles = u64::try_from(tiles.count()).unwrap_or(u64::MAX);
+        self.metrics
+            .tiles_decoded
+            .fetch_add(tiles, Ordering::Relaxed);
+    }
+
+    /// `REF`/`ALT` allele metadata of `window` and those near it: the V9 `WALP` page that holds it,
+    /// which is read again only if `last` is another one, or the session-cached preloaded legacy
+    /// index (`H10`).
     ///
     /// # Errors
     /// Returns KV, storage, or decoding errors if the V9 `WALP` page cannot be read.
-    pub async fn window_allele_meta(
+    pub(crate) async fn sites_near(
         &self,
         window: WindowId,
-    ) -> Result<BTreeMap<AlleleUid, CohortVariantSite>, CoreError> {
-        if self.engine.has_catalog_metadata() {
-            let mut out = BTreeMap::new();
-            for rec in self.engine.query_catalog_alleles_in_window(window).await? {
-                out.insert(
-                    rec.allele_uid,
-                    CohortVariantSite {
-                        contig: rec.contig,
-                        pos_0based: rec.pos_0based,
-                        record_id: rec.record_id,
-                        ref_bases: rec.ref_bases,
-                        alt_bases: rec.alt_bases,
-                        allele_uid: rec.allele_uid,
-                        variant_class: rec.variant_class,
-                        svlen: None,
-                    },
-                );
-            }
-            return Ok(out);
+        last: &mut Option<(WindowPageId, Arc<LegacyWindowSites>)>,
+    ) -> Result<Arc<LegacyWindowSites>, CoreError> {
+        if !self.engine.has_catalog_metadata() {
+            return Ok(self.legacy_sites.clone().unwrap_or_default());
         }
-        Ok(self
-            .legacy_sites
-            .as_ref()
-            .and_then(|by_win| by_win.get(&window))
-            .cloned()
-            .unwrap_or_default())
+        if let Some((_, sites)) = last.as_ref().filter(|(page, _)| page.has_window(window)) {
+            return Ok(Arc::clone(sites));
+        }
+        let page = WindowPageId::of_annotation(window);
+        let (first, last_window) = page.windows();
+        let position = |pos: u64| u32::try_from(pos).unwrap_or(u32::MAX);
+        let (start, end) = (first.start_pos_0based(), last_window.end_pos_0based());
+        let records = self
+            .engine
+            .query_catalog_alleles_in_region(window.contig, position(start), position(end))
+            .await?;
+        let mut sites = LegacyWindowSites::new();
+        for rec in records {
+            let site = CohortVariantSite {
+                contig: rec.contig,
+                pos_0based: rec.pos_0based,
+                record_id: rec.record_id,
+                ref_bases: rec.ref_bases,
+                alt_bases: rec.alt_bases,
+                allele_uid: rec.allele_uid,
+                variant_class: rec.variant_class,
+                svlen: None,
+            };
+            let window = WindowId::from_linear_pos(site.contig, site.pos_0based).0;
+            let window = sites.entry(window).or_default();
+            window.insert(site.allele_uid, site);
+        }
+        let sites = Arc::new(sites);
+        *last = Some((page, Arc::clone(&sites)));
+        Ok(sites)
     }
 
     /// Loads sample names for `stripe` from V9 `WCSP` sample pages (when present) or from the

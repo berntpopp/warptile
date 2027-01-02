@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use warptile_core::GlobalSubjectId;
 
 use crate::analytics::{u64_to_f64, usize_to_f64};
-use crate::analytics_linalg::{dot, orthogonalise};
+use crate::analytics_linalg::{dot, is_explained, orthogonalise};
 use crate::analytics_stats::StudentT;
 
 /// Median of a 1-df chi-square distribution (`F^{-1}_{chi2(1)}(0.5)`).
@@ -113,7 +113,8 @@ pub struct FwlHc3Fit {
 /// MacKinnon-White HC3 heteroskedasticity-consistent standard errors.
 ///
 /// `covariates` is a slice of covariate columns, each of length `y.len()`.
-/// Returns `None` when degrees of freedom `< 1`, `trait` is collinear with `[1, covariates]`,
+/// Returns `None` when degrees of freedom `< 1`, `trait` is collinear with `[1, covariates]`, these
+/// leave no variance of `y`,
 /// or a leverage point has `1 - h_ii <= 1e-8`.
 #[must_use]
 pub fn fwl_ols_hc3(y: &[f64], trait_vals: &[f64], covariates: &[&[f64]]) -> Option<FwlHc3Fit> {
@@ -169,6 +170,9 @@ pub fn fwl_ols_hc3(y: &[f64], trait_vals: &[f64], covariates: &[&[f64]]) -> Opti
 
     let mut y_tilde = y.to_vec();
     orthogonalise(&mut y_tilde, &basis);
+    if is_explained(dot(&y_tilde, &y_tilde), y.iter().copied()) {
+        return None;
+    }
     let sxy = dot(&x_tilde, &y_tilde);
     let beta = sxy / sxx;
     if !beta.is_finite() {
@@ -392,6 +396,19 @@ mod tests {
         assert!((fit.beta - 0.3).abs() < 1e-10, "beta={}", fit.beta);
         assert!(fit.se_hc3 > 0.0 && fit.se_hc3 < 0.05, "se={}", fit.se_hc3);
         assert!(fit.p_value < 1e-4, "p={}", fit.p_value);
+    }
+
+    #[test]
+    fn an_outcome_without_variance_left_is_not_tested() {
+        let x = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+        let c = [
+            41.3, 52.7, 38.1, 66.9, 45.2, 71.4, 59.8, 33.6, 48.5, 62.1, 55.7,
+        ];
+        for constant in [0.0, 0.3, 0.7, 1.0] {
+            assert_eq!(fwl_ols_hc3(&[constant; 11], &x, &[&c]), None, "{constant}");
+        }
+        let explained = c.map(|c| 0.01f64.mul_add(c, 0.1));
+        assert_eq!(fwl_ols_hc3(&explained, &x, &[&c]), None);
     }
 
     #[test]

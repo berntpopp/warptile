@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use object_store::ObjectStore;
 use warptile_codec::RoaringBitmap;
+use warptile_core::duo::ConsentMask;
 use warptile_core::{CoreError, ModalitySlot, SnapshotSeq, SubjectStripeId, WindowId};
 
 use crate::blob_pack::BlobPackManager;
@@ -135,20 +136,21 @@ impl WarptileEngine {
     /// Checks the latest committed manifest sequence in KV without hydrating partitions (`H6`).
     ///
     /// # Errors
-    /// Returns KV or manifest decoding errors.
+    /// Returns KV errors.
     pub async fn latest_manifest_seq(&self) -> Result<Option<SnapshotSeq>, CoreError> {
-        Ok(self.manifests.load_latest().await?.map(|s| s.seq))
+        self.manifests.latest_seq().await
     }
 
-    /// Reopens a fresh root engine with the same storage, KV, config, and cryptor (`H6`).
+    /// Reopens a fresh read-only root engine, lazy or not, with the same storage, KV, config, and
+    /// cryptor (`H6`).
     ///
-    /// Used by long-running lazy services (e.g., Beacon v2) to reload cleanly after commits,
+    /// Used by long-running services (e.g., Beacon v2) to reload cleanly after commits,
     /// GDPR erasures, or page cleanups supersede the previous snapshot.
     ///
     /// # Errors
     /// Returns storage, KV, or decoding errors.
     pub async fn reopen_lazy_root(&self) -> Result<Self, CoreError> {
-        let mut fresh = Self::open_existing_with(
+        let mut fresh = Self::open_readonly(
             Arc::clone(&self.store),
             self.manifests.kv().clone(),
             self.config.clone(),
@@ -223,7 +225,7 @@ impl WarptileEngine {
     /// Returns KV or vector decoding errors.
     pub async fn count_active_subjects_lazy(&self) -> Result<u64, CoreError> {
         let vectors = self.load_vectors_lazy().await?;
-        Ok(count_active_in_vectors(&vectors))
+        Ok(count_active_in_vectors(&vectors, None))
     }
 
     /// Resolves germline carriers of `query` strictly within `allowed_stripes` (skipping all
@@ -374,17 +376,26 @@ fn mark_window_engine_readonly(engine: &mut WarptileEngine) {
     engine.guard = Some(Arc::new(ReadOnlyWindowGuard));
 }
 
-/// Counts distinct active subjects across all modality slots from preloaded state vectors.
+/// Counts distinct active subjects across all modality slots from preloaded state vectors, only
+/// those in `permitted` if given.
 pub(crate) fn count_active_in_vectors(
     vectors: &BTreeMap<SubjectStripeId, StripeMvccVector>,
+    permitted: Option<&ConsentMask>,
 ) -> u64 {
     let mut total = 0_u64;
-    for vec in vectors.values() {
+    for (stripe, vec) in vectors {
         let mut union = RoaringBitmap::new();
         for slot in ModalitySlot::ALL {
             union.or_inplace(&vec.effective_active(slot));
         }
-        total = total.saturating_add(union.cardinality());
+        total = total.saturating_add(match permitted {
+            None => union.cardinality(),
+            Some(mask) => {
+                let locals = mask.by_stripe.get(stripe).into_iter().flatten();
+                let active = locals.filter(|l| union.contains(u32::from(l.0))).count();
+                u64::try_from(active).unwrap_or(u64::MAX)
+            }
+        });
     }
     total
 }

@@ -266,11 +266,11 @@ pub(crate) fn column_plane(
     Ok((plane, written_first))
 }
 
-/// Keeps what the site plane of `column` does not store, by the same rule as for single calls.
+/// Keeps what the site plane of `column` does not store. These calls have no `GQ`, and readers take
+/// a call without an entry as one without `GQ` and with the copies of the plane.
 pub(crate) fn add_column_attrs(aux: &mut TileAuxData, modality: ModalitySlot, column: &CallColumn) {
-    let is_common = column.carriers.len() >= 512;
     for c in column.carriers.iter() {
-        if is_common || c.is_hom() != c.two_copies() {
+        if c.is_hom() != c.two_copies() {
             aux.insert_exact_call_attr(modality, column.allele_uid, c.local().0, 0, c.is_hom());
         }
     }

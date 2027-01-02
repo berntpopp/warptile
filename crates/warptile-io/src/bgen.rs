@@ -133,6 +133,27 @@ impl BgenGenotypeProb {
         }
     }
 
+    /// The same call if the two alleles of the variant are exchanged.
+    #[must_use]
+    pub const fn with_alleles_exchanged(self) -> Self {
+        match self {
+            Self::Diploid {
+                p_hom_ref,
+                p_het,
+                p_hom_alt,
+            } => Self::Diploid {
+                p_hom_ref: p_hom_alt,
+                p_het,
+                p_hom_alt: p_hom_ref,
+            },
+            Self::Haploid { p_ref, p_alt } => Self::Haploid {
+                p_ref: p_alt,
+                p_alt: p_ref,
+            },
+            Self::Missing { .. } => self,
+        }
+    }
+
     /// Returns `true` if this call is missing.
     #[must_use]
     pub const fn is_missing(self) -> bool {

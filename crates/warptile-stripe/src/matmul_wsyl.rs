@@ -8,6 +8,7 @@ use warptile_core::wire::WireCursor;
 use warptile_core::{CallabilityBand, CoreError, ModalitySlot, SubjectStripeId, WindowId};
 
 use crate::callability::{CallabilityPlane, EMPTY_PORTABLE_ROARING, SUBBLOCK_BP};
+use crate::callability_cursor::CallabilityForwardCursor;
 use crate::planes_wire::{
     ParsedWstpDir, decode_checked_wsyl_block, decode_rare_block, parse_wstp_full, slice_block,
 };
@@ -178,13 +179,26 @@ fn check_clean_wsyl_callability<B: AsRef<[u8]>>(
         }
     }
     if !uniform_ok {
+        // Applies each change once, instead of the changes since the checkpoint again per allele.
+        let mut cursor = CallabilityForwardCursor::new(&cal)?;
+        let mut required = Vec::new();
+        for &local in required_locals {
+            let word = usize::from(local >> 6);
+            if word >= required.len() {
+                required.resize(word.saturating_add(1), 0_u64);
+            }
+            if let Some(word) = required.get_mut(word) {
+                *word |= 1 << (local & 63);
+            }
+        }
         let mut prev_pos: Option<u32> = None;
         for (_, ta) in view.alleles_in_range(range.start, range.end)? {
             if prev_pos == Some(ta.pos_0based) {
                 continue;
             }
             prev_pos = Some(ta.pos_0based);
-            if !required_bm.is_subset(&cal.callable_bitmap_at(ta.pos_0based, min_band)?) {
+            cursor.seek(ta.pos_0based)?;
+            if !cursor.covers(min_band, &required) {
                 return Ok(false);
             }
         }
@@ -249,16 +263,17 @@ pub fn open_clean_wsyl_section_wire<B: AsRef<[u8]>>(
     if !check_clean_wsyl_header(meta, &range)? {
         return Ok(None);
     }
-    let cal_slice = section_slice
-        .get(cal_off..cal_end)
-        .ok_or_else(|| CoreError::Codec("WSEC callability range out of bounds".to_owned()))?;
-    if !check_clean_wsyl_callability(view, cal_slice, window, &range, min_band, required_locals)? {
-        return Ok(None);
-    }
+    // Before the callability, which costs far more to check: most windows have a deletion.
     let tail_slice = section_slice
         .get(tail_off..tail_end)
         .ok_or_else(|| CoreError::Codec("WSEC tail range out of bounds".to_owned()))?;
     if !check_clean_wsyl_tail(tail_slice)? {
+        return Ok(None);
+    }
+    let cal_slice = section_slice
+        .get(cal_off..cal_end)
+        .ok_or_else(|| CoreError::Codec("WSEC callability range out of bounds".to_owned()))?;
+    if !check_clean_wsyl_callability(view, cal_slice, window, &range, min_band, required_locals)? {
         return Ok(None);
     }
     let Some(wsyl) = decode_wsyl_section_wire(view, stripe, modality)? else {

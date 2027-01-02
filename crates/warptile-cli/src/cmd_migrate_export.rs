@@ -13,14 +13,14 @@ use serde_json::json;
 use warptile_capsule::FileEnvelopeKeyring;
 use warptile_catalog::{EngineConfig, LazyOpenStats, StoreUri, WarptileEngine};
 use warptile_core::{ContigId, CoreError, EnvelopeCryptor, WindowId};
-use warptile_io::{CohortVariantSite, ContigRegistry};
+use warptile_io::CohortVariantSite;
 
 use crate::args::StoreAccessArgs;
 use crate::args_export::{ExportArgs, ExportFormatArg};
 use crate::cleanup::announce_reader;
 use crate::cmd_export::{write_cohort_scope, write_pgen_scope};
 use crate::cmd_export_arrow::export_arrow;
-use crate::cohort_scan::{CohortScope, ScopeSample, count_every_call, select_sites};
+use crate::cohort_scan::{CohortScope, ScopeSample, count_every_call, parse_region, select_sites};
 use crate::count_basis::{state_basis, warn_about_basis};
 use crate::dosage_use::warn_if_unused;
 use crate::erasure;
@@ -130,7 +130,7 @@ pub(crate) async fn open_v9_lazy_root_guarded(
 
 /// Attempts to execute a region-scoped cohort export via V9 `WMDR` + `WALP`/`WCSP` lazy hydration.
 ///
-/// Uses exact `select_sites` overlap semantics (`pos_0based < hi && pos_0based + ref_len > lo`)
+/// Uses exact `select_sites` overlap semantics (`pos_0based < hi && end_0based_excl > lo`)
 /// and hydrates every window holding a selected site's anchor (`B1`), while enforcing reader
 /// guards, shared-file consistency, and pending GDPR erasure checks (`B2`).
 pub(crate) async fn try_run_v9_lazy_region_export(
@@ -171,7 +171,7 @@ pub(crate) async fn try_run_v9_lazy_region_export(
             let parsed_regions: Vec<(ContigId, u32, u32)> = args
                 .regions
                 .iter()
-                .map(|r| parse_region_spec(r.trim(), &root_meta.contigs))
+                .map(|r| parse_region(r.trim(), &root_meta.contigs))
                 .collect::<Result<_, _>>()?;
 
             let mut needed_windows: BTreeSet<WindowId> = BTreeSet::new();
@@ -179,26 +179,25 @@ pub(crate) async fn try_run_v9_lazy_region_export(
                 let last = end.saturating_sub(1).max(start);
                 let first_w = WindowId::from_linear_pos(contig, start).0;
                 let last_w = WindowId::from_linear_pos(contig, last).0;
-                for w_idx in first_w.window_idx..=last_w.window_idx {
-                    needed_windows.insert(WindowId {
-                        contig,
-                        window_idx: w_idx,
-                    });
+                for window_idx in first_w.window_idx..=last_w.window_idx {
+                    needed_windows.insert(WindowId { contig, window_idx });
                 }
             }
 
+            let window =
+                |s: &CohortVariantSite| WindowId::from_linear_pos(s.contig, s.pos_0based).0;
             let selected_sites: Option<Vec<CohortVariantSite>> = if is_arrow {
                 root_meta.ensure_alleles_loaded()?;
                 let sites = select_sites(&root_meta, &args.regions, None)?;
-                for s in sites.iter() {
-                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
-                }
+                needed_windows.extend(sites.iter().map(window));
                 None
             } else {
                 let sites = collect_overlapping_walp_sites(&root_engine, &parsed_regions).await?;
-                for s in &sites {
-                    needed_windows.insert(WindowId::from_linear_pos(s.contig, s.pos_0based).0);
+                // Only the site index has the lengths of insertions.
+                if sites.iter().any(|s| s.alt_bases.starts_with(b"<INS")) {
+                    return Ok(None);
                 }
+                needed_windows.extend(sites.iter().map(window));
                 Some(sites)
             };
             drop(root_engine);
@@ -232,6 +231,8 @@ pub(crate) async fn try_run_v9_lazy_region_export(
         let scope = build_v9_region_scope(&engine, sites).await?;
         match args.format {
             ExportFormatArg::Vcf | ExportFormatArg::Bcf => {
+                // They only confirm the assembly.
+                let _ = meta.ensure_headers_loaded();
                 write_cohort_scope(&engine, &meta, args, &scope)?
             }
             ExportFormatArg::Pgen => write_pgen_scope(&engine, &meta, args, &scope)?,
@@ -246,7 +247,7 @@ pub(crate) async fn try_run_v9_lazy_region_export(
 }
 
 /// Queries V9 `WALP` pages on each requested contig up to region end and filters using the exact
-/// `select_sites` overlap rule (`pos_0based < hi && pos_0based + ref_len > lo`) so deletions/MNVs
+/// `select_sites` overlap rule (`pos_0based < hi && end_0based_excl > lo`) so deletions/MNVs
 /// starting before region start or in a preceding 64 kb window are never dropped (`B1`).
 async fn collect_overlapping_walp_sites(
     engine: &WarptileEngine,
@@ -265,22 +266,20 @@ async fn collect_overlapping_walp_sites(
             .query_catalog_alleles_in_region(contig, 0, max_end)
             .await?
         {
-            let len = u32::try_from(rec.ref_bases.len().max(1)).unwrap_or(u32::MAX);
-            let rec_end = rec.pos_0based.saturating_add(len);
-            let overlaps = regions
-                .iter()
-                .any(|&(c, lo, hi)| c == rec.contig && rec.pos_0based < hi && rec_end > lo);
-            if overlaps {
-                sites.push(CohortVariantSite {
-                    contig: rec.contig,
-                    pos_0based: rec.pos_0based,
-                    record_id: rec.record_id,
-                    ref_bases: rec.ref_bases,
-                    alt_bases: rec.alt_bases,
-                    allele_uid: rec.allele_uid,
-                    variant_class: rec.variant_class,
-                    svlen: None,
-                });
+            let site = CohortVariantSite {
+                contig: rec.contig,
+                pos_0based: rec.pos_0based,
+                record_id: rec.record_id,
+                ref_bases: rec.ref_bases,
+                alt_bases: rec.alt_bases,
+                allele_uid: rec.allele_uid,
+                variant_class: rec.variant_class,
+                svlen: None,
+            };
+            let (start, site_end) = (site.pos_0based, site.end_0based_excl());
+            let is_here = |&(c, lo, hi): &_| c == site.contig && start < hi && site_end > lo;
+            if regions.iter().any(is_here) {
+                sites.push(site);
             }
         }
     }
@@ -360,33 +359,4 @@ fn make_names_unique_v9(samples: &mut [ScopeSample]) {
             sample.name = format!("{}.S{}", sample.name, sample.subject.0);
         }
     }
-}
-
-/// Parses `chr`, `chr:pos`, or `chr:start-end` (1-based inclusive) into a 0-based half-open range,
-/// matching `cohort_scan::parse_region`.
-pub(crate) fn parse_region_spec(
-    text: &str,
-    contigs: &ContigRegistry,
-) -> Result<(ContigId, u32, u32), CoreError> {
-    if let Some(contig) = contigs.id_of(text) {
-        return Ok((contig, 0, u32::MAX));
-    }
-    let bad = || CoreError::Codec(format!("--regions: expected chr:start-end, got {text:?}"));
-    let (name, span) = text
-        .rsplit_once(':')
-        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {text:?}")))?;
-    let contig = contigs
-        .id_of(name)
-        .ok_or_else(|| CoreError::NotFound(format!("--regions: contig {name:?}")))?;
-    let (start, end) = span.split_once('-').unwrap_or((span, span));
-    let start: u32 = start.parse().map_err(|_| bad())?;
-    let end: u32 = if end.is_empty() {
-        u32::MAX
-    } else {
-        end.parse().map_err(|_| bad())?
-    };
-    if start == 0 || end < start {
-        return Err(bad());
-    }
-    Ok((contig, start - 1, end))
 }

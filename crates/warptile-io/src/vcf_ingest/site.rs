@@ -26,24 +26,26 @@ pub(super) struct IngestStreamState {
     finished_contigs: BTreeSet<ContigId>,
     next_line_id: i64,
     site_ordinal: u32,
-    /// `(contig, end)` of the furthest trimmed call position seen beyond its line's `POS`.
+    /// `(contig, end)` of the furthest trimmed call position or reference block seen beyond its line's
+    /// `POS`.
     shifted_end: Option<(ContigId, u32)>,
     pub(super) repeated: RepeatedAlleles,
     pub(super) open_blocks: OpenBlocks,
 }
 
 impl IngestStreamState {
-    /// Fills [`SiteContext::bridge_floor`]; call once per line in file order.
-    pub(super) fn note_call_positions(&mut self, site: &mut SiteContext) {
+    /// Fills [`SiteContext::bridge_floor`]; call once per line in file order. `block_end` is the end of
+    /// the calls of `REF`.
+    pub(super) fn note_call_positions(&mut self, site: &mut SiteContext, block_end: u32) {
         let prior = self
             .shifted_end
             .filter(|(contig, _)| *contig == site.contig)
             .map_or(0, |(_, end)| end);
         site.bridge_floor = prior;
-        if let Some(&last) = site.call_positions.last()
-            && last > site.pos_0based
-        {
-            self.shifted_end = Some((site.contig, prior.max(last.saturating_add(1))));
+        let last = site.call_positions.last();
+        let end = last.map_or(0, |last| last.saturating_add(1)).max(block_end);
+        if end > site.pos_0based.saturating_add(1) {
+            self.shifted_end = Some((site.contig, prior.max(end)));
         }
     }
 
@@ -111,8 +113,8 @@ pub(super) struct SiteContext {
     pub(super) alts: Vec<String>,
     pub(super) real_alts: Vec<String>,
     pub(super) precomputed_alts: Vec<PrecomputedAlt>,
-    /// Runs that end before this position must not be bridged: an earlier line was evidence at a
-    /// trimmed position beyond its own `POS`.
+    /// Runs that end before this position must not be bridged: an earlier line was evidence beyond its
+    /// own `POS`, at a trimmed position or as a reference block.
     pub(super) bridge_floor: u32,
     /// Ascending trimmed positions of the line's alleles: where its genotypes are evidence.
     pub(super) call_positions: Vec<u32>,

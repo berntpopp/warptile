@@ -241,19 +241,22 @@ impl WarptileEngine {
         modality: ModalitySlot,
         slot: SlotKind,
     ) -> Result<BTreeSet<WindowFact>, CoreError> {
-        let mut found = self.collect_facts_of_slots(stripe, &[(subject, modality, slot)])?;
+        let mut found = self.collect_facts_of_slots(stripe, &[(subject, modality, slot)], None)?;
         Ok(found.pop().unwrap_or_default())
     }
 
-    /// The facts of several callset slots of a stripe, in their order. Every tile is read once.
+    /// The facts of several callset slots of a stripe, in their order, in all windows or in those `within`. Every tile
+    /// is read once.
     pub(crate) fn collect_facts_of_slots(
         &self,
         stripe: SubjectStripeId,
         slots: &[(GlobalSubjectId, ModalitySlot, SlotKind)],
+        within: Option<&BTreeSet<WindowId>>,
     ) -> Result<Vec<BTreeSet<WindowFact>>, CoreError> {
         let view = self.wal.view();
         let mut windows = view.windows_of_stripe(stripe);
         windows.extend(self.partitions.compacted_windows_of_stripe(stripe));
+        windows.retain(|window| within.is_none_or(|some| some.contains(window)));
         let windows: Vec<WindowId> = windows.into_iter().collect();
         let subjects = slots.iter().map(|(subject, ..)| *subject);
         let subjects: BTreeSet<GlobalSubjectId> = subjects.collect();

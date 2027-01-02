@@ -286,8 +286,13 @@ async fn async_main() -> ExitCode {
     };
 
     // Its answer can be long and is written by the command.
-    let is_written = matches!(&cli.command, Command::Query(args)
-        if matches!(cmd_read::query_mode(args), Ok(args::QueryModeArg::Carriers)));
+    let is_written = match &cli.command {
+        Command::Query(args) => {
+            matches!(cmd_read::query_mode(args), Ok(args::QueryModeArg::Carriers))
+        }
+        Command::Sql(args) => args.out.is_none(),
+        _ => false,
+    };
 
     let record = cli.run_record.clone();
     let record = record.map(|path| RunRecord::start(path, &definition, &matches));

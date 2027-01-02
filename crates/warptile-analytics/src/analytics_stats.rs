@@ -337,4 +337,30 @@ mod tests {
         assert!(constant.slope().is_none());
         assert!(RegressionSums::default().slope().is_none());
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn mean_af_does_not_depend_on_how_windows_are_split() {
+        use crate::analytics_stats_count::types::{StatsSummary, make_stats_site};
+        let uid = warptile_core::AlleleUid::from_bytes([0; 64]).unwrap();
+        let site = make_stats_site(0, uid, b"A", b"G", String::new(), None);
+        let counts: Vec<u64> = (1..=5_000).map(|i| i * 7_919 % 6_404).collect();
+        let mean = |chunk: usize| {
+            let mut total = StatsSummary::default();
+            for part in counts.chunks(chunk) {
+                let mut acc = StatsSummary::default();
+                for &ac in part {
+                    acc.add_site(&site, ac, 6_404);
+                }
+                total.merge(&acc);
+            }
+            total.finalize();
+            total.mean_af
+        };
+        let exact = f64::from(u32::try_from(counts.iter().sum::<u64>()).unwrap()) / 6_404.0 / 5e3;
+        close(mean(5_000), exact, 1e-15);
+        for chunk in [1, 7, 64, 999] {
+            assert_eq!(mean(chunk).to_bits(), mean(5_000).to_bits(), "{chunk}");
+        }
+    }
 }

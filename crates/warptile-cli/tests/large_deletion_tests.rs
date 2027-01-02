@@ -102,6 +102,31 @@ fn regions_find_deletions_that_start_far_before() {
 }
 
 #[test]
+fn exports_of_a_region_have_events_that_start_far_before() {
+    let store = store(0);
+    let genome = store.write("genome.fa", &format!(">chr1\n{}\n", "C".repeat(2_000)));
+    let region = ["--regions", "chr1:350000-351000"];
+    // A `V9` store reads the sites of a region in another way.
+    for version in ["v8", "v9"] {
+        if version == "v9" {
+            store.run("migrate", &["--to-v9"]);
+        }
+        for format in ["vcf", "bcf", "parquet", "pgen", "vcz", "vrs"] {
+            let out = store.path(&format!("{version}.{format}"));
+            let mut args = vec!["--format", format, "--output", &out];
+            args.extend(region);
+            if format == "vrs" {
+                args.extend(["--reference", &genome]);
+            }
+            let status = store.run("export", &args);
+            let count = ["records", "variants", "rows", "sites", "alleles"];
+            let count = count.iter().find_map(|key| status[*key].as_u64());
+            assert_eq!(count, Some(3), "{version} {format}: {status}");
+        }
+    }
+}
+
+#[test]
 fn events_at_one_position_stay_apart_in_the_meta_analysis() {
     let mut inputs = Vec::new();
     let stores = [store(0), store(100)];

@@ -611,3 +611,24 @@ fn gvcf_versions(profile: &[&str]) {
     run("both", "callsets", &["--use", "1"]);
     assert_eq!(answers("both"), want[0]);
 }
+
+/// A capsule does not say that it is from a CNV caller; the catalog does.
+#[test]
+fn a_cnv_callset_that_was_set_aside_can_become_current_again() {
+    let snv = common::one_site_vcf("ann", 99);
+    let wgs = ["--modality", "hifi-wgs"];
+    for profile in ["locus-bcf", "clinical-dual", "biobank-dual"] {
+        let store = store_with(
+            &["--plaintext"],
+            &[&["--profile", profile], &wgs[..]].concat(),
+            &snv,
+        );
+        let cnv = store.write("cnv.vcf", &common::one_site_vcf("ann", 700));
+        let args = ["--input", &cnv, "--subject-id", "1", "--modality", "sv-rd"];
+        store.run("ingest", &args);
+        let before = answers(&store);
+        store.run("callsets", &["--set-aside", "2"]);
+        store.run("callsets", &["--use", "2"]);
+        assert_eq!(answers(&store), before, "{profile}");
+    }
+}

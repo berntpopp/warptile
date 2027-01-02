@@ -427,6 +427,8 @@ impl Trait {
                 firth_p_threshold,
             ) {
                 finish(test, &estimate);
+            } else if self.varies(&self.null, &coded) {
+                counts.test = CaseControlTest::Failed;
             }
             return (result, counts);
         }
@@ -509,7 +511,15 @@ impl Trait {
         }
         if let Some((test, estimate)) = self.test(null, coded, effort, projection) {
             apply(test, &estimate);
+        } else if self.varies(null, coded) {
+            counts.test = CaseControlTest::Failed;
         }
+    }
+
+    /// Whether there is something to test: the covariates do not explain the dosage.
+    fn varies(&self, null: &Null, dosage: &Coded<'_>) -> bool {
+        let found = null.project(&dosage.others, &self.rows);
+        found.is_some_and(|found| found.variance().is_some())
     }
 
     /// 3-tier Score (`|Z| <= 2`) -> partial-CGF `SPA` (`P_SPA >= firth_p_threshold`) -> exact

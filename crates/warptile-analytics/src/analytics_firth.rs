@@ -14,6 +14,8 @@ use crate::analytics_linalg::{
 use crate::analytics_null::Null;
 
 const MAX_ITERATIONS: usize = 100;
+/// Most maxima are found earlier, and faster without [learning](Precise::learns_from).
+const LEARNS_FROM: usize = 10;
 /// Largest change of a coefficient in one iteration of Firth's method.
 const MAX_STEP: f64 = 5.0;
 
@@ -94,8 +96,9 @@ pub(crate) struct Precise {
     left: f64,
     /// Largest error of the value from rounding, relative to it. A smaller fall is none.
     rounding: f64,
-    /// Whether the curvature is corrected by how the gradient changed along earlier steps.
-    learns: bool,
+    /// From which iteration on the curvature is corrected by how the gradient changed along earlier steps.
+    /// Without this, the steps get tiny if all cases and hardly any control have the allele.
+    learns_from: usize,
 }
 
 impl Precise {
@@ -104,7 +107,7 @@ impl Precise {
     pub(crate) const fn near(self) -> Self {
         Self {
             rounding: 1e-8,
-            learns: true,
+            learns_from: 0,
             ..self
         }
     }
@@ -118,14 +121,14 @@ pub(crate) const VALUE: Precise = Precise {
     gain: 1e-7,
     left: 1e-11,
     rounding: 1e-10,
-    learns: false,
+    learns_from: LEARNS_FROM,
 };
 /// The coefficients are needed, too.
 pub(crate) const COEFFICIENTS: Precise = Precise {
     gain: 1e-10,
     left: 1e-14,
     rounding: 1e-10,
-    learns: false,
+    learns_from: LEARNS_FROM,
 };
 
 /// Visited subjects of a [`Penalised`] likelihood.
@@ -238,7 +241,7 @@ pub(crate) fn climb(
 ) -> Option<Slope> {
     let mut before = f64::INFINITY;
     let mut learned = Learned::default();
-    for _ in 0..MAX_ITERATIONS {
+    for nth in 0..MAX_ITERATIONS {
         // The factor of the leading part of a matrix is the leading part of its factor.
         let lower = now.lower.get(..free)?;
         let gradient = now.gradient.get(..free)?;
@@ -294,7 +297,7 @@ pub(crate) fn climb(
             next = at(change);
         }
         let next = next?;
-        if precise.learns {
+        if nth >= precise.learns_from {
             learned.add(step, now.gradient.get(..free)?, &next.gradient);
         }
         now = next;
@@ -414,6 +417,18 @@ impl Penalised {
         let now = at(&change)?;
         climb(at, self.width, &mut change, now, COEFFICIENTS)?;
         Some(change)
+    }
+
+    /// Likelihood ratio statistic of all coefficients behind the first `covariates`, together.
+    pub(crate) fn likelihood_ratio(&self, covariates: usize) -> Option<f64> {
+        let visited = self.visited();
+        let at = |change: &[f64]| self.at(&visited, change);
+        let mut change = vec![0.0; self.width];
+        let now = at(&change)?;
+        let without = climb(at, covariates, &mut change, now, VALUE)?;
+        let value = without.value;
+        let with = climb(at, self.width, &mut change, without, VALUE)?;
+        Some((2.0 * (with.value - value)).max(0.0))
     }
 
     /// Estimate and signed root of the likelihood ratio statistic. `starts` are changes of the

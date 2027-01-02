@@ -465,7 +465,7 @@ fn attributes(contents: &Contents<'_>) -> Vec<Section> {
     let mut fields: Vec<Field> = names.into_iter().map(|n| attribute(n, samples)).collect();
     if samples.values().any(|s| s.attribute(SEX).is_some()) {
         let mut sex = attribute(SEX, samples);
-        "1 for XY, 2 for XX".clone_into(&mut sex.meaning);
+        "1 (or M, male) for XY, 2 (or F, female) for XX".clone_into(&mut sex.meaning);
         fields.push(sex);
     }
     some_section(Section {

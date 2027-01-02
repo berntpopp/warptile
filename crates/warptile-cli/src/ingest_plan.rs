@@ -8,7 +8,7 @@ use warptile_core::{
     CallsetDomain, CallsetId, CoreError, GlobalSubjectId, ModalitySlot, PartitionKind,
     SexKaryotype, StorageProfile,
 };
-use warptile_io::{is_stdin_path, sample_count};
+use warptile_io::sample_count;
 
 use crate::args::IngestArgs;
 use crate::dosage_layer::Person;
@@ -460,9 +460,6 @@ pub(crate) fn takes_all_at_once(
     profile: StorageProfile,
 ) -> Result<bool, CoreError> {
     let input = args.input_path()?;
-    if is_stdin_path(input) || input.to_str().is_some_and(warptile_io::is_remote_input_uri) {
-        return Ok(args.bulk_load);
-    }
     if args.bulk_load || !profile.is_locus_only() {
         return Ok(args.bulk_load);
     }
@@ -481,6 +478,18 @@ pub(crate) fn with_callsets(
         report.insert("callsets".to_owned(), planned.iter().map(callset).collect());
     }
     report
+}
+
+/// Warns if symbolic alleles of `file` end before they start.
+pub(crate) fn warn_about_reversed_ends(file: &std::path::Path, notes: &warptile_io::IngestNotes) {
+    let lines = notes.take_reversed_ends();
+    if let Some((unit, first)) = lines.first() {
+        eprintln!(
+            "warning: {}: {} symbolic alleles have END before POS, the first in {unit} {first}; their length is taken from SVLEN or REF instead",
+            file.display(),
+            lines.len()
+        );
+    }
 }
 
 #[cfg(test)]

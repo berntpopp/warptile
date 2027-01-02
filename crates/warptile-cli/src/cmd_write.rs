@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::json;
 use tracing::info;
 use warptile_capsule::{CapsuleMode, FileEnvelopeKeyring};
-use warptile_catalog::{CallsetStatus, CompactionOptions, EngineConfig, WarptileEngine};
+use warptile_catalog::{
+    CallsetStatus, CompactionOptions, EngineConfig, PlannedChange, WarptileEngine,
+};
 use warptile_core::{
     CallsetId, CatalogEpochId, CoreError, EnvelopeCryptor, GlobalSubjectId, ModalitySlot,
     PartitionKind, SexKaryotype, StorageProfile, SubjectStripeId,
@@ -33,7 +35,8 @@ use crate::store_open::{
     open_store_for_write, open_store_for_write_mode, require_store, settle_coord_system,
 };
 pub use crate::store_open::{open_store_for_query, open_store_for_read};
-use crate::versions::{CapsuleSource, CarriedSites};
+use crate::store_prune::is_set_aside;
+use crate::versions::{CapsuleSource, CarriedSites, plan_retire};
 
 /// Executes `warptile init`.
 ///
@@ -129,11 +132,61 @@ pub async fn run_ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreErro
     changing(&args.access, Box::pin(ingest(args))).await
 }
 
+/// Refuses options that the import of `format` would silently ignore.
+fn check_format_options(args: &IngestArgs, format: IngestFormatArg) -> Result<(), CoreError> {
+    let options = [
+        (
+            "--sample-file",
+            args.sample_file.is_some(),
+            IngestFormatArg::Bgen,
+        ),
+        (
+            "--bgen-alleles",
+            args.bgen_alleles.is_some(),
+            IngestFormatArg::Bgen,
+        ),
+        ("--rgfa", args.rgfa.is_some(), IngestFormatArg::Gaf),
+        (
+            "--reference-sample",
+            args.reference_sample.is_some(),
+            IngestFormatArg::Rgfa,
+        ),
+        ("--fasta", args.paf.fasta.is_some(), IngestFormatArg::Paf),
+        (
+            "--ref-fasta",
+            args.paf.ref_fasta.is_some(),
+            IngestFormatArg::Paf,
+        ),
+        (
+            "--haplotype",
+            args.paf.haplotype.is_some(),
+            IngestFormatArg::Paf,
+        ),
+        (
+            "--flagger-bed",
+            args.paf.flagger_bed.is_some(),
+            IngestFormatArg::Paf,
+        ),
+    ];
+    match options
+        .iter()
+        .find(|(_, given, of)| *given && *of != format)
+    {
+        Some((option, _, of)) => Err(CoreError::Codec(format!(
+            "{option} applies to {} input only",
+            format!("{of:?}").to_uppercase()
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
+    let first = args.input.first();
+    let format = first.map_or(args.format, |p| resolve_ingest_format(args.format, p));
+    check_format_options(args, format)?;
     if args.input_list.is_some() || args.input.len() > 1 {
         return Box::pin(crate::cmd_ingest_multi::ingest_vcf_list(args)).await;
     }
-    let input_path = args.input_path()?;
     let profile_override = args.profile.map(StorageProfile::from);
     let mode = WriteMode {
         bulk_load: args.bulk_load,
@@ -143,7 +196,6 @@ async fn ingest(args: &IngestArgs) -> Result<serde_json::Value, CoreError> {
         open_store_for_write_mode(&args.access, mode, profile_override).await?;
     let storage_profile = settle_ingest_profile(&mut engine, &args.access.store, profile_override)?;
     meta.site_lists().remove_interrupted(&engine)?;
-    let format = resolve_ingest_format(args.format, input_path);
     if args.keep_current || args.make_current {
         if format == IngestFormatArg::Paf {
             return Err(CoreError::Codec(
@@ -242,7 +294,15 @@ pub async fn run_delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreErro
         ));
     }
     require_store(&args.access).await?;
-    changing(&args.access, Box::pin(delete(args))).await
+    let report = changing(&args.access, Box::pin(delete(args))).await?;
+    if report.get("others_may_show_positions") == Some(&json!(true)) {
+        eprintln!(
+            "note: the person may have been imported from a file with other people, whose calls still \
+             show positions, and in some stores alleles, that only the erased person had; to remove \
+             these too, see \"Files with several people\" in docs/cli-guide.md"
+        );
+    }
+    Ok(report)
 }
 
 async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
@@ -303,7 +363,17 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         }
     }
     drop(capsules);
+    let others_may_show = shred.map(|s| shares_file_with_others(&engine, &meta, s));
     erasure.sites = sites.into_sorted();
+    let is_current = |id: &CallsetId| {
+        engine
+            .callset(*id)
+            .is_some_and(|c| c.status == CallsetStatus::Active)
+    };
+    let retired = match args.callset_id.map(CallsetId).filter(is_current) {
+        Some(id) => plan_retire(&engine, &meta, id, false).await?,
+        None => None,
+    };
     engine.partitions().callsets.ensure_read()?;
     erasure.save(&state_root)?;
 
@@ -316,7 +386,7 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         )
     };
     let before = removal_state(&engine);
-    let removed = remove_from_engine(&mut engine, &mut meta, args, &erasure).await;
+    let removed = remove_from_engine(&mut engine, &mut meta, args, retired, &erasure).await;
     if removed.is_err() && removal_state(&engine) == before {
         // The engine refused before it removed anything. After any later error the removal may be in
         // the log or in a manifest, so the record stays.
@@ -336,9 +406,30 @@ async fn delete(args: &DeleteArgs) -> Result<serde_json::Value, CoreError> {
         "shredded_subject_id": args.shred_subject,
         "newly_shredded": newly_shredded,
         "pruned_alleles": pruned_alleles,
+        "others_may_show_positions": others_may_show,
         "gc_deleted_objects": gc_deleted_objects,
         "committed_seq": engine.current_snapshot().seq.0,
     }))
+}
+
+/// Whether a callset of `subject` came from a file with other people whose callsets are still stored, or
+/// that cannot be told, for example because its record went with an earlier deletion.
+fn shares_file_with_others(
+    engine: &WarptileEngine,
+    meta: &StoreMeta,
+    subject: GlobalSubjectId,
+) -> bool {
+    let own = engine.callsets_for_subject(subject);
+    let is_other = |id| {
+        engine.callset(id).is_some_and(|c| {
+            c.subject != subject
+                && (c.status == CallsetStatus::Active
+                    || is_set_aside(c.status, c.location.is_some()))
+        })
+    };
+    // A store whose record of imports is damaged must still be able to erase a person.
+    let shared = meta.import_log().share_file(&own, is_other);
+    shared.unwrap_or(true)
 }
 
 async fn add_deleted_named(
@@ -379,11 +470,14 @@ async fn remove_from_engine(
     engine: &mut WarptileEngine,
     meta: &mut StoreMeta,
     args: &DeleteArgs,
+    retired: Option<PlannedChange>,
     erasure: &PendingErasure,
 ) -> Result<(bool, u64), CoreError> {
     let mut purged_objects = 0;
     if let Some(callset) = erasure.purge {
         purged_objects = engine.purge_callset(callset).await?;
+    } else if let Some(change) = retired {
+        engine.change_callsets(vec![change]).await?;
     } else if let Some(cid) = args.callset_id {
         engine.delete_callset(CallsetId(cid))?;
     }

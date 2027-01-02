@@ -385,7 +385,7 @@ fn finish(
 
 /// Turns the `shared` stars of everybody with a no-call among `facts` into `facts`, because they may
 /// have to be cut.
-fn take_stars_of_no_calls(
+pub(crate) fn take_stars_of_no_calls(
     stripe: SubjectStripeId,
     shared: &mut Vec<SharedFact>,
     facts: &mut Vec<Fact>,

@@ -7,6 +7,9 @@
 //!
 //! Commit `0857bac` wrote `fixtures/store_0857bac.json` in the same way from [`FOUR_WINDOWS`]. It is
 //! the last one that made files for each window.
+//!
+//! Commit `b2462c4` (version 0.6.2) wrote `fixtures/store_b2462c4*.json` with `ingest --subject-id 1
+//! --callset-id 1` from [`COPY_NUMBERS`], in `clinical-dual` and `locus-bcf`.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
@@ -123,7 +126,7 @@ fn data_added_to_an_old_store_does_not_hide_the_old_data() {
     }
     let (status, data, policy) = run(&store, "query", &SUMMARY);
     assert_eq!((data, policy), (0, 1), "{status}");
-    assert_eq!(status["ingest_rules_version"], 1);
+    assert_eq!(status["ingest_rules_version"], 3);
 }
 
 #[test]
@@ -140,7 +143,7 @@ fn a_new_store_does_not_warn() {
     let (status, data, policy) = run(&store, "query", &SUMMARY);
     assert_eq!((data, policy), (0, 0));
     assert_eq!(status["total_an"], 4);
-    assert_eq!(status["ingest_rules_version"], 1);
+    assert_eq!(status["ingest_rules_version"], 3);
     assert_eq!(status["policy"]["min_gq"], 0);
 }
 
@@ -295,4 +298,58 @@ fn a_store_with_files_per_window_gets_packed_objects() {
         (names(".wtl"), names(".wtl.col"), names(".wsum")),
         (0, 0, 0)
     );
+}
+
+/// The no-call of alice became `0/1` in version 0.6.2.
+const COPY_NUMBERS: &str = include_str!("fixtures/store_b2462c4.vcf");
+
+fn genotypes(store: &Store) -> Vec<String> {
+    let out = store.path("out.vcf");
+    store.run("export", &["--format", "vcf", "--output", &out]);
+    let text = fs::read_to_string(&out).unwrap();
+    let rows = text.lines().filter(|l| !l.starts_with('#'));
+    let gt = |field: &str| field.split(':').next().unwrap().to_owned();
+    rows.map(|l| l.split('\t').skip(9).map(gt).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// What the warning and the changelog advise works, also if it is interrupted.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "requires debug crash/test-limit hooks (#42)"
+)]
+fn the_same_file_with_make_current_repairs_genotypes_of_older_rules() {
+    for fixture in [
+        include_str!("fixtures/store_b2462c4.json"),
+        include_str!("fixtures/store_b2462c4_locus_bcf.json"),
+    ] {
+        let store = store_of(fixture);
+        let warnings = |store: &Store| {
+            let out = store.output("query", &SUMMARY);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            stderr
+                .matches("ingest each VCF or BCF file again with --make-current")
+                .count()
+        };
+        assert_eq!(genotypes(&store), ["0/1 0/1", "0/1 0/0"]);
+        assert_eq!(warnings(&store), 1);
+        for point in 1.. {
+            let copy = store.duplicate();
+            let vcf = copy.write("cn.vcf", COPY_NUMBERS);
+            let again = ["--input", vcf.as_str(), "--make-current"];
+            let finished = !copy.crash("ingest", &again, point);
+            copy.run("ingest", &again);
+            assert_eq!(genotypes(&copy), ["./. 0/1", "0/1 0/0"], "point {point}");
+            assert_eq!(warnings(&copy), 0, "point {point}");
+            if finished {
+                let status = copy.run("ingest", &again);
+                assert_eq!(status["status"], "unchanged");
+                // The former callsets can still become current, with their genotypes.
+                copy.run("callsets", &["--use", "1"]);
+                assert_eq!(genotypes(&copy), ["0/1 0/1", "0/1 0/0"]);
+                break;
+            }
+        }
+    }
 }

@@ -21,6 +21,7 @@ and        = not { "and" not }
 not        = [ "not" ] primary
 primary    = "(" expr ")" | call | comparison | definition
 comparison = operand op value | value op FIELD op value | FIELD [ "not" ] "in" list
+           | operand op operand
 op         = "==" | "!=" | "<" | "<=" | ">" | ">="
 list       = "(" value { "," value } ")" | "@" FILE
 value      = NUMBER | WORD | STRING
@@ -29,6 +30,7 @@ call       = "missing(" FIELD ")" | "rare(" FIELD "," NUMBER ")"
            | ( "any" | "all" | "none" ) "(" samples ")"
 operand    = FIELD | ( "count" | "frac" ) "(" samples ")"
            | ( "ac" | "an" | "af" | "hwe" | "callrate" ) "(" group [ "," TECHNOLOGY ] ")"
+           | "abs(" operand "-" operand ")"
 samples    = group "," genotype [ "," TECHNOLOGY ]
 group      = WORD | STRING | comparison on an attribute of the sample table
 genotype   = expression over the genotype fields below, of which all but gq and depth are
@@ -48,6 +50,7 @@ genotype   = expression over the genotype fields below, of which all but gq and 
   The bases of an allele are those of `REF`; a symbolic one such as `<DEL>` has all up to its `END`.
   Chromosomes that the store does not have give a warning, and an error if it has none of them.
 - `#` begins a comment that ends with the line.
+- The minus of `abs(qs - np)` needs spaces, as a word can have a `-`.
 - Parentheses can be nested 64 deep, and an expression can have 10,000 conditions with its definitions
   filled in.
 
@@ -61,6 +64,7 @@ genotype   = expression over the genotype fields below, of which all but gq and 
 | `ac`, `an`, `af` | number | over all samples of the store; `af` is missing if `an` is 0 |
 | `carriers`, `hets`, `homs` | number | samples with the allele, with one of two copies, with only this allele |
 | `hwe` | number | mid-p value of the Hardy-Weinberg test, rounded to 12 digits |
+| `cn`, `qs`, `np`, `pe`, `sr` | number | of the call of a structural variant, from `FORMAT`: copy number, quality, number of points, and reads of pairs (`PE`, or else `PR`) and split reads; see [below](#one-carrier-at-a-time) |
 | `gene`, `gene_id` | text | symbol and stable identifier |
 | `impact` | `MODIFIER` < `LOW` < `MODERATE` < `HIGH` | |
 | `lof` | `LC` < `HC` | LOFTEE; missing without a confidence. An annotation without any can only be asked `missing(lof)` |
@@ -89,6 +93,15 @@ the genes for which it held. An allele without genes is evaluated once with thes
 This also holds for the numeric fields: `gene == PKHD1 and REVEL >= 0.5` looks at the score for `PKHD1` only.
 A number or text that the annotation states for the allele as such, such as `CLNSIG` of ClinVar's `INFO`, holds for
 each gene and also for an allele without genes; see `wann-layer-v1.md`.
+
+## One carrier at a time
+
+`cn`, `qs`, `np`, `pe` and `sr` differ between the carriers of an allele. The expression is evaluated for each
+carrier with the metrics of that carrier alone, and an allele is selected if it holds for any of them. So
+`np >= 5 and (qs >= 200 or cn == 0)` never joins the `np` of one carrier with the `qs` of another,
+`not (np < 5)` asks for a carrier with at least 5, and `missing(qs)` for one without `QS` but with another of these
+metrics. Carriers with none of the five are not evaluated, unless this holds for all carriers of the allele: then the
+expression is evaluated once with these fields missing.
 
 ## Missing values
 
@@ -122,6 +135,8 @@ only the commands that use it stop.
 
 A number without quotes equals an attribute however it is written, so that `batch == 3` finds `3.0`, while
 `batch == "3"` finds only this text. A sample without a value is in neither `batch == 3` nor `batch != 3`.
+The attribute `sex` is `1` for XY and `2` for XX; `M`, `male`, `F` and `female` in any case mean the same
+(`sex == F`). It is missing for other karyotypes.
 
 | Genotype field | Meaning |
 |---|---|

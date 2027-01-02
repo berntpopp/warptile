@@ -4,6 +4,7 @@
 //! kept phase give unphased genotypes in ascending order. Haploid calls (`1`) and half-calls (`./1`)
 //! are written as they were called, see [`call_width`]; an uncalled subject is missing (`./.`), never `0/0`.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use rayon::prelude::*;
@@ -42,13 +43,21 @@ pub struct CohortSample {
 
 /// Header-level settings of a cohort export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings of an export"
+)]
 pub struct CohortVcfOptions {
     /// Byte format.
     pub format: CohortVcfFormat,
     /// Write `FORMAT` columns; otherwise one summary row per allele without samples.
     pub genotypes: bool,
+    /// Write every allele as a record of its own, instead of joining those that share `POS` and `REF`.
+    pub split_alleles: bool,
     /// Write `FORMAT/GQ` for carriers (`false` when the store has no genotype qualities).
     pub quality: bool,
+    /// Write the contig lengths of the assembly; only if the data are known to be of that one.
+    pub contig_lengths: bool,
 }
 
 /// Allele counts of one output record.
@@ -82,6 +91,8 @@ pub(super) struct Record<'a> {
     pub(super) ref_bases: &'a [u8],
     pub(super) alts: Vec<&'a [u8]>,
     pub(super) end: Option<u32>,
+    /// Length of the symbolic allele.
+    pub(super) svlen: Option<u32>,
     pub(super) counts: Counts,
     pub(super) calls: Option<Calls>,
 }
@@ -133,15 +144,24 @@ impl<W: Write> CohortVcfWriter<W> {
         options: CohortVcfOptions,
         par: ParIntervals,
     ) -> Result<Self, CoreError> {
-        let mut used: Vec<ContigId> = sites.iter().map(|s| s.contig).collect();
-        used.sort_unstable();
-        used.dedup();
-        let used: Vec<(ContigId, String, ContigPloidyKind)> = used
-            .into_iter()
-            .map(|id| (id, contigs.name_or_fallback(id), contigs.ploidy_kind(id)))
+        let mut ends: BTreeMap<ContigId, u32> = BTreeMap::new();
+        for site in sites {
+            let end = ends.entry(site.contig).or_default();
+            *end = site_end(site).max(*end);
+        }
+        let used: Vec<(ContigId, String, ContigPloidyKind)> = ends
+            .keys()
+            .map(|&id| (id, contigs.name_or_fallback(id), contigs.ploidy_kind(id)))
             .collect();
-        let names = used.iter().map(|(_, name, _)| name.as_str());
-        let header = header_text(names, &samples, options);
+        // A site beyond the end shows that the store holds another assembly than it says.
+        let length = |id: ContigId| {
+            let length = par.contig_length(id).filter(|_| options.contig_lengths);
+            length.filter(|length| ends.get(&id).is_some_and(|end| end <= length))
+        };
+        let named = used
+            .iter()
+            .map(|(id, name, _)| (name.as_str(), length(*id)));
+        let header = header_text(named, &samples, options);
         let mut sink = Output::new(writer, options.format);
         if options.format == CohortVcfFormat::Bcf {
             let len = u32::try_from(header.len().saturating_add(1)).map_err(|_| {
@@ -192,7 +212,8 @@ impl<W: Write> CohortVcfWriter<W> {
 
     /// Writes consecutive sites with their genotype rows (`rows[i][column]` for `sites[i]`).
     ///
-    /// With genotypes enabled, sites sharing `(contig, POS, REF)` become one multi-allelic record,
+    /// With genotypes enabled and alleles not split, sites sharing `(contig, POS, REF)` become one
+    /// multi-allelic record,
     /// so a caller must not split such a run over two calls.
     ///
     /// # Errors
@@ -300,7 +321,7 @@ impl Layout {
         sites: &[CohortVariantSite],
         rows: &[Vec<GenotypeCell>],
     ) -> Result<Vec<(usize, EncodedRecords)>, CoreError> {
-        let groups = if self.options.genotypes {
+        let groups = if self.options.genotypes && !self.options.split_alleles {
             group_sites(sites)
         } else {
             (0..sites.len()).map(|i| vec![i]).collect()
@@ -485,6 +506,7 @@ impl Layout {
             ref_bases: &first.ref_bases,
             alts,
             end: symbolic_end(first),
+            svlen: symbolic_length(first),
             counts,
             calls,
         })
@@ -493,6 +515,6 @@ impl Layout {
 
 #[path = "cohort_layout.rs"]
 mod layout;
-pub(super) use layout::write_err;
 pub use layout::{call_width, site_batches};
 use layout::{group_sites, joint_phase, pad_calls, site_end, symbolic_end};
+pub(super) use layout::{symbolic_length, write_err};

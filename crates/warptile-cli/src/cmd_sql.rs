@@ -4,13 +4,15 @@
 //! - Opens stores through `open_store_for_query` (reader locks, remote shared-state sync,
 //!   and pending GDPR erasure checks, `H11`).
 //! - Preloads legacy `.wmeta` metadata once per session on pre-V9 stores (`H10`).
-//! - Streams batches lazily via `execute_sql_stream` directly into Parquet, Arrow IPC, and TSV
-//!   `--out` writers without buffering the full query output in RAM (`M-8`).
+//! - Streams batches lazily via `execute_sql_stream` directly into the writers of all formats, also
+//!   on standard output, without buffering the full query output in RAM (`M-8`).
 
 #[cfg(feature = "sql")]
 use std::collections::BTreeMap;
 #[cfg(feature = "sql")]
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
+#[cfg(feature = "sql")]
+use std::path::Path;
 #[cfg(feature = "sql")]
 use std::sync::Arc;
 #[cfg(feature = "sql")]
@@ -155,78 +157,85 @@ pub async fn run_sql(args: &SqlArgs) -> Result<Value, CoreError> {
             });
             Ok(finish(status, started, (0, 0)))
         }
-        SqlFormatArg::Tsv => {
-            let header = warptile_sql::format_tsv_header(&schema);
-            if let Some(out_path) = &args.out {
-                let mut out = OutputFile::create(out_path)?;
-                out.write_all(header.as_bytes()).map_err(|e| {
-                    CoreError::Storage(format!("write {}: {e}", out_path.display()))
-                })?;
-                let mut total_rows = 0_usize;
-                let mut buf = String::new();
-                while let Some(batch) = stream.next_batch().await {
-                    let batch = batch?;
-                    total_rows = total_rows.saturating_add(batch.num_rows());
-                    buf.clear();
-                    warptile_sql::append_batch_tsv_rows(&batch, &mut buf)?;
-                    out.write_all(buf.as_bytes()).map_err(|e| {
-                        CoreError::Storage(format!("write {}: {e}", out_path.display()))
-                    })?;
-                }
-                out.commit()?;
-                let status = json!({
-                    "status": "ok",
-                    "format": "tsv",
-                    "rows": total_rows,
-                    "out": out_path.display().to_string(),
-                    "pushdown": session.metrics(),
-                });
-                Ok(finish(status, started, (0, 0)))
-            } else {
-                let mut out = header;
-                while let Some(batch) = stream.next_batch().await {
-                    let batch = batch?;
-                    warptile_sql::append_batch_tsv_rows(&batch, &mut out)?;
-                }
-                Ok(Value::String(out))
-            }
-        }
-        SqlFormatArg::Json => {
-            let mut rows = Vec::new();
-            let mut total_rows = 0_usize;
-            while let Some(batch) = stream.next_batch().await {
-                let batch = batch?;
-                total_rows = total_rows.saturating_add(batch.num_rows());
-                rows.extend(warptile_sql::format_batches_json(&[batch])?);
-            }
-            let result = json!({
+        SqlFormatArg::Tsv | SqlFormatArg::Json => {
+            let (format, rows) = write_text(args, &mut stream, || json!(session.metrics())).await?;
+            let status = json!({
                 "status": "ok",
-                "format": "json",
-                "row_count": total_rows,
+                "format": format,
                 "rows": rows,
+                "out": args.out.as_ref().map(|path| path.display().to_string()),
                 "pushdown": session.metrics(),
             });
-            if let Some(out_path) = &args.out {
-                let text = serde_json::to_string_pretty(&result)
-                    .map_err(|e| CoreError::Codec(format!("encode SQL JSON: {e}")))?;
-                let mut out = OutputFile::create(out_path)?;
-                out.write_all(text.as_bytes()).map_err(|e| {
-                    CoreError::Storage(format!("write {}: {e}", out_path.display()))
-                })?;
-                out.commit()?;
-                let status = json!({
-                    "status": "ok",
-                    "format": "json",
-                    "rows": total_rows,
-                    "out": out_path.display().to_string(),
-                    "pushdown": session.metrics(),
-                });
-                Ok(finish(status, started, (0, 0)))
-            } else {
-                Ok(finish(result, started, (0, 0)))
+            Ok(finish(status, started, (0, 0)))
+        }
+    }
+}
+
+/// Writes the rows as `TSV` or `JSON` while they arrive, to `--out` or to standard output. Returns
+/// the format and the number of rows.
+#[cfg(feature = "sql")]
+async fn write_text(
+    args: &SqlArgs,
+    stream: &mut warptile_sql::SqlBatchStream,
+    pushdown: impl Fn() -> Value,
+) -> Result<(&'static str, usize), CoreError> {
+    let is_json = args.format == SqlFormatArg::Json;
+    let format = if is_json { "json" } else { "tsv" };
+    let path = args.out.as_deref().unwrap_or_else(|| Path::new("-"));
+    let mut out = OutputFile::create(path)?;
+    let mut total_rows = 0_usize;
+    let mut text = if is_json {
+        "{\n  \"rows\": [".to_owned()
+    } else {
+        warptile_sql::format_tsv_header(&stream.schema())
+    };
+    let mut is_done = false;
+    loop {
+        let mut written = out.write_all(text.as_bytes());
+        if is_done {
+            written = written.and_then(|()| out.flush());
+        }
+        match written {
+            // A reader of standard output that stops early, such as `head`, is no error.
+            Err(e) if args.out.is_none() && e.kind() == ErrorKind::BrokenPipe => break,
+            written => written.map_err(|e| CoreError::Storage(format!("write {e}")))?,
+        }
+        if is_done {
+            out.commit()?;
+            break;
+        }
+        text.clear();
+        match stream.next_batch().await.transpose()? {
+            Some(batch) if is_json => {
+                for row in warptile_sql::format_batches_json(&[batch])? {
+                    text.push_str(if total_rows == 0 { "\n    " } else { ",\n    " });
+                    text.push_str(&row.to_string());
+                    total_rows = total_rows.saturating_add(1);
+                }
+            }
+            Some(batch) => {
+                total_rows = total_rows.saturating_add(batch.num_rows());
+                warptile_sql::append_batch_tsv_rows(&batch, &mut text)?;
+            }
+            None => {
+                is_done = true;
+                if is_json {
+                    let end = json!({
+                        "status": "ok",
+                        "format": format,
+                        "row_count": total_rows,
+                        "pushdown": pushdown(),
+                    });
+                    let end = serde_json::to_string_pretty(&end)
+                        .map_err(|e| CoreError::Codec(format!("encode SQL JSON: {e}")))?;
+                    text.push_str("\n  ],");
+                    text.push_str(end.trim_start_matches('{'));
+                    text.push('\n');
+                }
             }
         }
     }
+    Ok((format, total_rows))
 }
 
 /// Fallback when compiled with `--no-default-features` (without `sql`).

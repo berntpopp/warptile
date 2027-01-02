@@ -59,7 +59,8 @@ impl AlleleCalls {
         let (mut exact, mut zero_gq) = (Vec::new(), Vec::new());
         for c in calls.iter().filter(|_| !skip_aux) {
             let inexact = dequantize_gq(quantize_gq(c.gq)) != c.gq || c.hom != stored_hom(c);
-            if is_common || inexact {
+            // The plane of a common allele has no `GQ`, which reads as 0, none.
+            if inexact || (is_common && c.gq != 0) {
                 exact.push((local(c), c.gq, c.hom));
             }
             if c.zero_gq {

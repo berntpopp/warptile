@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
-use warptile_core::{AlleleUid, AlleleUidHashMap, ContigId, GlobalSubjectId};
+use warptile_core::{AlleleUid, AlleleUidHashMap, CallsetId, ContigId};
 
 use super::bulk::ParsedLine;
 use super::cells::Cells;
@@ -42,8 +42,8 @@ impl SvFormatMetrics {
 pub struct SvCallMetric {
     /// Canonical allele identifier.
     pub allele_uid: AlleleUid,
-    /// Carrier subject identifier.
-    pub subject: GlobalSubjectId,
+    /// Callset of the carrier, as numbered by the options of the ingest.
+    pub callset: CallsetId,
     /// Parsed SV `FORMAT` metrics for this carrier call.
     pub metrics: SvFormatMetrics,
 }
@@ -57,9 +57,12 @@ pub struct IngestNotes {
     unaligned_lines: AtomicU64,
     data_lines: AtomicU64,
     called_genotypes: AtomicU64,
+    called_from_cn: AtomicU64,
     gvcf_non_ref_lines: AtomicU64,
     uncalled_with_evidence: AtomicU64,
     sv_metrics: Mutex<Vec<SvCallMetric>>,
+    /// Unit and number of each line with a symbolic allele whose `END` is before `POS`.
+    reversed_ends: Mutex<Vec<(&'static str, u64)>>,
 }
 
 impl IngestNotes {
@@ -99,6 +102,12 @@ impl IngestNotes {
     #[must_use]
     pub fn called_genotypes(&self) -> u64 {
         self.called_genotypes.load(Ordering::Relaxed)
+    }
+
+    /// No-calls of `<DEL>` and `<DUP>` that got a genotype from `FORMAT/CN`.
+    #[must_use]
+    pub fn called_from_cn(&self) -> u64 {
+        self.called_from_cn.load(Ordering::Relaxed)
     }
 
     /// Data lines whose `ALT` column included a `gVCF` `<NON_REF>` or `<*>` symbolic allele.
@@ -149,6 +158,10 @@ impl IngestNotes {
         self.capped_gq.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn add_called_from_cn(&self) {
+        self.called_from_cn.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn add_called_genotypes(&self, count: u64) {
         if count > 0 {
             self.called_genotypes.fetch_add(count, Ordering::Relaxed);
@@ -163,14 +176,18 @@ impl IngestNotes {
         guard.push(entry);
     }
 
-    /// `true` if any carrier SV `FORMAT` metrics were collected during ingest.
+    pub(super) fn add_reversed_end(&self, unit: &'static str, line: u64) {
+        let lines = self.reversed_ends.lock();
+        let mut lines = lines.unwrap_or_else(std::sync::PoisonError::into_inner);
+        lines.push((unit, line));
+    }
+
+    /// Takes out what and which number each line is that has a symbolic allele with `END` before `POS`.
     #[must_use]
-    pub fn has_sv_metrics(&self) -> bool {
-        let guard = self
-            .sv_metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !guard.is_empty()
+    pub fn take_reversed_ends(&self) -> Vec<(&'static str, u64)> {
+        let lines = self.reversed_ends.lock();
+        let mut lines = lines.unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *lines)
     }
 
     /// Drains and returns all collected carrier SV `FORMAT` metrics.

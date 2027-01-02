@@ -11,7 +11,7 @@ use warptile_core::{
 use crate::analytics::usize_to_f64;
 use crate::analytics_covariates::GwasCovariates;
 use crate::analytics_gwas::GwasRegion;
-use crate::analytics_linalg::dot;
+use crate::analytics_linalg::{dot, is_explained, orthogonalise};
 use crate::analytics_sites::{SiteGenotypes, SubjectIndex, for_each_site};
 use crate::analytics_stats::{StudentT, regularized_beta, slope_of};
 use warptile_catalog::engine::WarptileEngine;
@@ -247,13 +247,7 @@ fn build_trait_env_design(
         .iter()
         .filter_map(|&s| pheno.get(s).copied().flatten())
         .collect();
-    let mut y_resid = y_raw.clone();
-    for b in &basis {
-        let proj = dot(&y_resid, b);
-        for (yi, &bi) in y_resid.iter_mut().zip(b) {
-            *yi -= proj * bi;
-        }
-    }
+    let y_resid = residuals_of(&y_raw, &basis);
     Ok(TraitEnvDesign {
         active,
         pos_of,
@@ -391,19 +385,24 @@ fn test_trait_interaction(
     let (basis, q_rows, hat_diag) = orthonormalize_basis(n_called, &sub_cols);
     let rank = basis.len();
     project_out_q(&mut g, &mut inter, &q_rows, rank);
-    let mut y_sub: Vec<f64> = kept
+    let y_sub: Vec<f64> = kept
         .iter()
         .map(|&i| design.y_raw.get(i).copied().unwrap_or(0.0))
         .collect();
-    for b in &basis {
-        let proj = dot(&y_sub, b);
-        for (yi, &bi) in y_sub.iter_mut().zip(b) {
-            *yi -= proj * bi;
-        }
-    }
+    let y_sub = residuals_of(&y_sub, &basis);
     let df = usize_to_f64(n_called) - usize_to_f64(rank.saturating_add(2));
     let res = interaction_ols(&g, &inter, &y_sub, Some(&hat_diag), df);
     (n_called_u64, ac, res)
+}
+
+/// What the orthonormal `basis` leaves of a trait, all 0 if it [explains](is_explained) the trait.
+fn residuals_of(y: &[f64], basis: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = y.to_vec();
+    orthogonalise(&mut out, basis);
+    if is_explained(dot(&out, &out), y.iter().copied()) {
+        out.fill(0.0);
+    }
+    out
 }
 
 fn project_out_q(g: &mut [f64], inter: &mut [f64], q_rows: &[f64], rank: usize) {
