@@ -330,6 +330,9 @@ In `locus-bcf` and `locus-gt` stores the allele goes together with the `./.` tha
 imported again later, from another person, those with a reference block over the position count as `0/0` for it and
 `AN` is too high by them. Stores with capsules keep the `./.`.
 
+An allele that the person's file named without anybody carrying it (`300 A T 0/0`) can stay listed with `AC=0` in
+`locus-*` and quantized `biobank-dual` stores. It does not show whose file named it.
+
 To avoid this and remove what stays, make the store again from a file without the person, here `ID`:
 
 ```bash

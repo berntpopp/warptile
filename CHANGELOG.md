@@ -173,7 +173,8 @@ this version does not repair. See [getting started](docs/getting-started.md).
   differ are joined as before (`0/0` and `0/1` give `0/1`, `0/0` and `./1` give `./1`), see
   [docs/compatibility.md](docs/compatibility.md#several-callers-of-one-person). Inside one file, `./.` on the record of
   an allele still wins over a reference block. To correct a person of an existing store, import the files into a new
-  one. `status` shows `ingest_rules_version: 3` for what was imported by the new rule.
+  one. `status` shows `ingest_rules_version: 3` for what was imported by the new rule. Importing a CNV callset beside
+  stored ones takes longer for this, about 2.1 instead of 1.4 s for one person among 3,202 on 12 Mb of chr22.
 - **`callsets`** and `callsets --compare` show a CNV or SV callset with the `--modality` it was stored with, `sv-rd` or
   `sv-sr`. They showed `srs-wes`.
 - **Faster `sql`**: `variants` takes its counts from the stored window summaries, as `stats` does, and

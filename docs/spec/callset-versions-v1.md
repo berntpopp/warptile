@@ -163,7 +163,7 @@ A position has one number of copies and one mark for half calls, whatever allele
 callsets call a position and one of them has a haploid call there, of whichever allele, the position is haploid for all
 alleles afterwards: `./1` and `0/1` become `1`, `0/.` and `0/0` become `0`.
 
-So the order of the imports does not matter. This is the rule of version `3` of `ingest_rules`.
+So the order of the imports does not matter, except for a half-called `*` if a third callset is haploid there. This is the rule of version `3` of `ingest_rules`.
 
 When one of several current callsets in a slot is replaced, deleted, set aside or exchanged for another:
 
